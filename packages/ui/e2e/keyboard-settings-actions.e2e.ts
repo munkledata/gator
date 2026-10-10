@@ -1004,7 +1004,7 @@ test("Message Backup Browse and an unconfigured run have safe keyboard outcomes"
     });
     await expect(page.getByText("Backup started", { exact: true })).toBeVisible();
     await expect(page.getByRole("region", { name: "Message backup status" })).toContainText(
-        "Last backup failed. Check the destination settings and try again.",
+        "Last backup failed. Check the destination settings and that Gator has Full Disk Access, then try again.",
         { timeout: 15_000 }
     );
 });

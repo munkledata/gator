@@ -168,6 +168,13 @@ const getMessageBackupStatusSpy = vi.spyOn(adminContractClient, "getMessageBacku
 const testMessageBackupConnectionSpy = vi.spyOn(adminContractClient, "testMessageBackupConnection");
 
 const RETAIN_ERROR = "Enter a whole number of 1 or more. The saved value was kept.";
+const ACTION_PENDING_NOTICE =
+    "Still waiting for this request. If Gator asked you to confirm it, answer that dialog. " +
+    "Test connection and Back up now stay unavailable until the request finishes.";
+const TEST_CONNECTION_ERROR = "The destination test did not succeed. Check the destination settings and try again.";
+const START_BACKUP_ERROR = "Could not start the backup. Check the destination settings and try again.";
+const LAST_BACKUP_ERROR =
+    "Last backup failed. Check the destination settings and that Gator has Full Disk Access, then try again.";
 
 /** The body of every config write, in order. */
 const configWritePatches = () =>
@@ -686,7 +693,7 @@ describe("MessageBackupField", () => {
         await waitFor(() => expect(statusRegion).toHaveAttribute("aria-busy", "false"));
     });
 
-    test("bounds a hung run visibly, rejects cross-action repeats, and permits a retry after late rejection", async () => {
+    test("bounds a hung run visibly, rejects repeats, reports a late rejection, and permits a retry", async () => {
         vi.useFakeTimers();
         const pendingRun = deferred<any>();
         runNowPromise = pendingRun.promise;
@@ -715,10 +722,7 @@ describe("MessageBackupField", () => {
             await vi.advanceTimersByTimeAsync(4000);
         });
 
-        expect(screen.getByRole("alert")).toHaveTextContent(
-            "Gator has not confirmed whether the current request completed. " +
-                "Test connection and Back up now remain unavailable until the original request settles."
-        );
+        expect(screen.getByRole("alert")).toHaveTextContent(ACTION_PENDING_NOTICE);
         expect(backupButton).toBeDisabled();
         expect(testButton).toBeDisabled();
         expect(statusRegion).toHaveAttribute("aria-busy", "false");
@@ -736,14 +740,17 @@ describe("MessageBackupField", () => {
             await vi.advanceTimersByTimeAsync(0);
         });
 
+        // A late failure is still reported, with fixed text only.
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(showErrorToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ description: START_BACKUP_ERROR })
+        );
         expect(showSuccessToast).not.toHaveBeenCalled();
-        expect(showErrorToast).not.toHaveBeenCalled();
         expect(document.body).not.toHaveTextContent(lateDetail);
         expect(
             JSON.stringify([...vi.mocked(showSuccessToast).mock.calls, ...vi.mocked(showErrorToast).mock.calls])
         ).not.toContain(lateDetail);
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(3); // initial status + timeout check + quiet late-settlement reconciliation
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(3); // initial status + timeout check + late-settlement reconciliation
 
         await act(async () => {
             fireEvent.click(backupButton);
@@ -758,7 +765,7 @@ describe("MessageBackupField", () => {
         expect(showSuccessToast).toHaveBeenCalledWith(expect.objectContaining({ description: "Backup started" }));
     });
 
-    test("bounds a hung connection test and quietly reconciles a late private result", async () => {
+    test("bounds a hung connection test visibly and still shows its late result", async () => {
         vi.useFakeTimers();
         const pendingTest = deferred<{ ok: true; root: string }>();
         testConnectionPromise = pendingTest.promise;
@@ -776,10 +783,7 @@ describe("MessageBackupField", () => {
             await vi.advanceTimersByTimeAsync(4000);
         });
 
-        expect(screen.getByRole("alert")).toHaveTextContent(
-            "Gator has not confirmed whether the current request completed. " +
-                "Test connection and Back up now remain unavailable until the original request settles."
-        );
+        expect(screen.getByRole("alert")).toHaveTextContent(ACTION_PENDING_NOTICE);
         expect(testButton).toBeDisabled();
         expect(backupButton).toBeDisabled();
         expect(statusRegion).toHaveAttribute("aria-busy", "false");
@@ -790,20 +794,94 @@ describe("MessageBackupField", () => {
             ["POST", "/api/v1/message-backup/test-connection"]
         ]);
 
-        const lateRoot = "/Volumes/LATE_CONNECTION_RESULT_CANARY/private";
+        // For example, the owner took more than 4 s to answer the confirmation dialog.
         testConnectionPromise = null;
         await act(async () => {
-            pendingTest.resolve({ ok: true, root: lateRoot });
+            pendingTest.resolve({ ok: true, root: "/Volumes/late-backups" });
             await vi.advanceTimersByTimeAsync(0);
         });
 
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         expect(statusRegion).toHaveAttribute("aria-busy", "false");
-        expect(showSuccessToast).not.toHaveBeenCalled();
+        expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ description: "Destination is writable (/Volumes/late-backups)" })
+        );
         expect(showErrorToast).not.toHaveBeenCalled();
-        expect(document.body).not.toHaveTextContent(lateRoot);
-        expect(JSON.stringify(vi.mocked(showSuccessToast).mock.calls)).not.toContain(lateRoot);
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(3); // initial status + timeout check + quiet late-settlement reconciliation
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(3); // initial status + timeout check + late-settlement reconciliation
+    });
+
+    test("a connection test that fails after the 4 s notice still shows the fixed failure text", async () => {
+        vi.useFakeTimers();
+        const pendingTest = deferred<{ ok: true; root: string }>();
+        testConnectionPromise = pendingTest.promise;
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(4000);
+        });
+        expect(screen.getByRole("alert")).toHaveTextContent(ACTION_PENDING_NOTICE);
+
+        const lateDetail = "LATE_TEST_REJECTION_CANARY smb://user:password@nas/private";
+        testConnectionPromise = null;
+        await act(async () => {
+            pendingTest.reject(new Error(lateDetail));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(showErrorToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ description: TEST_CONNECTION_ERROR })
+        );
+        expect(showSuccessToast).not.toHaveBeenCalled();
+        expect(JSON.stringify(vi.mocked(showErrorToast).mock.calls)).not.toContain(lateDetail);
+        expect(document.body).not.toHaveTextContent(lateDetail);
+    });
+
+    test("a late run rejection stays quiet when newer status truth already arrived", async () => {
+        vi.useFakeTimers();
+        const pendingRun = deferred<any>();
+        runNowPromise = pendingRun.promise;
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        // From the status read at the 4 s notice on, the server reports a run that is already going.
+        statusResult = { running: true, testing: false, runId: "scheduled-run", nextDueAt: null, runs: [] };
+        fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(4000);
+        });
+        expect(screen.getByText("Backing up… working")).toBeInTheDocument();
+
+        runNowPromise = null;
+        await act(async () => {
+            pendingRun.reject(new Error("LATE_SUPERSEDED_RUN_CANARY"));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(showErrorToast).not.toHaveBeenCalled();
+        expect(screen.getByText("Backing up… working")).toBeInTheDocument();
+    });
+
+    test.each([
+        { state: enabledState, sentence: "No backup folder is configured." },
+        { state: enabledSmbState, sentence: "No SMB share address is configured." }
+    ])("an unconfigured destination shows our own sentence: $sentence", async ({ state, sentence }) => {
+        testConnectionRejection = new ApiError("PRIVATE_CANARY", 400, "message_backup_destination_not_configured");
+        renderWithProviders(<MessageBackupField />, { preloadedState: state });
+
+        await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
+
+        await waitFor(() =>
+            expect(showErrorToast).toHaveBeenCalledWith(expect.objectContaining({ description: sentence }))
+        );
+        expect(JSON.stringify(vi.mocked(showErrorToast).mock.calls)).not.toContain("PRIVATE_CANARY");
+        expect(document.body).not.toHaveTextContent("PRIVATE_CANARY");
     });
 
     test.each([
@@ -832,9 +910,7 @@ describe("MessageBackupField", () => {
         await act(async () => {
             await vi.advanceTimersByTimeAsync(4000);
         });
-        expect(screen.getByRole("alert")).toHaveTextContent(
-            "Gator has not confirmed whether the current request completed."
-        );
+        expect(screen.getByRole("alert")).toHaveTextContent(ACTION_PENDING_NOTICE);
 
         runNowPromise = null;
         await act(async () => {
@@ -1011,9 +1087,7 @@ describe("MessageBackupField", () => {
         await act(async () => {
             await vi.advanceTimersByTimeAsync(4000);
         });
-        expect(screen.getByRole("alert")).toHaveTextContent(
-            "Gator has not confirmed whether the current request completed."
-        );
+        expect(screen.getByRole("alert")).toHaveTextContent(ACTION_PENDING_NOTICE);
         expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
         expect(screen.getByRole("button", { name: "Back up now" })).toBeDisabled();
         fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
@@ -1495,7 +1569,7 @@ describe("MessageBackupField", () => {
         await waitFor(() =>
             expect(showErrorToast).toHaveBeenCalledWith(
                 expect.objectContaining({
-                    description: "Could not reach the backup destination. Check the destination settings and try again."
+                    description: TEST_CONNECTION_ERROR
                 })
             )
         );
@@ -1512,7 +1586,7 @@ describe("MessageBackupField", () => {
         await waitFor(() =>
             expect(showErrorToast).toHaveBeenCalledWith(
                 expect.objectContaining({
-                    description: "Could not reach the backup destination. Check the destination settings and try again."
+                    description: TEST_CONNECTION_ERROR
                 })
             )
         );
@@ -1534,7 +1608,7 @@ describe("MessageBackupField", () => {
         await waitFor(() =>
             expect(showErrorToast).toHaveBeenCalledWith(
                 expect.objectContaining({
-                    description: "Could not reach the backup destination. Check the destination settings and try again."
+                    description: TEST_CONNECTION_ERROR
                 })
             )
         );
@@ -1578,9 +1652,7 @@ describe("MessageBackupField", () => {
         };
         renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
 
-        expect(
-            await screen.findByText("Last backup failed. Check the destination settings and try again.")
-        ).toBeInTheDocument();
+        expect(await screen.findByText(LAST_BACKUP_ERROR)).toBeInTheDocument();
         expect(document.body.textContent).not.toContain(rawDetail);
     });
 

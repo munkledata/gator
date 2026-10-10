@@ -178,11 +178,8 @@ test("Message Backup renders idle status and safely rejects an unconfigured dest
     expect(probeEnvelope.error?.message).toBe("No backup folder is configured.");
     expect((await statusRefresh).ok()).toBe(true);
 
-    await expect(
-        page.getByText("Could not reach the backup destination. Check the destination settings and try again.", {
-            exact: true
-        })
-    ).toBeVisible();
+    // The dashboard shows its own sentence for this reviewed error type, never the server's text.
+    await expect(page.getByText("No backup folder is configured.", { exact: true })).toBeVisible();
     await expect(statusRegion).toContainText("No backups yet.");
 
     const disabled = page.waitForResponse(response => isConfigWrite(response, "message_backup_enabled", false));

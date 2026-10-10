@@ -8,7 +8,7 @@ import {
     type MessageBackupStatusResult
 } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
-import { invoke, onEvent, offEvent } from 'lib/apiClient';
+import { ApiError, invoke, onEvent, offEvent } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
@@ -108,16 +108,20 @@ const messageBackupUiReducer = (state: MessageBackupUiState, action: MessageBack
 const STATUS_POLL_INTERVAL_MS = 5000;
 const STATUS_REQUEST_TIMEOUT_MS = 4000;
 const ACTION_REQUEST_TIMEOUT_MS = 4000;
-const TEST_CONNECTION_ERROR = 'Could not reach the backup destination. Check the destination settings and try again.';
+// Worded to be true for every failure, including a cancelled confirmation dialog.
+const TEST_CONNECTION_ERROR = 'The destination test did not succeed. Check the destination settings and try again.';
 const START_BACKUP_ERROR = 'Could not start the backup. Check the destination settings and try again.';
 const PICK_FOLDER_ERROR = 'Could not use the selected folder. Choose an absolute folder path and try again.';
 const RETAIN_ERROR = 'Enter a whole number of 1 or more. The saved value was kept.';
-const LAST_BACKUP_ERROR = 'Last backup failed. Check the destination settings and try again.';
+// A run can also fail on the Mac side, for example when Gator has lost Full Disk Access.
+const LAST_BACKUP_ERROR =
+    'Last backup failed. Check the destination settings and that Gator has Full Disk Access, then try again.';
 const STATUS_PENDING_ERROR = 'Unable to load backup status. Gator will try again when the current request finishes…';
 const STATUS_RETRY_ERROR = 'Unable to load backup status. Retrying automatically…';
+// The 4 s clock starts on click, so a confirmation dialog may still be open when this shows.
 const ACTION_PENDING_NOTICE =
-    'Gator has not confirmed whether the current request completed. Test connection and Back up now remain ' +
-    'unavailable until the original request settles.';
+    'Still waiting for this request. If Gator asked you to confirm it, answer that dialog. ' +
+    'Test connection and Back up now stay unavailable until the request finishes.';
 const CONFIG_SAVE_PROGRESS =
     'Finish editing and wait for the Message Backup settings to save before testing the destination or starting a backup.';
 const CONFIG_SAVE_CONFIRMED =
@@ -544,25 +548,30 @@ export const MessageBackupField = (): React.JSX.Element => {
     const testConnection = async (): Promise<void> => {
         const lease = beginAction('test');
         if (!lease) return;
+        // The result is shown even after the 4 s notice: nothing else shows it, and the time
+        // may have gone into the confirmation dialog or a slow SMB mount.
         try {
             const result = await adminContractClient.testMessageBackupConnection();
             if (!mounted.current || actionLease.current?.token !== lease.token) return;
-            if (!lease.visibleExpired) {
-                showSuccessToast({
-                    id: 'msg-backup',
-                    duration: 5000,
-                    description: `Destination is writable (${result.root})`
-                });
-            }
-        } catch {
+            showSuccessToast({
+                id: 'msg-backup',
+                duration: 5000,
+                description: `Destination is writable (${result.root})`
+            });
+        } catch (error) {
             if (!mounted.current || actionLease.current?.token !== lease.token) return;
-            if (!lease.visibleExpired) {
-                showErrorToast({
-                    id: 'msg-backup',
-                    duration: 8000,
-                    description: TEST_CONNECTION_ERROR
-                });
-            }
+            // Our own fixed sentence for the one reviewed error type; server text is never shown.
+            const notConfigured =
+                error instanceof ApiError && error.type === 'message_backup_destination_not_configured';
+            showErrorToast({
+                id: 'msg-backup',
+                duration: 8000,
+                description: notConfigured
+                    ? destType === 'smb'
+                        ? 'No SMB share address is configured.'
+                        : 'No backup folder is configured.'
+                    : TEST_CONNECTION_ERROR
+            });
         } finally {
             finishAction(lease);
         }
@@ -641,9 +650,10 @@ export const MessageBackupField = (): React.JSX.Element => {
             lease.bufferedByRunId.clear();
         } catch {
             if (!mounted.current || actionLease.current?.token !== lease.token) return;
-            const timelyOutcome = !lease.visibleExpired && truthRevision.current === lease.truthRevisionAtStart;
+            // A late failure is still reported, unless newer status already shows what happened.
+            const outcomeStillCurrent = truthRevision.current === lease.truthRevisionAtStart;
             clearOwnedStarting(lease);
-            if (timelyOutcome) {
+            if (outcomeStillCurrent) {
                 showErrorToast({
                     id: 'msg-backup',
                     duration: 6000,
