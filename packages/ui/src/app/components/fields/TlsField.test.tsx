@@ -68,6 +68,15 @@ import { ApiError, apiClient, invoke } from "lib/apiClient";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 import { TLS_STATUS_VISIBLE_TIMEOUT_MS, TlsField } from "./TlsField";
 
+const PORT_ERROR = "Enter a whole number from 1 to 65535. The saved port was kept.";
+
+/** The body of every config write, in order. */
+const configWritePatches = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config")
+        .map(([, , patch]) => patch);
+
 const runtimeStatus = (overrides: Record<string, unknown> = {}) => ({
     configuredEnabled: true,
     configuredPort: 1235,
@@ -172,7 +181,7 @@ describe("TlsField", () => {
         expect(invoke).not.toHaveBeenCalledWith("get-tls-status");
     });
 
-    test("changing the HTTPS port saves it", async () => {
+    test("changing the HTTPS port saves it when the box is left, and refuses invalid ports", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
         await screen.findByText("Not serving");
 
@@ -181,26 +190,58 @@ describe("TlsField", () => {
         expect(portInput).toHaveAttribute("max", "65535");
         expect(portInput).toHaveAttribute("step", "1");
         fireEvent.change(portInput, { target: { value: "8443" } });
-
-        await waitFor(() =>
-            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_port: 8443 })
-        );
-
-        fireEvent.change(portInput, { target: { value: "70000" } });
         fireEvent.blur(portInput);
-        await waitFor(() =>
-            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_port: 65535 })
-        );
 
-        fireEvent.change(portInput, { target: { value: "0.5" } });
-        fireEvent.blur(portInput);
-        expect(portInput).toHaveValue(65535);
+        await waitFor(() => expect(configWritePatches()).toEqual([{ tls_port: 8443 }]));
+        await waitFor(() => expect(portInput).toHaveValue(8443));
 
-        fireEvent.change(portInput, { target: { value: "-1" } });
-        fireEvent.blur(portInput);
-        await waitFor(() =>
-            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_port: 1 })
-        );
+        // Out-of-range and non-whole ports are refused, never clamped: no write, saved value back.
+        for (const value of ["70000", "0.5", "-1", "0"]) {
+            fireEvent.change(portInput, { target: { value } });
+            fireEvent.blur(portInput);
+            expect(portInput).toHaveValue(8443);
+            expect(screen.getByText(PORT_ERROR)).toHaveAttribute("role", "alert");
+            expect(portInput).toHaveAttribute("aria-invalid", "true");
+        }
+        expect(configWritePatches()).toEqual([{ tls_port: 8443 }]);
+
+        // Typing again clears the error.
+        fireEvent.change(portInput, { target: { value: "9443" } });
+        expect(screen.queryByText(PORT_ERROR)).not.toBeInTheDocument();
+    });
+
+    test("the HTTPS port saves exactly the typed value once, on Enter", async () => {
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed", tls_port: 8443 }));
+        await screen.findByText("Not serving");
+        const portInput = screen.getByRole("spinbutton", { name: "HTTPS port" });
+        expect(portInput).toHaveValue(8443);
+
+        await userEvent.clear(portInput);
+        expect(portInput).toHaveValue(null);
+        await userEvent.type(portInput, "9443");
+        expect(portInput).toHaveValue(9443);
+        expect(configWritePatches()).toEqual([]);
+
+        await userEvent.keyboard("{Enter}");
+        expect(portInput).not.toHaveFocus();
+        await waitFor(() => expect(configWritePatches()).toEqual([{ tls_port: 9443 }]));
+        expect(portInput).toHaveValue(9443);
+    });
+
+    test.each(["", "0", "70000"])("leaving the HTTPS port as %j saves nothing and keeps the port", async typed => {
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed", tls_port: 8443 }));
+        await screen.findByText("Not serving");
+        const portInput = screen.getByRole("spinbutton", { name: "HTTPS port" });
+
+        await userEvent.clear(portInput);
+        if (typed !== "") await userEvent.type(portInput, typed);
+        await userEvent.tab();
+
+        expect(portInput).toHaveValue(8443);
+        expect(screen.getByText(PORT_ERROR)).toHaveAttribute("role", "alert");
+        expect(portInput).toHaveAccessibleDescription(PORT_ERROR);
+        expect(configWritePatches()).toEqual([]);
+        expect(screen.queryByText(/HTTPS settings were edited/)).not.toBeInTheDocument();
     });
 
     test("rejects a fractional HTTPS port without marking TLS status stale", async () => {
@@ -213,6 +254,7 @@ describe("TlsField", () => {
         fireEvent.blur(portInput);
 
         expect(portInput).toHaveValue(1235);
+        expect(screen.getByText(PORT_ERROR)).toHaveAttribute("role", "alert");
         expect(apiClient.request).not.toHaveBeenCalled();
         expect(
             screen.queryByText(/HTTPS settings were edited\. Refresh after the save settles/i)
@@ -444,6 +486,7 @@ describe("TlsField", () => {
 
         await userEvent.click(screen.getByRole("button", { name: "Issue certificate" }));
         fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        fireEvent.blur(screen.getByLabelText("HTTPS port"));
         expect(
             await screen.findByText(/HTTPS settings were edited\. Refresh after the save settles/i)
         ).toBeInTheDocument();
@@ -483,6 +526,7 @@ describe("TlsField", () => {
 
         await userEvent.click(button);
         fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        fireEvent.blur(screen.getByLabelText("HTTPS port"));
         expect(
             await screen.findByText(/HTTPS settings were edited\. Refresh after the save settles/i)
         ).toBeInTheDocument();
@@ -821,7 +865,6 @@ describe("TlsField", () => {
             options: enabled({ tls_mode: "self-signed" }),
             label: "HTTPS port",
             value: "8443",
-            blur: false,
             patch: { tls_port: 8443 }
         },
         {
@@ -829,7 +872,6 @@ describe("TlsField", () => {
             options: enabled({ tls_mode: "self-signed" }),
             label: "Domain",
             value: "changed.example.test",
-            blur: true,
             patch: { tls_domain: "changed.example.test" }
         },
         {
@@ -837,7 +879,6 @@ describe("TlsField", () => {
             options: enabled({ tls_mode: "custom" }),
             label: "Certificate file (PEM)",
             value: "/tmp/changed-cert.pem",
-            blur: true,
             patch: { tls_cert_path: "/tmp/changed-cert.pem" }
         },
         {
@@ -845,7 +886,6 @@ describe("TlsField", () => {
             options: enabled({ tls_mode: "custom" }),
             label: "Private key file (PEM)",
             value: "/tmp/changed-key.pem",
-            blur: true,
             patch: { tls_key_path: "/tmp/changed-key.pem" }
         }
     ])("marks the last snapshot stale after a $name save without racing persistence", async entry => {
@@ -856,7 +896,7 @@ describe("TlsField", () => {
 
         const control = screen.getByLabelText(entry.label);
         fireEvent.change(control, { target: { value: entry.value } });
-        if (entry.blur) fireEvent.blur(control);
+        fireEvent.blur(control);
 
         expect(await screen.findByRole("alert")).toHaveTextContent(
             /HTTPS settings were edited. Refresh after the save settles/i
@@ -991,6 +1031,7 @@ describe("TlsField", () => {
 
         await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
         fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        fireEvent.blur(screen.getByLabelText("HTTPS port"));
         expect(await screen.findByRole("alert")).toHaveTextContent(
             /HTTPS settings were edited. Refresh after the save settles/i
         );

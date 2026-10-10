@@ -257,6 +257,9 @@ test("Message Backup configures the full Windows share branch from the keyboard 
         isConfigWrite(response, "message_backup_retain_snapshots", 12)
     );
     await page.keyboard.type("12");
+    // Leaving the box saves the number. Go back, not forward: Test connection stays disabled
+    // until that save settles, so a forward Tab could skip past it.
+    await page.keyboard.press("Shift+Tab");
     expect((await retentionWrite).ok()).toBe(true);
     await expect(retention).toHaveValue("12");
 

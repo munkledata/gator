@@ -22,6 +22,7 @@ const CONFIG_SAVE_PROGRESS = 'Finish editing and wait for the Cloudflare setting
 const CONFIG_SAVE_ERROR =
     'A Cloudflare setting update could not be confirmed. Retry or reload these settings before updating DNS.';
 const MAX_DDNS_INTERVAL_SECONDS = 2_147_483;
+const INTERVAL_ERROR = 'Enter a whole number of seconds from 60 to 2,147,483. The saved interval was kept.';
 const CLOUDFLARE_CONFIG_KEYS = [
     'cloudflare_ddns_enabled',
     'cloudflare_ddns_api_token',
@@ -92,6 +93,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
     const [token, setToken] = useState(apiToken);
     const [rec, setRec] = useState(record);
     const [intervalInput, setIntervalInput] = useState(String(interval));
+    const [intervalError, setIntervalError] = useState('');
     const [publicIp, setPublicIp] = useState<string | null>(null);
     const [publicIpLoading, setPublicIpLoading] = useState(true);
     const [syncing, setSyncing] = useState(inheritedSyncTask !== null);
@@ -303,24 +305,39 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                             max={MAX_DDNS_INTERVAL_SECONDS}
                             step={1}
                             value={intervalInput}
+                            error={intervalError || undefined}
+                            errorProps={{ role: 'alert' }}
                             onChange={event => {
-                                const value = event.currentTarget.value;
-                                setIntervalInput(value);
-                                const parsed = Number(value) || 300;
+                                setIntervalError('');
+                                setIntervalInput(event.currentTarget.value);
+                            }}
+                            onKeyDown={event => {
+                                if (event.key === 'Enter') event.currentTarget.blur();
+                            }}
+                            onBlur={() => {
+                                // Save once, when the box is left. An empty or out-of-range entry is
+                                // refused (never replaced by a default or clamped) and the saved
+                                // interval comes back.
+                                const text = intervalInput.trim();
+                                const parsed = Number(text);
                                 if (
-                                    Number.isInteger(parsed) &&
-                                    parsed >= 60 &&
-                                    parsed <= MAX_DDNS_INTERVAL_SECONDS
+                                    text === '' ||
+                                    !Number.isSafeInteger(parsed) ||
+                                    parsed < 60 ||
+                                    parsed > MAX_DDNS_INTERVAL_SECONDS
+                                ) {
+                                    setIntervalInput(String(interval));
+                                    setIntervalError(INTERVAL_ERROR);
+                                    return;
+                                }
+                                setIntervalError('');
+                                setIntervalInput(String(parsed));
+                                if (
+                                    parsed !== interval ||
+                                    configMutations.cloudflare_ddns_interval_seconds?.status === 'failed'
                                 ) {
                                     save('cloudflare_ddns_interval_seconds', parsed);
                                 }
-                            }}
-                            onBlur={() => {
-                                const parsed = Number(intervalInput) || 300;
-                                const value = Number.isInteger(parsed) ? parsed : interval;
-                                const clamped = Math.min(MAX_DDNS_INTERVAL_SECONDS, Math.max(60, value));
-                                setIntervalInput(String(clamped));
-                                if (clamped !== interval) save('cloudflare_ddns_interval_seconds', clamped);
                             }}
                         />
                         <Switch

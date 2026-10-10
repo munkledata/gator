@@ -501,6 +501,8 @@ test("Dynamic DNS selection, address editing, copy, and Cloudflare conditionals 
         isConfigWrite(response, "cloudflare_ddns_interval_seconds", 600)
     );
     await interval.fill("600");
+    // The interval is saved once, when the box is left.
+    await page.keyboard.press("Tab");
     expect((await intervalSaved).ok()).toBe(true);
 
     const proxiedSaved = page.waitForResponse(response => isConfigWrite(response, "cloudflare_ddns_proxied", true));

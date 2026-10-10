@@ -111,6 +111,7 @@ const ACTION_REQUEST_TIMEOUT_MS = 4000;
 const TEST_CONNECTION_ERROR = 'Could not reach the backup destination. Check the destination settings and try again.';
 const START_BACKUP_ERROR = 'Could not start the backup. Check the destination settings and try again.';
 const PICK_FOLDER_ERROR = 'Could not use the selected folder. Choose an absolute folder path and try again.';
+const RETAIN_ERROR = 'Enter a whole number of 1 or more. The saved value was kept.';
 const LAST_BACKUP_ERROR = 'Last backup failed. Check the destination settings and try again.';
 const STATUS_PENDING_ERROR = 'Unable to load backup status. Gator will try again when the current request finishes…';
 const STATUS_RETRY_ERROR = 'Unable to load backup status. Retrying automatically…';
@@ -251,10 +252,12 @@ export const MessageBackupField = (): React.JSX.Element => {
             key => key !== MESSAGE_BACKUP_PASSWORD_KEY && configMutations[key]?.status === 'confirmed'
         );
 
+    const [folderInput, setFolderInput] = useState(folderPath);
     const [url, setUrl] = useState(smbUrl);
     const [user, setUser] = useState(smbUsername);
     const [password, setPassword] = useState('');
     const [retainInput, setRetainInput] = useState(String(retain));
+    const [retainError, setRetainError] = useState('');
     const [uiState, dispatchUi] = useReducer(messageBackupUiReducer, INITIAL_UI_STATE);
     const mounted = useRef(false);
     const nextLeaseToken = useRef(0);
@@ -276,6 +279,7 @@ export const MessageBackupField = (): React.JSX.Element => {
     const isTesting = testing || uiState.activity.kind === 'testing';
     const controlsBusy = uiState.actionView !== null || isRunning || uiState.activity.kind === 'testing';
     const hasUnsavedConfigDraft =
+        (destType === 'folder' && folderInput !== folderPath) ||
         (destType === 'smb' && (url !== smbUrl || user !== smbUsername || password.length > 0)) ||
         retainInput !== String(retain);
     const configSaveInProgress = configSavePending || hasUnsavedConfigDraft;
@@ -296,6 +300,9 @@ export const MessageBackupField = (): React.JSX.Element => {
             ? Math.max(0, Math.min(100, Math.round((runningActivity.copied / runningActivity.total) * 100)))
             : null;
 
+    useEffect(() => {
+        setFolderInput(folderPath);
+    }, [folderPath]);
     useEffect(() => {
         setUrl(smbUrl);
     }, [smbUrl]);
@@ -703,11 +710,22 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 label="Backup folder"
                                 maw="24em"
                                 style={{ flexGrow: 1 }}
-                                value={folderPath}
+                                value={folderInput}
                                 placeholder="/Volumes/Backups or any folder"
-                                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                                    save('message_backup_folder_path', e.target.value)
-                                }
+                                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFolderInput(e.target.value)}
+                                onKeyDown={event => {
+                                    if (event.key === 'Enter') event.currentTarget.blur();
+                                }}
+                                onBlur={() => {
+                                    // Save once, when the box is left, and only a real change (or a re-save
+                                    // after a failed write). Each save can raise a confirmation dialog.
+                                    if (
+                                        folderInput !== folderPath ||
+                                        configMutations.message_backup_folder_path?.status === 'failed'
+                                    ) {
+                                        save('message_backup_folder_path', folderInput);
+                                    }
+                                }}
                             />
                             <Button type="button" variant="default" onClick={() => void pickFolder()}>
                                 Browse…
@@ -790,21 +808,34 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     archive and are never deleted from the backup.
                                 </>
                             }
+                            error={retainError || undefined}
+                            errorProps={{ role: 'alert' }}
                             inputWrapperOrder={['label', 'input', 'description', 'error']}
                             onChange={event => {
-                                const value = event.currentTarget.value;
-                                setRetainInput(value);
-                                const parsed = Number(value) || 7;
-                                if (Number.isInteger(parsed) && parsed >= 1) {
-                                    save('message_backup_retain_snapshots', parsed);
-                                }
+                                setRetainError('');
+                                setRetainInput(event.currentTarget.value);
+                            }}
+                            onKeyDown={event => {
+                                if (event.key === 'Enter') event.currentTarget.blur();
                             }}
                             onBlur={() => {
-                                const parsed = Number(retainInput) || 7;
-                                const value = Number.isInteger(parsed) ? parsed : retain;
-                                const clamped = Math.max(1, value);
-                                setRetainInput(String(clamped));
-                                if (clamped !== retain) save('message_backup_retain_snapshots', clamped);
+                                // Save once, when the box is left. An empty or invalid entry is refused
+                                // (never replaced by a default) and the saved value comes back.
+                                const text = retainInput.trim();
+                                const parsed = Number(text);
+                                if (text === '' || !Number.isSafeInteger(parsed) || parsed < 1) {
+                                    setRetainInput(String(retain));
+                                    setRetainError(RETAIN_ERROR);
+                                    return;
+                                }
+                                setRetainError('');
+                                setRetainInput(String(parsed));
+                                if (
+                                    parsed !== retain ||
+                                    configMutations.message_backup_retain_snapshots?.status === 'failed'
+                                ) {
+                                    save('message_backup_retain_snapshots', parsed);
+                                }
                             }}
                         />
                     </Group>

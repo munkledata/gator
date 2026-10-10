@@ -22,6 +22,7 @@ const CERTIFICATE_ISSUANCE_CONFLICT =
 const CERTIFICATE_ISSUANCE_UNCONFIRMED = 'Certificate issuance was not confirmed. Check HTTPS status before retrying.';
 const CERTIFICATE_STATUS_ERROR = 'HTTPS status unavailable. Check the connection and retry.';
 const TLS_SETTINGS_CHANGED = 'HTTPS settings were edited. Refresh after the save settles.';
+const TLS_PORT_ERROR = 'Enter a whole number from 1 to 65535. The saved port was kept.';
 const TLS_CONFIG_SAVE_PROGRESS =
     'Finish editing and wait for the HTTPS settings to save before issuing or renewing a certificate.';
 const TLS_CONFIG_SAVE_CONFIRMED =
@@ -112,6 +113,7 @@ export const TlsField = (): React.JSX.Element => {
     const [certInput, setCertInput] = useState(certPath);
     const [keyInput, setKeyInput] = useState(keyPath);
     const [portInput, setPortInput] = useState(String(port));
+    const [portError, setPortError] = useState('');
     const [status, setStatus] = useState<TlsRuntimeStatus | null>(null);
     const [statusPending, setStatusPending] = useState(true);
     const [statusError, setStatusError] = useState<string | null>(null);
@@ -368,20 +370,31 @@ export const TlsField = (): React.JSX.Element => {
                                 max={65535}
                                 step={1}
                                 value={portInput}
+                                error={portError || undefined}
+                                errorProps={{ role: 'alert' }}
                                 onChange={event => {
-                                    const value = event.currentTarget.value;
-                                    setPortInput(value);
-                                    const parsed = Number(value) || 1235;
-                                    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-                                        save('tls_port', parsed);
-                                    }
+                                    setPortError('');
+                                    setPortInput(event.currentTarget.value);
+                                }}
+                                onKeyDown={event => {
+                                    if (event.key === 'Enter') event.currentTarget.blur();
                                 }}
                                 onBlur={() => {
-                                    const parsed = Number(portInput) || 1235;
-                                    const value = Number.isInteger(parsed) ? parsed : port;
-                                    const clamped = Math.min(65535, Math.max(1, value));
-                                    setPortInput(String(clamped));
-                                    if (clamped !== port) save('tls_port', clamped);
+                                    // Save once, when the box is left. An empty or out-of-range entry is
+                                    // refused (never replaced by a default or clamped) and the saved port
+                                    // comes back.
+                                    const text = portInput.trim();
+                                    const parsed = Number(text);
+                                    if (text === '' || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 65535) {
+                                        setPortInput(String(port));
+                                        setPortError(TLS_PORT_ERROR);
+                                        return;
+                                    }
+                                    setPortError('');
+                                    setPortInput(String(parsed));
+                                    if (parsed !== port || configMutations.tls_port?.status === 'failed') {
+                                        save('tls_port', parsed);
+                                    }
                                 }}
                             />
                         </Group>

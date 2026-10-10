@@ -167,6 +167,15 @@ const runMessageBackupNowSpy = vi.spyOn(adminContractClient, "runMessageBackupNo
 const getMessageBackupStatusSpy = vi.spyOn(adminContractClient, "getMessageBackupStatus");
 const testMessageBackupConnectionSpy = vi.spyOn(adminContractClient, "testMessageBackupConnection");
 
+const RETAIN_ERROR = "Enter a whole number of 1 or more. The saved value was kept.";
+
+/** The body of every config write, in order. */
+const configWritePatches = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config")
+        .map(([, , patch]) => patch);
+
 afterEach(() => {
     vi.useRealTimers();
     cleanup();
@@ -277,25 +286,82 @@ describe("MessageBackupField", () => {
         });
 
         fireEvent.change(retainInput, { target: { value: "12" } });
+        fireEvent.blur(retainInput);
         await waitFor(() =>
             expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
                 message_backup_retain_snapshots: 12
             })
         );
+        await waitFor(() => expect(retainInput).toHaveValue(12));
 
-        fireEvent.change(retainInput, { target: { value: "-1" } });
-        fireEvent.blur(retainInput);
-        await waitFor(() =>
-            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-                message_backup_retain_snapshots: 1
-            })
-        );
-
+        // Values below 1 and non-whole values are refused, never clamped: no write, saved value back.
         vi.mocked(apiClient.request).mockClear();
-        fireEvent.change(retainInput, { target: { value: "1.5" } });
-        fireEvent.blur(retainInput);
-        expect(retainInput).toHaveValue(1);
-        expect(apiClient.request).not.toHaveBeenCalled();
+        for (const value of ["-1", "0", "1.5"]) {
+            fireEvent.change(retainInput, { target: { value } });
+            fireEvent.blur(retainInput);
+            expect(retainInput).toHaveValue(12);
+            expect(screen.getByText(RETAIN_ERROR)).toHaveAttribute("role", "alert");
+            expect(retainInput).toHaveAccessibleDescription(/The saved value was kept\./);
+        }
+        expect(configWritePatches()).toEqual([]);
+    });
+
+    test("Keep last saves exactly the typed value once, when the box is left", async () => {
+        renderWithProviders(<MessageBackupField />, {
+            preloadedState: { config: { message_backup_enabled: true, message_backup_retain_snapshots: 30 } }
+        });
+        const retainInput = screen.getByRole("spinbutton", { name: "Keep last (snapshots)" });
+        expect(retainInput).toHaveValue(30);
+
+        await userEvent.type(retainInput, "{Backspace}{Backspace}");
+        expect(retainInput).toHaveValue(null);
+        await userEvent.type(retainInput, "14");
+        expect(retainInput).toHaveValue(14);
+        expect(configWritePatches()).toEqual([]);
+
+        await userEvent.tab();
+        await waitFor(() => expect(configWritePatches()).toEqual([{ message_backup_retain_snapshots: 14 }]));
+        expect(retainInput).toHaveValue(14);
+    });
+
+    test.each(["", "0"])("leaving Keep last as %j saves nothing and keeps the saved value", async typed => {
+        renderWithProviders(<MessageBackupField />, {
+            preloadedState: { config: { message_backup_enabled: true, message_backup_retain_snapshots: 30 } }
+        });
+        const retainInput = screen.getByRole("spinbutton", { name: "Keep last (snapshots)" });
+
+        await userEvent.clear(retainInput);
+        if (typed !== "") await userEvent.type(retainInput, typed);
+        await userEvent.tab();
+
+        expect(retainInput).toHaveValue(30);
+        expect(screen.getByText(RETAIN_ERROR)).toHaveAttribute("role", "alert");
+        expect(configWritePatches()).toEqual([]);
+    });
+
+    test("Backup folder saves the typed path once, when the box is left", async () => {
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        const folder = screen.getByRole("textbox", { name: "Backup folder" });
+
+        await userEvent.type(folder, "/Volumes/B");
+        expect(folder).toHaveValue("/Volumes/B");
+        expect(configWritePatches()).toEqual([]);
+        // An unsaved draft blocks the destination actions until it is saved.
+        expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+
+        await userEvent.tab();
+        await waitFor(() => expect(configWritePatches()).toEqual([{ message_backup_folder_path: "/Volumes/B" }]));
+
+        // Enter also commits the draft.
+        await userEvent.type(folder, "ackups{Enter}");
+        expect(folder).not.toHaveFocus();
+        await waitFor(() =>
+            expect(configWritePatches()).toEqual([
+                { message_backup_folder_path: "/Volumes/B" },
+                { message_backup_folder_path: "/Volumes/Backups" }
+            ])
+        );
+        await waitFor(() => expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled());
     });
 
     test("marks the status region busy while the initial status request is pending", async () => {

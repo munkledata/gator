@@ -85,6 +85,15 @@ import { adminContractClient } from "lib/adminContractClient";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 import { CloudflareDdnsField } from "./CloudflareDdnsField";
 
+const INTERVAL_ERROR = "Enter a whole number of seconds from 60 to 2,147,483. The saved interval was kept.";
+
+/** The body of every config write, in order. */
+const configWritePatches = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config")
+        .map(([, , patch]) => patch);
+
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
@@ -213,7 +222,7 @@ describe("CloudflareDdnsField", () => {
         );
     });
 
-    test("uses a native number input for the interval and clamps it on blur", async () => {
+    test("uses a native number input for the interval, saves it on blur, and refuses invalid values", async () => {
         renderWithProviders(<CloudflareDdnsField />, { preloadedState: enabledState });
 
         const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
@@ -222,34 +231,76 @@ describe("CloudflareDdnsField", () => {
         expect(intervalInput).toHaveAttribute("step", "1");
 
         fireEvent.change(intervalInput, { target: { value: "120" } });
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledWith(
-            "POST",
-            "/api/v1/admin/config",
-            { cloudflare_ddns_interval_seconds: 120 }
-        ));
-
-        fireEvent.change(intervalInput, { target: { value: "59" } });
         fireEvent.blur(intervalInput);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledWith(
-            "POST",
-            "/api/v1/admin/config",
-            { cloudflare_ddns_interval_seconds: 60 }
-        ));
+        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflare_ddns_interval_seconds: 120 }]));
+        await waitFor(() => expect(intervalInput).toHaveValue(120));
 
-        vi.mocked(apiClient.request).mockClear();
-        fireEvent.change(intervalInput, { target: { value: "60.5" } });
-        fireEvent.blur(intervalInput);
-        expect(intervalInput).toHaveValue(60);
-        expect(apiClient.request).not.toHaveBeenCalled();
+        // Out-of-range and non-whole values are refused, never clamped: no write, saved value back.
+        for (const value of ["59", "60.5", "-1", "2147484"]) {
+            fireEvent.change(intervalInput, { target: { value } });
+            fireEvent.blur(intervalInput);
+            expect(intervalInput).toHaveValue(120);
+            expect(screen.getByRole("alert")).toHaveTextContent(INTERVAL_ERROR);
+            expect(intervalInput).toHaveAccessibleDescription(INTERVAL_ERROR);
+        }
+        expect(configWritePatches()).toHaveLength(1);
 
-        fireEvent.change(intervalInput, { target: { value: "2147484" } });
+        fireEvent.change(intervalInput, { target: { value: "2147483" } });
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         fireEvent.blur(intervalInput);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledWith(
-            "POST",
-            "/api/v1/admin/config",
+        await waitFor(() => expect(configWritePatches()).toEqual([
+            { cloudflare_ddns_interval_seconds: 120 },
             { cloudflare_ddns_interval_seconds: 2147483 }
-        ));
+        ]));
         expect(intervalInput).toHaveValue(2147483);
+    });
+
+    test("the interval saves exactly the typed value once, when the box is left", async () => {
+        renderWithProviders(<CloudflareDdnsField />, {
+            preloadedState: { config: { ...configuredState.config, cloudflare_ddns_interval_seconds: 600 } }
+        });
+        const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
+        expect(intervalInput).toHaveValue(600);
+
+        await userEvent.clear(intervalInput);
+        expect(intervalInput).toHaveValue(null);
+        await userEvent.type(intervalInput, "900");
+        expect(intervalInput).toHaveValue(900);
+        expect(configWritePatches()).toEqual([]);
+
+        await userEvent.tab();
+        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflare_ddns_interval_seconds: 900 }]));
+        expect(intervalInput).toHaveValue(900);
+    });
+
+    test.each(["", "0", "59"])("leaving the interval as %j saves nothing and keeps the saved interval", async typed => {
+        renderWithProviders(<CloudflareDdnsField />, {
+            preloadedState: { config: { ...configuredState.config, cloudflare_ddns_interval_seconds: 600 } }
+        });
+        const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
+
+        await userEvent.clear(intervalInput);
+        if (typed !== "") await userEvent.type(intervalInput, typed);
+        await userEvent.tab();
+
+        expect(intervalInput).toHaveValue(600);
+        expect(screen.getByRole("alert")).toHaveTextContent(INTERVAL_ERROR);
+        expect(configWritePatches()).toEqual([]);
+    });
+
+    test("after an unconfirmed interval write, leaving the unchanged box re-saves it", async () => {
+        renderWithProviders(<CloudflareDdnsField />, {
+            preloadedState: {
+                config: { ...configuredState.config, cloudflare_ddns_interval_seconds: 600 },
+                configMutations: { cloudflare_ddns_interval_seconds: { status: "failed", error: null } }
+            }
+        });
+        const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
+
+        await userEvent.click(intervalInput);
+        await userEvent.tab();
+
+        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflare_ddns_interval_seconds: 600 }]));
     });
 
     test("toggling the proxied switch saves it", async () => {
