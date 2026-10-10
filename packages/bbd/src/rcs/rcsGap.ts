@@ -117,11 +117,12 @@ export function needsSweep(
     }
 
     if (state.gapCursor) {
-        // An unfinished walk resumes from its saved cursor. Only a sweep that read the messages can
-        // raise hw_msg_id, and while gap_cursor is set this conversation only gets this
-        // continuation. So the saved watermark is still the one from before the walk began, and
-        // the walk may stop as soon as it reads back to it. Never-swept conversations (hw 0) are
-        // handled above and still walk to the end.
+        // An unfinished walk resumes from its saved cursor and may stop as soon as it reads back to
+        // the saved watermark. That is safe for rows this build writes: only a sweep that read the
+        // messages raises hw_msg_id, and while gap_cursor is set this conversation only gets this
+        // continuation, so the watermark is still the one from before the walk began. Older builds
+        // also raised it on live messages; RcsCacheStore sets the rows they left mid-walk back to
+        // hw 0 once, so those walk to the end as never-swept (above).
         return { sweep: true, reason: "continuation", deep: false, behind: Number.MAX_SAFE_INTEGER };
     }
 

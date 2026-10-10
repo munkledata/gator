@@ -1194,6 +1194,7 @@ export class RcsCacheStore {
                     ensureRetentionColumn(sqlite, "rcs_messages", migratedAt);
                     ensureOutboundCorrelationColumns(sqlite);
                     this.#seedForwardState(sqlite);
+                    this.#resetLegacyUnfinishedWalks(sqlite);
                 })
                 .immediate();
             // Startup writes materialize WAL/SHM. Live verification must remain metadata-only:
@@ -1295,6 +1296,28 @@ export class RcsCacheStore {
         );
 
         sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seeded', ?)").run(String(Date.now()));
+    }
+
+    /**
+     * One-time repair for walks that an older Gator left unfinished.
+     *
+     * Older builds raised `hw_msg_id` on every live message, even while a walk was paused with a
+     * saved `gap_cursor`. This build stops a resumed walk once it reads back to that watermark (see
+     * needsSweep), so a raised one could end the walk early and skip the messages below it for
+     * good. On the first start of this build, each row with a saved cursor goes back to watermark 0:
+     * its walk resumes from the cursor as a never-swept walk and reads to the end, as the older build
+     * would have. The marker is set even for an empty file, so rows this build writes are never reset.
+     */
+    #resetLegacyUnfinishedWalks(sqlite: Database.Database): void {
+        if (sqlite.prepare("SELECT 1 FROM rcs_meta WHERE k = 'legacy_walks_reset'").get()) return;
+        // The same test getSyncState uses: only a non-empty text cursor is a saved place to resume.
+        sqlite
+            .prepare(
+                `UPDATE rcs_sync_state SET hw_msg_id = 0, hw_ts_ms = 0
+                 WHERE typeof(gap_cursor) = 'text' AND gap_cursor <> ''`
+            )
+            .run();
+        sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('legacy_walks_reset', '1')").run();
     }
 
     // ---- conversations ----

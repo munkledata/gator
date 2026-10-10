@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
 import { RcsCacheStore, type RcsCacheStoreOptions } from "../src/rcs/RcsCacheStore";
 import { RcsListener } from "../src/rcs/RcsListener";
@@ -78,7 +79,11 @@ interface Harness {
     phoneEpochGate: RcsPhoneEpochGate;
     cleanup: () => void;
     setNow: (n: number) => void;
-    restart: () => Promise<void>;
+    /**
+     * Restart Gator: reopen the cache file and start a new reconciler. `editClosedDatabase` can
+     * change the file while it is closed, e.g. to make it look like an older Gator left it.
+     */
+    restart: (editClosedDatabase?: (dbPath: string) => void) => Promise<void>;
 }
 
 /**
@@ -100,7 +105,8 @@ function harness(opts: {
     storeOptions?: RcsCacheStoreOptions;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
-    const store = new RcsCacheStore(path.join(dir, "rcs.db"), opts.storeOptions);
+    const dbPath = path.join(dir, "rcs.db");
+    let store = new RcsCacheStore(dbPath, opts.storeOptions);
     const phoneEpochGate = new RcsPhoneEpochGate();
     if (opts.initialPhoneId !== null) {
         const initialPhoneId = opts.initialPhoneId ?? "p1";
@@ -195,12 +201,18 @@ function harness(opts: {
     };
     let rec = new RcsReconciler(deps);
     return {
-        store,
+        get store() {
+            return store;
+        },
         get rec() {
             return rec;
         },
-        restart: async () => {
+        restart: async editClosedDatabase => {
             await rec.stop();
+            store.close();
+            editClosedDatabase?.(dbPath);
+            store = new RcsCacheStore(dbPath, opts.storeOptions);
+            deps.cache = store;
             rec = new RcsReconciler(deps);
         },
         calls,
@@ -1578,7 +1590,7 @@ test("maintenance discovering a newer page cannot advance unproven coverage", as
     }
 });
 
-test("a failed second page resumes past a page that a live arrival already stored", async () => {
+test("a walk an older Gator left unfinished resumes despite live arrivals advancing the watermark", async () => {
     let fail = true;
     const h = harness({
         now: 25 * 60 * 60_000,
@@ -1603,16 +1615,25 @@ test("a failed second page resumes past a page that a live arrival already store
         const failed = h.store.getSyncState("c1")!;
         assert.equal(failed.gapCursor, "older");
         assert.equal(failed.hwMsgId, 100);
-        // 150 arrives live. A live arrival does not move the watermark, so the resumed walk must
-        // read past the page holding 150 (above the watermark of 100) and still recover 101.
+        // Older Gator builds (production c220041d) raised the watermark on every live message, even
+        // while a walk was unfinished. Stage that, then upgrade: restart on a file that has no
+        // legacy_walks_reset marker yet, as an older Gator left it.
         h.store.upsertMessage(message("150", "c1"));
-        await h.restart();
+        h.store.advanceWatermark("c1", "200", 2000, "p1");
+        await h.restart(dbPath => {
+            const raw = new Database(dbPath);
+            try {
+                raw.prepare("DELETE FROM rcs_meta WHERE k = 'legacy_walks_reset'").run();
+            } finally {
+                raw.close();
+            }
+        });
         fail = false;
         h.setNow(failed.nextAttemptAt + 1);
         const before = h.calls.length;
         await h.rec.tick();
         assert.ok(h.calls.slice(before).find(call => call.includes("cursor=older")));
-        assert.ok(h.store.getMessage("101"), "a page a live arrival already stored must not end recovery early");
+        assert.ok(h.store.getMessage("101"), "duplicate page below a live watermark must not end recovery early");
         assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
     } finally {
         h.cleanup();

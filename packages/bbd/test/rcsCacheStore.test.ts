@@ -1777,6 +1777,43 @@ test("overlapping headless starts serialize legacy retention migration and forwa
     }
 });
 
+test("a walk an older Gator left unfinished goes back to watermark 0, once", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-legacy-walk-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath);
+        // c1 is part-way through a walk (it has a saved cursor); c2 finished its walk.
+        store.recordSweep("c1", { outcome: "clean", newMax: 200, newMaxTsMs: 2000, now: 1 });
+        store.recordSweep("c1", { outcome: "capped", now: 2, gapCursor: "older" });
+        store.recordSweep("c2", { outcome: "clean", newMax: 50, newMaxTsMs: 500, now: 1 });
+
+        // A restart keeps the watermark of a walk this build left unfinished.
+        store.close();
+        store = new RcsCacheStore(dbPath);
+        assert.equal(store.getSyncState("c1")?.hwMsgId, 200);
+
+        // A file an older Gator left has no marker yet. Its first start on this build sends only the
+        // unfinished walk back to 0, so it reads on from its cursor to the end of the history.
+        store.close();
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare("DELETE FROM rcs_meta WHERE k = 'legacy_walks_reset'").run();
+        } finally {
+            raw.close();
+        }
+        store = new RcsCacheStore(dbPath);
+        const c1 = store.getSyncState("c1");
+        assert.equal(c1?.hwMsgId, 0);
+        assert.equal(c1?.hwTsMs, 0);
+        assert.equal(c1?.gapCursor, "older", "the walk resumes where it stopped");
+        assert.equal(store.getSyncState("c2")?.hwMsgId, 50, "a finished walk is untouched");
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("a fresh database seeds to an empty journal, not a bogus one", () => {
     withStore(store => {
         assert.equal(store.currentSeq(), 0, "nothing learned yet");
