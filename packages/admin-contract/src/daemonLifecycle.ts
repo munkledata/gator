@@ -113,7 +113,7 @@ export const DAEMON_STARTUP_PARTS = Object.freeze({
     settings: "the settings database (config.db) or the Keychain",
     "messages-database": "the Messages database (chat.db)",
     helper: "attachment staging or the Messages helper",
-    "send-history": "the sent-message history, Contacts or Find My",
+    "send-history": "Contacts or Find My",
     "message-sync": "message sync",
     notifications: "notifications, webhooks or the RCS database",
     "scheduled-messages": "scheduled messages or message backup",
