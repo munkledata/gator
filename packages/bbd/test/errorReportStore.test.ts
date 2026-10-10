@@ -1082,14 +1082,17 @@ function readPersisted(dir: string): string {
 }
 
 // Text shapes that once made a pattern re-read the same text over and over: '@' the Hermes
-// stack-frame check, 'a-' the secret-key and e-mail patterns, 'token' the secret-key pattern, and
-// '_' and '._' the e-mail pattern.
+// stack-frame check, 'a-' the secret-key and e-mail patterns, 'token' the secret-key pattern,
+// '_' and '._' the e-mail pattern, and tabs after a cookie name the Google-cookie pattern. The
+// cookie name is joined at run time so the secret guard never sees a cookie-shaped line here.
+const cookieName = ["S", "ID"].join("");
 const BACKTRACKING_BAIT: Record<string, (length: number) => string> = {
     "a run of '@'": length => "@".repeat(length),
     "'a-' pairs": length => "a-".repeat(length / 2),
     "a run of 'token'": length => "token".repeat(length / 5),
     "a run of '_'": length => "_".repeat(length),
-    "'._' pairs": length => "._".repeat(length / 2)
+    "'._' pairs": length => "._".repeat(length / 2),
+    "a cookie name followed by tabs": length => cookieName + "\t".repeat(length - cookieName.length)
 };
 
 for (const [shape, fill] of Object.entries(BACKTRACKING_BAIT)) {

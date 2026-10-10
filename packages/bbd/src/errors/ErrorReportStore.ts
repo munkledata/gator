@@ -157,8 +157,11 @@ const PREFIXED_CREDENTIAL_RE =
   /(^|[^A-Za-z0-9_])(?:(?:AKIA|ASIA)[0-9A-Z]{16}(?=$|[^A-Za-z0-9_])|gh[pousr]_[A-Za-z0-9]{36,}(?=$|[^A-Za-z0-9_])|AIza[0-9A-Za-z_-]{35}(?=$|[^0-9A-Za-z_-])|xox[abprs]-[0-9A-Za-z-]{10,}(?=$|[^0-9A-Za-z-]))/g;
 // Netscape cookie jars separate the cookie name and value with a tab rather than '='. Mirror the
 // incident-driven commit scanner's exact Google auth-cookie names and minimum value length.
+// The separator is "spaces, then '='" or "spaces up to the first tab" ([^\S\t] is any space except
+// a tab). A plain \s*[=\t] let either part take a tab, so a run of tabs was split every possible
+// way (1 s on 20,000 characters).
 const GOOGLE_AUTH_COOKIE_RE =
-  /(\b(?:__Secure-[13]PSID(?:TS|CC)?|SAPISID|APISID|HSID|SSID|SID|OSID|NID)\s*[=\t]\s*["']?)[A-Za-z0-9_./+-]{20,}/g;
+  /(\b(?:__Secure-[13]PSID(?:TS|CC)?|SAPISID|APISID|HSID|SSID|SID|OSID|NID)(?:\s*=|[^\S\t]*\t)\s*["']?)[A-Za-z0-9_./+-]{20,}/g;
 const AUTHORIZATION_RE = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]+/gi;
 const URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
 const EMAIL_CHARACTER = "[A-Z0-9._%+-]";
