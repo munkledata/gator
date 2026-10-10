@@ -67,6 +67,103 @@ test("drops text entirely (no ellipsis) when the non-text fields alone blow the 
     assert.ok(Buffer.byteLength(JSON.stringify(out), "utf8") > 100, "still over budget — skeleton alone exceeds it");
 });
 
+const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** A formatted message repeats its whole body in attributedBody[0].string (see messageSerializer). */
+function formattedMessage(length: number) {
+    const body = "x".repeat(length);
+    return {
+        guid: "g1",
+        chatGuid: "iMessage;-;+15551234567",
+        text: body,
+        attributedBody: [{ string: body, runs: [{ range: [0, length], attributes: { bold: true } }] }]
+    };
+}
+
+test("a formatted message drops its formatted copy first and keeps its full text when that is enough", () => {
+    const dto = formattedMessage(1200);
+    const out = capMessagePushPayload(dto);
+
+    assert.ok(bytes(out) <= 2500, "fits the default budget");
+    assert.equal(out.attributedBody, undefined, "the formatted copy is dropped");
+    assert.equal(out.textTruncated, true, "the phone is told to fetch the full message");
+    assert.equal(out.text, dto.text, "the plain text is not cut");
+    assert.ok(dto.attributedBody, "the input keeps its formatted copy");
+});
+
+test("a long formatted message keeps a shortened text instead of an empty one", () => {
+    const out = capMessagePushPayload(formattedMessage(3000));
+
+    assert.ok(bytes(out) <= 2500, "fits the default budget");
+    assert.equal(out.attributedBody, undefined, "the formatted copy is dropped");
+    assert.ok(out.text.length > 0, "some text survives for the notification");
+    assert.ok(out.text.endsWith("…"), "an ellipsis marks the cut");
+    assert.equal(out.textTruncated, true);
+    assert.equal(out.guid, "g1");
+});
+
+test("'drop' empties an over-long text instead of cutting it", () => {
+    const dto = { guid: "g1", chatGuid: "c1", text: "x".repeat(6000) };
+    const out = capMessagePushPayload(dto, 2500, "drop");
+
+    assert.equal(out.text, "", "an update's text is emptied, never cut");
+    assert.equal(out.textTruncated, true);
+    assert.ok(bytes(out) <= 2500, "fits the budget");
+});
+
+test("a long edit history is dropped while a short text is kept", () => {
+    const dto = {
+        guid: "g1",
+        chatGuid: "c1",
+        text: "the edited text",
+        dateEdited: 2,
+        messageSummaryInfo: { editedParts: { 0: [{ date: 1, text: "y".repeat(3000) }] } }
+    };
+    const out = capMessagePushPayload(dto);
+
+    assert.equal(out.messageSummaryInfo, undefined, "the edit history is left for the phone to fetch");
+    assert.equal(out.text, "the edited text");
+    assert.equal(out.dateEdited, 2, "the edit marker stays");
+    assert.equal(out.textTruncated, true);
+    assert.ok(bytes(out) <= 2500);
+});
+
+test("an unsent message keeps its summary and text even when it stays over budget", () => {
+    // The phone reads messageSummaryInfo.retractedParts to show which part was unsent.
+    const dto = {
+        guid: "g1",
+        chatGuid: "c1",
+        text: "the part that was kept",
+        dateRetracted: 5,
+        messageSummaryInfo: {
+            editedParts: { 1: [{ date: 1, text: "y".repeat(3000) }] },
+            retractedParts: [0]
+        }
+    };
+    const out = capMessagePushPayload(dto);
+
+    assert.deepEqual(out.messageSummaryInfo, dto.messageSummaryInfo, "the unsend evidence stays");
+    assert.equal(out.text, "the part that was kept", "the text of an unsent message is never touched");
+    assert.equal(out.textTruncated, true);
+});
+
+test("dropping the content copies keeps chats, the handle and the attachments", () => {
+    const dto = {
+        ...formattedMessage(3000),
+        chats: [{ guid: "iMessage;-;+15551234567", participants: [{ address: "+15551234567" }] }],
+        handle: { address: "+15551234567" },
+        attachments: [{ guid: "a1", transferName: "photo.jpg" }],
+        payloadData: { url: "https://example.com", title: "z".repeat(500) }
+    };
+    const out = capMessagePushPayload(dto);
+
+    assert.equal(out.payloadData, undefined, "the link preview is left for the phone to fetch");
+    assert.deepEqual(out.chats, dto.chats);
+    assert.deepEqual(out.handle, dto.handle);
+    assert.deepEqual(out.attachments, dto.attachments);
+    assert.ok(bytes(out) <= 2500);
+});
+
 test("handles an over-budget DTO whose text is missing / non-string without throwing", () => {
     // text is a number here — the `typeof === "string"` guard must take the else branch and
     // treat it as empty rather than crashing on string iteration.

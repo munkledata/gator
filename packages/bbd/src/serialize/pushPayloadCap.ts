@@ -1,40 +1,69 @@
 /**
- * Keep a push DTO under FCM's hard 4096-byte data-message cap by trimming the message `text`.
+ * Keep a message push under FCM's hard 4,096-byte limit for a data message.
  *
- * FCM v1 rejects a data message whose `data` map (all keys + values, UTF-8) exceeds 4096 bytes with
- * HTTP 400 — which is NOT a dead target and (before the send-retry) was not retried, so the push was
- * silently dropped and no notification arrived. iMessage allows very long bodies, and with
- * the per-device AEAD frame + base64 inflate the payload ~33%, so a long text message overflows
- * easily. The Web Push path already enforces a size cap; the FCM path did not.
+ * FCM refuses a larger data map (all keys and values, UTF-8) with HTTP 400. That is not a dead
+ * target and is not retried, so the push is simply lost. iMessage allows very long bodies, and
+ * the per-device encryption frame plus base64 adds about a third, so a long message overflows
+ * easily. Web Push carries the same capped payload, and WebPushSender refuses any body that is
+ * still too large for its single encrypted record.
  *
- * Only `text` is trimmed — chats[]/handle/guids/timestamps are preserved so the app can still place
- * the message in its conversation and re-fetch the full body on chat open (ensureChatSynced). The
- * notification preview shows at most one line anyway, so a trimmed preview is invisible in practice.
- * `textTruncated: true` is added as an additive marker (older/other clients ignore unknown fields).
+ * Over budget, the push first drops what the phone can fetch later: the formatted copy of the
+ * text (attributedBody), link previews (payloadData) and edit history (messageSummaryInfo).
+ * chats[], the handle, guids, attachments and dates always stay, so the phone can place the
+ * message. The summary of an unsent message stays too: the phone reads its retractedParts.
  *
- * The default budget (2500 bytes of DTO JSON) is deliberately conservative: it leaves headroom for
- * the `{ type, data, encrypted, encryptionType }` envelope keys AND the ~1.34× base64 + 29-byte AEAD
- * frame, so the assembled encrypted `data` map stays comfortably under 4096.
+ * `textTruncated: true` tells the phone to fetch the full message. It runs a chat sync for a
+ * new-message with textTruncated. The phone keeps its stored copy of any of those fields that an
+ * update leaves out.
+ *
+ * The text is changed last, only when the message is still too big without those fields. A
+ * new-message shortens it ("shorten"), so the notification keeps a preview. An update's text is
+ * emptied, not cut ("drop"): the phone keeps its stored text when an update's text is empty, but
+ * would store a cut text as the whole message. The text of an unsent message is never touched.
+ *
+ * The default budget (2,500 bytes of DTO JSON) leaves room for the FCM envelope keys, the
+ * encryption frame and base64, so the encrypted data map stays under 4,096 bytes.
  */
 
 const DEFAULT_MAX_BYTES = 2500;
 
 const utf8Len = (s: string): number => Buffer.byteLength(s, "utf8");
 
+type CappedPushPayload<T> = T & { textTruncated?: boolean };
+
 /**
- * Return `dto` unchanged when it already fits, or a shallow copy with a byte-trimmed `text`
- * (and `textTruncated: true`) when it doesn't. Pure — never mutates the input.
+ * Return `dto` unchanged when it already fits. Otherwise return a copy without the fields the
+ * phone can fetch later, marked `textTruncated: true`; if that is still too big, its text is
+ * shortened ("shorten") or emptied ("drop"). Pure — never mutates the input.
  */
 export function capMessagePushPayload<T extends Record<string, unknown>>(
     dto: T,
-    maxBytes: number = DEFAULT_MAX_BYTES
-): T & { textTruncated?: boolean } {
+    maxBytes: number = DEFAULT_MAX_BYTES,
+    longText: "shorten" | "drop" = "shorten"
+): CappedPushPayload<T> {
     if (utf8Len(JSON.stringify(dto)) <= maxBytes) return dto;
+
+    const summary = dto["messageSummaryInfo"];
+    const retractedParts =
+        typeof summary === "object" && summary !== null
+            ? (summary as { retractedParts?: unknown }).retractedParts
+            : undefined;
+    const retracted = dto["dateRetracted"] != null || (Array.isArray(retractedParts) && retractedParts.length > 0);
+
+    const lean: Record<string, unknown> = { ...dto, textTruncated: true };
+    delete lean["attributedBody"];
+    delete lean["payloadData"];
+    if (!retracted) delete lean["messageSummaryInfo"];
+    if (retracted || utf8Len(JSON.stringify(lean)) <= maxBytes) return lean as CappedPushPayload<T>;
+    if (longText === "drop") {
+        lean["text"] = "";
+        return lean as CappedPushPayload<T>;
+    }
 
     const text = typeof dto["text"] === "string" ? (dto["text"] as string) : "";
     // Measure everything EXCEPT the text so we know how many bytes the body can spend on it. The
     // ellipsis ("…" = 3 UTF-8 bytes) plus a small safety margin is reserved.
-    const skeletonBytes = utf8Len(JSON.stringify({ ...dto, text: "", textTruncated: true }));
+    const skeletonBytes = utf8Len(JSON.stringify({ ...lean, text: "" }));
     const budget = Math.max(0, maxBytes - skeletonBytes - 8);
 
     let truncated = "";
@@ -45,5 +74,6 @@ export function capMessagePushPayload<T extends Record<string, unknown>>(
         truncated += ch;
         used += b;
     }
-    return { ...dto, text: truncated ? `${truncated}…` : "", textTruncated: true };
+    lean["text"] = truncated ? `${truncated}…` : "";
+    return lean as CappedPushPayload<T>;
 }
