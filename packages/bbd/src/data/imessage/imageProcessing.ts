@@ -1,9 +1,6 @@
 import path from "node:path";
 import type { ReadStream } from "node:fs";
 import fs from "node:fs/promises";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { minimalChildProcessEnv } from "../../core/childProcessEnv";
 import type { Logger } from "../../core/logger";
 import {
     assertOwnerOnlyDirectory,
@@ -13,20 +10,24 @@ import {
     type OwnerOnlyDirectory
 } from "../../core/ownerOnlyFs";
 import { formatSafeErrorMetadata } from "../../core/safeError";
-
-const execFileAsync = promisify(execFile);
+import { runAppleToolInSandbox } from "./appleToolSandbox";
 
 /**
  * Injected seam over macOS's built-in `sips` (scriptable image processing system). This is how the
  * server does resize/thumbnail/transcode WITHOUT a native npm dependency — the repo already shells
- * out to `sips` elsewhere (transcript backgrounds), and it's always present on macOS. Returns
- * stdout.
+ * out to `sips` elsewhere (transcript backgrounds), and it's always present on macOS. The real
+ * runner starts sips inside a sandbox that may read only `inputPath` and write only
+ * `outputDirectory` (see appleToolSandbox.ts). Returns stdout.
  */
 export interface SipsExecutionOptions {
     readonly timeout: number;
     readonly killSignal: NodeJS.Signals;
     readonly shell: false;
     readonly maxBuffer: number;
+    /** The one file sips may read inside its sandbox. */
+    readonly inputPath?: string;
+    /** The one folder sips may write inside its sandbox (conversions only). */
+    readonly outputDirectory?: string;
 }
 
 export type SipsRunner = (args: string[], options?: Readonly<SipsExecutionOptions>) => Promise<string>;
@@ -47,14 +48,16 @@ const SIPS_EXECUTION_OPTIONS: Readonly<SipsExecutionOptions> = Object.freeze({
 const MAX_CONCURRENT_SIPS_OPERATIONS = 6;
 
 const realSips: SipsRunner = async (args, options = SIPS_EXECUTION_OPTIONS) => {
-    const { stdout } = await execFileAsync("/usr/bin/sips", args, {
-        maxBuffer: options.maxBuffer,
-        env: minimalChildProcessEnv(),
-        shell: options.shell,
-        timeout: options.timeout,
-        killSignal: options.killSignal
+    // There is no unsandboxed path: without its input file the sandbox cannot be set up.
+    if (!options.inputPath) throw new Error("sips needs its input path for the sandbox");
+    return runAppleToolInSandbox({
+        tool: "/usr/bin/sips",
+        args,
+        inputPath: options.inputPath,
+        outputDirectory: options.outputDirectory,
+        timeoutMs: options.timeout,
+        maxBuffer: options.maxBuffer
     });
-    return stdout;
 };
 
 const realFileSystem: ImageProcessingFs = {
@@ -84,9 +87,9 @@ export interface TransformResult {
 const FORMAT_MIME: Record<string, string> = { jpeg: "image/jpeg", png: "image/png", gif: "image/gif" };
 
 /**
- * Image operations backed by `sips`. Dimensions work for every format sips reads (incl. HEIC);
- * {@link transform} resizes/transcodes to a private temp file, verifies it, unlinks it, and returns
- * the still-open verified stream.
+ * Image operations backed by `sips`, which runs in a sandbox. Dimensions work for every format sips
+ * reads (incl. HEIC); {@link transform} resizes/transcodes to a private temp file, verifies it,
+ * unlinks it, and returns the still-open verified stream.
  */
 export class ImageProcessor {
     readonly #sips: SipsRunner;
@@ -94,6 +97,8 @@ export class ImageProcessor {
     readonly #logger: Logger;
     readonly #privateTemporaryDirectory: string;
     #activeOperations = 0;
+    /** True while sips cannot start in its sandbox, so the warning is logged once, not per image. */
+    #sandboxUnavailable = false;
 
     constructor(
         logger: Logger,
@@ -112,10 +117,10 @@ export class ImageProcessor {
         const release = this.#acquire("dimensions");
         if (release === null) return null;
         try {
-            const out = await this.#sips(
-                ["-g", "pixelWidth", "-g", "pixelHeight", filePath],
-                SIPS_EXECUTION_OPTIONS
-            );
+            const out = await this.#runSips(["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
+                ...SIPS_EXECUTION_OPTIONS,
+                inputPath: filePath
+            });
             const width = matchInt(out, "pixelWidth");
             const height = matchInt(out, "pixelHeight");
             return width != null && height != null ? { width, height } : null;
@@ -205,7 +210,11 @@ export class ImageProcessor {
 
         let opened: ReturnType<typeof openOwnerOnlyFileReadStream> = null;
         try {
-            await this.#sips(args, SIPS_EXECUTION_OPTIONS);
+            await this.#runSips(args, {
+                ...SIPS_EXECUTION_OPTIONS,
+                inputPath: filePath,
+                outputDirectory: preparedDir.path
+            });
             opened = openOwnerOnlyFileReadStream(preparedDir, outFileName);
             if (opened === null) {
                 throw Object.assign(new Error("image transform did not create an output file"), { code: "ENOENT" });
@@ -225,6 +234,28 @@ export class ImageProcessor {
             );
             await this.#removePreparedDirectory(preparedDir);
             return null;
+        }
+    }
+
+    /**
+     * Run sips. When its sandbox cannot start, image sizes and conversions are off: log one fixed
+     * warning, and one line when sips works again. Callers still fall back as for any sips failure.
+     */
+    async #runSips(args: string[], options: SipsExecutionOptions): Promise<string> {
+        try {
+            const out = await this.#sips(args, options);
+            if (this.#sandboxUnavailable) {
+                this.#sandboxUnavailable = false;
+                this.#logger.info("image tools are running in their sandbox again");
+            }
+            return out;
+        } catch (error) {
+            const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+            if (code === "ESANDBOX" && !this.#sandboxUnavailable) {
+                this.#sandboxUnavailable = true;
+                this.#logger.warn("image tools could not start in their sandbox; image sizes and conversions are off");
+            }
+            throw error;
         }
     }
 

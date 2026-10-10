@@ -1,8 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { minimalChildProcessEnv } from "../../core/childProcessEnv";
 import {
     assertOwnerOnlyDirectory,
     ensureOwnerOnlyDirectory,
@@ -13,9 +10,8 @@ import {
     writeOwnerOnlyFileAtomic,
     type OwnerOnlyDirectory
 } from "../../core/ownerOnlyFs";
+import { runAppleToolInSandbox } from "./appleToolSandbox";
 import { parseBoundedBplist } from "./boundedBplist";
-
-const execFileAsync = promisify(execFile);
 
 export const TRANSCRIPT_BACKGROUND_MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 export const TRANSCRIPT_BACKGROUND_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
@@ -29,6 +25,10 @@ const EXTRACTED_HEIC_NAME = "source.heic";
 
 export interface TranscriptBackgroundCommandOptions {
     timeoutMs: number;
+    /** The one file the tool may read inside its sandbox. */
+    inputPath: string;
+    /** The one folder the tool may write inside its sandbox, for runs that create files. */
+    outputDirectory?: string;
 }
 
 /** Injectable seam for the two fixed macOS system tools used by transcript-background rendering. */
@@ -38,28 +38,16 @@ export type TranscriptBackgroundCommandRunner = (
     options: TranscriptBackgroundCommandOptions
 ) => Promise<string>;
 
-const runTranscriptBackgroundCommand: TranscriptBackgroundCommandRunner = async (
-    executable,
-    args,
-    options
-) => {
-    if (executable === "/usr/bin/aa") {
-        const { stdout } = await execFileAsync("/usr/bin/aa", [...args], {
-            env: minimalChildProcessEnv(),
-            timeout: options.timeoutMs,
-            killSignal: "SIGKILL",
-            maxBuffer: TRANSCRIPT_BACKGROUND_COMMAND_MAX_BUFFER_BYTES
-        });
-        return stdout;
-    }
-    const { stdout } = await execFileAsync("/usr/bin/sips", [...args], {
-        env: minimalChildProcessEnv(),
-        timeout: options.timeoutMs,
-        killSignal: "SIGKILL",
+/** The real runner: aa and sips parse the sender's archive and image, so they run in a sandbox. */
+const runTranscriptBackgroundCommand: TranscriptBackgroundCommandRunner = (executable, args, options) =>
+    runAppleToolInSandbox({
+        tool: executable,
+        args,
+        inputPath: options.inputPath,
+        outputDirectory: options.outputDirectory,
+        timeoutMs: options.timeoutMs,
         maxBuffer: TRANSCRIPT_BACKGROUND_COMMAND_MAX_BUFFER_BYTES
     });
-    return stdout;
-};
 
 /**
  * iOS/macOS 26 "transcript backgrounds" (chat wallpapers that sync to all iMessage
@@ -69,7 +57,8 @@ const runTranscriptBackgroundCommand: TranscriptBackgroundCommandRunner = async 
  * `traba*` fields). The rendered asset is cached locally as a plain AppleArchive at
  * `~/Library/Messages/TranscriptBackgroundCache/<channelGuid>`; extracting it (system
  * `aa`) yields `…/output.layerStack/portrait-layer_background.HEIC`, which we transcode
- * (system `sips`) to a JPEG the app can render. No key/network/injection needed — the
+ * (system `sips`) to a JPEG the app can render. Both tools run in a sandbox that sees only
+ * their one input file and one private output folder. No key/network/injection needed — the
  * local cache is unencrypted (the over-the-wire MMCS asset is separate). See
  * `bluebubbles-rn/docs/TRANSCRIPT_BACKGROUND_RE.md`.
  */
@@ -278,7 +267,7 @@ export async function resolveBackgroundJpeg(
         const manifest = await runCommand(
             "/usr/bin/aa",
             ["list", "-list-format", "json", "-i", archivePath],
-            { timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS }
+            { timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS, inputPath: archivePath }
         );
         if (!archiveManifestHasExpectedBackground(manifest)) return null;
 
@@ -305,7 +294,11 @@ export async function resolveBackgroundJpeg(
                 "-d",
                 extractDirectory.path
             ],
-            { timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS }
+            {
+                timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS,
+                inputPath: archivePath,
+                outputDirectory: extractDirectory.path
+            }
         );
 
         // Re-open through the owner-only boundary before retaining any bytes. This rejects a
@@ -332,12 +325,13 @@ export async function resolveBackgroundJpeg(
         // Transcode a private snapshot rather than handing the archive-created pathname to sips.
         // The snapshot severs any relationship with the remote archive before another parser sees it.
         writeOwnerOnlyFileAtomic(renderDirectory, EXTRACTED_HEIC_NAME, source);
+        const heicSnapshotPath = path.join(renderDirectory.path, EXTRACTED_HEIC_NAME);
         const renderedPath = path.join(renderDirectory.path, renderedName);
-        await runCommand(
-            "/usr/bin/sips",
-            ["-s", "format", "jpeg", path.join(renderDirectory.path, EXTRACTED_HEIC_NAME), "--out", renderedPath],
-            { timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS }
-        );
+        await runCommand("/usr/bin/sips", ["-s", "format", "jpeg", heicSnapshotPath, "--out", renderedPath], {
+            timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS,
+            inputPath: heicSnapshotPath,
+            outputDirectory: renderDirectory.path
+        });
         if (
             preScreenExtractedFile(renderDirectory, renderedName, TRANSCRIPT_BACKGROUND_MAX_JPEG_BYTES) === null
         ) {

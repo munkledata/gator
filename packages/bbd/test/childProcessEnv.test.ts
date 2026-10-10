@@ -318,18 +318,10 @@ test("the daemon child-process inventory cannot grow without explicit environmen
             spreadsProcessEnv: false
         },
         {
-            file: "data/imessage/imageProcessing.ts",
+            // The only launcher for Apple's sips and aa, which always run inside sandbox-exec.
+            file: "data/imessage/appleToolSandbox.ts",
             imports: ["execFile"],
             calls: [{ method: "execFile", environment: "minimal" }],
-            spreadsProcessEnv: false
-        },
-        {
-            file: "data/imessage/transcriptBackground.ts",
-            imports: ["execFile"],
-            calls: [
-                { method: "execFile", environment: "minimal" },
-                { method: "execFile", environment: "minimal" }
-            ],
             spreadsProcessEnv: false
         },
         {

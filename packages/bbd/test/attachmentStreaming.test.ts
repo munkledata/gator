@@ -1208,7 +1208,7 @@ test("download with ?width= against a NON-image ignores the transform and forces
     }
 });
 
-test("ImageProcessor passes fixed native-child execution limits through its runner seam", async () => {
+test("ImageProcessor passes fixed native-child execution limits and sandbox paths through its runner seam", async () => {
     const source = path.join(os.tmpdir(), `bbd-img-options-${process.pid}-${Date.now()}.png`);
     fs.writeFileSync(source, signedBytes(PNG_SIGNATURE, "SOURCE"));
     const observedOptions: unknown[] = [];
@@ -1226,18 +1226,26 @@ test("ImageProcessor passes fixed native-child execution limits through its runn
             // Drain the verified output so its descriptor closes before fixture cleanup.
         }
 
+        // The sandbox needs the one input file, and for a transform the one private output folder.
+        const outputDirectory = (observedOptions[1] as { outputDirectory?: unknown } | undefined)?.outputDirectory;
+        assert.equal(typeof outputDirectory, "string");
+        assert.equal(path.dirname(outputDirectory as string), fs.realpathSync(TEST_PRIVATE_TEMPORARY_DIRECTORY));
+        assert.match(path.basename(outputDirectory as string), /^gator-img-/);
         assert.deepEqual(observedOptions, [
             {
                 timeout: 30_000,
                 killSignal: "SIGKILL",
                 shell: false,
-                maxBuffer: 8 * 1024 * 1024
+                maxBuffer: 8 * 1024 * 1024,
+                inputPath: source
             },
             {
                 timeout: 30_000,
                 killSignal: "SIGKILL",
                 shell: false,
-                maxBuffer: 8 * 1024 * 1024
+                maxBuffer: 8 * 1024 * 1024,
+                inputPath: source,
+                outputDirectory
             }
         ]);
     } finally {

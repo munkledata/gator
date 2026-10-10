@@ -266,9 +266,21 @@ for (const [caseName, manifest] of invalidArchiveManifests) {
 
 test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verified bounded output", async () => {
     const fixture = transcriptBackgroundFixture("tbg-command-");
-    const calls: Array<{ executable: string; args: readonly string[]; timeoutMs: number }> = [];
+    const calls: Array<{
+        executable: string;
+        args: readonly string[];
+        timeoutMs: number;
+        inputPath: string;
+        outputDirectory: string | undefined;
+    }> = [];
     const runner: TranscriptBackgroundCommandRunner = async (executable, args, options) => {
-        calls.push({ executable, args, timeoutMs: options.timeoutMs });
+        calls.push({
+            executable,
+            args,
+            timeoutMs: options.timeoutMs,
+            inputPath: options.inputPath,
+            outputDirectory: options.outputDirectory
+        });
         if (executable === "/usr/bin/aa") {
             if (args[0] === "list") return archiveManifest();
             const destination = commandArgument(args, "-d");
@@ -315,6 +327,18 @@ test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verifi
         ]);
         assert.ok(extractArgs.includes("-ignore-cpio-hlc"));
         assert.equal(commandArgument(extractArgs, "-exclude-field"), "uid,gid,mod,flg,xat,acl");
+
+        // Each sandboxed run names the one file it may read and, when it writes, its one folder.
+        const [list, extract, sips] = calls;
+        assert.equal(path.basename(list!.inputPath), "background.aar");
+        assert.equal(commandArgument(list!.args, "-i"), list!.inputPath);
+        assert.equal(list!.outputDirectory, undefined);
+        assert.equal(extract!.inputPath, list!.inputPath);
+        assert.equal(extract!.outputDirectory, commandArgument(extractArgs, "-d"));
+        assert.equal(path.basename(sips!.inputPath), "source.heic");
+        assert.equal(sips!.inputPath, sips!.args[3]);
+        assert.equal(sips!.outputDirectory, path.dirname(commandArgument(sips!.args, "--out")));
+        assert.notEqual(sips!.outputDirectory, extract!.outputDirectory);
     } finally {
         fs.rmSync(fixture.root, { recursive: true, force: true });
     }
