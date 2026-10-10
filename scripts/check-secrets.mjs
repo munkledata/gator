@@ -11,9 +11,16 @@
  * Design notes:
  *  - Scans the STAGED content (`git diff --cached`), not the working tree, so it sees exactly
  *    what is about to be committed.
+ *  - Reads the diff with fixed options, so a developer's personal git settings (diff.noprefix,
+ *    diff.mnemonicPrefix, diff.external, textconv, core.quotePath, ...) cannot change the format
+ *    this script parses. An added line is never skipped, even when its file name cannot be read.
+ *  - Reads the staged file NAMES separately (`--name-only -z`). That list also covers binary
+ *    files, which have no `+++` line in the diff, so a binary `config.db` or `cert.p12` is caught.
  *  - Every pattern requires an actual VALUE, not just a well-known key name. Otherwise this file,
  *    `config/sanitize.ts`, the audit reports and the tests — all of which legitimately name these
  *    keys — would trip the guard and train everyone to bypass it.
+ *  - Fails closed: if git cannot show the staged changes, the commit is blocked, because an
+ *    unchecked commit is exactly how a secret slips through.
  *  - Bypass is `git commit --no-verify`, which is deliberate: a guard nobody can override gets
  *    disabled entirely. It prints that hint on failure.
  */
@@ -23,8 +30,10 @@ import { execFileSync } from "node:child_process";
 const RULES = [
     {
         name: "Google auth cookie",
-        // e.g. `__Secure-3PSID=g.a000_wh...` or a Netscape jar line `.google.com TRUE / TRUE 0 SID <value>`
-        re: /\b(?:__Secure-[13]PSID(?:TS|CC)?|SAPISID|APISID|HSID|SSID|SID|OSID|NID)\s*[=\t]\s*["']?[A-Za-z0-9_\-.//+]{20,}/
+        // e.g. `__Secure-3PSID=g.a000_wh...` or a Netscape jar line `.google.com TRUE / TRUE 0 SID <value>`,
+        // or the JSON that the RCS bridge saves in rcs-session.json: `"SAPISID":"<value>"`. The JSON
+        // form needs a quoted key AND a quoted value, so code such as `{"SID": someVariable}` passes.
+        re: /\b(?:__Secure-[13]PSID(?:TS|CC)?|SAPISID|APISID|HSID|SSID|SID|OSID|NID)(?:\s*[=\t]\s*["']?|["']\s*:\s*["'])[A-Za-z0-9_\-./+]{20,}/
     },
     { name: "PEM private key", re: /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/ },
     { name: "AWS access key id", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
@@ -33,8 +42,9 @@ const RULES = [
     { name: "Slack token", re: /\bxox[abprs]-[0-9A-Za-z-]{10,}\b/ },
     {
         name: "generic assigned secret",
-        // `api_token: "…"` / `password="…"` with a long, non-placeholder value.
-        re: /\b(?:api[_-]?token|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*["'][A-Za-z0-9_\-./+=]{24,}["']/i
+        // `api_token: "…"` / `password="…"` with a long, non-placeholder value. The key may be
+        // quoted too, as in JSON: `"password": "…"`.
+        re: /\b(?:api[_-]?token|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|password)["']?\s*[:=]\s*["'][A-Za-z0-9_\-./+=]{24,}["']/i
     }
 ];
 
@@ -58,27 +68,57 @@ const ALLOWED_PATHS = [
 ];
 
 /** Filenames that should never be committed at all, whatever their contents. */
-const BANNED_NAMES = [/(^|\/)cookies\.txt$/i, /(^|\/)session\.json$/i, /(^|\/)\.env$/, /\.(pem|p12|pfx|keystore)$/i];
+const BANNED_NAMES = [
+    // A browser cookie export (the 2026-07-17 incident).
+    /(^|\/)cookies\.txt$/i,
+    // session.json and rcs-session.json, which hold Google sign-in cookies.
+    /(^|\/)[^/]*session\.json$/i,
+    // Local environment files, which usually hold API keys.
+    /(^|\/)\.env$/,
+    // Private keys, key stores and macOS keychains.
+    /\.(pem|p12|pfx|keystore|keychain|keychain-db)$/i,
+    // Databases such as config.db and rcs.db, which hold messages and credentials, and their
+    // -wal, -shm and -journal side files.
+    /\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?$/i,
+    // Evidence copies named *-private.*, for example notes-private.json.
+    /(^|\/)[^/]*-private\.[^/]+$/i,
+    // Find My key files copied out of the app's state folder.
+    /(^|\/)FindMyKeys\//
+];
 
 function git(args) {
     return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
-/** Added lines per staged file, from the staged diff. Renames/deletions contribute nothing. */
+/** One "banned filename" finding for each staged name that matches BANNED_NAMES. */
+export function findBannedNames(names) {
+    return names
+        .filter(file => BANNED_NAMES.some(r => r.test(file)) && !ALLOWED_PATHS.some(r => r.test(file)))
+        .map(file => ({ file, rule: "banned filename", sample: file }));
+}
+
+/**
+ * Scans the added lines of a staged diff. An added line is never skipped: before any file header,
+ * or under a header whose name cannot be read (such as a quoted "b/..." name), the line is credited
+ * to a placeholder name. No placeholder is in ALLOWED_PATHS, so those lines are always scanned.
+ */
 export function scanDiff(diff) {
     const findings = [];
-    let file = null;
+    let file = "(unknown file)";
     for (const line of diff.split("\n")) {
-        const header = /^\+\+\+ b\/(.+)$/.exec(line);
-        if (header) {
-            file = header[1] === "/dev/null" ? null : header[1];
-            if (file && BANNED_NAMES.some(r => r.test(file)) && !ALLOWED_PATHS.some(r => r.test(file))) {
-                findings.push({ file, rule: "banned filename", sample: file });
+        if (line.startsWith("+++ ")) {
+            // git adds a tab after a name that contains a space; the tab is not part of the name.
+            const header = /^\+\+\+ b\/(.+?)\t?$/.exec(line);
+            if (header) {
+                file = header[1];
+                findings.push(...findBannedNames([file]));
+            } else {
+                file = line === "+++ /dev/null" ? "(deleted file)" : "(unreadable file name)";
             }
-            continue;
         }
-        if (!file || !line.startsWith("+") || line.startsWith("+++")) continue;
-        if (ALLOWED_PATHS.some(r => r.test(file))) continue;
+        // Every added line is scanned, including the "+++" header itself, so added content that
+        // starts with "++ " (and so looks like a header) cannot hide a secret.
+        if (!line.startsWith("+") || ALLOWED_PATHS.some(r => r.test(file))) continue;
         const text = line.slice(1);
         for (const rule of RULES) {
             const m = rule.re.exec(text);
@@ -93,16 +133,58 @@ export function scanDiff(diff) {
 }
 
 function main() {
+    let names;
     let diff;
     try {
-        diff = git(["diff", "--cached", "--unified=0", "--no-color"]);
+        // The staged names, as a separate NUL-separated list: never quoted, and it includes binary
+        // files, which get no "+++" line in the diff below.
+        names = git(["diff", "--cached", "--name-only", "-z", "--no-relative", "--diff-filter=ACMRT"])
+            .split("\0")
+            .filter(Boolean);
+        // Fixed options, so personal settings (diff.noprefix, diff.mnemonicPrefix, diff.dstPrefix,
+        // diff.relative, diff.external, textconv, core.quotePath) cannot change what scanDiff reads.
+        diff = git([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--cached",
+            "--no-relative",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/"
+        ]);
     } catch {
-        process.exit(0); // not a git repo / nothing staged — never block on tooling failure
+        // Fail closed: not a git repository, a git error, or a staged diff over 64 MiB all mean
+        // nothing was checked, so the commit must not go ahead.
+        console.error(
+            [
+                "",
+                "\x1b[31m✖ The secret check could not read the staged changes, so the commit is blocked.\x1b[0m",
+                "  Any error from git is shown above. A staged diff larger than 64 MiB also causes this.",
+                "",
+                "  If you have checked the staged changes yourself: git commit --no-verify",
+                ""
+            ].join("\n")
+        );
+        process.exit(1);
     }
-    const findings = scanDiff(diff);
+
+    // A banned file can be reported twice (from the name list and from its diff header), so keep
+    // only the first finding for each file and rule.
+    const findings = [];
+    const seen = new Set();
+    for (const finding of [...findBannedNames(names), ...scanDiff(diff)]) {
+        const key = JSON.stringify([finding.file, finding.rule]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        findings.push(finding);
+    }
     if (findings.length === 0) process.exit(0);
 
-    console.error("\n[31m✖ Possible secret in staged changes — commit blocked.[0m\n");
+    console.error("\n\x1b[31m✖ Possible secret in staged changes — commit blocked.\x1b[0m\n");
     for (const f of findings) console.error(`  ${f.file}\n      ${f.rule}: ${f.sample}`);
     console.error(
         [
@@ -118,5 +200,5 @@ function main() {
     process.exit(1);
 }
 
-// Only run when invoked directly, so the test can import scanDiff.
+// Only run when invoked directly, so the tests can import scanDiff and findBannedNames.
 if (process.argv[1] && process.argv[1].endsWith("check-secrets.mjs")) main();

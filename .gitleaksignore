@@ -17,8 +17,8 @@ packages/bbd/test/secretEnvelope.test.ts:private-key:18
 packages/bbd/test/secretStore.test.ts:private-key:12
 packages/bbd/test/vaultedConfigStore.test.ts:private-key:11
 packages/bbd/test/webpush.test.ts:generic-api-key:18
-scripts/check-secrets.test.mjs:private-key:23
-scripts/check-secrets.test.mjs:generic-api-key:29
+scripts/check-secrets.test.mjs:private-key:28
+scripts/check-secrets.test.mjs:generic-api-key:34
 
 # Reviewed historical Swift layout: type declarations, generated fake PEM fixtures,
 # explicit LEAKED/passphrase/sign-in test constants, and an updater PUBLIC verification key.

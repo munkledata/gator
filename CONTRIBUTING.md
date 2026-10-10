@@ -92,9 +92,17 @@ the local `npm run release` entry points fail closed until the release-signing p
 ## Secrets: the pre-commit guard
 
 A `pre-commit` hook (`.husky/pre-commit` → `scripts/check-secrets.mjs`) scans the **staged diff**
-and blocks the commit if it adds a credential — Google auth cookies, a PEM private key, AWS/GitHub/
-Google/Slack tokens, an assigned `api_token`/`password`-style value, or a banned filename
-(`cookies.txt`, `session.json`, `.env`, `*.pem`, `*.p12`).
+and blocks the commit if it adds a credential — Google auth cookies (including the JSON form saved
+in `rcs-session.json`), a PEM private key, an AWS, GitHub, Google or Slack token, an assigned
+`api_token`/`password`-style value (JSON keys included), or a banned filename: `cookies.txt`,
+`*session.json`, `.env`, key files (`*.pem`, `*.p12`, `*.pfx`, `*.keystore`, keychains), databases
+(`*.db`, `*.sqlite`, `*.sqlite3` and their `-wal`/`-shm`/`-journal` files), `*-private.*` and
+anything under `FindMyKeys/`. File names are checked for binary files too.
+
+The guard reads the staged diff with fixed options, so personal git settings such as `diff.noprefix`,
+`diff.external` or `core.quotePath` cannot change what it sees. If git cannot show it the staged
+changes at all (for example outside a repository, or when the staged diff is larger than 64 MiB), it
+blocks the commit rather than letting it through unchecked.
 
 After the secret check, the same hook runs each workspace's ESLint configuration against only the
 staged UI, protocol, daemon, and Electron files. It does not run Prettier, auto-fix files, tests, or

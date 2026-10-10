@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { scanDiff } from "./check-secrets.mjs";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { findBannedNames, scanDiff } from "./check-secrets.mjs";
 
 /** Build a staged-diff fragment for one file with the given added lines. */
 const diff = (file, ...lines) =>
@@ -73,4 +78,139 @@ test("ignores removed lines and unstaged context — only ADDED lines count", ()
 test("blocks banned filenames even when the content looks innocuous", () => {
     const f = scanDiff(diff("packages/server/.env", "PORT=1234"));
     assert.ok(f.some(x => x.rule === "banned filename"));
+});
+
+// Gator's own state files. The RCS bridge saves the Google sign-in cookies as JSON in
+// rcs-session.json, and the app keeps messages and credentials in SQLite databases.
+// Every secret-shaped value below is built at run time, so this file never holds one.
+
+/** A fake 32-character value, built at run time. */
+const fakeValue = () => ["Ab", "9z"].join("") + "k".repeat(28);
+
+/** A fake AWS-shaped access key id, built at run time. */
+const fakeAwsKey = () => ["AK", "IA"].join("") + "Q".repeat(16);
+
+test("catches the JSON cookie map that the RCS bridge saves in rcs-session.json", () => {
+    const cookies = { SAPISID: fakeValue(), "__Secure-1PSID": fakeValue() };
+    const compact = JSON.stringify({ cookies });
+    const pretty = JSON.stringify({ cookies }, null, 2);
+    for (const [shape, content] of Object.entries({ compact, pretty })) {
+        const rules = scanDiff(diff("state/rcs-session.json", ...content.split("\n"))).map(x => x.rule);
+        assert.ok(rules.includes("Google auth cookie"), `${shape} JSON cookie map`);
+    }
+});
+
+test("catches a password saved under a quoted JSON key", () => {
+    const rules = scanDiff(diff("state/settings.json", `"password": "${fakeValue()}"`)).map(x => x.rule);
+    assert.deepEqual(rules, ["generic assigned secret"]);
+});
+
+test("does not fire on code that maps a cookie name to a variable", () => {
+    assert.deepEqual(scanDiff(diff("packages/bbd/src/rcs/cookies.ts", '{"SID": someVariableName1234567890}')), []);
+});
+
+test("blocks Gator state, key and evidence files by name, whatever they contain", () => {
+    const banned = [
+        "state/config.db",
+        "state/config.db-wal",
+        "state/rcs.db",
+        "a/rcs-session.json",
+        "evidence/x-private.json",
+        "certs/cert.p12",
+        "my dir/key.pem",
+        "café/session.json",
+        "FindMyKeys/k.plist"
+    ];
+    assert.deepEqual(
+        findBannedNames(banned),
+        banned.map(file => ({ file, rule: "banned filename", sample: file }))
+    );
+    // A source file that only mentions cookies in its name is fine.
+    assert.deepEqual(findBannedNames(["packages/bbd/src/rcs/firefoxCookies.ts"]), []);
+});
+
+test("scans every added line, even when it cannot tell which file the line belongs to", () => {
+    const where = d => scanDiff(d).map(x => `${x.file}: ${x.rule}`);
+    const leak = `+const id = "${fakeAwsKey()}";`;
+    // By default git quotes a non-ASCII name such as café/leak.js, and a quoted name is not parsed.
+    assert.deepEqual(where(['+++ "b/caf\\303\\251/leak.js"', leak].join("\n")), [
+        "(unreadable file name): AWS access key id"
+    ]);
+    // An added line that comes before any file header.
+    assert.deepEqual(where(leak), ["(unknown file): AWS access key id"]);
+    // Added content that itself starts with "++ " looks like a header, and is still scanned.
+    assert.deepEqual(where(`+++ ${fakeAwsKey()}`), ["(unreadable file name): AWS access key id"]);
+    // git adds a tab after a name that contains a space; the tab is not part of the name.
+    assert.deepEqual(where("+++ b/my dir/key.pem\t\n+harmless"), ["my dir/key.pem: banned filename"]);
+});
+
+// The tests below run the real hook script (main()) in throwaway git repositories.
+
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/**
+ * Environment for git in these tests. It ignores this machine's global and system git settings,
+ * and drops inherited GIT_* variables (git sets some while it runs a hook), so git can only see
+ * the throwaway repository.
+ */
+function isolatedGitEnv() {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+    return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+}
+
+/**
+ * Runs scripts/check-secrets.mjs the way .husky/pre-commit does, inside a throwaway repository,
+ * and returns its exit code (0 = commit allowed, 1 = blocked). `config` holds the developer's
+ * personal git settings for the case, and `files` maps each path to its content; all of it is staged.
+ */
+function runGuard({ config = {}, files = {}, gitRepository = true } = {}) {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "gator-secret-guard-"));
+    const env = isolatedGitEnv();
+    const git = (...args) => assert.equal(spawnSync("git", args, { cwd: folder, env }).status, 0, `git ${args[0]}`);
+    try {
+        for (const [name, content] of Object.entries(files)) {
+            fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
+            fs.writeFileSync(path.join(folder, name), content);
+        }
+        if (gitRepository) {
+            git("init", "-q");
+            for (const [key, value] of Object.entries(config)) git("config", key, value);
+            // --force stages the files even if this machine's personal ignore file would skip them.
+            git("add", "-A", "--force");
+        }
+        const guard = path.join(repositoryRoot, "scripts/check-secrets.mjs");
+        return spawnSync(process.execPath, [guard], { cwd: folder, env, encoding: "utf8" }).status;
+    } finally {
+        fs.rmSync(folder, { recursive: true, force: true });
+    }
+}
+
+test("the real hook blocks a staged key whatever the developer's own diff settings are", () => {
+    const leak = `const id = "${fakeAwsKey()}";\n`;
+    const personalSettings = [
+        {},
+        { "diff.noprefix": "true" },
+        { "diff.mnemonicPrefix": "true" },
+        { "diff.external": "/usr/bin/true" }
+    ];
+    for (const config of personalSettings) {
+        assert.equal(runGuard({ config, files: { "leak.js": leak } }), 1, JSON.stringify(config));
+    }
+    // By default git quotes a non-ASCII folder name in the diff.
+    assert.equal(runGuard({ files: { "café/leak.js": leak } }), 1, "café/leak.js");
+});
+
+test("the real hook blocks binary state databases and key files whose path has a space", () => {
+    // A SQLite database is binary (it contains NUL bytes), so its diff has no "+++" line.
+    const binary = Buffer.from([0x53, 0x51, 0x4c, 0x00, 0xff, 0x00]);
+    assert.equal(runGuard({ files: { "state/config.db": binary } }), 1, "state/config.db");
+    assert.equal(runGuard({ files: { "state/rcs.db": binary } }), 1, "state/rcs.db");
+    assert.equal(runGuard({ files: { "my dir/key.pem": "not a real key\n" } }), 1, "my dir/key.pem");
+});
+
+test("the real hook allows a clean commit, and blocks when git cannot read the staged changes", () => {
+    assert.equal(runGuard(), 0, "nothing staged");
+    assert.equal(runGuard({ files: { "README.md": "# Hello\n" } }), 0, "clean README.md");
+    // Outside a git repository git fails, so nothing can be checked and the commit must not go ahead.
+    assert.equal(runGuard({ gitRepository: false, files: { "README.md": "# Hello\n" } }), 1, "not a repository");
 });
