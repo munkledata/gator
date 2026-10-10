@@ -247,7 +247,8 @@ export const ScheduledMessageDialog = ({
             .then(chats => {
                 if (!active) return;
                 const options = chats
-                    .filter(chat => chat.style === 43)
+                    // The scheduler sends through Messages on this Mac, so skip RCS chats (rows with a providerEpoch).
+                    .filter(chat => chat.style === 43 && chat.providerEpoch === undefined)
                     .map(groupOption)
                     .sort((left, right) => left.label.localeCompare(right.label));
                 setGroups(options);

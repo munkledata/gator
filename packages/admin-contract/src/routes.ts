@@ -33,6 +33,17 @@ export function isBoundedRcsPhoneId(value: unknown): value is string {
         (value === "" || /^[\p{L}\p{N}+][\p{L}\p{N}._@:+-]*$/u.test(value));
 }
 
+const RCS_PROVIDER_EPOCH_BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/** Browser-safe check for an RCS provider epoch: "gpe1_" plus an unpadded base64url SHA-256 digest. */
+export function isCanonicalRcsProviderEpoch(value: unknown): value is string {
+    if (typeof value !== "string" || !/^gpe1_[A-Za-z0-9_-]{43}$/u.test(value)) return false;
+    // A 32-byte SHA-256 digest has 43 unpadded base64url characters. Its final character
+    // carries four data bits followed by two zero padding bits, so only canonical encodings
+    // have the low two alphabet-index bits clear.
+    return (RCS_PROVIDER_EPOCH_BASE64URL.indexOf(value.at(-1)!) & 0b11) === 0;
+}
+
 /** Browser-safe equivalent of the status schema's bounded offset-aware timestamp. */
 export function isRcsLastPhoneResponse(value: unknown): value is string {
     return value === "" || (

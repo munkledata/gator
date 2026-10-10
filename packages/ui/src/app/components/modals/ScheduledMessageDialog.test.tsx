@@ -531,6 +531,39 @@ describe("ScheduledMessageDialog", () => {
         expect(onCreate.mock.calls[0][0].chatGuid).toBe("iMessage;-;chat123");
     }, 15000);
 
+    test("loads iMessage group chats while RCS conversations are cached and does not offer RCS conversations", async () => {
+        const epoch = `gpe1_${"A".repeat(43)}`;
+        const rcsGroup = {
+            guid: `RCS;-;g1.${epoch}.Z3JvdXA`,
+            providerEpoch: epoch,
+            chatIdentifier: "group",
+            displayName: "RCS Friends",
+            style: 43,
+            isArchived: false,
+            groupId: "group",
+            participants: [{ address: "+15550003333", country: null, uncanonicalizedId: null, service: "RCS" }]
+        };
+        const projectTeam = {
+            guid: "iMessage;-;group-chat",
+            chatIdentifier: "group-chat",
+            displayName: "Project Team",
+            style: 43,
+            isArchived: false,
+            groupId: "group-id",
+            participants: [{ address: "+15550001111", country: "US", uncanonicalizedId: null, service: "iMessage" }]
+        };
+        requestMock.mockResolvedValue({ chats: [rcsGroup, projectTeam] });
+        setup();
+
+        await userEvent.click(screen.getByRole("radio", { name: "Group Chat" }));
+        const groupSelect = getSelectInput("Select Group Chat");
+        await waitFor(() => expect(groupSelect).toBeEnabled());
+
+        expect(screen.getByRole("option", { name: "Project Team" })).toBeInTheDocument();
+        expect(screen.queryByRole("option", { name: "RCS Friends" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/Could not load group chats/)).not.toBeInTheDocument();
+    });
+
     test("shows and associates a group-load failure instead of an empty picker", async () => {
         const rawDetail = "CHAT_LOAD_REJECTION_CANARY /Users/alice/Library/Messages/chat.db token=private";
         requestMock.mockRejectedValue(new Error(rawDetail));

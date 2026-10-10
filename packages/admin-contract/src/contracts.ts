@@ -48,6 +48,7 @@ import {
     isCanonicalGloballyPublicIpv4,
     isCanonicalBase64,
     isCanonicalLanServerAddress,
+    isCanonicalRcsProviderEpoch,
     isBoundedAbsoluteFindMyImportPath,
     isCredentialFreeHttpsUrl,
     isGoogleFirebaseConsentUrl,
@@ -1747,18 +1748,10 @@ const QueryChatsHandleSchema = z
     })
     .strict();
 
-const QUERY_CHATS_RCS_PROVIDER_EPOCH_PREFIX = "gpe1_";
-const QUERY_CHATS_BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const QueryChatsRcsProviderEpochSchema = z
     .string()
     .regex(/^gpe1_[A-Za-z0-9_-]{43}$/u)
-    .refine(value => {
-        const finalIndex = QUERY_CHATS_BASE64URL_ALPHABET.indexOf(value.at(-1)!);
-        // A 32-byte SHA-256 digest has 43 unpadded base64url characters. Its final character
-        // carries four data bits followed by two zero padding bits, so only canonical encodings
-        // have the low two alphabet-index bits clear.
-        return value.startsWith(QUERY_CHATS_RCS_PROVIDER_EPOCH_PREFIX) && (finalIndex & 0b11) === 0;
-    }, "must be a canonical RCS provider epoch");
+    .refine(isCanonicalRcsProviderEpoch, "must be a canonical RCS provider epoch");
 
 const QueryChatsAttachmentSchema = z
     .object({

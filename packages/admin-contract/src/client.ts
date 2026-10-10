@@ -117,6 +117,7 @@ import {
     isCanonicalBase64,
     isCanonicalGloballyPublicIpv4,
     isCanonicalLanServerAddress,
+    isCanonicalRcsProviderEpoch,
     isBoundedAbsoluteFindMyImportPath,
     isCredentialFreeHttpsUrl,
     isGoogleFirebaseConsentUrl,
@@ -1601,9 +1602,10 @@ const isSchedulingChat: RuntimeGuard<SchedulingChat> = (value): value is Schedul
     hasExactOwnKeys(
         value,
         ["guid", "chatIdentifier", "displayName", "style", "isArchived", "groupId", "participants"],
-        ["backgroundChannelGuid", "lastReadMessageTimestamp"]
+        ["backgroundChannelGuid", "lastReadMessageTimestamp", "providerEpoch"]
     ) &&
     isString(value.guid) &&
+    (value.providerEpoch === undefined || isCanonicalRcsProviderEpoch(value.providerEpoch)) &&
     (value.chatIdentifier === null || isString(value.chatIdentifier)) &&
     (value.displayName === null || isString(value.displayName)) &&
     (value.style === null || (isNumber(value.style) && Number.isFinite(value.style))) &&
