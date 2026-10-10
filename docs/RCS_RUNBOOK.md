@@ -225,8 +225,9 @@ the ops-relevant summary of what the server half now does.
   Reservations are committed to an owner-only SQLite file before dispatch. In-flight,
   crash-interrupted, and ambiguous records do **not** expire; only a confirmed result receives the
   bounded replay TTL. Most confirmed sends from the app (RCS, the app's iMessage text route,
-  attachments, replies, new chats and other actions) keep a 90-day replay window; only
-  `/message/text` keeps the 15-minute default. The shared client-send ledger holds 65,536 entries.
+  attachments, replies, new chats and other actions) keep a 90-day replay window; only an
+  iMessage text sent through `/message/text` (group chats) keeps the 15-minute default. The shared
+  client-send ledger holds 65,536 entries.
   When it is full, Gator forgets the oldest confirmed sends first to make room, so a phone retrying
   a send that old could send it twice; it refuses new sends (`idempotency_capacity_exhausted`) only
   when every entry is an unfinished or unknown send. A retry therefore replays a
@@ -250,7 +251,10 @@ the ops-relevant summary of what the server half now does.
 - JSON attachment, contact-card, new-chat, and scheduled sends use the same fail-closed model.
   Scheduled occurrences use a separate owner-only database, so a client-selected `tempGuid` cannot
   collide with an internal scheduled-part key. If either database cannot be opened or validated at
-  startup, the daemon stops rather than forgetting a possibly dispatched send.
+  startup, Gator keeps running but never sends without it: sends that need `send-idempotency.db`
+  are refused with 503 `idempotency_persistence_unavailable`, scheduled messages wait (they stay
+  pending) while `scheduled-send-idempotency.db` is unavailable, and the `send-idempotency` row
+  shows Degraded (see that row in OPERATOR_RUNBOOK.md).
 - `message-send-error` carries **`retryable: true`** only for a proven pre-dispatch refusal
   (currently loopback `ECONNREFUSED`). Timeouts, resets, and sidecar HTTP errors are ambiguous:
   the send may have reached Google, so they are non-retryable and replace the provisional ack with
