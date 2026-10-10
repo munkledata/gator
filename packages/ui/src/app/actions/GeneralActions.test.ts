@@ -161,4 +161,27 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
         expect(store.getState().config.setup_state).toBe("required");
     });
+
+    // Last on purpose: if this test fails before its second queued snapshot is used, no later test
+    // in this file can receive that snapshot (clearAllMocks keeps queued answers).
+    it("confirms with no stale warning when a newer event overtakes the reread", async () => {
+        const store = versionedStore();
+        const firstRead = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot
+            .mockReturnValueOnce(firstRead.promise)
+            .mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { setupState: "complete" }));
+
+        const toggle = runVersionedToggle(true, store);
+        await vi.waitFor(() => expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1));
+        // This save is revision 2 and its own event has not arrived. While the reread is in flight, a
+        // later change (revision 3) is announced; then the reread answers with revision 2.
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 3, { setupState: "complete" })));
+        firstRead.resolve(versionedSnapshot(GEN_A, 2, { setupState: "complete" }));
+
+        await expect(toggle).resolves.toBeUndefined();
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
+        expect(store.getState().config.setup_state).toBe("complete");
+        // The overtaken answer is not counted as a stale read, so Configuration stays healthy.
+        expect(store.getState().bootstrap.resources.config).toMatchObject({ status: "ready", diagnostics: [] });
+    });
 });
