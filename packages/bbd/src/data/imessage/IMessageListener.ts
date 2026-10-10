@@ -45,10 +45,11 @@ const IMESSAGE_POLL_OVERDUE_MS = 15_000;
  * Turns chat.db deltas into domain events.
  *
  * On each `poll()` (driven by the watcher), it reads everything new/updated since
- * the persisted cursor and emits `new-message` for fresh inserts (ROWID beyond the
+ * the cursor and emits `new-message` for fresh inserts (ROWID beyond the
  * previous high-water mark) and `updated-message` for rows that came back because a
- * tracked date advanced (edit, unsend, delivery/read receipt). The cursor is then
- * advanced and persisted, so a restart resumes exactly where it left off. This is
+ * tracked date advanced (edit, unsend, delivery/read receipt). The position then always
+ * moves forward in memory and is saved to cursor.json. A failed save is retried on every
+ * poll, and only a restart before it succeeds sends the unsaved messages again. This is
  * the same event surface the legacy `IMessageListener` exposed, so downstream
  * (the serializer, sinks) is unaffected.
  *
@@ -155,7 +156,7 @@ export class IMessageListener {
                 throw error;
             }
         );
-        // Preserve strict FIFO admission without letting one rejected save poison later polls.
+        // Preserve strict FIFO admission without letting one rejected poll poison later polls.
         this.#pollTail = observed.then(
             () => undefined,
             () => undefined
@@ -297,19 +298,24 @@ export class IMessageListener {
         // cursor.json fixed while Gator runs keeps its old position until the next message, and a
         // restart before then sends everything since that old position again.
         if (changed || this.#cursorSaveFailed) {
-            // Publish the new in-memory mark only after its durable copy succeeds. If persistence
-            // fails, the caller logs the rejection and the next watcher tick rereads these rows;
-            // duplicate delivery is safer than suppressing them until the daemon restarts.
+            // Keep the new position in memory even when the save fails. These rows were already sent,
+            // so keeping the old position would send them again on every poll (every 5 seconds while
+            // the disk is full). The save is retried on every poll. Until it works, a restart starts
+            // from the last saved position and sends those messages once more, which is better than
+            // losing them.
             try {
                 await this.#cursorStore.save(nextCursor);
+                if (this.#cursorSaveFailed) this.#logger.info("read path: cursor.json saved again");
                 this.#cursorSaveFailed = false;
             } catch (error) {
+                if (!this.#cursorSaveFailed) {
+                    this.#logger.warn(
+                        "read path: cursor.json could not be saved; new messages are still sent once each, " +
+                            "but a restart before it is saved sends the messages since the last save again; " +
+                            `retrying on every poll; ${formatSafeErrorMetadata(error)}`
+                    );
+                }
                 this.#cursorSaveFailed = true;
-                // Two cases keep going instead of rethrowing; health still reports the failed save.
-                // The catch-up sent no messages, so keeping its marks in memory is safe. It stops the
-                // whole history from being read again on every poll while cursor.json cannot be saved.
-                // A retry on a poll with no changes has nothing to read again.
-                if (changed && !skipHistory) throw error;
             }
             this.#cursor = nextCursor;
             this.#logger.debug(

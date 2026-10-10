@@ -70,6 +70,20 @@ class FailOnceCursorStore extends FakeCursorStore {
     }
 }
 
+/** A cursor.json that cannot be saved (for example a full disk) until `writable` is set. */
+class AlwaysFailingCursorStore extends FakeCursorStore {
+    attempts = 0;
+    writable = false;
+
+    override async save(cursor: Cursor): Promise<void> {
+        this.attempts += 1;
+        if (!this.writable) {
+            throw Object.assign(new Error("PRIVATE_DISK_CANARY /Users/someone/cursor.json"), { code: "ENOSPC" });
+        }
+        await super.save(cursor);
+    }
+}
+
 class BlockingTwoSavesCursorStore extends FakeCursorStore {
     readonly firstSaveStarted: Promise<void>;
     readonly secondSaveStarted: Promise<void>;
@@ -449,6 +463,74 @@ test("a cursor.json fixed while Gator runs is saved on the next poll, even with 
     }
 });
 
+test("a cursor.json that keeps failing to save sends each new message once and warns once", async () => {
+    const db = seed();
+    const store = new AlwaysFailingCursorStore();
+    const { logger, calls } = recordingLogger();
+    const bus = new EventBus<DomainEvents>();
+    const news: unknown[] = [];
+    bus.on("new-message", message => news.push(message));
+    const listener = new IMessageListener(new MessageReader(db, introspectTable(db, "message")), store, bus, logger);
+    const notDebug = () =>
+        calls.filter(call => call.level !== "debug").map(call => `${call.level}:${String(call.args[0])}`);
+    const savingFailed =
+        "warn:read path: cursor.json could not be saved; new messages are still sent once each, but a restart " +
+        "before it is saved sends the messages since the last save again; retrying on every poll; code=ENOSPC";
+    try {
+        await listener.init();
+        await listener.poll();
+        assert.equal(news.length, 1);
+        await listener.poll();
+        assert.equal(news.length, 1, "the next poll does not send the same message again");
+        db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g2", 2000);
+        await listener.poll();
+        assert.equal(news.length, 2, "a new message is sent once");
+        await listener.poll();
+        assert.equal(news.length, 2);
+        assert.equal(store.attempts, 4, "the save is retried on every poll");
+        assert.equal(listener.status().cursorSaveFailed, true, "read-path health reports the failed save");
+        assert.deepEqual(notDebug(), [savingFailed], "one warning when saving starts failing, and no error lines");
+
+        store.writable = true; // for example, disk space was freed
+        assert.equal(await listener.poll(), 0);
+        assert.deepEqual(store.saved, listener.cursor, "the position kept in memory is saved");
+        assert.equal(store.saved.lastRowId, 2);
+        assert.deepEqual(notDebug(), [savingFailed, "info:read path: cursor.json saved again"]);
+        assert.equal(listener.status().cursorSaveFailed, false, "read-path health recovers");
+        assert.ok(calls.every(call => call.args.length === 1 && typeof call.args[0] === "string"));
+        const rendered = JSON.stringify(calls);
+        assert.ok(!rendered.includes("PRIVATE_DISK_CANARY"), "the error message is never logged");
+        assert.ok(!rendered.includes("/Users"), "no path is logged");
+
+        const restarted = listenerFor(db, store);
+        await restarted.listener.init();
+        assert.equal(await restarted.listener.poll(), 0);
+        assert.equal(restarted.news.length + restarted.updates.length, 0, "a later restart sends nothing again");
+    } finally {
+        db.close();
+    }
+});
+
+test("a restart before a failed save works sends those messages once more", async () => {
+    // This pins the accepted duplicate (better than a lost message), so it does not depend on
+    // whether poll() itself reports the failed save.
+    const db = seed();
+    const store = new AlwaysFailingCursorStore();
+    try {
+        const first = listenerFor(db, store);
+        await first.listener.init();
+        await first.listener.poll().catch(() => 0);
+        assert.equal(first.news.length, 1);
+
+        const restarted = listenerFor(db, store);
+        await restarted.listener.init();
+        await restarted.listener.poll().catch(() => 0);
+        assert.equal(restarted.news.length, 1, "the message since the last save is sent once more");
+    } finally {
+        db.close();
+    }
+});
+
 test("the read path warns once and skips the history when cursor.json cannot be used", async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-cursor-"));
     const cursorFile = path.join(dir, "cursor.json");
@@ -810,7 +892,7 @@ function deletionListenerFor(db: Database.Database, store: CursorStore) {
     return { listener: new IMessageListener(reader, store, bus, silent, deletedReader), deleted, deletedReader };
 }
 
-test("a failed cursor save retains message and deletion marks for the next poll", async () => {
+test("a failed cursor save keeps the sent marks in memory and saves them on the next poll", async () => {
     const db = seedForDeletions();
     try {
         recover(db, 1, 1, 100);
@@ -825,23 +907,20 @@ test("a failed cursor save retains message and deletion marks for the next poll"
         const listener = new IMessageListener(reader, store, bus, silent, deletedReader);
 
         await listener.init();
-        await assert.rejects(listener.poll(), /simulated cursor persistence failure/);
-        assert.deepEqual(listener.cursor, INITIAL_CURSOR, "a rejected save cannot advance the in-memory cursor");
-        assert.deepEqual(store.saved, INITIAL_CURSOR, "the failed store retains the durable cursor");
-        assert.equal(news.length, 2, "the first attempt omitted the Recently Deleted row");
-        assert.equal(deleted.length, 1, "the first attempt emitted the deletion row");
+        assert.equal(await listener.poll(), 3, "a failed save does not reject the poll");
+        assert.equal(news.length, 2, "the Recently Deleted row is not sent as a message");
+        assert.equal(deleted.length, 1);
+        assert.equal(listener.cursor.lastRowId, 3, "the sent messages are marked in memory");
+        assert.equal(listener.cursor.maxDeleteDate, 100, "the sent deletion is marked in memory");
+        assert.deepEqual(store.saved, INITIAL_CURSOR, "the saved cursor is unchanged");
+        assert.equal(listener.status().cursorSaveFailed, true, "read-path health reports the failed save");
 
-        assert.equal(await listener.poll(), 3, "the next poll rereads all uncommitted cursor work");
-        assert.equal(news.length, 4, "active message rows are delivered again rather than silently lost");
-        assert.equal(deleted.length, 2, "the deletion is delivered again rather than silently lost");
-        assert.equal(store.attempts, 2);
-        assert.deepEqual(listener.cursor, store.saved, "memory advances only to the successfully persisted cursor");
-        assert.equal(store.saved.lastRowId, 3, "the message cursor dimension is durable");
-        assert.equal(store.saved.maxDeleteDate, 100, "the deletion cursor dimension is durable");
-
-        assert.equal(await listener.poll(), 0, "a committed cursor suppresses a third delivery");
-        assert.equal(news.length, 4);
-        assert.equal(deleted.length, 2);
+        assert.equal(await listener.poll(), 0, "the next poll sends nothing again");
+        assert.equal(news.length, 2);
+        assert.equal(deleted.length, 1);
+        assert.equal(store.attempts, 2, "the save is retried on the next poll, even with no changes");
+        assert.deepEqual(store.saved, listener.cursor, "the retry saves the position kept in memory");
+        assert.equal(listener.status().cursorSaveFailed, false, "read-path health recovers");
     } finally {
         db.close();
     }
