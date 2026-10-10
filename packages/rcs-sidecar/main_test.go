@@ -3,8 +3,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +88,36 @@ func TestWatchParentLifetime(t *testing.T) {
 				t.Fatal("hung cleanup bypassed the finite parent-loss deadline")
 			}
 		})
+	}
+}
+
+// bbd sends nothing to its child until the child reports, on its own stdout, the port it holds.
+// The report must name the port really bound, and a child that could not bind (for example
+// because another program holds the port) must say nothing at all.
+func TestListenLoopbackReportsOnlyAPortItHolds(t *testing.T) {
+	var report bytes.Buffer
+	ln, err := listenLoopback("0", &report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || addr.Port == 0 {
+		t.Fatalf("listener address = %v, want a bound TCP port", ln.Addr())
+	}
+	p := addr.Port
+	if got, want := report.String(), fmt.Sprintf("GATOR_RCS_LISTENING_PORT=%d\n", p); got != want {
+		t.Fatalf("report = %q, want %q", got, want)
+	}
+
+	var other bytes.Buffer
+	second, err := listenLoopback(strconv.Itoa(p), &other)
+	if err == nil {
+		second.Close()
+		t.Fatal("a second listener bound a port that is already held")
+	}
+	if other.Len() != 0 {
+		t.Fatalf("a failed bind reported %q, want nothing", other.String())
 	}
 }
 

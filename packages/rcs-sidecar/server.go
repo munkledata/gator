@@ -45,7 +45,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /unpair", s.handleUnpair)
 	mux.HandleFunc("POST /reauth-cookies", s.handleReauthCookies)
 	mux.HandleFunc("GET /status", s.handleStatus)
-	mux.HandleFunc("GET /session", s.handleSession)
 	mux.HandleFunc("GET /conversations", s.handleConversations)
 	mux.HandleFunc("POST /conversations", s.providerEpochMutationMW(s.handleCreateConversation))
 	mux.HandleFunc("GET /conversations/{id}/messages", s.handleMessages)
@@ -217,19 +216,6 @@ func (s *Server) handleReauthCookies(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.bridge.Status())
-}
-
-// handleSession returns the raw AuthData blob so the parent can vault it.
-// Gated by bearer + loopback (like every route). The blob is secret — never log.
-func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	blob, err := s.bridge.SessionBytes()
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(blob)
 }
 
 func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {

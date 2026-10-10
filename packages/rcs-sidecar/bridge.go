@@ -1724,8 +1724,8 @@ func (b *Bridge) client() (*libgm.Client, error) {
 	return b.cli, nil
 }
 
-// SessionBytes returns the raw AuthData JSON so the parent (bbd) can vault it.
-// Loopback + bearer only; the blob contains auth tokens and cookies.
+// SessionBytes returns the raw AuthData JSON. Only tests call it: no HTTP route returns it, because
+// the blob holds the Google account's auth tokens and cookies. Never log it.
 func (b *Bridge) SessionBytes() ([]byte, error) {
 	b.lifecycleMu.RLock()
 	defer b.lifecycleMu.RUnlock()

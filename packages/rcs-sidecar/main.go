@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -33,8 +34,10 @@ import (
 
 // Environment contract (supplied by the parent supervisor — Prompt 3 / bbd):
 //
-//	BBD_RCS_PORT         listen port on 127.0.0.1 (required)
-//	BBD_RCS_SECRET       bearer token required on EVERY request (required)
+//	BBD_RCS_PORT         listen port on 127.0.0.1 (required). bbd always passes its fixed
+//	                     port (8099); 0 lets the OS pick a port, for tests and manual runs only.
+//	BBD_RCS_SECRET       bearer token required on EVERY request (required). bbd makes a new
+//	                     one for every child it starts.
 //	BBD_RCS_SESSION_FILE path to the AuthData JSON session (required; may not
 //	                     exist yet, in which case the bridge boots unpaired)
 //	BBD_RCS_LOG_LEVEL    zerolog level: trace|debug|info|warn|error (default info)
@@ -43,6 +46,9 @@ import (
 //	                     libgm silently ignores anything outside [1min, 4h).
 //	BBD_RCS_PARENT_LIFETIME stdin-eof opts into exiting when the supervisor's stdin
 //	                     pipe closes; absent/other values leave standalone use unchanged.
+//
+// Once the listener is bound, and before the Google session starts, gator-rcs prints exactly one
+// line on stdout: GATOR_RCS_LISTENING_PORT=<port>. See listeningPortReportPrefix.
 const (
 	envPort           = "BBD_RCS_PORT"
 	envSecret         = "BBD_RCS_SECRET"
@@ -52,6 +58,32 @@ const (
 	envParentLifetime = "BBD_RCS_PARENT_LIFETIME"
 	parentLossTimeout = 3 * time.Second
 )
+
+// listeningPortReportPrefix starts the one line gator-rcs prints on stdout once its listener is
+// bound. bbd reads that line from this child's own stdout pipe and sends nothing (no bearer, no
+// cookies) until it does, so a program that grabbed the port first is never contacted: this child
+// fails to bind, prints no line, and exits.
+const listeningPortReportPrefix = "GATOR_RCS_LISTENING_PORT="
+
+// listenLoopback binds 127.0.0.1:port, then writes one line to report naming the port it really
+// holds. It writes nothing when the bind fails. The line goes out in a single small write, and a
+// pipe delivers a small write whole, so bbd never has to join two pieces of it.
+func listenLoopback(port string, report io.Writer) (net.Listener, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		return nil, err
+	}
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		return nil, errors.New("loopback listener has no TCP address")
+	}
+	if _, err := fmt.Fprintf(report, "%s%d\n", listeningPortReportPrefix, addr.Port); err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return ln, nil
+}
 
 // watchParentLifetime does nothing unless the supervisor explicitly owns stdin as a lifetime
 // pipe. EOF and read failure both mean that ownership is gone. The independent timer starts
@@ -175,9 +207,10 @@ func main() {
 	// is the second, independent guarantee.
 	//
 	// Loopback bind is enforced by the LISTEN ADDRESS, not just a per-request check:
-	// nothing off-host can reach the socket.
-	addr := net.JoinHostPort("127.0.0.1", port)
-	ln, err := net.Listen("tcp", addr)
+	// nothing off-host can reach the socket. listenLoopback also prints the port line bbd waits
+	// for (see listeningPortReportPrefix). Like the bind, it happens before bridge.Start(), so
+	// bbd can reach the repair routes while the Google session is still starting.
+	ln, err := listenLoopback(port, os.Stdout)
 	if err != nil {
 		withSafeError(log.Fatal(), err).Msg("Failed to bind loopback listener")
 	}

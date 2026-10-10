@@ -19,7 +19,7 @@ talks only over HTTP (arm's-length IPC). Never import this package into the TS c
 
 | Var                    | Required | Meaning                                                                                                                                                                                                                                |
 | ---------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BBD_RCS_PORT`         | yes      | TCP port to bind on `127.0.0.1`                                                                                                                                                                                                        |
+| `BBD_RCS_PORT`         | yes      | TCP port to bind on `127.0.0.1`. bbd always uses `8099`; `0` lets the OS choose a port (tests and manual runs only).                                                                                                                   |
 | `BBD_RCS_SECRET`       | yes      | Bearer token required on **every** request (constant-time compared)                                                                                                                                                                    |
 | `BBD_RCS_SESSION_FILE` | yes      | Absolute, clean path to the `AuthData` JSON session. Its real, current-user-owned parent must be `0700`; no path component may be an untrusted symlink. The file may not exist yet (boots unpaired) and is durably replaced at `0600`. |
 | `BBD_RCS_LOG_LEVEL`    | no       | `trace\|debug\|info\|warn\|error` (default `info`)                                                                                                                                                                                     |
@@ -44,6 +44,15 @@ that a final session save ran. This watcher is armed before session startup and
 suppresses logging after parent loss because stdout/stderr belonged to that parent.
 Normal SIGINT/SIGTERM shutdown and manual standalone invocation are unchanged.
 
+Right after it binds, and before it starts the Google session, the sidecar prints exactly one
+line on stdout: `GATOR_RCS_LISTENING_PORT=<port>`. bbd reads that line from its own child's
+stdout pipe and sends nothing to the port (no bearer, no cookies, no `/status` probe) until it
+arrives. Any program can bind a free loopback port, so without this line bbd could not tell its
+child from a program that grabbed 8099 first. Now, when another program holds the port, the child
+fails to bind, prints nothing and exits, and bbd sends that program nothing. bbd also makes a new
+`BBD_RCS_SECRET` for every child, so a bearer seen by anything else is useless against the next
+child. The port stays fixed at 8099 on purpose: it is the fence described above.
+
 ## HTTP API
 
 All routes require `Authorization: Bearer $BBD_RCS_SECRET`. Requests and responses are JSON except
@@ -64,7 +73,6 @@ or provider work.
 | `POST /unpair`                                      | disconnect, delete session file, reset to unpaired. **503** under the same stuck-call condition as `/pair/start` (nothing is deleted).                                                                                                                                                                         |
 | `POST /reauth-cookies`                              | body `{"cookies":"<raw header OR copy-as-cURL>"}` → refresh an **already-paired** session's Google cookies WITHOUT re-pairing (no emoji). `{"ok":true,"connected":bool}`. **409** if unpaired (use `/pair/start`), **400** on empty/blank cookies, **502** if the reconnect fails. See "Cookie re-auth" below. |
 | `GET /status`                                       | `{"paired","connected","state","phoneID","providerEpoch","lastPhoneResponse","phoneResponding","browserActive"}` — bbd health-polls this. `connected` is gated on the session being fully settled with durable pairing identity, not just libgm's raw long-poll state — see "Status consistency" below.        |
-| `GET /session`                                      | raw `AuthData` blob so bbd can vault it (loopback+bearer only; secret)                                                                                                                                                                                                                                         |
 | `GET /conversations?count=25`                       | array of normalized conversations                                                                                                                                                                                                                                                                              |
 | `GET /conversations/{id}/messages?count=50&cursor=` | `{"providerEpoch":"gpe1_...", "messages":[...], "cursor":"<opaque, for older history>"}`, oldest→newest. The top-level epoch also binds an empty page/cursor to the pairing that produced it.                                                                                                                  |
 | `POST /send`                                        | body `{"conversationID","text","tmpID"?}` → `{"status","tmpID","messageID":"","type"}`                                                                                                                                                                                                                         |
