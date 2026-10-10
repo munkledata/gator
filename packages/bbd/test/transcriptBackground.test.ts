@@ -16,6 +16,8 @@ import { assertGrayPicture, writeGrayHeic } from "./fixtures/grayImages";
 
 const VALID_GUID = "A2EA440B-8005-460A-A0DC-3E5CC25F0DEB";
 const ARCHIVE_BACKGROUND_PATH = "output.layerStack/portrait-layer_background.HEIC";
+/** What sips prints when it reads a picture's size back (`sips -g pixelWidth -g pixelHeight`). */
+const SIPS_SIZE_OUTPUT = "  pixelWidth: 64\n  pixelHeight: 48\n";
 
 function archiveManifest(overrides: Record<string, unknown> = {}): string {
     return JSON.stringify([
@@ -288,6 +290,7 @@ test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verifi
             fs.writeFileSync(path.join(destination, "source.heic"), "HEIC", { mode: 0o644 });
             return "";
         }
+        if (args[0] === "-g") return SIPS_SIZE_OUTPUT;
 
         const source = args[3];
         const output = commandArgument(args, "--out");
@@ -308,9 +311,9 @@ test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verifi
         assert.equal(fs.readFileSync(path.join(result.directory.path, result.fileName), "utf8"), "JPEG");
         assert.equal(fs.statSync(path.join(result.directory.path, result.fileName)).mode & 0o777, 0o600);
         assert.deepEqual(fs.readdirSync(fixture.cacheDir), [`${VALID_GUID}.jpg`]);
-        assert.equal(calls.length, 3);
-        assert.deepEqual(calls.map(call => call.executable), ["/usr/bin/aa", "/usr/bin/aa", "/usr/bin/sips"]);
-        assert.deepEqual(calls.map(call => call.timeoutMs), [30_000, 30_000, 30_000]);
+        assert.equal(calls.length, 4);
+        assert.deepEqual(calls.map(call => call.executable), ["/usr/bin/aa", "/usr/bin/aa", "/usr/bin/sips", "/usr/bin/sips"]);
+        assert.deepEqual(calls.map(call => call.timeoutMs), [30_000, 30_000, 30_000, 30_000]);
 
         const listArgs = calls[0]!.args;
         assert.deepEqual(listArgs.slice(0, 3), ["list", "-list-format", "json"]);
@@ -330,7 +333,7 @@ test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verifi
         assert.equal(commandArgument(extractArgs, "-exclude-field"), "uid,gid,mod,flg,xat,acl");
 
         // Each sandboxed run names the one file it may read and, when it writes, its one folder.
-        const [list, extract, sips] = calls;
+        const [list, extract, sips, sizeCheck] = calls;
         assert.equal(path.basename(list!.inputPath), "background.aar");
         assert.equal(commandArgument(list!.args, "-i"), list!.inputPath);
         assert.equal(list!.outputDirectory, undefined);
@@ -340,6 +343,11 @@ test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verifi
         assert.equal(sips!.inputPath, sips!.args[3]);
         assert.equal(sips!.outputDirectory, path.dirname(commandArgument(sips!.args, "--out")));
         assert.notEqual(sips!.outputDirectory, extract!.outputDirectory);
+        // Before caching, sips reads the rendered JPEG's size back, and may only read that file.
+        const renderedPath = commandArgument(sips!.args, "--out");
+        assert.deepEqual(sizeCheck!.args, ["-g", "pixelWidth", "-g", "pixelHeight", renderedPath]);
+        assert.equal(sizeCheck!.inputPath, renderedPath);
+        assert.equal(sizeCheck!.outputDirectory, undefined);
     } finally {
         fs.rmSync(fixture.root, { recursive: true, force: true });
     }
@@ -478,6 +486,40 @@ for (const unsafeKind of ["symlink", "hardlink", "directory", "oversized"] as co
     });
 }
 
+test("resolveBackgroundJpeg: does not cache a JPEG whose size sips cannot read back", async () => {
+    // Like the empty JPEG sandboxed sips wrote for HEIC before it could open IOSurface: the
+    // conversion exits 0, but reading the output's size back prints <nil> (as real sips does).
+    const fixture = transcriptBackgroundFixture("tbg-unreadable-output-");
+    const sizeChecks: string[] = [];
+    const runner: TranscriptBackgroundCommandRunner = async (executable, args, options) => {
+        if (executable === "/usr/bin/aa") {
+            if (args[0] === "list") return archiveManifest();
+            fs.writeFileSync(path.join(commandArgument(args, "-d"), "source.heic"), "HEIC");
+            return "";
+        }
+        if (args[0] === "-g") {
+            sizeChecks.push(options.inputPath);
+            return `${options.inputPath}\n  pixelWidth: <nil>\n  pixelHeight: <nil>\n`;
+        }
+        fs.writeFileSync(commandArgument(args, "--out"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return "";
+    };
+
+    try {
+        assert.equal(
+            await resolveBackgroundJpeg(
+                { messagesDir: fixture.messagesDir, cacheDir: fixture.cacheDir, channelGuid: VALID_GUID },
+                runner
+            ),
+            null
+        );
+        assert.equal(sizeChecks.length, 1);
+        assert.deepEqual(fs.readdirSync(fixture.cacheDir), [], "nothing cached and no temporary folder left");
+    } finally {
+        fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+});
+
 test("resolveBackgroundJpeg: refuses to cache when extraction leaves an unexpected entry", async () => {
     const fixture = transcriptBackgroundFixture("tbg-extra-entry-");
     const runner: TranscriptBackgroundCommandRunner = async (executable, args) => {
@@ -488,6 +530,7 @@ test("resolveBackgroundJpeg: refuses to cache when extraction leaves an unexpect
             fs.writeFileSync(path.join(destination, "unexpected.txt"), "UNEXPECTED");
             return "";
         }
+        if (args[0] === "-g") return SIPS_SIZE_OUTPUT;
         fs.writeFileSync(commandArgument(args, "--out"), "JPEG");
         return "";
     };
@@ -551,6 +594,7 @@ test("resolveBackgroundJpeg: cleanup denial prevents a successful cache commit",
             fs.writeFileSync(path.join(commandArgument(args, "-d"), "source.heic"), "HEIC");
             return "";
         }
+        if (args[0] === "-g") return SIPS_SIZE_OUTPUT;
         fs.writeFileSync(commandArgument(args, "--out"), "JPEG");
         return "";
     };

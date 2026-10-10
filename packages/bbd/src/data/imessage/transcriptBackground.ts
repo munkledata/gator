@@ -339,6 +339,14 @@ export async function resolveBackgroundJpeg(
         }
         const renderedStats = ownerOnlyFileStats(renderDirectory, renderedName);
         if (renderedStats === null || renderedStats.size > BigInt(TRANSCRIPT_BACKGROUND_MAX_JPEG_BYTES)) return null;
+        // sips can exit 0 yet write a JPEG with no picture in it (it did when its sandbox blocked HEIC
+        // decoding), and a cached background is never rendered again, so cache it only when sips can
+        // read its size back.
+        const renderedSize = await runCommand("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", renderedPath], {
+            timeoutMs: TRANSCRIPT_BACKGROUND_COMMAND_TIMEOUT_MS,
+            inputPath: renderedPath
+        });
+        if (!/pixelWidth: \d+/.test(renderedSize) || !/pixelHeight: \d+/.test(renderedSize)) return null;
         const rendered = readOwnerOnlyFileBuffer(
             renderDirectory,
             renderedName,

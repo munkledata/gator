@@ -1227,6 +1227,7 @@ test("ImageProcessor passes fixed native-child execution limits and sandbox path
         }
 
         // The sandbox needs the one input file, and for a transform the one private output folder.
+        // Reading the output's size back may read only that output.
         const outputDirectory = (observedOptions[1] as { outputDirectory?: unknown } | undefined)?.outputDirectory;
         assert.equal(typeof outputDirectory, "string");
         assert.equal(path.dirname(outputDirectory as string), fs.realpathSync(TEST_PRIVATE_TEMPORARY_DIRECTORY));
@@ -1246,6 +1247,13 @@ test("ImageProcessor passes fixed native-child execution limits and sandbox path
                 maxBuffer: 8 * 1024 * 1024,
                 inputPath: source,
                 outputDirectory
+            },
+            {
+                timeout: 30_000,
+                killSignal: "SIGKILL",
+                shell: false,
+                maxBuffer: 8 * 1024 * 1024,
+                inputPath: path.join(outputDirectory as string, "out.png")
             }
         ]);
     } finally {
@@ -1489,8 +1497,10 @@ test("ImageProcessor.transform returns a verified open stream after removing eve
     let directoryMode: number | undefined;
     const trackingSips: SipsRunner = async args => {
         const outputIndex = args.indexOf("--out");
-        outputPath = args[outputIndex + 1]!;
-        directoryMode = fs.statSync(path.dirname(outputPath)).mode & 0o777;
+        if (outputIndex >= 0) {
+            outputPath = args[outputIndex + 1]!;
+            directoryMode = fs.statSync(path.dirname(outputPath)).mode & 0o777;
+        }
         return fakeSips(args);
     };
     try {
@@ -1510,6 +1520,37 @@ test("ImageProcessor.transform returns a verified open stream after removing eve
         assert.throws(() => fs.fstatSync(r!.fd), { code: "EBADF" });
     } finally {
         fs.rmSync(src, { force: true });
+    }
+});
+
+test("ImageProcessor falls back when sips cannot read back the size of its own output", async () => {
+    // Like the empty JPEG sandboxed sips wrote for HEIC before it could open IOSurface: the
+    // conversion exits 0, but reading the output's size back prints <nil> (as real sips does).
+    const source = path.join(os.tmpdir(), `bbd-img-source-${process.pid}-${Date.now()}.heic`);
+    fs.writeFileSync(source, "SOURCE");
+    let producedDirectory: string | undefined;
+    const sips: SipsRunner = async args => {
+        if (args[0] === "-g") return `${args[4]}\n  pixelWidth: <nil>\n  pixelHeight: <nil>\n`;
+        const outputPath = args[args.indexOf("--out") + 1]!;
+        producedDirectory = path.dirname(outputPath);
+        fs.writeFileSync(outputPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return "";
+    };
+    const logger = new CapturingLogger();
+
+    try {
+        const result = await new ImageProcessor(logger, sips).transform(source, { format: "jpeg" }, "image/heic");
+
+        assert.equal(result, null, "an output with no readable picture is never served");
+        assert.ok(producedDirectory);
+        assert.equal(fs.existsSync(producedDirectory!), false, "the rejected temp directory is removed");
+        assert.equal(
+            assertSafeImageLogs(logger, [source, producedDirectory!]),
+            "image processing unavailable; operation=transform result=fallback; code=EINVAL"
+        );
+    } finally {
+        fs.rmSync(source, { force: true });
+        if (producedDirectory) fs.rmSync(producedDirectory, { recursive: true, force: true });
     }
 });
 
@@ -1575,6 +1616,7 @@ test("ImageProcessor closes and unlinks a verified output when empty-directory c
     let producedPath: string | undefined;
     fs.writeFileSync(source, signedBytes(PNG_SIGNATURE, "SOURCE"));
     const sips: SipsRunner = async args => {
+        if (args[0] === "-g") return "pixelWidth: 640\npixelHeight: 480\n";
         producedPath = args[args.indexOf("--out") + 1]!;
         producedDirectory = path.dirname(producedPath);
         fs.writeFileSync(producedPath, signedBytes(PNG_SIGNATURE, "PRIVATE_DENIAL_CANARY_8da9"));

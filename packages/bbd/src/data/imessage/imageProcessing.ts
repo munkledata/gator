@@ -88,8 +88,9 @@ const FORMAT_MIME: Record<string, string> = { jpeg: "image/jpeg", png: "image/pn
 
 /**
  * Image operations backed by `sips`, which runs in a sandbox. Dimensions work for every format sips
- * reads (incl. HEIC); {@link transform} resizes/transcodes to a private temp file, verifies it,
- * unlinks it, and returns the still-open verified stream.
+ * reads (incl. HEIC); {@link transform} resizes/transcodes to a private temp file, verifies it
+ * (including that sips can read its size back), unlinks it, and returns the still-open verified
+ * stream.
  */
 export class ImageProcessor {
     readonly #sips: SipsRunner;
@@ -218,6 +219,15 @@ export class ImageProcessor {
             opened = openOwnerOnlyFileReadStream(preparedDir, outFileName);
             if (opened === null) {
                 throw Object.assign(new Error("image transform did not create an output file"), { code: "ENOENT" });
+            }
+            // sips can exit 0 yet write a file with no picture in it (it did when its sandbox blocked
+            // HEIC decoding), so serve the output only when sips can read its size back.
+            const outputSize = await this.#runSips(["-g", "pixelWidth", "-g", "pixelHeight", outPath], {
+                ...SIPS_EXECUTION_OPTIONS,
+                inputPath: outPath
+            });
+            if (matchInt(outputSize, "pixelWidth") === null || matchInt(outputSize, "pixelHeight") === null) {
+                throw Object.assign(new Error("image transform output is not a readable picture"), { code: "EINVAL" });
             }
 
             // Keep the verified descriptor open, but remove every pathname before returning it.
