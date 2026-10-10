@@ -696,6 +696,17 @@ describe("FcmServiceAccountField", () => {
         expect(saveFcmServiceAccount).not.toHaveBeenCalled();
     });
 
+    test("says which Firebase project can deliver pushes and that automatic setup replaces a saved account", async () => {
+        renderWithProviders(<FcmServiceAccountField />);
+        await screen.findByLabelText("OAuth Client ID");
+
+        const automatic = screen.getByRole("region", { name: "Set up automatically" });
+        expect(automatic).toHaveTextContent(/built from that project/);
+        expect(automatic).toHaveTextContent(/replaces it/);
+        const manual = screen.getByRole("region", { name: "Manual Firebase service account upload" });
+        expect(manual).toHaveTextContent(/Generate new private key/);
+    });
+
     test("the visible manual-upload label names a keyboard-focusable file control", async () => {
         renderWithProviders(<FcmServiceAccountField />);
         await screen.findByLabelText("OAuth Client ID");

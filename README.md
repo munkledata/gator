@@ -149,10 +149,18 @@ npm run package:smoke                  # assemble/verify an unpacked app with ad
 
 ### Push notifications setup
 
-Push uses Firebase Cloud Messaging (FCM HTTP v1). There is no manual `google-services.json`
-step — open **Settings → Notifications** in the app and run the in-app Firebase auto-setup,
-which signs you in with Google (OAuth) and provisions the Firebase project and credentials for
-you. Clients pick up the resulting config automatically.
+Push uses Firebase Cloud Messaging (FCM HTTP v1). A phone accepts a push only when Gator sends it
+with a service account from the same Firebase project the phone app was built with (that app's
+`google-services.json`). The supported setup:
+
+1. In the Firebase console, open the phone app's project.
+2. Open **Project settings → Service accounts → Generate new private key**.
+3. In Gator, open **Notifications** and upload the downloaded JSON file.
+
+**Set up automatically with Google** creates a Google project named "Gator", or reuses one with that
+name. It helps only if the phone app is built from that project, because pushes from any other
+project are rejected (FCM answers `403 SENDER_ID_MISMATCH`). It also replaces a service account
+that is already saved.
 
 ### Reaching your server remotely
 

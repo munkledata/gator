@@ -17,8 +17,8 @@ export const NotificationsLayout = (): React.JSX.Element => {
 
             <Text fz='md' mt={20} mb={20}>
                 Gator delivers push notifications through <strong>Firebase Cloud Messaging</strong> (HTTP&nbsp;v1).
-                Let it set up the Firebase project for you by signing into Google, or upload an existing service
-                account. Either way, your private key stays on this Mac and is never shared with clients.
+                Phones accept pushes only from the Firebase project their app was built with, so upload that
+                project&apos;s service account below. Your private key stays on this Mac and is never shared with clients.
             </Text>
 
             <FcmServiceAccountField />

@@ -59,9 +59,13 @@ type StatusReadState = 'loading' | 'ready' | 'error';
 
 /**
  * Firebase setup, shared by the Notifications settings page and the walkthrough.
- * Two paths: automatic (sign into Google with your own OAuth client — creates the
- * project + service account for you) and manual (drag-and-drop a service-account
- * JSON). Both end with the same stored service account that drives FCM HTTP v1.
+ * Phones accept pushes only from the Firebase project their app was built with, so the
+ * supported path is manual: upload that project's service-account JSON (Firebase console →
+ * Project settings → Service accounts → Generate new private key). Automatic setup (sign
+ * into Google with your own OAuth client) creates a project named "Gator" or reuses one
+ * with that name; it helps only if the phone app was built from that project, and it
+ * replaces a saved service account. Both paths end with the same stored service account
+ * that drives FCM HTTP v1.
  */
 export const FcmServiceAccountField = (): React.JSX.Element => {
     const [status, setStatus] = useState<FcmStatus | null>(null);
@@ -555,8 +559,11 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                 >
                     <Text component='h2' id={automaticSetupHeadingId} fw={600} mb={4}>Set up automatically</Text>
                     <Text fz='sm' c='dimmed' mb={12}>
-                    Sign into Google and Gator will create the Firebase project and service account for you.
-                    This uses your own Google OAuth client, so nothing is shared with anyone else.
+                    Sign into Google and Gator creates a project named “Gator” (or reuses one with that name) and a
+                    service account in it. Phones accept pushes only from the Firebase project their app was built
+                    with, so this works only if your phone app was built from that project; otherwise upload the
+                    service account from your app&apos;s own Firebase project below. If a service account is already
+                    saved, this replaces it.
                     </Text>
 
                     {showClientForm ? (
@@ -619,7 +626,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                     </Group>
                 ) : null}
 
-                <Divider label='or upload a service account manually' labelPosition='center' />
+                <Divider label="or upload the service account from your app's Firebase project" labelPosition='center' />
 
                 {/* Manual upload */}
                 <Box
@@ -632,8 +639,9 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                     Firebase service account JSON
                     </Text>
                     <Text id={fileDescriptionId} fz='sm' c='dimmed' mb={8}>
-                    Choose the service-account JSON downloaded from Firebase. Its private key is sent only to this server
-                    and is never displayed back in the app.
+                    Choose the service-account JSON from the Firebase project your phone app was built with (Firebase
+                    console → Project settings → Service accounts → Generate new private key). Its private key is sent
+                    only to this server and is never displayed back in the app.
                     </Text>
                     <Box
                         onDragEnter={() => { dragCounter.current += 1; setDragging(true); }}
