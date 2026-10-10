@@ -287,6 +287,10 @@ async function writeDestinationSnapshot(
         await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
 
         await writeComplete(temporaryHandle, bytes);
+        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
+        // write. Take the identity again from our own open descriptor now that the file holds its
+        // data; the next check still proves the path names that same file.
+        temporaryIdentity = identityOf(await temporaryHandle.stat({ bigint: true }));
         await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(bytes.byteLength));
         await temporaryHandle.sync();
         await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(bytes.byteLength));
@@ -327,6 +331,15 @@ async function writeDestinationSnapshot(
         throw error;
     } finally {
         if (temporaryHandle) {
+            if (temporaryIdentity) {
+                // A write that failed part-way can change the placeholder inode on exFAT and FAT.
+                // Refresh it from our own descriptor so the cleanup below still finds our file.
+                try {
+                    temporaryIdentity = identityOf(await temporaryHandle.stat({ bigint: true }));
+                } catch {
+                    // Keep the last known identity.
+                }
+            }
             try {
                 await temporaryHandle.close();
             } catch (error) {
@@ -377,6 +390,10 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         await assertSafePathIdentity(probePath, probeHandle, probeIdentity, 0n);
 
         await writeComplete(probeHandle, BACKUP_DESTINATION_PROBE_BYTES);
+        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
+        // write. Take the identity again from our own open descriptor now that the file holds its
+        // data; the next check still proves the path names that same file.
+        probeIdentity = identityOf(await probeHandle.stat({ bigint: true }));
         const expectedSize = BigInt(BACKUP_DESTINATION_PROBE_BYTES.byteLength);
         await assertSafePathIdentity(probePath, probeHandle, probeIdentity, expectedSize);
         await probeHandle.sync();
@@ -414,6 +431,15 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         // The local now owns the sole close; invalidate the outer cleanup slot first.
         // eslint-disable-next-line no-useless-assignment
         probeHandle = undefined;
+        if (probeIdentity) {
+            // A write that failed part-way can change the placeholder inode on exFAT and FAT.
+            // Refresh it from our own descriptor so the cleanup below still finds our file.
+            try {
+                probeIdentity = identityOf(await ownedProbeHandle.stat({ bigint: true }));
+            } catch {
+                // Keep the last known identity.
+            }
+        }
         try {
             await ownedProbeHandle.close();
         } catch (error) {

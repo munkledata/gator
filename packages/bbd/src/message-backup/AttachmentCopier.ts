@@ -540,6 +540,16 @@ async function prepareVerifiedAttachment(
 
         const copied = await copyVerifiedAttachment(source, destinationHandle);
         if (copied.bytesRead !== source.size) throw new Error(ATTACHMENT_SOURCE_CHANGED_ERROR);
+        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
+        // write. Take the identity again from our own open descriptor now that the file holds its
+        // data; the next check still proves the path names that same file.
+        identity = identityOf(await destinationHandle.stat({ bigint: true }));
+        await assertVerifiedRegularPath(
+            temporaryPath,
+            destinationHandle,
+            identity,
+            "Attachment backup temporary file"
+        );
 
         return {
             destinationPath: canonicalDestinationPath,
@@ -556,6 +566,15 @@ async function prepareVerifiedAttachment(
         };
     } catch (error) {
         // Cleanup must never replace the primary copy/open error or skip descriptor closure.
+        if (identity && destinationHandle) {
+            // A write that failed part-way can change the placeholder inode on exFAT and FAT.
+            // Refresh it from our own descriptor so the cleanup below still finds our file.
+            try {
+                identity = identityOf(await destinationHandle.stat({ bigint: true }));
+            } catch {
+                // Keep the last known identity.
+            }
+        }
         if (identity && temporaryPath) {
             await removePathIfIdentityMatches(temporaryPath, identity).catch(() => undefined);
         }
