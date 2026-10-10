@@ -359,6 +359,43 @@ func TestSlowSubscriberLogOmitsSubscriberID(t *testing.T) {
 	}
 }
 
+func TestSlowSubscriberDropsAreLoggedOncePerEpisode(t *testing.T) {
+	log, sink := captureLogger()
+	bridge := NewBridge(log, "")
+	_, ch := bridge.Subscribe()
+
+	// Fill the subscriber's buffer, then drop three more lines.
+	for i := 0; i < eventBufferPerSub+3; i++ {
+		bridge.broadcast("message", map[string]any{"sequence": i})
+	}
+	// The consumer reads one line, so the next line fits again.
+	<-ch
+	bridge.broadcast("message", map[string]any{"sequence": "after"})
+
+	var started, caughtUp []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(sink.String()), "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode log entry: %v\nentry: %s", err, line)
+		}
+		if _, exists := entry["subscriber"]; exists {
+			t.Fatalf("subscriber ID reached log sink: %v", entry)
+		}
+		switch entry[zerolog.MessageFieldName] {
+		case "Dropping events for slow /events consumer":
+			started = append(started, entry)
+		case "Slow /events consumer caught up after dropping events":
+			caughtUp = append(caughtUp, entry)
+		}
+	}
+	if len(started) != 1 || started[0]["event_kind"] != "message" {
+		t.Fatalf("drop-start entries = %v, want exactly one with event_kind message; log: %s", started, sink.String())
+	}
+	if len(caughtUp) != 1 || caughtUp[0]["count"] != float64(3) {
+		t.Fatalf("caught-up entries = %v, want exactly one with count 3; log: %s", caughtUp, sink.String())
+	}
+}
+
 func TestBoundedLogCount(t *testing.T) {
 	if got := boundedLogCount(-1); got != 0 {
 		t.Fatalf("boundedLogCount(-1) = %d, want 0", got)

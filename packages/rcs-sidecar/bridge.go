@@ -37,8 +37,10 @@ const (
 )
 
 // eventBufferPerSub is how many NDJSON lines a slow /events consumer may lag
-// before we drop-and-log on it (protecting the libgm callback goroutine).
-const eventBufferPerSub = 256
+// before lines are dropped (protecting the libgm callback goroutine). It is large
+// enough for a reconnect burst, and lines are usually small, so it costs only a
+// few MB for bbd's single subscriber.
+const eventBufferPerSub = 4096
 
 const authTokenPersistenceError = "auth token refreshed, but the session could not be saved securely"
 
@@ -454,9 +456,10 @@ type Bridge struct {
 	// over hours, not the scrape interval.
 	lastCookies map[string]string
 
-	hubMu       sync.Mutex
-	subscribers map[int]chan []byte
-	nextSubID   int
+	hubMu         sync.Mutex
+	subscribers   map[int]chan []byte
+	droppedEvents map[int]int // lines dropped per /events subscriber since it last kept up; guarded by hubMu
+	nextSubID     int
 }
 
 // phoneIDFromSession returns the physical-phone namespace that survives session persistence.
@@ -567,6 +570,7 @@ func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
 		state:           StateIdle,
 		phoneResponding: true,
 		subscribers:     make(map[int]chan []byte),
+		droppedEvents:   make(map[int]int),
 		mutations:       newMutationGate(),
 	}
 }
@@ -2449,6 +2453,7 @@ func (b *Bridge) Unsubscribe(id int) {
 		delete(b.subscribers, id)
 		close(ch)
 	}
+	delete(b.droppedEvents, id)
 }
 
 func (b *Bridge) closeAllSubscribers() {
@@ -2457,12 +2462,15 @@ func (b *Bridge) closeAllSubscribers() {
 	for id, ch := range b.subscribers {
 		delete(b.subscribers, id)
 		close(ch)
+		delete(b.droppedEvents, id)
 	}
 }
 
 // broadcast marshals one NDJSON line ({"kind":..., ...payload}) and pushes it to
-// every subscriber non-blockingly. A backed-up consumer is dropped-and-logged so
-// the libgm callback never stalls.
+// every subscriber non-blockingly, so the libgm callback never stalls. When a
+// consumer's buffer is full the line is dropped for that consumer only. Drops are
+// logged once when they start and once, with a count, when the consumer keeps up
+// again. The consumer itself is never closed or blocked.
 func (b *Bridge) broadcast(kind string, payload any) {
 	env := map[string]any{"kind": kind}
 	if payload != nil {
@@ -2491,11 +2499,19 @@ func (b *Bridge) broadcast(kind string, payload any) {
 
 	b.hubMu.Lock()
 	defer b.hubMu.Unlock()
-	for _, ch := range b.subscribers {
+	for id, ch := range b.subscribers {
 		select {
 		case ch <- line:
+			if dropped := b.droppedEvents[id]; dropped > 0 {
+				delete(b.droppedEvents, id)
+				b.log.Warn().Int("count", boundedLogCount(dropped)).Msg("Slow /events consumer caught up after dropping events")
+			}
 		default:
-			b.log.Warn().Str("event_kind", reviewedEventKind(kind)).Msg("Dropping event for slow /events consumer")
+			// Log once when a consumer starts falling behind, not once per dropped line.
+			if b.droppedEvents[id] == 0 {
+				b.log.Warn().Str("event_kind", reviewedEventKind(kind)).Msg("Dropping events for slow /events consumer")
+			}
+			b.droppedEvents[id]++
 		}
 	}
 }
