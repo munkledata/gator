@@ -264,6 +264,26 @@ describe("MessageBackupField", () => {
         expect(addr).toHaveValue("smb://nas/backups");
     });
 
+    test("leaving unchanged SMB fields saves nothing", async () => {
+        renderWithProviders(<MessageBackupField />, {
+            preloadedState: {
+                config: {
+                    message_backup_enabled: true,
+                    message_backup_destination_type: "smb",
+                    message_backup_smb_url: "smb://nas/backups",
+                    message_backup_smb_username: "backup-user"
+                }
+            }
+        });
+
+        await userEvent.click(screen.getByLabelText("Share address"));
+        await userEvent.tab();
+        expect(screen.getByLabelText("Username")).toHaveFocus();
+        await userEvent.tab();
+
+        expect(configWritePatches()).toEqual([]);
+    });
+
     test("interval select persists the chosen schedule", async () => {
         renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
 

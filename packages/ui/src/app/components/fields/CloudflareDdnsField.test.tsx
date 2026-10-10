@@ -222,6 +222,17 @@ describe("CloudflareDdnsField", () => {
         );
     });
 
+    test("leaving the unchanged subdomain saves nothing", async () => {
+        renderWithProviders(<CloudflareDdnsField />, { preloadedState: configuredState });
+        await screen.findByText("Current public IP: 1.2.3.4");
+
+        await userEvent.click(screen.getByLabelText("Cloudflare subdomain"));
+        await userEvent.tab();
+
+        expect(configWritePatches()).toEqual([]);
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
     test("uses a native number input for the interval, saves it on blur, and refuses invalid values", async () => {
         renderWithProviders(<CloudflareDdnsField />, { preloadedState: enabledState });
 

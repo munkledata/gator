@@ -742,7 +742,12 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 onBlur={() => {
                                     const normalized = url.trim();
                                     setUrl(normalized);
-                                    save('message_backup_smb_url', normalized);
+                                    if (
+                                        normalized !== smbUrl ||
+                                        configMutations.message_backup_smb_url?.status === 'failed'
+                                    ) {
+                                        save('message_backup_smb_url', normalized);
+                                    }
                                 }}
                             />
                             <Group mt={8} align="flex-start">
@@ -754,7 +759,12 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     onBlur={() => {
                                         const normalized = user.trim();
                                         setUser(normalized);
-                                        save('message_backup_smb_username', normalized);
+                                        if (
+                                            normalized !== smbUsername ||
+                                            configMutations.message_backup_smb_username?.status === 'failed'
+                                        ) {
+                                            save('message_backup_smb_username', normalized);
+                                        }
                                     }}
                                 />
                                 <TextInput

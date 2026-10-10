@@ -418,7 +418,9 @@ export const TlsField = (): React.JSX.Element => {
                                     onBlur={() => {
                                         const normalized = domainInput.trim();
                                         setDomainInput(normalized);
-                                        save('tls_domain', normalized);
+                                        if (normalized !== domain || configMutations.tls_domain?.status === 'failed') {
+                                            save('tls_domain', normalized);
+                                        }
                                     }}
                                 />
                             </Box>
@@ -456,7 +458,12 @@ export const TlsField = (): React.JSX.Element => {
                                     onBlur={() => {
                                         const normalized = emailInput.trim();
                                         setEmailInput(normalized);
-                                        save('acme_email', normalized);
+                                        if (
+                                            normalized !== acmeEmail ||
+                                            configMutations.acme_email?.status === 'failed'
+                                        ) {
+                                            save('acme_email', normalized);
+                                        }
                                     }}
                                 />
                                 <Switch
@@ -492,7 +499,12 @@ export const TlsField = (): React.JSX.Element => {
                                     onBlur={() => {
                                         const normalized = certInput.trim();
                                         setCertInput(normalized);
-                                        save('tls_cert_path', normalized);
+                                        if (
+                                            normalized !== certPath ||
+                                            configMutations.tls_cert_path?.status === 'failed'
+                                        ) {
+                                            save('tls_cert_path', normalized);
+                                        }
                                     }}
                                 />
                                 <TextInput
@@ -506,7 +518,12 @@ export const TlsField = (): React.JSX.Element => {
                                     onBlur={() => {
                                         const normalized = keyInput.trim();
                                         setKeyInput(normalized);
-                                        save('tls_key_path', normalized);
+                                        if (
+                                            normalized !== keyPath ||
+                                            configMutations.tls_key_path?.status === 'failed'
+                                        ) {
+                                            save('tls_key_path', normalized);
+                                        }
                                     }}
                                 />
                             </Box>

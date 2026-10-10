@@ -276,6 +276,60 @@ describe("TlsField", () => {
         );
     });
 
+    test.each([
+        { mode: "letsencrypt", labels: ["Domain", "Account email"] },
+        { mode: "custom", labels: ["Certificate file (PEM)", "Private key file (PEM)"] }
+    ])("leaving unchanged $mode fields saves nothing and keeps the status current", async ({ mode, labels }) => {
+        renderWithProviders(
+            <TlsField />,
+            enabled({
+                tls_mode: mode,
+                tls_domain: "bb.example.com",
+                acme_email: "me@example.com",
+                tls_cert_path: "/etc/gator/cert.pem",
+                tls_key_path: "/etc/gator/key.pem"
+            })
+        );
+        await screen.findByText("Not serving");
+
+        for (const label of labels) {
+            await userEvent.click(screen.getByLabelText(label));
+            await userEvent.tab();
+        }
+
+        expect(configWritePatches()).toEqual([]);
+        expect(screen.queryByText(/HTTPS settings were edited/)).not.toBeInTheDocument();
+        expect(screen.getByText("HTTPS status is current.")).toBeInTheDocument();
+    });
+
+    test("after a rejected domain write, leaving the unchanged Domain field re-saves it once", async () => {
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("Not serving");
+        const domain = screen.getByLabelText("Domain");
+        vi.mocked(apiClient.request).mockRejectedValueOnce(new Error("PRIVATE_DOMAIN_WRITE_CANARY"));
+
+        await userEvent.clear(domain);
+        await userEvent.type(domain, "changed.example.test");
+        await userEvent.tab();
+        expect(await screen.findByText(/An HTTPS setting change could not be confirmed/)).toBeInTheDocument();
+        await waitFor(() => expect(domain).toHaveValue("bb.example.com"));
+        expect(configWritePatches()).toEqual([{ tls_domain: "changed.example.test" }]);
+
+        await userEvent.click(domain);
+        await userEvent.tab();
+
+        await waitFor(() =>
+            expect(configWritePatches()).toEqual([
+                { tls_domain: "changed.example.test" },
+                { tls_domain: "bb.example.com" }
+            ])
+        );
+        expect(document.body).not.toHaveTextContent("PRIVATE_DOMAIN_WRITE_CANARY");
+    });
+
     test("custom mode: shows cert + key path inputs and saves on blur", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "custom" }));
         await screen.findByText("Not serving");

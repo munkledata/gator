@@ -292,7 +292,9 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                                 return;
                             }
                             setRecordError('');
-                            save('cloudflare_ddns_record', trimmed);
+                            if (trimmed !== record || configMutations.cloudflare_ddns_record?.status === 'failed') {
+                                save('cloudflare_ddns_record', trimmed);
+                            }
                         }}
                     />
 
