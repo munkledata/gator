@@ -19,9 +19,6 @@ vi.mock("app/components/fields/OpenFindMyOnStartupField", () => ({
 vi.mock("app/components/fields/FindMyKeysField", () => ({
     FindMyKeysField: () => <div>Find My Keys field</div>
 }));
-vi.mock("app/components/fields/AutoLockMacField", () => ({
-    AutoLockMacField: () => <div>Auto Lock field</div>
-}));
 vi.mock("app/components/fields/MessageBackupField", () => ({
     MessageBackupField: () => <div>Message Backup field</div>
 }));
@@ -31,7 +28,7 @@ import { FeatureSettings } from "./FeatureSettings";
 afterEach(cleanup);
 
 describe("FeatureSettings", () => {
-    test("does not expose the unsupported Always Start via Terminal preference", () => {
+    test("does not expose the unsupported Always Start via Terminal or Lock Mac preferences", () => {
         renderWithProviders(<FeatureSettings />);
 
         expect(screen.getByRole("heading", { name: "Features" })).toBeInTheDocument();
@@ -41,13 +38,13 @@ describe("FeatureSettings", () => {
             "Keep Awake field",
             "Auto Start Method field",
             "Start Minimized field",
-            "Auto Lock field",
             "Dock Icon field",
             "Message Backup field"
         ]) {
             expect(screen.getByText(field)).toBeInTheDocument();
         }
         expect(screen.queryByRole("checkbox", { name: "Always Start via Terminal" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/Lock Mac When Gator Starts/)).not.toBeInTheDocument();
         expect(screen.queryByText("Advanced Feature Settings")).not.toBeInTheDocument();
     });
 });

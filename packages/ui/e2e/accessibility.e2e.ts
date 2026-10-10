@@ -124,7 +124,6 @@ const ROUTE_KEYBOARD_TARGETS = {
         "button:Refresh Auto Start status",
         "button:Apply saved preference",
         "input:Start Minimized",
-        "input:Lock Mac When Gator Starts",
         "input:Hide Dock Icon",
         "switch:Automatically back up messages and attachments",
         "button:Refresh macOS permissions",

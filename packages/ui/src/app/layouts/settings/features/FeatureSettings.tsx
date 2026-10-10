@@ -10,7 +10,6 @@ import { HideDockIconField } from '../../../components/fields/HideDockIconField'
 import { StartMinimizedField } from '../../../components/fields/StartMinimizedField';
 import { OpenFindMyOnStartupField } from 'app/components/fields/OpenFindMyOnStartupField';
 import { FindMyKeysField } from 'app/components/fields/FindMyKeysField';
-import { AutoLockMacField } from 'app/components/fields/AutoLockMacField';
 import { MessageBackupField } from 'app/components/fields/MessageBackupField';
 import { SectionTitle } from '../../../components/PageHeading';
 
@@ -31,8 +30,6 @@ export const FeatureSettings = (): React.JSX.Element => {
                 <AutoStartMethodField />
                 <Box style={{ flex: 1 }} />
                 <StartMinimizedField />
-                <Box style={{ flex: 1 }} />
-                <AutoLockMacField />
                 <Box style={{ flex: 1 }} />
                 <HideDockIconField />
                 <Box style={{ flex: 1 }} />
