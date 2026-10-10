@@ -529,6 +529,45 @@ test("one client address cannot hold more than eight connections that have not s
     }
 });
 
+test("a junk X-Forwarded-For header does not escape the per-address limit", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576
+    });
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        const handshake = async (forwardedFor?: string): Promise<{ status: number; body: string }> => {
+            const response = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`, {
+                headers: forwardedFor === undefined ? {} : { "x-forwarded-for": forwardedFor }
+            });
+            return { status: response.status, body: await response.text() };
+        };
+        // Some proxies add the client's address to the header the client sent instead of replacing
+        // it, so a client that sends "junk" arrives as "junk, <its address>". bbd cannot use that
+        // header and falls back to the proxy's loopback address, which must still be limited.
+        const firstEight = await Promise.all(Array.from({ length: 8 }, () => handshake("junk, 203.0.113.9")));
+        assert.deepEqual(
+            firstEight.map(result => result.status),
+            Array.from({ length: 8 }, () => 200)
+        );
+        const ninth = await handshake("junk, 203.0.113.9");
+        assert.equal(ninth.status, 403, "a ninth connection with a junk header is refused");
+        assert.deepEqual(JSON.parse(ninth.body), { code: 4, message: SOCKET_POLICY_CAPACITY_MESSAGE });
+
+        // Every other header bbd cannot use falls back to that same loopback address.
+        const thirtyThreeHops = Array.from({ length: 33 }, () => "203.0.113.9").join(", ");
+        assert.equal((await handshake(thirtyThreeHops)).status, 403, "a chain of 33 addresses is refused too");
+        assert.equal((await handshake("127.0.0.1")).status, 403, "a chain of only loopback addresses is refused too");
+
+        assert.equal((await handshake()).status, 200, "a local request with no header (the dashboard) is exempt");
+        assert.equal((await handshake("198.51.100.7")).status, 200, "a usable address has its own allowance");
+    } finally {
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
 test("a handshake that fails after admission gives its address's count back", async () => {
     const server = createServer();
     const io = createPolicySocketServer(server, {

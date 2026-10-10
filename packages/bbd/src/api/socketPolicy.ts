@@ -396,15 +396,18 @@ export function createPolicySocketServer(
      */
     const unauthenticatedBySource = new Map<string, number>();
     /**
-     * The client address a handshake counts against, or null when it is not counted. The local
-     * dashboard and any proxy that sends no usable X-Forwarded-For all share one loopback address,
-     * and a request without a readable address gets the shared "global" key. Limiting such a shared
-     * key would let one client lock everyone out, so those requests keep only the shared cap, exactly
-     * as before.
+     * The client address a handshake counts against, or null when it is not counted. Only two kinds
+     * of request are not counted: a local request with no X-Forwarded-For header at all, such as the
+     * dashboard's, and one without a readable peer address (the shared "global" key). A request whose
+     * X-Forwarded-For bbd cannot use also falls back to the loopback address, but it IS counted: some
+     * proxies add the client's address to a header the client sent itself, so otherwise a remote
+     * client could send a junk header to skip this limit. All such requests share the loopback key,
+     * just as they share one bucket in the password limiter.
      */
     const sourceOf = (request: IncomingMessage): string | null => {
-        const source = clientIpForRateLimit(request.socket?.remoteAddress, request.headers["x-forwarded-for"]);
-        return source === "global" || isLoopbackIp(source) ? null : source;
+        const forwardedFor = request.headers["x-forwarded-for"];
+        const source = clientIpForRateLimit(request.socket?.remoteAddress, forwardedFor);
+        return source === "global" || (isLoopbackIp(source) && forwardedFor === undefined) ? null : source;
     };
     /**
      * Count one more connection for this address. The returned function removes it again, and does
