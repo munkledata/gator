@@ -139,6 +139,22 @@ test("a date whose marker is not 0x33 is refused, so bplist-parser never prints 
     assert.equal(printed.mock.callCount(), 0);
 });
 
+test("a dictionary key that is not a string is refused before bplist-parser turns it into text", () => {
+    // Object 0 is 16,383 bytes of data; object 1 is a dictionary of 49,999 entries whose keys and
+    // values are all object 0. bplist-parser would decode the data to text for every key: seconds.
+    const data = [...marker(0x4, 16_383), ...Array<number>(16_383).fill(0x61)];
+    const dictionary = [...marker(0xd, 49_999), ...Array<number>(2 * 49_999).fill(0)];
+    const blob = plist([data, dictionary], 1);
+    assert.throws(() => countBplistWork(blob), /malformed/);
+    assertReadersReturnNullQuickly(blob);
+
+    // An array or integer key is refused too; a string key is fine.
+    const keyedBy = (key: number[]): Buffer => plist([key, [0xd1, 0, 0]], 1);
+    assert.throws(() => countBplistWork(keyedBy([0xa0])), /malformed/);
+    assert.throws(() => countBplistWork(keyedBy([0x10, 0x01])), /malformed/);
+    assert.deepEqual(countBplistWork(keyedBy([0x51, 0x6b])), { visits: 3, copiedBytes: 2 });
+});
+
 test("real Apple plists with dates, data and non-ASCII keys still parse", () => {
     const xml =
         `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>` +

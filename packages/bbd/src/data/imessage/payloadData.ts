@@ -1,3 +1,4 @@
+import { MESSAGE_METADATA_BLOB_MAX_BYTES } from "./attributedBody";
 import { parseBoundedBplist } from "./boundedBplist";
 
 /**
@@ -21,7 +22,8 @@ import { parseBoundedBplist } from "./boundedBplist";
  *
  * Total, never throws (invariant 5): any non-Buffer / non-bplist / malformed input — or an
  * archive carrying no usable link field — returns `null`, so the caller emits the wire key
- * only when there is real data (presence-driven, invariant 1).
+ * only when there is real data (presence-driven, invariant 1). A payload over 1 MiB (the same
+ * cap as message_summary_info) also returns `null` before parsing: that message shows no preview.
  */
 export interface UrlPreviewV1 {
     /** The resolved page URL (`URL`), usually post-redirect. */
@@ -143,7 +145,7 @@ const looksLikeLinkMetadata = (v: unknown): v is Record<string, unknown> =>
     ("URL" in v || "originalURL" in v || "title" in v || "imageMetadata" in v || isRecord(v["specialization"]));
 
 export function parsePayloadData(blob: unknown): PayloadDataV1 | null {
-    if (!Buffer.isBuffer(blob) || blob.length < 8) return null;
+    if (!Buffer.isBuffer(blob) || blob.length < 8 || blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES) return null;
     if (blob.toString("utf8", 0, 6) !== "bplist") return null;
     try {
         const archives = parseBoundedBplist(blob);

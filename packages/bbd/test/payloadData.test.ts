@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { MESSAGE_METADATA_BLOB_MAX_BYTES } from "../src/data/imessage/attributedBody";
 import { parsePayloadData } from "../src/data/imessage/payloadData";
 import { serializeMessage } from "../src/serialize/messageSerializer";
 
@@ -40,7 +41,7 @@ const archive = (objectsXml: string, rootUid = 1) =>
     );
 
 /** The real-world shape: $top.root → RichLink{richLinkMetadata} → LPLinkMetadata. */
-const FULL_ARCHIVE = archive(
+const FULL_OBJECTS =
     `<string>$null</string>` + // 0
         `<dict><key>richLinkIsPlaceholder</key><false/><key>richLinkMetadata</key>${uid(2)}</dict>` + // 1
         `<dict>` + // 2: LPLinkMetadata
@@ -61,8 +62,8 @@ const FULL_ARCHIVE = archive(
         `<string>https://cdn.example.com/img.jpg</string>` + // 13
         `<dict><key>URL</key>${uid(15)}</dict>` + // 14: iconMetadata
         `<dict><key>NS.relative</key>${uid(16)}</dict>` + // 15
-        `<string>https://example.com/favicon.ico</string>` // 16
-);
+        `<string>https://example.com/favicon.ico</string>`; // 16
+const FULL_ARCHIVE = archive(FULL_OBJECTS);
 
 test("parsePayloadData decodes a full RichLink/LPLinkMetadata archive", () => {
     const res = parsePayloadData(FULL_ARCHIVE);
@@ -178,6 +179,16 @@ test("parsePayloadData rejects a sub-8-byte buffer via the length guard (before 
     // garbage above (which reaches the try/catch). Total: returns null, never throws.
     assert.equal(parsePayloadData(Buffer.from("bplist")), null); // exactly 6 bytes
     assert.doesNotThrow(() => parsePayloadData(Buffer.from("bplist")));
+});
+
+test("parsePayloadData refuses a payload over the 1 MiB metadata cap before parsing it", () => {
+    // The full preview plus one unused data object that sets the payload's size.
+    const withPadding = (bytes: number): Buffer =>
+        archive(FULL_OBJECTS + `<data>${Buffer.alloc(bytes).toString("base64")}</data>`);
+    assert.ok(parsePayloadData(withPadding(1024)), "an unused data object does not change the preview");
+    const oversized = withPadding(MESSAGE_METADATA_BLOB_MAX_BYTES);
+    assert.ok(oversized.length > MESSAGE_METADATA_BLOB_MAX_BYTES);
+    assert.equal(parsePayloadData(oversized), null);
 });
 
 test("parsePayloadData bounds recursion on a deeply-nested acyclic archive (depth > MAX_DEPTH)", () => {

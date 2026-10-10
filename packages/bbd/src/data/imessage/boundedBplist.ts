@@ -11,8 +11,8 @@ import * as bplist from "bplist-parser";
  *
  * The walk mirrors node_modules/bplist-parser/bplistParser.js. It is stricter than the library
  * about broken files: a loop, a reference to a missing object, nesting deeper than 256 levels, an
- * unknown object type, or a date or data marker Apple never writes is refused too. Callers already
- * turn any throw into "no data".
+ * unknown object type, a date or data marker Apple never writes, or a dictionary key that is not a
+ * string is refused too. Callers already turn any throw into "no data".
  */
 
 /** Most objects the parser may visit, counting repeats. Real Messages plists visit a few thousand. */
@@ -65,6 +65,14 @@ export function countBplistWork(buffer: Buffer): BplistWork {
         return value;
     };
 
+    /** Where object `index` starts. */
+    const offsetOf = (index: number): number => {
+        if (index >= objectCount) throw malformed();
+        const offset = readUInt(tableOffset + index * offsetSize, offsetSize);
+        if (offset >= trailerStart) throw malformed();
+        return offset;
+    };
+
     /** The length of a string, data, array or dictionary, and where its contents start. */
     const lengthAndStart = (offset: number, lowNibble: number): { length: number; start: number } => {
         if (lowNibble !== 0x0f) return { length: lowNibble, start: offset + 1 };
@@ -93,7 +101,6 @@ export function countBplistWork(buffer: Buffer): BplistWork {
 
     /** Count one visit to object `index` at nesting `depth`. Returns the levels below it. */
     const walk = (index: number, depth: number): number => {
-        if (index >= objectCount) throw malformed();
         if (onPath.has(index)) throw new Error("binary plist refers to itself");
         const known = finished.get(index);
         if (known) {
@@ -105,8 +112,7 @@ export function countBplistWork(buffer: Buffer): BplistWork {
 
         const visitsBefore = total.visits;
         const copiedBytesBefore = total.copiedBytes;
-        const offset = readUInt(tableOffset + index * offsetSize, offsetSize);
-        if (offset >= trailerStart) throw malformed();
+        const offset = offsetOf(index);
         const type = buffer[offset]! >> 4;
         const lowNibble = buffer[offset]! & 0x0f;
         let levelsBelow = 0;
@@ -143,6 +149,13 @@ export function countBplistWork(buffer: Buffer): BplistWork {
                 onPath.add(index);
                 for (let i = 0; i < references; i++) {
                     const child = readUInt(start + i * refSize, refSize);
+                    if (type === 0xd && i < length) {
+                        // The library turns each key into a property name, so a data, array or
+                        // dictionary key would be converted to text again on every visit. Plists
+                        // only ever use string keys: ASCII (0x5) or UTF-16 (0x6).
+                        const keyType = buffer[offsetOf(child)]! >> 4;
+                        if (keyType !== 0x5 && keyType !== 0x6) throw malformed();
+                    }
                     levelsBelow = Math.max(levelsBelow, 1 + walk(child, depth + 1));
                 }
                 onPath.delete(index);
