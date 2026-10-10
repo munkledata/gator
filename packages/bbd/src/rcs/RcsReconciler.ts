@@ -1223,7 +1223,8 @@ export class RcsReconciler implements Service {
 
         if (outcome === "capped") {
             // Loud on purpose: at prod's ~35 messages/day this should be unreachable for any
-            // realistic outage. If it repeats, the design needs the resume cursor that was cut.
+            // realistic outage. A capped walk resumes from its saved cursor on a later tick and
+            // stops at the watermark it started from.
             this.#deps.logger.warn(
                 `rcs-reconcile: sweep capped; pages=${pages} messages=${seenMessages} resumed=${resumed ? 1 : 0} ` +
                     `retryMs=${CAPPED_RETRY_MS}; watermark not advanced`

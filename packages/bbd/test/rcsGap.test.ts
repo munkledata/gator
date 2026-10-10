@@ -122,7 +122,7 @@ test("needsSweep: forward gaps and unfinished walks outrank overdue maintenance"
     assert.equal(needsSweep(conv(undefined, 9000), overdue, NOW).reason, "timestamp-ahead");
     const resumed = needsSweep(conv("200"), { ...overdue, hwMsgId: 200, gapCursor: "older" }, NOW);
     assert.equal(resumed.reason, "continuation");
-    assert.equal(resumed.deep, true, "live arrivals cannot turn an unfinished walk into proven coverage");
+    assert.equal(resumed.deep, false, "the saved watermark predates the walk, so the walk may stop when it reaches it");
 });
 
 test("needsSweep: backoff suppresses EVERY reason, including the deep sweep", () => {

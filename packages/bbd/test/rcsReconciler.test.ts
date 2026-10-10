@@ -1576,7 +1576,7 @@ test("maintenance discovering a newer page cannot advance unproven coverage", as
     }
 });
 
-test("a failed second page resumes despite live arrivals advancing the watermark", async () => {
+test("a failed second page resumes past a page that a live arrival already stored", async () => {
     let fail = true;
     const h = harness({
         now: 25 * 60 * 60_000,
@@ -1601,15 +1601,16 @@ test("a failed second page resumes despite live arrivals advancing the watermark
         const failed = h.store.getSyncState("c1")!;
         assert.equal(failed.gapCursor, "older");
         assert.equal(failed.hwMsgId, 100);
+        // 150 arrives live. A live arrival does not move the watermark, so the resumed walk must
+        // read past the page holding 150 (above the watermark of 100) and still recover 101.
         h.store.upsertMessage(message("150", "c1"));
-        h.store.advanceWatermark("c1", "200", 2000, "p1");
         await h.restart();
         fail = false;
         h.setNow(failed.nextAttemptAt + 1);
         const before = h.calls.length;
         await h.rec.tick();
         assert.ok(h.calls.slice(before).find(call => call.includes("cursor=older")));
-        assert.ok(h.store.getMessage("101"), "duplicate page below a live watermark must not end recovery early");
+        assert.ok(h.store.getMessage("101"), "a page a live arrival already stored must not end recovery early");
         assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
     } finally {
         h.cleanup();
@@ -1737,7 +1738,7 @@ test("a resumed walk cannot leap the watermark over messages that reached the ph
         h.setNow(failed.nextAttemptAt + 5 * 60_000); // past the backoff and the discovery cadence
         await h.rec.tick();
         const resumed = h.store.getSyncState("c1")!;
-        assert.equal(resumed.gapCursor, null, "the resumed walk reached the oldest message");
+        assert.equal(resumed.gapCursor, null, "the resumed walk finished at the watermark it started from");
         assert.equal(resumed.hwMsgId, 300, "it claims the head it started from, never the newer 320");
         assert.equal(resumed.deepSweptAt, 1_000_000, "nor does it count as the daily newest-page check");
 
@@ -1782,6 +1783,86 @@ test("a walk spanning several ticks never claims an unread id and still lands on
         assert.equal(h.store.getSyncState("c1")?.hwMsgId, 410, "the walk converged on the real head");
         assert.equal(h.store.countMessages("c1"), 410);
         assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
+    } finally {
+        h.cleanup();
+    }
+});
+
+// ---- a resumed walk stops at the watermark it started from (A08a-1) ----
+
+test("a capped walk resumes and stops at the watermark it started from", async () => {
+    // We hold and have proven 1..1600, and the phone holds 1..2000. The first tick reads its
+    // 300-message budget (2000..1701) and is capped. The resumed walk must stop as soon as it
+    // reads back into 1..1600, instead of walking the rest of the phone's history.
+    const phone = range(1, 2000);
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "2000")],
+            "folder=archive": [],
+            "/conversations/c1/messages": (url: string) => phonePage(phone, url)
+        }
+    });
+    try {
+        for (const id of range(1, 1600)) h.store.upsertMessage(message(String(id), "c1"));
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 1600, newMaxTsMs: 1600, deep: true, now: 1_000_000 });
+
+        await h.rec.tick();
+        const capped = h.store.getSyncState("c1")!;
+        assert.equal(capped.outcome, "capped", "the gap is larger than one tick's budget");
+        assert.ok(capped.gapCursor, "the walk saves where to resume");
+
+        h.setNow(capped.nextAttemptAt + 1); // past the capped retry and the discovery cadence
+        const before = h.calls.length;
+        await h.rec.tick();
+        const pages = h.calls.slice(before).filter(call => call.includes("/conversations/c1/messages"));
+        assert.equal(pages.length, 3, "1700..1601 is new, then one page reads back into 1..1600");
+        const done = h.store.getSyncState("c1")!;
+        assert.equal(done.outcome, "clean");
+        assert.equal(done.gapCursor, null);
+        assert.equal(done.hwMsgId, 2000, "the finished walk claims the head it started from");
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("a failed page-2 fetch resumes without walking the whole history", async () => {
+    // We hold and have proven 1..397, and the phone holds 1..400. The sweep stores 400..398, then
+    // the next page fails once, so the walk keeps its cursor. Resuming must read one page back
+    // into what we hold and stop.
+    const phone = range(1, 400);
+    let failSecondPage = true;
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "400")],
+            "folder=archive": [],
+            "/conversations/c1/messages": (url: string) => {
+                if (failSecondPage && url.includes("cursor=before-351")) {
+                    failSecondPage = false;
+                    return { __status: 400 };
+                }
+                return phonePage(phone, url);
+            }
+        }
+    });
+    try {
+        for (const id of range(1, 397)) h.store.upsertMessage(message(String(id), "c1"));
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 397, newMaxTsMs: 3970, deep: true, now: 1_000_000 });
+
+        await h.rec.tick();
+        const failed = h.store.getSyncState("c1")!;
+        assert.equal(failed.outcome, "error");
+        assert.equal(failed.gapCursor, "before-351", "the failed walk keeps its place");
+
+        h.setNow(failed.nextAttemptAt + 1);
+        const before = h.calls.length;
+        await h.rec.tick();
+        const pages = h.calls.slice(before).filter(call => call.includes("/conversations/c1/messages"));
+        assert.equal(pages.length, 1, "350..301 is already held, so the walk stops there");
+        const done = h.store.getSyncState("c1")!;
+        assert.equal(done.outcome, "clean");
+        assert.equal(done.hwMsgId, 400);
     } finally {
         h.cleanup();
     }

@@ -117,9 +117,12 @@ export function needsSweep(
     }
 
     if (state.gapCursor) {
-        // The persisted cursor proves unfinished work even when live delivery advanced the
-        // watermark. That moving watermark cannot prove coverage of the remaining older pages.
-        return { sweep: true, reason: "continuation", deep: true, behind: Number.MAX_SAFE_INTEGER };
+        // An unfinished walk resumes from its saved cursor. Only a sweep that read the messages can
+        // raise hw_msg_id, and while gap_cursor is set this conversation only gets this
+        // continuation. So the saved watermark is still the one from before the walk began, and
+        // the walk may stop as soon as it reads back to it. Never-swept conversations (hw 0) are
+        // handled above and still walk to the end.
+        return { sweep: true, reason: "continuation", deep: false, behind: Number.MAX_SAFE_INTEGER };
     }
 
     const latest = numericId(conv.latestMessageID);
