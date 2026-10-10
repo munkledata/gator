@@ -1961,7 +1961,7 @@ test("an empty page with a next cursor is not end-of-history", async () => {
 
 /**
  * THE PUSH-THROTTLE LATCH HAD NO EXPIRY. PUSH_THROTTLE_ENDED arrives over the same NDJSON stream
- * that drops lines under load (a 256-slot per-subscriber buffer), and a stream reconnect cannot
+ * that drops lines under load (a bounded per-subscriber buffer), and a stream reconnect cannot
  * re-deliver it. A missed _ENDED disabled the reconciler for the life of the process, silently —
  * a give-up with no expiry, which is the precise failure this layer exists to remove.
  */

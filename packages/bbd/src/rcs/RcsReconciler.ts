@@ -330,8 +330,8 @@ const THROTTLE_MAX_MS = 30 * 60_000;
  *
  * WHY IT EXISTS. Every layer below this one is push-only. A message reaches the database only if
  * the `/events` stream happened to be connected when Google pushed it, and nothing ever went back
- * to check. Five separate mechanisms could drop a message — a reconnect gap, a full 256-slot
- * subscriber buffer, a boot race, a libgm decrypt failure, or the four-day outage this whole
+ * to check. Five separate mechanisms could drop a message — a reconnect gap, a full subscriber
+ * buffer, a boot race, a libgm decrypt failure, or the four-day outage this whole
  * effort came out of — and not one of them could answer the question "what did I miss?".
  *
  * WHAT IT WILL NOT DO. It never deletes, never lowers a watermark, never advances a watermark on
@@ -620,7 +620,7 @@ export class RcsReconciler implements Service {
      *
      * IT EXPIRES ON PURPOSE. The latch is set by a `PUSH_THROTTLE_STARTED` line and cleared by
      * `_ENDED` — but `_ENDED` arrives over the same NDJSON stream that drops lines under load, and
-     * the sidecar's per-subscriber buffer is exactly 256 deep. A missed `_ENDED` would leave the
+     * the sidecar's per-subscriber buffer is bounded. A missed `_ENDED` would leave the
      * reconciler silently disabled for the life of the process, with no error and no log: a
      * give-up with no expiry, which is the precise failure this whole layer exists to remove.
      * A stream reconnect also cannot re-deliver it.
@@ -1297,8 +1297,9 @@ export class RcsReconciler implements Service {
     async #json(path: string, pauseSignal: AbortSignal): Promise<unknown> {
         // One retry for transient upstream failures. These are GETs — idempotent by construction —
         // and the sidecar now distinguishes "upstream hiccup" (502/503/504) from "you asked wrong"
-        // (4xx), so we can retry the first class without masking a real bug. A 401 here would mean
-        // our bearer token is wrong, which retrying would only turn into a slower failure.
+        // (4xx), so we can retry the first class without masking a real bug. The sidecar answers
+        // 401 both for a wrong bearer token and when Google rejects the session; retrying helps
+        // neither.
         let lastErr: unknown;
         for (let attempt = 0; attempt <= 1; attempt++) {
             if (pauseSignal.aborted) throw new Error("RCS reconciliation paused");
