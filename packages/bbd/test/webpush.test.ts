@@ -545,6 +545,39 @@ test("Web Push timeouts count once, open the circuit, and recover through one pr
     assert.equal(fetches, 4, "the successful half-open probe closes the circuit");
 });
 
+test("an oversized body is refused locally and never opens the circuit", async () => {
+    const { publicKey, privateKey } = generateVapidKeys();
+    const ua = createECDH("prime256v1");
+    ua.generateKeys();
+    const sub = {
+        endpoint: "https://push.example.com/sub/oversized",
+        keys: { p256dh: ua.getPublicKey().toString("base64url"), auth: randomBytes(16).toString("base64url") }
+    };
+    let fetches = 0;
+    const transport = createWebPushTransport({
+        logger: silent,
+        resolver: resolvePublic,
+        circuitFailureThreshold: 1,
+        testOnlyFetch: async () => {
+            fetches += 1;
+            return { ok: true, status: 201, peerAddress: "93.184.216.34" };
+        },
+        vapid: () => ({ publicKey, privateKey, subject: "mailto:me@example.com" })
+    });
+    const isTooLarge = (error: unknown) => error instanceof OutboundRequestError && error.code === "REQUEST_TOO_LARGE";
+
+    await assert.rejects(() => transport(sub, "x".repeat(4_100), { urgency: "normal" }), isTooLarge);
+    assert.equal(fetches, 0, "an oversized body never reaches the network");
+    await transport(sub, "{}", { urgency: "normal" });
+    assert.equal(fetches, 1, "the next small push is still sent, so the circuit stayed closed");
+
+    // The limit is exactly one aes128gcm record: the largest body that fits is still sent.
+    await transport(sub, "x".repeat(4_079), { urgency: "normal" });
+    assert.equal(fetches, 2);
+    await assert.rejects(() => transport(sub, "x".repeat(4_080), { urgency: "normal" }), isTooLarge);
+    assert.equal(fetches, 2);
+});
+
 test("Web Push request timeout fences a resolver that ignores its aborted signal", async () => {
     const { publicKey, privateKey } = generateVapidKeys();
     const ua = createECDH("prime256v1");

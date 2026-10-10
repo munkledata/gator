@@ -101,6 +101,11 @@ interface WebPushAdmission {
 type WebPushLifecyclePhase = "open" | "stopping" | "stopped";
 
 const DEFAULT_STOP_DRAIN_MS = 1_000;
+/**
+ * The largest body one aes128gcm record can carry: 4,096 bytes minus the 16-byte tag and the
+ * 1-byte delimiter (see encrypt.ts).
+ */
+const WEB_PUSH_MAX_BODY_BYTES = 4_079;
 
 /**
  * A real {@link WebPushTransport}: encrypts the payload (RFC 8291), signs the VAPID
@@ -154,7 +159,14 @@ class ManagedWebPushSender {
         this.#ttl = String(deps.ttlSeconds ?? 2_419_200); // 4 weeks
         this.#timeoutMs = boundedInteger(deps.requestTimeoutMs, 10_000, 1, 30_000);
         this.#stopDrainMs = boundedInteger(deps.stopDrainMs, DEFAULT_STOP_DRAIN_MS, 1, 30_000);
-        this.#maxRequestBytes = boundedInteger(deps.maxRequestBytes, 64 * 1024, 1, 256 * 1024);
+        // A body that cannot fit one encrypted record is refused in send() as REQUEST_TOO_LARGE,
+        // before it is queued, encrypted or counted against the endpoint's circuit breaker.
+        this.#maxRequestBytes = boundedInteger(
+            deps.maxRequestBytes,
+            WEB_PUSH_MAX_BODY_BYTES,
+            1,
+            WEB_PUSH_MAX_BODY_BYTES
+        );
         this.#maxResponseBytes = boundedInteger(deps.maxResponseBytes, 4 * 1024, 0, 64 * 1024);
         const maxConcurrent = boundedInteger(deps.maxConcurrent, 8, 1, 32);
         const maxQueued = boundedInteger(deps.maxQueued, 64, 0, 256);
