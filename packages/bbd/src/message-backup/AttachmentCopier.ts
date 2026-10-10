@@ -692,10 +692,14 @@ async function commitPreparedAttachment(
 
     await assertVerifiedRoot(prepared);
     await assertVerifiedParent(prepared);
+    // exFAT and FAT also give an empty file a new placeholder inode number when it is renamed.
+    // Take the identity again from our own open descriptor; the next check still proves the
+    // destination path names that same file.
+    const committedIdentity = identityOf(await prepared.destinationHandle.stat({ bigint: true }));
     await assertVerifiedRegularPath(
         prepared.destinationPath,
         prepared.destinationHandle,
-        prepared.identity,
+        committedIdentity,
         "Committed attachment backup file"
     );
 }

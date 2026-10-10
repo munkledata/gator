@@ -204,21 +204,26 @@ test("Test connection and a full backup run work on exFAT and FAT32 drives", { s
     }
 });
 
-// Known gap: an empty file on exFAT and FAT also gets a new placeholder inode number when it is
-// renamed, so the check after the attachment rename still fails the whole run with "Committed
-// attachment backup file changed identity.". Remove `todo` once zero-byte attachments are fixed.
+// An empty file on exFAT and FAT also gets a new placeholder inode number when it is renamed.
 test("a zero-byte attachment backs up on exFAT and FAT32 drives", { skip: SKIP }, async t => {
     for (const fsName of FAT_FAMILY) {
-        await t.test(fsName, { todo: "an empty file changes its placeholder inode on rename" }, () =>
+        await t.test(fsName, () =>
             withDiskImage(fsName, async (dir, mnt) => {
                 const f = makeFixture(dir, mnt, { emptyAttachment: true });
 
-                const { run, logs } = await testConnectionThenBackUp(f);
+                const first = await testConnectionThenBackUp(f);
 
-                assert.equal(run?.status, "success", logs);
+                assert.equal(first.run?.status, "success", first.logs);
+                assert.equal(first.run?.attachmentsCopied, 2);
                 const backupRoot = path.join(f.dest, BACKUP_DIR_NAME);
                 assert.equal(statSync(path.join(backupRoot, "attachments", "cd", "empty.txt")).size, 0);
                 assert.deepEqual(leftoverTempFiles(mnt), []);
+
+                // The next run finds both files already backed up and copies nothing.
+                const second = await testConnectionThenBackUp(f);
+
+                assert.equal(second.run?.status, "success", second.logs);
+                assert.equal(second.run?.attachmentsCopied, 0);
             })
         );
     }
