@@ -197,18 +197,5 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
         "the long-lived parentPort reporter must never carry bootstrap messages"
     );
 
-    const screenLocks = collect(
-        mainFile,
-        node =>
-            ts.isCallExpression(node) &&
-            node.expression.getText(mainFile) === "execFile" &&
-            node.arguments[0]?.getText(mainFile) === "cgSession"
-    );
-    assert.equal(screenLocks.length, 1);
-    const lockOptions = screenLocks[0].arguments[2];
-    assert.ok(lockOptions && ts.isObjectLiteralExpression(lockOptions));
-    const lockEnv = assignedProperty(lockOptions, "env").initializer;
-    assert.ok(ts.isCallExpression(lockEnv));
-    assert.equal(lockEnv.expression.getText(mainFile), "minimalChildProcessEnv");
-    assert.equal(lockEnv.arguments.length, 0);
+    assert.doesNotMatch(source, /CGSession|lockMacScreen/, "the shell must not run the removed CGSession lock tool");
 });

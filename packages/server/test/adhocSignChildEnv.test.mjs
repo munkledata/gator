@@ -312,7 +312,6 @@ test("direct Node child-process inventory cannot grow without an explicit review
             imports: ["execFile", "execFileSync", "spawn"],
             calls: [
                 { method: "execFile", environment: "minimal-inline" },
-                { method: "execFile", environment: "minimal-inline" },
                 { method: "execFileSync", environment: "minimal-inline" },
                 { method: "spawn", environment: "minimal-via-privacy-erase-builder" }
             ]
