@@ -562,6 +562,43 @@ describe("versioned authority", () => {
         expect(store.getState().config.socket_port).toBe(2222);
     });
 
+    it("confirms a save whose own event arrives before the POST answer, with no stale warning", async () => {
+        const post = deferred<Record<string, unknown>>();
+        mockUpdateConfig.mockReturnValueOnce(post.promise);
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 2, { serverAddress: "https://mine.example.test" })
+        );
+        const store = versionedStore();
+
+        store.dispatch(setConfig({ name: "server_address", value: "https://mine.example.test" }));
+        await flushEffects();
+        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ server_address: "https://mine.example.test" });
+
+        // The usual order in production: the daemon announces this save (revision 2) before it
+        // answers the POST, so the follow-up reread finds that same revision, not a newer one.
+        store.dispatch(serverConfigSnapshotReceived({
+            mode: "versioned",
+            authority: { generation: GEN_A, revision: 2 },
+            items: [
+                { name: "server_address", value: "https://mine.example.test", saveToDb: false },
+                { name: "socket_port", value: 1234, saveToDb: false }
+            ],
+            advanceRevision: true,
+            allowGenerationChange: false,
+            diagnostics: []
+        }));
+        post.resolve({ server_address: "https://mine.example.test" });
+        await flushEffects();
+
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        expect(store.getState().config.server_address).toBe("https://mine.example.test");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
+        // The reread has finished, and an equal revision is normal, not stale: Configuration stays healthy.
+        expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+        expect(store.getState().bootstrap.resources.config).toMatchObject({ status: "ready", diagnostics: [] });
+    });
+
     it("lets the follow-up reread settle a save announced while this POST was in flight", async () => {
         const post = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(post.promise);
