@@ -54,10 +54,6 @@ messages and attachments"**.
 Finder (`/Volumes/...`) and USB drives formatted as exFAT or FAT32. The server validates
 existence/writability and warns if it's missing.
 
-> Known limitation: on an exFAT or FAT32 drive, a run currently fails when it has to copy
-> an attachment file that is empty (0 bytes); the log line shows `step=attachments`. APFS
-> folders are not affected.
-
 **Windows share (SMB)** — enter `smb://server/share` (Windows `\\server\share` is
 accepted), a username, and a password. Per run the server:
 
@@ -129,8 +125,6 @@ common ones usually mean:
 - **`step=snapshot`, `conversations`, `attachments`, `manifest-save` or `backup-info`
   with a code** — writing to the destination failed. `code=ENOSPC` means the destination
   is full.
-- **`step=attachments` without a code on an exFAT or FAT32 drive** — most likely the
-  empty-attachment limitation described under [Destinations](#destinations).
 - **SMB problems** — failures never include the SMB server's own error text. Use
   _Test connection_ to check the address, user name and password without a full run.
 - **Backup seems to re-copy everything** — the destination's
