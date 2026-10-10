@@ -280,7 +280,9 @@ export class CaffeinateService implements Service {
         this.#deps.logger.info("keep-awake enabled — starting the reviewed caffeinate assertion");
         let child: CaffeinateChild;
         try {
-            child = this.#spawn(this.#bin, CAFFEINATE_ARGS, {
+            // -w ties caffeinate to this daemon: it exits and drops its no-sleep assertions as soon
+            // as the daemon process exits, even after a crash or SIGKILL.
+            child = this.#spawn(this.#bin, [...CAFFEINATE_ARGS, "-w", String(process.pid)], {
                 env: minimalChildProcessEnv(this.#deps.environment)
             });
         } catch (e) {

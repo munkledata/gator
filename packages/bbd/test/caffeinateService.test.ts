@@ -143,7 +143,8 @@ test("enabled at start → spawns caffeinate with keep-awake flags", async () =>
     await svc.start();
     assert.equal(spawns.length, 1);
     assert.equal(spawns[0]!.cmd, "/usr/bin/caffeinate");
-    assert.deepEqual([...spawns[0]!.args], ["-i", "-m", "-s"]);
+    // -w ties caffeinate to this process, so it cannot outlive a daemon that crashes or is killed.
+    assert.deepEqual([...spawns[0]!.args], ["-i", "-m", "-s", "-w", String(process.pid)]);
     assert.equal(svc.isRunning(), true);
     assert.deepEqual(svc.status(), { configuredEnabled: true, state: "running" });
     await svc.stop();
