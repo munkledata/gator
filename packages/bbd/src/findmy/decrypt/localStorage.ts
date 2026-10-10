@@ -75,20 +75,36 @@ const decryptDatabaseBuffer = (key: Buffer, data: Buffer): Buffer => {
     return output;
 };
 
-/** Apply WAL frames on top of the decrypted database (newest committed pages). */
+/** Apply the committed frames of the current WAL generation, the same frames SQLite would read. */
 const applyWal = (key: Buffer, walData: Buffer, dbPages: Buffer): Buffer => {
     if (walData.length < WAL_HEADER_SIZE) return dbPages;
+    // SQLite ignores a file without a WAL magic number.
+    const magic = walData.readUInt32BE(0);
+    if (magic !== 0x377f0682 && magic !== 0x377f0683) return dbPages;
 
+    const salt1 = walData.readUInt32BE(16);
+    const salt2 = walData.readUInt32BE(20);
     const completeFrameCount = Math.floor(
         (walData.length - WAL_HEADER_SIZE) / WAL_FRAME_SIZE
     );
+    // Frames from an older WAL generation are left behind after a checkpoint restarts the WAL;
+    // their salts differ from the header's. Frames after the last commit frame belong to an
+    // unfinished transaction. SQLite ignores both, so stop at the first old frame and keep only
+    // the frames up to the last commit frame (the one whose commit field is non-zero).
+    let usableFrameCount = 0;
+    for (let frameIndex = 0; frameIndex < completeFrameCount; frameIndex += 1) {
+        const offset = WAL_HEADER_SIZE + frameIndex * WAL_FRAME_SIZE;
+        if (walData.readUInt32BE(offset + 8) !== salt1 || walData.readUInt32BE(offset + 12) !== salt2) break;
+        if (walData.readUInt32BE(offset + 4) !== 0) usableFrameCount = frameIndex + 1;
+    }
+
     const basePageCount = dbPages.length / PAGE_SIZE;
-    const maximumPageNumber = basePageCount + completeFrameCount;
+    const maximumPageNumber = basePageCount + usableFrameCount;
     let highestPageNumber = basePageCount;
 
-    // Bound reconstruction span to the loaded database plus one page per complete frame. A sparse
+    // Bound reconstruction span to the loaded database plus one page per usable frame. A sparse
     // WAL outside that policy fails closed instead of letting four header bytes amplify allocation.
-    for (let frameIndex = 0; frameIndex < completeFrameCount; frameIndex += 1) {
+    for (let frameIndex = 0; frameIndex < usableFrameCount; frameIndex += 1) {
         const offset = WAL_HEADER_SIZE + frameIndex * WAL_FRAME_SIZE;
         const pageNumber = walData.readUInt32BE(offset);
         if (pageNumber === 0 || pageNumber > maximumPageNumber) {
@@ -107,7 +123,7 @@ const applyWal = (key: Buffer, walData: Buffer, dbPages: Buffer): Buffer => {
             output = expandedOutput;
         }
 
-        for (let frameIndex = 0; frameIndex < completeFrameCount; frameIndex += 1) {
+        for (let frameIndex = 0; frameIndex < usableFrameCount; frameIndex += 1) {
             const offset = WAL_HEADER_SIZE + frameIndex * WAL_FRAME_SIZE;
             // Frame header: pgno is a big-endian uint32 at offset 0
             const pageIndex = walData.readUInt32BE(offset) - 1;

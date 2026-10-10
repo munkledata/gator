@@ -122,6 +122,40 @@ function makeLsPage0(marker: string): Buffer {
     return page;
 }
 
+const WAL_MAGIC = 0x377f0682;
+const WAL_SALT_1 = 0x11111111;
+const WAL_SALT_2 = 0x22222222;
+
+/** A 32-byte SQLite WAL header: magic number, format version, page size, then salt-1 and salt-2. */
+function makeWalHeader(magic = WAL_MAGIC): Buffer {
+    const header = Buffer.alloc(32);
+    header.writeUInt32BE(magic, 0);
+    header.writeUInt32BE(3_007_000, 4);
+    header.writeUInt32BE(LS_PAGE, 8);
+    header.writeUInt32BE(WAL_SALT_1, 16);
+    header.writeUInt32BE(WAL_SALT_2, 20);
+    return header;
+}
+
+/**
+ * One WAL frame: a 24-byte header plus the encrypted page. `commitPageCount` is non-zero only on
+ * the last frame of a transaction, where it holds the database size in pages after that commit.
+ */
+function makeWalFrame(
+    key: Buffer,
+    plaintextPage: Buffer,
+    pageNumber: number,
+    commitPageCount: number,
+    salts: readonly [number, number] = [WAL_SALT_1, WAL_SALT_2]
+): Buffer {
+    const header = Buffer.alloc(24);
+    header.writeUInt32BE(pageNumber, 0);
+    header.writeUInt32BE(commitPageCount, 4);
+    header.writeUInt32BE(salts[0], 8);
+    header.writeUInt32BE(salts[1], 12);
+    return Buffer.concat([header, encryptLsPage(key, plaintextPage, pageNumber - 1)]);
+}
+
 function tmpFile(prefix: string): string {
     return path.join(fs.mkdtempSync(path.join(os.tmpdir(), prefix)), "f.bin");
 }
@@ -485,10 +519,8 @@ test("decryptLocalStorageDb: applies a WAL frame that overrides page 0", () => {
     fs.writeFileSync(dbPath, encryptLsDb(key, base));
 
     const newer = makeLsPage0("NEWER");
-    const walHeader = Buffer.alloc(32);
-    const frameHeader = Buffer.alloc(24);
-    frameHeader.writeUInt32BE(1, 0); // pgno = 1 (big-endian)
-    fs.writeFileSync(`${dbPath}-wal`, Buffer.concat([walHeader, frameHeader, encryptLsPage(key, newer, 0)]));
+    // pgno = 1, and a commit frame for a one-page database.
+    fs.writeFileSync(`${dbPath}-wal`, Buffer.concat([makeWalHeader(), makeWalFrame(key, newer, 1, 1)]));
 
     assert.ok(decryptLocalStorageDb(key, dbPath).subarray(0, LS_PAGE).equals(newer));
 });
@@ -503,15 +535,64 @@ test("decryptLocalStorageDb: a WAL frame for a page beyond the base grows the db
     // grow branch (needed > output.length).
     const newPage = crypto.randomBytes(LS_PAGE);
     Buffer.from("WAL-GROW", "utf8").copy(newPage, 100);
-    const walHeader = Buffer.alloc(32);
-    const frameHeader = Buffer.alloc(24);
-    frameHeader.writeUInt32BE(2, 0); // pgno = 2 (big-endian) -> page index 1
-    fs.writeFileSync(`${dbPath}-wal`, Buffer.concat([walHeader, frameHeader, encryptLsPage(key, newPage, 1)]));
+    // pgno = 2 -> page index 1, and a commit frame for a two-page database.
+    fs.writeFileSync(`${dbPath}-wal`, Buffer.concat([makeWalHeader(), makeWalFrame(key, newPage, 2, 2)]));
 
     const out = decryptLocalStorageDb(key, dbPath);
     assert.equal(out.length, 2 * LS_PAGE, "db grew from 1 to 2 pages to hold the WAL frame");
     assert.ok(out.subarray(0, LS_PAGE).equals(base), "base page 0 preserved");
     assert.ok(out.subarray(LS_PAGE, 2 * LS_PAGE).equals(newPage), "WAL page landed in slot 1");
+});
+
+test("decryptLocalStorageDb: a frame left over from an older WAL generation does not revert the page", () => {
+    const key = crypto.randomBytes(32);
+    const dbPath = tmpFile("fmd-ls-walold-");
+    fs.writeFileSync(dbPath, encryptLsDb(key, makeLsPage0("BASE")));
+
+    // After a checkpoint SQLite restarts the WAL from the top with new salts. Older frames stay
+    // behind the new ones with their old salts, and SQLite ignores them.
+    const current = makeLsPage0("CURRENT");
+    const stale = makeLsPage0("STALE");
+    fs.writeFileSync(
+        `${dbPath}-wal`,
+        Buffer.concat([
+            makeWalHeader(),
+            makeWalFrame(key, current, 1, 1),
+            makeWalFrame(key, stale, 1, 1, [0x33333333, 0x44444444])
+        ])
+    );
+
+    assert.ok(decryptLocalStorageDb(key, dbPath).subarray(0, LS_PAGE).equals(current));
+});
+
+test("decryptLocalStorageDb: frames after the last commit frame are not applied", () => {
+    const key = crypto.randomBytes(32);
+    const dbPath = tmpFile("fmd-ls-walcommit-");
+    fs.writeFileSync(dbPath, encryptLsDb(key, makeLsPage0("BASE")));
+
+    // The second frame has the right salts but no commit marker: its transaction never finished.
+    const committed = makeLsPage0("COMMITTED");
+    const uncommitted = makeLsPage0("UNCOMMITTED");
+    fs.writeFileSync(
+        `${dbPath}-wal`,
+        Buffer.concat([makeWalHeader(), makeWalFrame(key, committed, 1, 1), makeWalFrame(key, uncommitted, 1, 0)])
+    );
+
+    assert.ok(decryptLocalStorageDb(key, dbPath).subarray(0, LS_PAGE).equals(committed));
+});
+
+test("decryptLocalStorageDb: a WAL without SQLite's magic number is ignored", () => {
+    const key = crypto.randomBytes(32);
+    const base = makeLsPage0("BASE");
+    const dbPath = tmpFile("fmd-ls-walmagic-");
+    fs.writeFileSync(dbPath, encryptLsDb(key, base));
+
+    fs.writeFileSync(
+        `${dbPath}-wal`,
+        Buffer.concat([makeWalHeader(0), makeWalFrame(key, makeLsPage0("NEWER"), 1, 1)])
+    );
+
+    assert.ok(decryptLocalStorageDb(key, dbPath).equals(base));
 });
 
 test("decryptLocalStorageDb: a real SQLite db survives encrypt->decrypt and re-opens", () => {
