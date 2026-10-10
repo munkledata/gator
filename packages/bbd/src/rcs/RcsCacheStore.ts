@@ -1735,9 +1735,12 @@ export class RcsCacheStore {
      * server receipt (`cached_at_ms`), never the phone-controlled message timestamp. The exact age
      * boundary is strict: rows OLDER than the cutoff are removed; a row exactly at the cutoff
      * survives. Malformed receipt/message timestamp storage joins that same pre-quota cleanup
-     * rather than gaining ordering authority. After age/admission removal, the newest
-     * `maxMessages` rows survive by
-     * `(cached_at_ms, ts_ms, id)` descending.
+     * rather than gaining ordering authority.
+     *
+     * After the age rule, the newest `maxMessages` messages survive by numeric Google message id,
+     * which rises as messages arrive. History walks store old messages after recent ones, so
+     * ordering by first-cache time evicted the newest messages. `ts_ms` is not used, because recent
+     * rows can carry 1970 or 0 timestamps. Non-numeric ids fall back to first-cache time.
      *
      * Attachments (including decryption keys), reactions, and journal rows are deleted with their
      * message. The removed ids (no content) are remembered in `rcs_expired_messages`, newest
@@ -1821,7 +1824,7 @@ export class RcsCacheStore {
                              SELECT 1 FROM rcs_retention_pruned
                              WHERE msg_id = rcs_messages.id
                          )
-                         ORDER BY cached_at_ms DESC, ts_ms DESC, id DESC
+                         ORDER BY CAST(id AS INTEGER) DESC, cached_at_ms DESC, ts_ms DESC, id DESC
                          LIMIT -1 OFFSET ?`
                         )
                         .run(this.#maxMessages).changes;

@@ -3128,6 +3128,49 @@ test("a failed unpair file swap still forgets the expired ids", { concurrency: f
     }
 });
 
+test("the count cap keeps the newest messages by id, not by when they were stored", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-newest-"));
+    const firstCached = 1_000_000;
+    let now = firstCached;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(path.join(dir, "rcs.db"), { now: () => now, maxMessages: 3 });
+        // A history walk stores old messages AFTER recent ones: 901..903 arrive first, and the
+        // walk reaches 1..3 a minute later.
+        for (const id of ["901", "902", "903"]) store.upsertMessage(msg({ messageID: id }));
+        now = firstCached + 60_000;
+        for (const id of ["1", "2", "3"]) store.upsertMessage(msg({ messageID: id }));
+        now = firstCached + 61_000;
+        assert.equal(store.runRetention().countRemoved, 3);
+        const activeStore = store;
+        assert.deepEqual(
+            ["1", "2", "3", "901", "902", "903"].filter(id => activeStore.getMessage(id) !== undefined),
+            ["901", "902", "903"],
+            "the newest messages survive the cap"
+        );
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("the count cap compares ids as numbers", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-numeric-"));
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(path.join(dir, "rcs.db"), { now: () => 1_000_000, maxMessages: 1 });
+        // Same first-cache time and same timestamp: only the id can decide.
+        store.upsertMessage(msg({ messageID: "9" }));
+        store.upsertMessage(msg({ messageID: "10" }));
+        assert.equal(store.runRetention().countRemoved, 1);
+        assert.ok(store.getMessage("10"), "10 is newer than 9, even though '9' sorts after '10' as text");
+        assert.equal(store.getMessage("9"), undefined);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("the expired-id list is bounded", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-expired-bound-"));
     const dbPath = path.join(dir, "rcs.db");
