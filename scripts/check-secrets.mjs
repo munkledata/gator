@@ -127,7 +127,9 @@ export function scanDiff(diff) {
         for (const rule of RULES) {
             const m = rule.re.exec(text);
             if (!m) continue;
-            if (rule.name === "generic assigned secret" && PLACEHOLDER.test(text)) continue;
+            // Only the matched key and value may make it a placeholder: a one-line JSON record can carry a
+            // word like "example" in another field.
+            if (rule.name === "generic assigned secret" && PLACEHOLDER.test(m[0])) continue;
             // Show enough to identify the line, never the whole secret.
             findings.push({ file, rule: rule.name, sample: `${m[0].slice(0, 24)}…` });
             break;

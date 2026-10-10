@@ -105,6 +105,12 @@ test("catches a password saved under a quoted JSON key", () => {
     assert.deepEqual(rules, ["generic assigned secret"]);
 });
 
+test("a placeholder word elsewhere on a one-line JSON record does not hide a password", () => {
+    // Compact JSON puts every field on one line, so only the matched key and value may make it a placeholder.
+    const line = `{"password":"${fakeValue()}","site":"https://gator.example.com","note":"call your mom"}`;
+    assert.deepEqual(scanDiff(diff("state/settings.json", line)).map(x => x.rule), ["generic assigned secret"]);
+});
+
 test("does not fire on code that maps a cookie name to a variable", () => {
     assert.deepEqual(scanDiff(diff("packages/bbd/src/rcs/cookies.ts", '{"SID": someVariableName1234567890}')), []);
 });
