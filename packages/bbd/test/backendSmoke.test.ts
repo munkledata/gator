@@ -4713,6 +4713,12 @@ test("test-push never sends through a live-disabled registered provider", async 
         };
         assert.equal(disabledConfig.data.notifications.fcm.enabled, false);
         assert.equal(disabledConfig.data.notifications.webpush.enabled, true);
+        // Turning FCM off must keep its saved service account. Then the "never reaches OAuth"
+        // check below proves the enabled switch works, not that the credential was deleted.
+        const fcmStatus = await fetch(`${base}/api/v1/notifications/fcm/status`, { headers: localHeaders });
+        assert.equal(fcmStatus.status, 200);
+        const fcmStatusBody = (await fcmStatus.json()) as { data: { projectId: string | null } };
+        assert.equal(fcmStatusBody.data.projectId, "disabled-provider-project");
         const registration = await fetch(`${base}/api/v1/devices`, {
             method: "POST",
             headers: passwordHeaders,

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { z } from "zod";
@@ -706,6 +707,38 @@ test("changing a nested notifications field is detected", async () => {
     const current = svc.get();
     await svc.update({ notifications: { ...current.notifications, defaultProvider: "webpush" } });
     assert.deepEqual(seen, [["notifications"]]);
+});
+
+test("a partial notifications patch changes only the fields it names", async () => {
+    // Fake values built at run time. No real credential is used.
+    const notifications = {
+        defaultProvider: "webpush",
+        fcm: {
+            enabled: true,
+            serviceAccount: {
+                project_id: `fake-project-${randomUUID()}`,
+                client_email: `fake-${randomUUID()}@example.test`,
+                private_key: `fake-private-key-${randomUUID()}`
+            },
+            oauthClientId: `fake-client-${randomUUID()}`,
+            oauthClientSecret: `fake-oauth-secret-${randomUUID()}`
+        },
+        webpush: {
+            enabled: true,
+            vapidPublicKey: `fake-vapid-public-${randomUUID()}`,
+            vapidPrivateKey: `fake-vapid-${randomUUID()}`,
+            vapidSubject: "mailto:owner@example.test"
+        }
+    };
+    const svc = new ConfigService(new InMemoryConfigStore({ notifications }), new EventBus<ConfigEvents>(), silent);
+
+    await svc.update({ notifications: { webpush: { enabled: false } } } as unknown as Partial<Config>);
+
+    assert.deepEqual(
+        svc.get().notifications,
+        { ...notifications, webpush: { ...notifications.webpush, enabled: false } },
+        "only webpush.enabled changes; every other public field and secret is kept"
+    );
 });
 
 test("fixed and current-derived updates share one FIFO and derive from the latest commit", async () => {

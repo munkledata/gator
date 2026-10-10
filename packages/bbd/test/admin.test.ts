@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Fastify from "fastify";
@@ -185,6 +186,57 @@ test("admin-update-config keeps its canonical response and emits validated legac
     assert.equal(Object.hasOwn(legacyEvent, "socketPort"), false);
     assertConfigPublicationPairs(emitted, 1);
     assert.deepEqual(configUpdateEvents(emitted), [{ event: "config-update", data: legacyEvent }]);
+});
+
+test("admin-update-config keeps saved push settings it does not name", async () => {
+    // Fake values built at run time. No real credential is used.
+    const notifications = {
+        defaultProvider: "fcm",
+        fcm: {
+            enabled: true,
+            serviceAccount: {
+                project_id: `fake-project-${randomUUID()}`,
+                client_email: `fake-${randomUUID()}@example.test`,
+                private_key: `fake-private-key-${randomUUID()}`
+            },
+            oauthClientId: `fake-client-${randomUUID()}`,
+            oauthClientSecret: `fake-oauth-secret-${randomUUID()}`
+        },
+        webpush: {
+            enabled: true,
+            vapidPublicKey: `fake-vapid-public-${randomUUID()}`,
+            vapidPrivateKey: `fake-vapid-${randomUUID()}`,
+            vapidSubject: "mailto:owner@example.test"
+        }
+    };
+    // The exact public block that GET /api/v1/config returns for these settings.
+    const publicNotifications = {
+        defaultProvider: notifications.defaultProvider,
+        fcm: { enabled: notifications.fcm.enabled, oauthClientId: notifications.fcm.oauthClientId },
+        webpush: {
+            enabled: notifications.webpush.enabled,
+            vapidPublicKey: notifications.webpush.vapidPublicKey,
+            vapidSubject: notifications.webpush.vapidSubject
+        }
+    };
+
+    for (const patch of [{ webpush: { enabled: false } }, publicNotifications]) {
+        const { svc, byName } = setup({ notifications });
+        const response = await executeOperation(
+            byName("admin-update-config"),
+            { input: { notifications: patch }, trusted: true },
+            ctx,
+            auth
+        );
+
+        assert.equal(response.status, 200);
+        const saved = svc.get().notifications;
+        assert.equal(saved.webpush.enabled, patch.webpush.enabled, "the field the patch names still applies");
+        assert.deepEqual(saved.fcm.serviceAccount, notifications.fcm.serviceAccount);
+        assert.equal(saved.fcm.oauthClientSecret, notifications.fcm.oauthClientSecret);
+        assert.equal(saved.webpush.vapidPrivateKey, notifications.webpush.vapidPrivateKey);
+        assert.equal(saved.webpush.vapidPublicKey, notifications.webpush.vapidPublicKey);
+    }
 });
 
 test("admin-update-config offers each durable server-address save to paired devices", async () => {

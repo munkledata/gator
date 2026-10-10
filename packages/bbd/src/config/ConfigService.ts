@@ -200,6 +200,13 @@ export class ConfigService {
             throw new RangeError(CONFIG_REVISION_EXHAUSTED_MESSAGE);
         }
         const before = this.#store.getConfig();
+        if (Object.prototype.hasOwnProperty.call(patch, "notifications")) {
+            // `patch` is already this write's private copy, so replacing its value is safe.
+            patch.notifications = mergeNotificationsPatch(
+                before.notifications,
+                patch.notifications
+            ) as Config["notifications"];
+        }
         const after = await this.#store.setConfig(patch);
         // Persistence is authoritative. Advance exactly once after its successful return, then
         // publish the matching retained config before any bus listener or post-commit callback can
@@ -230,6 +237,29 @@ export class ConfigService {
             revision: this.#revision
         });
     }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * `notifications` is the one nested config object. A patch that names it changes only the nested
+ * fields it names, like a top-level key. A field the patch names, even as undefined, still
+ * replaces or clears it; this is how the dedicated FCM and Web Push routes clear a secret.
+ */
+function mergeNotificationsPatch(current: Config["notifications"], patch: unknown): unknown {
+    if (!isPlainRecord(patch)) return patch; // leave anything else to validation as today
+    const base = structuredClone(current) as Record<string, unknown>;
+    const merged: Record<string, unknown> = { ...base, ...patch };
+    for (const key of ["fcm", "webpush"] as const) {
+        const currentProvider = base[key];
+        const patchedProvider = patch[key];
+        if (isPlainRecord(currentProvider) && isPlainRecord(patchedProvider)) {
+            merged[key] = { ...currentProvider, ...patchedProvider };
+        }
+    }
+    return merged;
 }
 
 function diffConfig(before: Config, after: Config): ConfigChange[] {
