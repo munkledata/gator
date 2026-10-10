@@ -247,7 +247,8 @@ const FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_ERROR = {
 const FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE = "FCM push key rotation conflicts with the active key version";
 const FCM_PUSH_KEY_ROTATION_CONFLICT_ERROR = {
     status: 409,
-    description: "A V3 key replacement was missing its exact current version or idempotent rotation id.",
+    description:
+        "A V3 key replacement named an older key version than the saved one, or a new key arrived without rotation metadata.",
     type: "fcm_push_key_rotation_conflict",
     retryable: false,
     exampleMessage: FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE,
@@ -322,6 +323,19 @@ class FcmPushKeyRotationConflictError extends Error {
         super(FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE);
         this.name = "FcmPushKeyRotationConflictError";
     }
+}
+
+/** A rotated key gets the number after the phone's previous key, with the usual overlap for the old one. */
+function rotationResult(rotation: { id: string; previousKeyVersion: number }, nowMs: number) {
+    const previousKeyExpiresAt = nowMs + FCM_PUSH_KEY_ROTATION_OVERLAP_MS;
+    if (
+        rotation.previousKeyVersion >= Number.MAX_SAFE_INTEGER ||
+        !Number.isSafeInteger(previousKeyExpiresAt) ||
+        previousKeyExpiresAt < 0
+    ) {
+        throw new FcmPushKeyRotationConflictError();
+    }
+    return { keyVersion: rotation.previousKeyVersion + 1, rotationId: rotation.id, previousKeyExpiresAt };
 }
 
 /** Device registration — the pluggable-provider model surfaces here as a
@@ -1270,12 +1284,24 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                                     ? owned
                                     : undefined;
                             if (currentV3 === undefined) {
-                                // An initial V3 enrollment has no predecessor. Reject rotation
-                                // metadata so a stale client cannot invent an old-key overlap.
-                                if (registration.rotation !== undefined) {
-                                    throw new FcmPushKeyRotationConflictError();
+                                // The push row can disappear (dashboard Remove or Purge, a dead FCM
+                                // token, or a key that can no longer be unsealed) while the phone
+                                // keeps its own key numbering. The server keeps no previous key, so
+                                // the number is only a counter shared with the phone. Accepting the
+                                // phone's number invents nothing: pushes use only the new key.
+                                // Refusing would leave the phone's encrypted push stuck until it re-pairs.
+                                if (registration.rotation === undefined) {
+                                    pushEncryptionKeyVersion = 1;
+                                } else {
+                                    const rotated = rotationResult(registration.rotation, now());
+                                    pushEncryptionKeyVersion = rotated.keyVersion;
+                                    pushEncryptionRotationId = rotated.rotationId;
+                                    pushEncryptionPreviousKeyExpiresAt = rotated.previousKeyExpiresAt;
+                                    acknowledgedRotation = {
+                                        id: rotated.rotationId,
+                                        previousKeyExpiresAt: rotated.previousKeyExpiresAt
+                                    };
                                 }
-                                pushEncryptionKeyVersion = 1;
                             } else {
                                 const currentVersion = currentV3.pushEncryptionKeyVersion ?? 1;
                                 if (!Number.isSafeInteger(currentVersion) || currentVersion < 1) {
@@ -1310,23 +1336,23 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                                         throw new FcmPushKeyRotationConflictError();
                                     }
                                 } else {
+                                    // A previous version older than the saved one is a stale retry.
+                                    // An equal one gives the usual currentVersion + 1. A higher one
+                                    // means the row was re-created at version 1 after a removal while
+                                    // the phone kept counting, so follow the phone.
                                     if (
                                         registration.rotation === undefined ||
-                                        registration.rotation.previousKeyVersion !== currentVersion ||
-                                        currentVersion >= Number.MAX_SAFE_INTEGER
+                                        registration.rotation.previousKeyVersion < currentVersion
                                     ) {
                                         throw new FcmPushKeyRotationConflictError();
                                     }
-                                    const expiry = now() + FCM_PUSH_KEY_ROTATION_OVERLAP_MS;
-                                    if (!Number.isSafeInteger(expiry) || expiry < 0) {
-                                        throw new FcmPushKeyRotationConflictError();
-                                    }
-                                    pushEncryptionKeyVersion = currentVersion + 1;
-                                    pushEncryptionRotationId = registration.rotation.id;
-                                    pushEncryptionPreviousKeyExpiresAt = expiry;
+                                    const rotated = rotationResult(registration.rotation, now());
+                                    pushEncryptionKeyVersion = rotated.keyVersion;
+                                    pushEncryptionRotationId = rotated.rotationId;
+                                    pushEncryptionPreviousKeyExpiresAt = rotated.previousKeyExpiresAt;
                                     acknowledgedRotation = {
-                                        id: registration.rotation.id,
-                                        previousKeyExpiresAt: expiry
+                                        id: rotated.rotationId,
+                                        previousKeyExpiresAt: rotated.previousKeyExpiresAt
                                     };
                                 }
                             }

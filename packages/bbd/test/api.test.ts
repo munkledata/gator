@@ -2112,6 +2112,153 @@ test("FCM V3 registration requires a live scoped principal and acknowledges its 
     assert.equal(store.upsertCalls, 8, "a revoked durable principal cannot rotate the V3 key");
 });
 
+/** One V3 phone with a live scoped credential, set up like the FCM V3 registration test above. */
+function v3PhoneRegistration() {
+    const serverInstallationId = "10000000-0000-4000-8000-000000000001";
+    const deviceId = "20000000-0000-4000-8000-000000000002";
+    const credentialId = "30000000-0000-4000-8000-000000000003";
+    const store = new TrackingDeviceStore();
+    const operation = buildTestCoreOperations({
+        configStore: store,
+        version: "9.9.9",
+        now: () => 1_000,
+        deviceCredentials: {
+            serverInstallationId: () => serverInstallationId,
+            authorize: identity =>
+                identity.credentialId === credentialId && identity.deviceId === deviceId
+                    ? {
+                          result: "ok",
+                          credential: { credentialId, deviceId, scopes: ["push:self"] as const }
+                      }
+                    : { result: "unauthorized" },
+            pushDeviceAuthority: () => ({
+                managedDeviceIds: new Set([deviceId]),
+                authorizedDeviceIds: new Set([deviceId]),
+                authorizedPrincipalIdsByDeviceId: new Map([[deviceId, credentialId]])
+            })
+        }
+    }).find(candidate => candidate.name === "register-device")!;
+    const principal: DeviceAuthPrincipal = { kind: "device", credentialId, deviceId, scopes: ["push:self"] };
+    /** Register `key`, with rotation metadata when the phone is replacing its key. */
+    const register = (key: string, rotation?: { id: string; previousKeyVersion: number }) =>
+        invokeScopedDeviceRegistration(
+            operation,
+            {
+                name: "V3 phone",
+                provider: "fcm",
+                token: "v3-fcm-target",
+                pushEncryption: { type: FCM_PUSH_ENCRYPTION_TYPE_V3, key, ...(rotation ? { rotation } : {}) }
+            },
+            principal
+        );
+    /** The 200 answer for `keyVersion`, echoing the rotation when one was accepted. */
+    const acknowledgement = (keyVersion: number, rotationId?: string) => ({
+        status: 200,
+        message: "Success",
+        data: {
+            id: deviceId,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionIdentity: { serverInstallationId, principalId: credentialId, deviceId },
+            pushEncryptionKeyVersion: keyVersion,
+            ...(rotationId === undefined
+                ? {}
+                : {
+                      pushEncryptionRotationId: rotationId,
+                      pushEncryptionPreviousKeyExpiresAt: 1_000 + FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+                  })
+        }
+    });
+    return { store, deviceId, register, acknowledgement };
+}
+
+const ROTATION_CONFLICT = {
+    status: 409,
+    message: "Conflict",
+    error: {
+        message: "FCM push key rotation conflicts with the active key version",
+        type: "fcm_push_key_rotation_conflict",
+        retryable: false
+    }
+} as const;
+
+test("a V3 phone whose push row was removed recovers at its next key rotation", async () => {
+    const { store, deviceId, register, acknowledgement } = v3PhoneRegistration();
+    const k1 = Buffer.alloc(32, 0x31).toString("base64url");
+    const k2 = Buffer.alloc(32, 0x32).toString("base64url");
+    const k3 = Buffer.alloc(32, 0x33).toString("base64url");
+    const k4 = Buffer.alloc(32, 0x34).toString("base64url");
+    const firstRotation = "40000000-0000-4000-8000-000000000004";
+    const secondRotation = "50000000-0000-4000-8000-000000000005";
+
+    assert.deepEqual(await register(k1), acknowledgement(1));
+    assert.deepEqual(
+        await register(k2, { id: firstRotation, previousKeyVersion: 1 }),
+        acknowledgement(2, firstRotation)
+    );
+    // Dashboard Remove, Purge or a dead FCM token deletes the row; the phone keeps counting.
+    await store.removeDevice(deviceId);
+    assert.deepEqual(await register(k2), acknowledgement(1), "a plain refresh re-enrolls at version 1, as before");
+
+    assert.deepEqual(
+        await register(k3, { id: secondRotation, previousKeyVersion: 2 }),
+        acknowledgement(3, secondRotation),
+        "the next rotation follows the phone's own key numbering"
+    );
+    const [row] = await store.listDevices();
+    assert.ok(row?.provider === "fcm");
+    assert.equal(row.pushEncryptionKey, k3);
+    assert.equal(row.pushEncryptionKeyVersion, 3);
+    assert.equal(row.pushEncryptionRotationId, secondRotation);
+    assert.equal(row.pushEncryptionPreviousKeyExpiresAt, 1_000 + FCM_PUSH_KEY_ROTATION_OVERLAP_MS);
+
+    const beforeStaleRetry = structuredClone(await store.listDevices());
+    assert.deepEqual(
+        await register(k4, { id: "60000000-0000-4000-8000-000000000006", previousKeyVersion: 1 }),
+        ROTATION_CONFLICT,
+        "a rotation naming an older version than the saved one is a stale retry"
+    );
+    assert.deepEqual(await store.listDevices(), beforeStaleRetry, "the refused rotation changes nothing");
+});
+
+test("a rotation that arrives after the push row was removed creates the row again", async () => {
+    const { store, deviceId, register, acknowledgement } = v3PhoneRegistration();
+    const k1 = Buffer.alloc(32, 0x41).toString("base64url");
+    const k2 = Buffer.alloc(32, 0x42).toString("base64url");
+    const k3 = Buffer.alloc(32, 0x43).toString("base64url");
+    const firstRotation = "40000000-0000-4000-8000-000000000004";
+    const secondRotation = "50000000-0000-4000-8000-000000000005";
+    assert.deepEqual(await register(k1), acknowledgement(1));
+    assert.deepEqual(
+        await register(k2, { id: firstRotation, previousKeyVersion: 1 }),
+        acknowledgement(2, firstRotation)
+    );
+    await store.removeDevice(deviceId);
+
+    assert.deepEqual(
+        await register(k3, { id: secondRotation, previousKeyVersion: 2 }),
+        acknowledgement(3, secondRotation)
+    );
+    assert.deepEqual(await store.listDevices(), [
+        {
+            id: deviceId,
+            name: "V3 phone",
+            provider: "fcm",
+            token: "v3-fcm-target",
+            createdAt: 1_000,
+            pushEncryptionKey: k3,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionKeyVersion: 3,
+            pushEncryptionRotationId: secondRotation,
+            pushEncryptionPreviousKeyExpiresAt: 1_000 + FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+        }
+    ]);
+    assert.deepEqual(
+        await register(k3, { id: secondRotation, previousKeyVersion: 2 }),
+        acknowledgement(3, secondRotation),
+        "a retry after a lost answer gets the same answer"
+    );
+});
+
 test("list-devices returns safe summaries without push targets or key material", async () => {
     const { store, registry } = setup();
     await store.upsertDevice({
