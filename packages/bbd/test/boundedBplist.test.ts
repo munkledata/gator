@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { countBplistWork, parseBoundedBplist } from "../src/data/imessage/boundedBplist";
@@ -36,6 +37,11 @@ function marker(type: number, count: number): number[] {
     return count < 15 ? [(type << 4) | count] : [(type << 4) | 0x0f, 0x11, count >> 8, count & 0xff];
 }
 
+/** An array object holding `count` references to object `child`. */
+function arrayOf(count: number, child: number): number[] {
+    return [...marker(0xa, count), ...Array<number>(count).fill(child)];
+}
+
 /** Object 0 is the string "x"; object k is an array that holds object k-1 twice. */
 function sharedReferenceObjects(depth: number): number[][] {
     const objects: number[][] = [[0x51, 0x78]];
@@ -66,17 +72,8 @@ function elapsedMs(run: () => void): number {
     return performance.now() - started;
 }
 
-test("countBplistWork counts every visit and copy bplist-parser would make for shared references", () => {
-    assert.deepEqual(countBplistWork(sharedReferences(10)), { visits: 2047, copiedBytes: 1024 });
-});
-
-test("parseBoundedBplist refuses an exponential shared-reference plist before parsing it", () => {
-    const ms = elapsedMs(() => assert.throws(() => parseBoundedBplist(sharedReferences(40)), /too costly to parse/));
-    assert.ok(ms < 100, `refusal took ${ms.toFixed(1)} ms`);
-});
-
-test("the three chat.db plist readers return null quickly for a shared-reference plist", () => {
-    const blob = sharedReferences(22);
+/** Each of the three chat.db plist readers returns null for `blob`, well within 250 ms. */
+function assertReadersReturnNullQuickly(blob: Buffer): void {
     const readers: Array<[string, (value: unknown) => unknown]> = [
         ["parsePayloadData", parsePayloadData],
         ["parseMessageSummaryMetadata", parseMessageSummaryMetadata],
@@ -90,6 +87,19 @@ test("the three chat.db plist readers return null quickly for a shared-reference
         assert.equal(result, null, name);
         assert.ok(ms < 250, `${name} took ${ms.toFixed(1)} ms`);
     }
+}
+
+test("countBplistWork counts every visit and copy bplist-parser would make for shared references", () => {
+    assert.deepEqual(countBplistWork(sharedReferences(10)), { visits: 2047, copiedBytes: 1024 });
+});
+
+test("parseBoundedBplist refuses an exponential shared-reference plist before parsing it", () => {
+    const ms = elapsedMs(() => assert.throws(() => parseBoundedBplist(sharedReferences(40)), /too costly to parse/));
+    assert.ok(ms < 100, `refusal took ${ms.toFixed(1)} ms`);
+});
+
+test("the three chat.db plist readers return null quickly for a shared-reference plist", () => {
+    assertReadersReturnNullQuickly(sharedReferences(22));
 });
 
 test("a summary that hides a costly chain is refused, while a cheap one still decodes", () => {
@@ -99,15 +109,50 @@ test("a summary that hides a costly chain is refused, while a cheap one still de
 
 test("many references to one long string or one wide integer are refused", () => {
     const longString = [...marker(0x5, 4000), ...Array<number>(4000).fill(0x61)];
-    const references = (count: number): number[] => [...marker(0xa, count), ...Array<number>(count).fill(0)];
     // 2,500 x 4,000 bytes = 10,000,000 copied bytes, over the 8 MiB limit.
-    assert.throws(() => parseBoundedBplist(plist([longString, references(2500)], 1)), /too costly to parse/);
+    assert.throws(() => parseBoundedBplist(plist([longString, arrayOf(2500, 0)], 1)), /too costly to parse/);
     // 2,000 x 4,000 bytes = 8,000,000 copied bytes is still allowed.
-    assert.equal((parseBoundedBplist(plist([longString, references(2000)], 1))[0] as string[]).length, 2000);
+    assert.equal((parseBoundedBplist(plist([longString, arrayOf(2000, 0)], 1))[0] as string[]).length, 2000);
 
     // An integer marker with low nibble 0xF means 32,768 data bytes, read again on every reference.
     const wideInteger = [0x1f, ...Array<number>(32_768).fill(0)];
-    assert.throws(() => parseBoundedBplist(plist([wideInteger, references(300)], 1)), /too costly to parse/);
+    assert.throws(() => parseBoundedBplist(plist([wideInteger, arrayOf(300, 0)], 1)), /too costly to parse/);
+});
+
+test("a data object whose length field is longer than 4 bytes is refused", () => {
+    // 0x4F 0x1F starts a data object with a 32,768-byte length field, which bplist-parser reads byte
+    // by byte on every visit. Three nested arrays of 46 references visit it 97,336 times, under the
+    // visit limit; that used to take seconds.
+    const data = [0x4f, 0x1f, ...Array<number>(32_768).fill(0)];
+    const blob = plist([data, arrayOf(46, 0), arrayOf(46, 1), arrayOf(46, 2)], 3);
+    assert.throws(() => countBplistWork(blob), /malformed/);
+    assertReadersReturnNullQuickly(blob);
+});
+
+test("a date whose marker is not 0x33 is refused, so bplist-parser never prints a warning per visit", t => {
+    // bplist-parser prints "Unknown date type" for every visit to such a date: 97,336 lines here.
+    const date = [0x30, ...Array<number>(8).fill(0)];
+    const blob = plist([date, arrayOf(46, 0), arrayOf(46, 1), arrayOf(46, 2)], 3);
+    assert.throws(() => countBplistWork(blob), /malformed/);
+    const printed = t.mock.method(console, "error", () => {});
+    assertReadersReturnNullQuickly(blob);
+    assert.equal(printed.mock.callCount(), 0);
+});
+
+test("real Apple plists with dates, data and non-ASCII keys still parse", () => {
+    const xml =
+        `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>` +
+        `<key>when</key><date>2026-10-10T12:00:00Z</date>` +
+        `<key>small</key><data>AAEC</data>` +
+        `<key>large</key><data>${Buffer.alloc(300, 7).toString("base64")}</data>` +
+        `<key>café</key><string>déjà vu</string>` +
+        `</dict></plist>`;
+    const blob = execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], { input: xml });
+    const [root] = parseBoundedBplist(blob) as [Record<string, unknown>];
+    assert.equal((root["when"] as Date).toISOString(), "2026-10-10T12:00:00.000Z");
+    assert.deepEqual(root["small"], Buffer.from([0, 1, 2]));
+    assert.deepEqual(root["large"], Buffer.alloc(300, 7));
+    assert.equal(root["café"], "déjà vu");
 });
 
 test("malformed plists are refused: a loop, a missing object, deep nesting and an unknown type", () => {

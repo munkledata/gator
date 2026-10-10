@@ -10,8 +10,9 @@ import * as bplist from "bplist-parser";
  * parser would do; anything over the limits is refused before the parser runs.
  *
  * The walk mirrors node_modules/bplist-parser/bplistParser.js. It is stricter than the library
- * about broken files: a loop, a reference to a missing object, nesting deeper than 256 levels or an
- * unknown object type is refused too. Callers already turn any throw into "no data".
+ * about broken files: a loop, a reference to a missing object, nesting deeper than 256 levels, an
+ * unknown object type, or a date or data marker Apple never writes is refused too. Callers already
+ * turn any throw into "no data".
  */
 
 /** Most objects the parser may visit, counting repeats. Real Messages plists visit a few thousand. */
@@ -64,7 +65,7 @@ export function countBplistWork(buffer: Buffer): BplistWork {
         return value;
     };
 
-    /** The length of a string, array or dictionary, and where its contents start. */
+    /** The length of a string, data, array or dictionary, and where its contents start. */
     const lengthAndStart = (offset: number, lowNibble: number): { length: number; start: number } => {
         if (lowNibble !== 0x0f) return { length: lowNibble, start: offset + 1 };
         // A longer length follows as a small integer: 0x10, 0x11 or 0x12 means 1, 2 or 4 bytes.
@@ -112,9 +113,15 @@ export function countBplistWork(buffer: Buffer): BplistWork {
         switch (type) {
             case 0x0: // null, true, false or a fill byte
             case 0x2: // real number
-            case 0x3: // date
-            case 0x4: // data: the library hands back a view of the buffer and copies nothing
             case 0x8: // UID
+                add(1, 0);
+                break;
+            case 0x3: // date: always 0x33; for any other marker the library prints a warning per visit
+                if (lowNibble !== 0x3) throw malformed();
+                add(1, 0);
+                break;
+            case 0x4: // data: a view of the buffer, but the library reads its length on every visit
+                lengthAndStart(offset, lowNibble); // refuses a length field longer than 4 bytes
                 add(1, 0);
                 break;
             case 0x1: // integer of 2^n bytes, read byte by byte on every visit
