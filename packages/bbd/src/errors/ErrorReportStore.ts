@@ -169,8 +169,10 @@ const EMAIL_DOMAIN = "@[A-Z0-9.-]+\\.[A-Z]{2,}\\b";
 // position; the old pattern took about 0.6 s on 20,000 characters of "a-a-a-". The repeated tail
 // takes an address glued straight onto the previous one (a@b.cc+d@e.ff) into the same match, as
 // the old pattern did with its next match, so no address it redacted can now slip through.
+// '_' is left out of the leading symbols on purpose: \w already matches it, and with '_' in both
+// a run of '_' could be split between them every possible way (0.6 s on 20,000 characters).
 const EMAIL_RE = new RegExp(
-  `(?<!${EMAIL_CHARACTER})[._%+-]*\\w${EMAIL_CHARACTER}*${EMAIL_DOMAIN}(?:${EMAIL_CHARACTER}+${EMAIL_DOMAIN})*`,
+  `(?<!${EMAIL_CHARACTER})[.%+-]*\\w${EMAIL_CHARACTER}*${EMAIL_DOMAIN}(?:${EMAIL_CHARACTER}+${EMAIL_DOMAIN})*`,
   "gi"
 );
 const UNIX_PRIVATE_PATH_RE =

@@ -1081,27 +1081,41 @@ function readPersisted(dir: string): string {
     ].join("\n");
 }
 
-test("a max-size report with backtracking bait ingests quickly", () => {
-    const dir = tmpDir();
-    try {
-        const store = new ErrorReportStore(dir, { now: () => 1000 });
-        // Each field is at (or just under) its schema limit and shaped so that a backtracking regex
-        // re-reads it from every position. Before the fix this one report took several seconds.
-        const report = {
-            level: "error",
-            message: "a-".repeat(2_000),
-            stack: "@".repeat(2_000) + "\n" + "a-".repeat(8_999),
-            timestamp: 10,
-            meta: "token".repeat(1_600)
-        };
-        const started = performance.now();
-        assert.equal(store.ingest([report]), 1);
-        const elapsedMs = performance.now() - started;
-        assert.ok(elapsedMs < 500, `ingest took ${elapsedMs.toFixed(0)} ms`);
-    } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
+// Text shapes that once made a pattern re-read the same text over and over: '@' the Hermes
+// stack-frame check, 'a-' the secret-key and e-mail patterns, 'token' the secret-key pattern, and
+// '_' and '._' the e-mail pattern.
+const BACKTRACKING_BAIT: Record<string, (length: number) => string> = {
+    "a run of '@'": length => "@".repeat(length),
+    "'a-' pairs": length => "a-".repeat(length / 2),
+    "a run of 'token'": length => "token".repeat(length / 5),
+    "a run of '_'": length => "_".repeat(length),
+    "'._' pairs": length => "._".repeat(length / 2)
+};
+
+for (const [shape, fill] of Object.entries(BACKTRACKING_BAIT)) {
+    test(`a max-size report of ${shape} ingests quickly`, () => {
+        const dir = tmpDir();
+        try {
+            const store = new ErrorReportStore(dir, { now: () => 1000 });
+            // message, stack and meta are each filled to their schema limit.
+            const report = {
+                level: "error",
+                message: fill(4_000),
+                stack: fill(20_000),
+                timestamp: 10,
+                meta: fill(8_000)
+            };
+            const started = performance.now();
+            assert.equal(store.ingest([report]), 1);
+            const elapsedMs = performance.now() - started;
+            // Plain text this size ingests in about 25 ms. The limit leaves room for a slow test
+            // machine and still catches a pattern that re-reads the text.
+            assert.ok(elapsedMs < 200, `ingest took ${elapsedMs.toFixed(0)} ms`);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
 
 test("redaction covers keys containing a secret word, quoted JSON keys and leading dots of an address", () => {
     const dir = tmpDir();
