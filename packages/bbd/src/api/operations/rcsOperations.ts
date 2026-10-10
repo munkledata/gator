@@ -480,18 +480,33 @@ async function postSessionChange(
     }
 }
 
-/** Wait until a freshly restarted sidecar answers GET /status, or fail with a retryable 503. */
+/**
+ * Wait until a freshly restarted sidecar answers GET /status, or fail with a retryable 503.
+ *
+ * A restarted child is not "running" until it reports, on its own stdout, that it holds its port
+ * (see RcsSidecarService), so not running yet means "keep waiting". Without this, unpair and
+ * re-pair after a stuck Google call would fail at once with 503. A disabled bridge still fails at
+ * once with the usual message.
+ */
 async function waitForRestartedSidecar(deps: RcsOperationDeps): Promise<void> {
     const deadline = Date.now() + SIDECAR_RESTART_READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
-        ensureUp(deps);
-        try {
-            await sidecarFetch(deps, "GET", "/status", undefined, deps.statusTimeoutMs ?? SIDECAR_STATUS_TIMEOUT_MS);
-            return;
-        } catch {
-            // The new process has not bound its port yet; ask again shortly.
-            await new Promise(resolve => setTimeout(resolve, SIDECAR_RESTART_PROBE_INTERVAL_MS));
+        if (!deps.enabled()) ensureUp(deps);
+        if (deps.rcs.isRunning()) {
+            try {
+                await sidecarFetch(
+                    deps,
+                    "GET",
+                    "/status",
+                    undefined,
+                    deps.statusTimeoutMs ?? SIDECAR_STATUS_TIMEOUT_MS
+                );
+                return;
+            } catch {
+                // The new process cannot answer yet; ask again shortly.
+            }
         }
+        await new Promise(resolve => setTimeout(resolve, SIDECAR_RESTART_PROBE_INTERVAL_MS));
     }
     throw new RcsUnavailableError(RCS_UNAVAILABLE_ERROR.fallbackMessage);
 }

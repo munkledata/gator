@@ -109,6 +109,8 @@ function setup(
         statusTimeoutMs?: number;
         /** Runs when the control plane restarts the sidecar, e.g. to make the new process healthy. */
         onRestart?: () => void;
+        /** Replaces the fixed `running` answer, e.g. for a restarted child that reports its port late. */
+        isRunning?: () => boolean;
     } = {}
 ) {
     const available = opts.available ?? true;
@@ -130,7 +132,7 @@ function setup(
         baseUrl: () => "http://127.0.0.1:8099",
         secret: "SEKRET",
         isAvailable: () => available,
-        isRunning: () => running,
+        isRunning: opts.isRunning ?? (() => running),
         refresh: async () => {
             restarts += 1;
             order.push("sidecar:restart");
@@ -1617,6 +1619,37 @@ test("rcs-pair-start restarts a sidecar stuck on a Google call and retries once 
         "local:resume"
     ]);
     assert.ok(!t.lines.join("\n").includes("retried-canary"), "cookies leaked into logs");
+});
+
+test("a restarted sidecar is waited for until it reports its port", async () => {
+    // bbd counts a new child as running only once it has reported, on its own stdout, that it holds
+    // its port. Right after the restart it has not, and that must mean "wait", not "fail now".
+    const responders: Record<string, { status?: number; body?: unknown }> = { "/unpair": { status: 503 } };
+    let runningAnswers: boolean[] = [];
+    const t = setup({
+        responders,
+        isRunning: () => runningAnswers.shift() ?? true,
+        onRestart: () => {
+            responders["/unpair"] = { status: 200, body: { ok: true } };
+            runningAnswers = [false];
+        }
+    });
+    const result = await executeOperation(t.by("rcs-unpair"), trustedReq({}), t.ctx, auth);
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data, RCS_UNPAIR_SUCCESS_FIXTURE);
+    assert.deepEqual(runningAnswers, [], "the restarted child was asked about while it had not reported yet");
+    assert.deepEqual(t.order, [
+        "local:quiesce",
+        "cleanup:required",
+        "sidecar:/unpair",
+        "sidecar:restart",
+        "sidecar:/status",
+        "sidecar:/unpair",
+        "cleanup:database",
+        "cleanup:media",
+        "local:resume"
+    ]);
 });
 
 test("unpair and re-pair answer a retryable 503 when the sidecar is still stuck after one restart", async () => {
