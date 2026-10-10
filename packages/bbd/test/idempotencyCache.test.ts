@@ -153,6 +153,25 @@ test("cache and SQLite persistence close idempotently", () => {
     }
 });
 
+test("isPersistenceAvailable is false only while the durable store is not open", () => {
+    assert.equal(new IdempotencyCache().isPersistenceAvailable(), true, "a memory-only cache has nothing to open");
+    assert.equal(
+        new IdempotencyCache({ persistence: new FaultPersistence<unknown>() }).isPersistenceAvailable(),
+        true,
+        "a store without isOpen counts as available"
+    );
+
+    const { dir, dbPath } = tempDb();
+    try {
+        const cache = new IdempotencyCache({ persistence: new SqliteIdempotencyStore(dbPath) });
+        assert.equal(cache.isPersistenceAvailable(), true);
+        cache.close();
+        assert.equal(cache.isPersistenceAvailable(), false, "a closed store refuses every reservation");
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("replays the first result for a duplicate key — work runs once", async () => {
     const cache = new IdempotencyCache<number>();
     let calls = 0;

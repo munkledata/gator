@@ -77,6 +77,9 @@ type TerminalPersistenceOutcome = "committed" | "reconciled" | "not-current" | "
  * the {@link MessageSender}, marking it sent or failed. Because due-ness is computed
  * from a persisted `scheduledFor`, a restart resumes correctly (the legacy
  * ScheduledMessagesService used calendar-naive math; due-by-timestamp avoids that).
+ *
+ * While the scheduled send history (scheduled-send-idempotency.db) could not be opened, ticks send
+ * nothing and due messages stay pending, because Gator cannot prove they were not already sent.
  */
 export class Scheduler {
     readonly #store: ScheduledMessageStore;
@@ -103,6 +106,8 @@ export class Scheduler {
     #nextTimerTickRevision = 0;
     #timerTickFailureRevision: number | null = null;
     #terminalWriteUnconfirmed = false;
+    /** Set once ticks found the scheduled send history unavailable, so the pause is logged once. */
+    #pausedForSendHistory = false;
 
     constructor(store: ScheduledMessageStore, sender: MessageSender, logger: Logger, opts: SchedulerOptions = {}) {
         this.#store = store;
@@ -226,10 +231,11 @@ export class Scheduler {
         timer.unref?.();
     }
 
-    #logSafely(level: "info" | "error", buildMessage: () => string): void {
+    #logSafely(level: "info" | "warn" | "error", buildMessage: () => string): void {
         try {
             const message = buildMessage();
             if (level === "info") this.#logger.info(message);
+            else if (level === "warn") this.#logger.warn(message);
             else this.#logger.error(message);
         } catch {
             // Diagnostics are best-effort: a synchronous formatter or sink failure must not
@@ -690,6 +696,20 @@ export class Scheduler {
     }
 
     async #tick(): Promise<number> {
+        // Without its send history, Gator cannot prove a scheduled message was not already sent, so it
+        // waits instead of sending or marking anything failed. There is no resume line: the file can
+        // only come back after a restart.
+        if (this.#idempotency && !this.#idempotency.isPersistenceAvailable()) {
+            if (!this.#pausedForSendHistory) {
+                this.#pausedForSendHistory = true;
+                this.#logSafely(
+                    "warn",
+                    () =>
+                        "scheduler: paused because scheduled-send-idempotency.db could not be opened; due messages stay pending"
+                );
+            }
+            return 0;
+        }
         const dueAt = this.#now();
         const due = await this.#store.due(dueAt);
         let sent = 0;

@@ -2804,3 +2804,47 @@ test("create-scheduled-message rejects retired attachment fidelity without stori
     assert.equal((await store.list()).length, 0, "retired fidelity cannot create a durable row");
     assert.doesNotMatch(JSON.stringify(r), /Zm9v/, "rejected base64 bytes must never ride the wire");
 });
+
+// ── Waiting instead of failing ───────────────────────────────────────────────────────
+
+/** A send history whose file could not be opened: it refuses every reservation. */
+function unopenedSendHistory(): IdempotencyCache<unknown> {
+    const refuse = (): never => {
+        throw new Error("send history is unavailable");
+    };
+    return new IdempotencyCache<unknown>({
+        persistence: {
+            load: () => [],
+            isOpen: () => false,
+            lookup: refuse,
+            reserve: refuse,
+            settleProvisional: refuse,
+            settleSuccess: refuse,
+            settleFailure: refuse,
+            remove: refuse
+        }
+    });
+}
+
+test("a scheduler whose send history could not be opened keeps due messages pending and warns once", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const created = await store.create({ chatGuid: "c", text: "wait for the send history", scheduledFor: 1000 });
+    const transport = new FakeTransport();
+    const capture = makeSchedulerLogCapture();
+    const scheduler = new Scheduler(store, senderWith(transport), capture.logger, {
+        now: () => 5000,
+        idempotency: unopenedSendHistory()
+    });
+
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal((await store.get(created.id))!.status, "pending", "before this fix it was marked failed");
+    assert.equal(transport.requests.length, 0, "nothing is sent without a send history");
+    assertReviewedSchedulerLogs(capture, [
+        {
+            level: "warn",
+            message:
+                "scheduler: paused because scheduled-send-idempotency.db could not be opened; due messages stay pending"
+        }
+    ]);
+});

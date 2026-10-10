@@ -45,6 +45,8 @@ export interface IdempotencyPersistence<T> {
     ): void;
     /** Delete only while the exact generation still has the caller-observed state. */
     remove(key: string, token: string, expectedState: StoredIdempotencyState): void;
+    /** False means the store is not open (for example, it could not be opened) and refuses all work. */
+    isOpen?(): boolean;
     close?(): void;
 }
 
@@ -229,6 +231,14 @@ export class IdempotencyCache<T> {
     /** Whether reservations survive a process restart instead of existing only in memory. */
     hasDurablePersistence(): boolean {
         return this.#persistence !== undefined;
+    }
+
+    /**
+     * False only when the durable store is not open (it could not be opened, or this cache was
+     * closed), so every reservation is refused. Stores without isOpen count as available.
+     */
+    isPersistenceAvailable(): boolean {
+        return this.#persistence?.isOpen?.() !== false;
     }
 
     close(): void {
