@@ -4,6 +4,7 @@ import fs from "node:fs";
 import {
     FORWARDED_SIDECAR_MESSAGES,
     RcsSidecarService,
+    readListeningPortReport,
     type ChildHandle,
     type RcsSettings,
     type RcsSidecarFault,
@@ -28,7 +29,10 @@ const ambientEnvironment: NodeJS.ProcessEnv = {
 
 type ProcessSignal = "SIGTERM" | "SIGKILL";
 
-function fakeChild(options: { exitOnSignal?: ProcessSignal | null } = {}) {
+function fakeChild(options: { exitOnSignal?: ProcessSignal | null; reportPort?: number | null } = {}) {
+    // Like gator-rcs, report the bound port once the supervisor starts reading stdout. It happens per
+    // listener, so every respawn of a shared fake reports again; null models a child that never does.
+    const reportPort = options.reportPort === undefined ? 8099 : options.reportPort;
     const stdoutListeners = new Set<(chunk: unknown) => void>();
     const stderrListeners = new Set<(chunk: unknown) => void>();
     const processListeners = {
@@ -54,7 +58,12 @@ function fakeChild(options: { exitOnSignal?: ProcessSignal | null } = {}) {
         for (const listener of [...processListeners.close]) listener(code);
     };
     const child: ChildHandle = {
-        stdout: { on: (_e, cb) => void stdoutListeners.add(cb) },
+        stdout: {
+            on: (_e, cb) => {
+                stdoutListeners.add(cb);
+                if (reportPort !== null) queueMicrotask(() => cb(`GATOR_RCS_LISTENING_PORT=${reportPort}\n`));
+            }
+        },
         stderr: { on: (_e, cb) => void stderrListeners.add(cb) },
         on: (e, cb) => {
             processListeners[e].add(cb);
@@ -135,7 +144,7 @@ test("rcs sidecar spawns the binary with the env contract and exposes port/secre
     assert.equal(t.fc.state.env.BBD_RCS_PING_MINUTES, "20");
     assert.equal(t.fc.state.env.BBD_RCS_PARENT_LIFETIME, "stdin-eof");
     assert.deepEqual(t.fc.state.stdio, ["pipe", "pipe", "pipe"], "stdin remains the parent lifeline");
-    assert.ok((t.fc.state.env.BBD_RCS_SECRET ?? "").length > 0, "a per-boot secret is generated");
+    assert.ok((t.fc.state.env.BBD_RCS_SECRET ?? "").length > 0, "a per-child secret is generated");
     assert.equal(t.fc.state.env.HOME, ambientEnvironment.HOME, "ordinary runtime context remains available");
     for (const key of [
         "BBD_LOCAL_AUTH",
@@ -154,6 +163,172 @@ test("rcs sidecar spawns the binary with the env contract and exposes port/secre
     assert.equal(t.svc.secret, t.fc.state.env.BBD_RCS_SECRET);
     assert.equal(t.svc.baseUrl(), "http://127.0.0.1:8099");
     await t.svc.stop();
+});
+
+// ---- the child proves it holds its port before bbd sends it anything ----
+//
+// Any local program can bind 127.0.0.1:8099 while it is free. bbd used to send its bearer (on the
+// first /status probe) and replay staged Google cookies to whatever answered there, and it reused
+// one bearer for every child, so a program that grabbed the port once could later use that bearer
+// against the real sidecar. Now each child gets its own bearer, and bbd sends nothing until the
+// child reports GATOR_RCS_LISTENING_PORT=<port> on its own stdout pipe.
+
+test("nothing is sent to the sidecar until the child reports its port", async () => {
+    const fc = fakeChild({ reportPort: null });
+    const probes: { url: string; secret: string }[] = [];
+    const applies: { url: string; secret: string; cookies: string }[] = [];
+    const stagedCookies = ["SID", "staged-before-the-port-report"].join("=");
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-port-report-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: (_cmd, _args, opts) => {
+            fc.state.env = opts.env;
+            return fc.child;
+        },
+        healthPollMs: 1,
+        // Answers "paired", which is what makes bbd replay staged cookies to whoever answered.
+        statusProbe: async (url, secret) => {
+            probes.push({ url, secret });
+            return { paired: true, connected: true, state: "paired" };
+        },
+        cookieApply: async (url, secret, cookies) => {
+            applies.push({ url, secret, cookies });
+        }
+    });
+    svc.allowStagedCookies();
+    assert.equal(svc.stageCookies(stagedCookies), true);
+
+    await svc.start();
+    try {
+        for (let tick = 0; tick < 5; tick += 1) await new Promise(resolve => setTimeout(resolve, 2));
+        assert.deepEqual(probes, [], "no /status probe, and so no bearer, before the report");
+        assert.deepEqual(applies, [], "no staged-cookie replay before the report");
+        assert.equal(svc.isRunning(), false);
+        assert.equal(svc.baseUrl(), "http://127.0.0.1:0", "a caller that skips isRunning() reaches nothing");
+        assert.equal(svc.secret, "");
+        assert.deepEqual(svc.health(), {
+            ok: false,
+            detail: "rcs sidecar has not reported its loopback port yet",
+            classification: { state: "degraded", requirement: "required" }
+        });
+
+        fc.emitStdout("GATOR_RCS_LISTENING_PORT=8099\n");
+        const secret = fc.state.env.BBD_RCS_SECRET;
+        assert.ok(secret);
+        assert.equal(svc.isRunning(), true);
+        assert.equal(svc.secret, secret);
+        assert.equal(svc.baseUrl(), "http://127.0.0.1:8099");
+        assert.deepEqual(probes, [{ url: "http://127.0.0.1:8099", secret }], "exactly one prompt probe");
+
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(applies, [{ url: "http://127.0.0.1:8099", secret, cookies: stagedCookies }]);
+    } finally {
+        await svc.stop();
+    }
+});
+
+test("each child gets a fresh bearer", async () => {
+    const t = makeService({ enabled: true, pingMinutes: 20 });
+    await t.svc.start();
+    const first = t.fc.state.env.BBD_RCS_SECRET;
+    assert.ok(first);
+    assert.equal(t.svc.secret, first);
+
+    t.fc.emitExit(1);
+    assert.equal(t.svc.secret, "", "an exited child's bearer is no longer handed out");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(t.spawns(), 2);
+    const second = t.fc.state.env.BBD_RCS_SECRET;
+    assert.ok(second);
+    assert.notEqual(second, first, "a bearer seen by anything else is useless against the next child");
+    assert.equal(t.svc.secret, second, "the secret follows the live child");
+    await t.svc.stop();
+});
+
+test("a port report that names another port is ignored", async () => {
+    const fc = fakeChild({ reportPort: null });
+    const probes: string[] = [];
+    const warnings: string[] = [];
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: { ...silent, warn: (message: string) => warnings.push(message) } as unknown as typeof silent,
+        spawn: () => fc.child,
+        healthPollMs: 1,
+        statusProbe: async url => {
+            probes.push(url);
+            return { paired: true, connected: true, state: "paired" };
+        }
+    });
+    await svc.start();
+    try {
+        fc.emitStdout("GATOR_RCS_LISTENING_PORT=9100\n");
+        await new Promise(resolve => setTimeout(resolve, 5));
+        assert.deepEqual(probes, []);
+        assert.equal(svc.isRunning(), false);
+        assert.equal(svc.port, 0);
+        assert.deepEqual(warnings, ["rcs sidecar reported an unexpected port; ignoring it"]);
+    } finally {
+        await svc.stop();
+    }
+});
+
+test("a port report that arrives after the child exited is ignored", async () => {
+    const fc = fakeChild({ reportPort: null });
+    const probes: string[] = [];
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => {
+            spawns += 1;
+            return fc.child;
+        },
+        healthPollMs: 1,
+        restartDelayMs: () => 1_000_000,
+        statusProbe: async url => {
+            probes.push(url);
+            return { paired: true, connected: true, state: "paired" };
+        }
+    });
+    await svc.start();
+    try {
+        fc.emitExit(1);
+        fc.emitStdout("GATOR_RCS_LISTENING_PORT=8099\n");
+        await new Promise(resolve => setTimeout(resolve, 5));
+        assert.equal(spawns, 1, "the replacement child has not started yet");
+        assert.deepEqual(probes, []);
+        assert.equal(svc.isRunning(), false);
+        assert.equal(svc.secret, "");
+    } finally {
+        await svc.stop();
+    }
+});
+
+test("readListeningPortReport accepts only the exact port line", () => {
+    assert.equal(readListeningPortReport("GATOR_RCS_LISTENING_PORT=8099"), 8099);
+    assert.equal(readListeningPortReport("GATOR_RCS_LISTENING_PORT=1"), 1);
+    assert.equal(readListeningPortReport("GATOR_RCS_LISTENING_PORT=65535"), 65535);
+    for (const line of [
+        "GATOR_RCS_LISTENING_PORT=8099 and more",
+        "note GATOR_RCS_LISTENING_PORT=8099",
+        "GATOR_RCS_LISTENING_PORT=",
+        "GATOR_RCS_LISTENING_PORT=0",
+        "GATOR_RCS_LISTENING_PORT=65536",
+        "GATOR_RCS_LISTENING_PORT=08099",
+        "GATOR_RCS_LISTENING_PORT=-8099",
+        "GATOR_RCS_LISTENING_PORT=8099.0",
+        "gator_rcs_listening_port=8099",
+        // A zerolog line whose message happens to contain the text is not the report.
+        bridgeLogLine("INF", "GATOR_RCS_LISTENING_PORT=8099", {})
+    ]) {
+        assert.equal(readListeningPortReport(line), null, JSON.stringify(line));
+    }
 });
 
 test("rcs sidecar reports unavailable when neither a binary nor the dev fallback resolves", async () => {
@@ -1267,7 +1442,8 @@ test("health reflects running + last /status; connected:false is NOT a fault", a
     assert.match(t.svc.health().detail ?? "", /not running/);
 
     await t.svc.start();
-    // The prompt probe settles before start() yields back to this test.
+    // The prompt probe starts when the child reports its port and settles one microtask later.
+    await Promise.resolve();
     assert.equal(t.svc.health().ok, true);
     assert.match(t.svc.health().detail ?? "", /responsive/);
 

@@ -10,7 +10,12 @@ import type { HealthStatus, Service } from "../core/lifecycle";
 import { discardOutboundResponse, readBoundedResponseText } from "../networking/outboundRequest";
 import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 
-/** The default loopback port the sidecar binds when none is configured. */
+/**
+ * The default loopback port the sidecar binds when none is configured. It stays fixed on purpose.
+ * After a bbd crash, an orphaned sidecar keeps holding this port while it finishes saving
+ * rcs-session.json, so a replacement cannot bind and open the same file until it is done (see
+ * packages/rcs-sidecar/README.md). An OS-chosen port would silently remove that fence.
+ */
 const DEFAULT_PORT = 8099;
 /** How often we poll the sidecar's `GET /status` to confirm liveness. */
 const HEALTH_POLL_MS = 15_000;
@@ -254,10 +259,14 @@ export interface RcsSidecarFault {
 interface ActiveRun {
     readonly generation: number;
     readonly child: ChildHandle;
+    /** This child's own bearer. Probes and cookie replays for this run use it, never another's. */
+    readonly secret: string;
     readonly exit: Promise<void>;
     resolveExit(): void;
     settled: boolean;
     intentionalStop: boolean;
+    /** False until this child reports, on its own stdout, that it holds the loopback port. */
+    listening: boolean;
     errorMetadata: string | null;
     nextStatusRevision: number;
     appliedStatusRevision: number;
@@ -382,6 +391,19 @@ function isCookieApplyAcknowledgement(value: unknown): boolean {
 const ANSI_ESCAPES = /\u001b\[[0-9;]*m/g;
 
 /**
+ * Read the one line gator-rcs prints on its stdout once its loopback listener is bound, exactly
+ * "GATOR_RCS_LISTENING_PORT=<port>". Return the port, or null for any other line (including a log
+ * line that merely contains this text).
+ */
+export function readListeningPortReport(rawLine: string): number | null {
+    const line = rawLine.replace(ANSI_ESCAPES, "").trim();
+    const digits = /^GATOR_RCS_LISTENING_PORT=([1-9][0-9]{0,4})$/.exec(line)?.[1];
+    if (digits === undefined) return null;
+    const port = Number(digits);
+    return port <= 65535 ? port : null;
+}
+
+/**
  * The bridge's own fixed log sentences that bbd copies into its log, so RCS sign-in and
  * connection trouble is visible in bbd.log. Each one is copied exactly from a `Msg("…")` call in
  * packages/rcs-sidecar/*.go (a test checks this). No sentence is another sentence followed by a
@@ -475,8 +497,13 @@ export function readForwardableSidecarLine(rawLine: string): { level: "info" | "
  * passed), copies only the bridge's own fixed log sentences ({@link FORWARDED_SIDECAR_MESSAGES})
  * and records only safe metadata about other stdout/stderr output, health-polls `GET /status` to
  * confirm liveness, and relaunches a crashed child with capped exponential backoff — but never after
- * an intentional `stop()`. The per-boot bearer `secret` and the chosen `port` are exposed via
- * getters so later prompts (pairing ops, the RcsListener) can reach the sidecar's HTTP API.
+ * an intentional `stop()`.
+ *
+ * Each child gets its own bearer, made when it is launched. bbd sends a child nothing (no bearer, no
+ * cookies, no `/status` probe) until that child reports on its own stdout pipe that it holds the
+ * loopback port, because any local program could have bound the port first. Only then do
+ * `isRunning()`, the `port`/`secret` getters and `baseUrl()` let the pairing ops, the RcsListener and
+ * the other RCS clients reach the sidecar's HTTP API.
  *
  * Gated on config `rcsEnabled`: when disabled `start()` is a no-op and `health()` reports
  * skipped, exactly like the tunnel's "does nothing when disabled" path. The sidecar answers
@@ -491,7 +518,6 @@ export class RcsSidecarService implements Service {
     readonly #statusProbe: StatusProbe;
     readonly #now: () => number;
     readonly #port: number;
-    readonly #secret: string;
     #run: ActiveRun | null = null;
     #generation = 0;
     readonly #requestAuthorityInvalidationListeners = new Set<() => void>();
@@ -537,8 +563,6 @@ export class RcsSidecarService implements Service {
         this.#deps = deps;
         this.#port = deps.port ?? DEFAULT_PORT;
         this.#acceptStagedCookies = hasSecureSessionCandidate(deps.sessionFile);
-        // A fresh per-boot bearer the child requires on every request. Never persisted.
-        this.#secret = randomBytes(24).toString("hex");
         this.#spawn = deps.spawn ?? spawnNodeSidecar;
         this.#statusProbe = deps.statusProbe ?? defaultStatusProbe;
         this.#now = deps.now ?? (() => Date.now());
@@ -627,19 +651,31 @@ export class RcsSidecarService implements Service {
         this.#cancelCookieReplay(undefined, false);
     }
 
-    /** The loopback port the sidecar binds — later prompts build `http://127.0.0.1:${port}`. */
+    /**
+     * The current child, but only once it has reported that it holds its port, and not while it is
+     * being stopped. Everything other code uses to reach the sidecar comes from this run.
+     */
+    #listeningRun(): ActiveRun | null {
+        const run = this.#run;
+        return run !== null && run.listening && !run.intentionalStop ? run : null;
+    }
+
+    /** The loopback port of the child that reported holding it, or 0 while there is none. */
     get port(): number {
-        return this.#port;
+        return this.#listeningRun() !== null ? this.#port : 0;
     }
 
-    /** The per-boot bearer secret every request to the sidecar must carry. */
+    /** The bearer of the child that reported holding its port, or "" while there is none. */
     get secret(): string {
-        return this.#secret;
+        return this.#listeningRun()?.secret ?? "";
     }
 
-    /** Base URL for the sidecar's HTTP API (loopback only). */
+    /**
+     * Base URL for the sidecar's HTTP API (loopback only). Port 0 cannot be connected to, so a
+     * caller that skipped isRunning() fails instead of reaching another program on the real port.
+     */
     baseUrl(): string {
-        return `http://127.0.0.1:${this.#port}`;
+        return `http://127.0.0.1:${this.port}`;
     }
 
     /** Monotonic child-process identity used to bind delayed outbound admissions to one run. */
@@ -668,10 +704,10 @@ export class RcsSidecarService implements Service {
 
     /** True only while the owned child is still admitted for sidecar requests. */
     isRunning(): boolean {
-        const run = this.#run;
-        // An intentional stop retains process ownership until exit/close, but readiness must close
-        // before SIGTERM so callers cannot admit work to a child that refresh is terminating.
-        return run !== null && !run.intentionalStop;
+        // A new child is not admitted until it reports that it holds its port. An intentional stop
+        // retains process ownership until exit/close, but readiness must close before SIGTERM so
+        // callers cannot admit work to a child that refresh is terminating.
+        return this.#listeningRun() !== null;
     }
 
     /** The last `GET /status` we observed (null before the first successful poll). */
@@ -694,10 +730,10 @@ export class RcsSidecarService implements Service {
     }
 
     /** Build a minimal child environment, then inject only the sidecar's explicit contract. */
-    #childEnv(): NodeJS.ProcessEnv {
+    #childEnv(secret: string): NodeJS.ProcessEnv {
         return minimalChildProcessEnv(this.#deps.environment, {
             BBD_RCS_PORT: String(this.#port),
-            BBD_RCS_SECRET: this.#secret,
+            BBD_RCS_SECRET: secret,
             BBD_RCS_SESSION_FILE: this.#deps.sessionFile,
             BBD_RCS_LOG_LEVEL: this.#deps.logLevel ?? "info",
             // The unused stdin pipe is a parent lifeline: EOF means this supervisor exited.
@@ -734,13 +770,16 @@ export class RcsSidecarService implements Service {
 
         this.#stopped = false;
         this.#logSafely("info", () => `starting rcs sidecar on loopback port ${this.#port}`);
+        // A new bearer for each child, so a bearer seen by anything else is useless for the next
+        // child. It is never persisted.
+        const secret = randomBytes(24).toString("hex");
         const child = this.#spawn(command.cmd, command.args, {
-            env: this.#childEnv(),
+            env: this.#childEnv(secret),
             cwd: command.cwd,
             // Keep stdin open without sending data; the OS closes it even on supervisor SIGKILL.
             stdio: ["pipe", "pipe", "pipe"]
         });
-        const run = this.#createRun(child);
+        const run = this.#createRun(child, secret);
         this.#lastStatusResponsive = false;
         this.#run = run;
 
@@ -753,6 +792,14 @@ export class RcsSidecarService implements Service {
             const otherLines: string[] = [];
             for (const line of output.split(/\r\n|\r|\n/)) {
                 if (!/\S/.test(line)) continue;
+                // The child's "I hold the port" line is handled here, and neither forwarded nor counted.
+                if (source === "stdout") {
+                    const reported = readListeningPortReport(line);
+                    if (reported !== null) {
+                        this.#acceptListeningPort(run, reported);
+                        continue;
+                    }
+                }
                 const forwarded = readForwardableSidecarLine(line);
                 if (forwarded) this.#logSafely(forwarded.level, () => forwarded.text);
                 else otherLines.push(line);
@@ -790,7 +837,7 @@ export class RcsSidecarService implements Service {
         this.#startHealthPoll();
     }
 
-    #createRun(child: ChildHandle): ActiveRun {
+    #createRun(child: ChildHandle, secret: string): ActiveRun {
         let resolveExit!: () => void;
         const exit = new Promise<void>(resolve => {
             resolveExit = resolve;
@@ -798,10 +845,12 @@ export class RcsSidecarService implements Service {
         return {
             generation: ++this.#generation,
             child,
+            secret,
             exit,
             resolveExit,
             settled: false,
             intentionalStop: false,
+            listening: false,
             errorMetadata: null,
             nextStatusRevision: 0,
             appliedStatusRevision: 0,
@@ -811,6 +860,23 @@ export class RcsSidecarService implements Service {
 
     #ownsRun(run: ActiveRun): boolean {
         return this.#run === run && this.#generation === run.generation;
+    }
+
+    /**
+     * The child said, on its own stdout pipe, that it holds a loopback port. If that is the port we
+     * asked for, the child is now running: probe it at once (which may replay staged cookies) and
+     * let other RCS clients reach it. A late report from an old child, or one naming another port,
+     * changes nothing.
+     */
+    #acceptListeningPort(run: ActiveRun, port: number): void {
+        if (!this.#ownsRun(run) || run.settled || run.intentionalStop || this.#stopped || run.listening) return;
+        if (port !== this.#port) {
+            this.#logSafely("warn", () => "rcs sidecar reported an unexpected port; ignoring it");
+            return;
+        }
+        run.listening = true;
+        this.#logSafely("info", () => "rcs sidecar reported that it holds its loopback port");
+        this.#admitStatusProbe();
     }
 
     #ownsCookieReplay(replay: ActiveCookieReplay): boolean {
@@ -881,7 +947,8 @@ export class RcsSidecarService implements Service {
     }
 
     /**
-     * Apply cookies staged while the child was down, once it answers `/status` again.
+     * Apply cookies staged while the child was down, once it answers `/status` again. Only a child
+     * that has reported holding its port may receive them.
      * Cleared BEFORE the await so a slow apply can't be replayed by the next poll tick; on
      * failure we re-stage only if nothing newer arrived meanwhile.
      */
@@ -891,6 +958,7 @@ export class RcsSidecarService implements Service {
             !cookies ||
             !this.#acceptStagedCookies ||
             !this.#ownsRun(run) ||
+            !run.listening ||
             run.settled ||
             run.intentionalStop ||
             this.#stopped
@@ -928,7 +996,13 @@ export class RcsSidecarService implements Service {
             .then(() => {
                 const replayCookies = replay.cookies;
                 if (!this.#ownsCookieReplay(replay) || replayCookies === null) return false;
-                return apply(this.baseUrl(), this.#secret, replayCookies, replay.controller.signal).then(() => true);
+                // The replay's own run's port and bearer, so cookies can never reach another child.
+                return apply(
+                    `http://127.0.0.1:${this.#port}`,
+                    replay.run.secret,
+                    replayCookies,
+                    replay.controller.signal
+                ).then(() => true);
             })
             .then(applied => {
                 if (!applied || !this.#ownsCookieReplay(replay)) return;
@@ -961,14 +1035,13 @@ export class RcsSidecarService implements Service {
             this.#healthTimer = setInterval(() => this.#admitStatusProbe(), this.#deps.healthPollMs ?? HEALTH_POLL_MS);
             this.#healthTimer.unref?.();
         }
-        // Every child generation gets a prompt probe, including crash replacements that reuse the
-        // process-wide interval. The run-local lease below still prevents physical overlap.
-        this.#admitStatusProbe();
+        // Each child's first, prompt probe runs when it reports its port (#acceptListeningPort).
     }
 
     #admitStatusProbe(): void {
         const run = this.#run;
-        if (!run || run.intentionalStop || this.#stopped || run.statusProbe) return;
+        // Never probe, and so never send the bearer, before the child proves it holds the port.
+        if (!run || !run.listening || run.intentionalStop || this.#stopped || run.statusProbe) return;
 
         const lease: ActiveStatusProbe = {
             controller: new AbortController(),
@@ -998,7 +1071,12 @@ export class RcsSidecarService implements Service {
         stagingGeneration: number
     ): Promise<void> {
         try {
-            const candidate = await this.#statusProbe(this.baseUrl(), this.#secret, lease.controller.signal);
+            // This run's own port and bearer, so a late probe can never mix up two children.
+            const candidate = await this.#statusProbe(
+                `http://127.0.0.1:${this.#port}`,
+                run.secret,
+                lease.controller.signal
+            );
             if (
                 lease.controller.signal.aborted ||
                 !this.#ownsRun(run) ||
@@ -1310,6 +1388,14 @@ export class RcsSidecarService implements Service {
                 ok: false,
                 detail: "rcs sidecar is not running",
                 classification: { state: "unhealthy", requirement }
+            };
+        }
+        // Also what a gator-rcs binary older than this check shows: it never prints the port line.
+        if (!run.listening) {
+            return {
+                ok: false,
+                detail: "rcs sidecar has not reported its loopback port yet",
+                classification: { state: "degraded", requirement }
             };
         }
         if (!status) {
