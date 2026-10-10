@@ -1,12 +1,14 @@
 import path from "node:path";
 import { types as utilTypes } from "node:util";
+import { formatStartupCause } from "../bootstrap/startupFailure";
 import type { HealthStatus, Service } from "../core/lifecycle";
+import type { Logger } from "../core/logger";
 import {
     isRcsAttemptGuid,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX,
     RCS_TEMP_GUID_MAX_BYTES
 } from "../rcs/rcsAttemptCorrelation";
-import { IdempotencyCache } from "./IdempotencyCache";
+import { IdempotencyCache, type IdempotencyPersistence } from "./IdempotencyCache";
 import { isFaceTimeLinkSuccessMarker } from "../private-api/FaceTimeLinkCreator";
 import { isFaceTimeCallStartSuccessMarker } from "../private-api/FaceTimeCallStarter";
 import { isValidIMessageTextAcknowledgement } from "../private-api/IMessageTextSender";
@@ -134,6 +136,8 @@ export interface SendIdempotencyCompositionOptions {
     readonly ttlMs: number;
     /** Deterministic clock seam for durable expiry/restart tests. */
     readonly now?: () => number;
+    /** Gets one warning for each send-history file that could not be opened. Production passes it. */
+    readonly logger?: Logger;
 }
 
 export interface SendIdempotencyComposition {
@@ -146,39 +150,84 @@ export interface SendIdempotencyComposition {
     close(): void;
 }
 
-/** Own both durable send-deduplication databases as one lifecycle unit. */
-export function composeSendIdempotency(options: SendIdempotencyCompositionOptions): SendIdempotencyComposition {
-    const sendStore = new SqliteIdempotencyStore<unknown>(
-        path.join(options.directory, "send-idempotency.db"),
-        isSendReplayValue
-    );
-    const send = new IdempotencyCache<unknown>({
-        ttlMs: options.ttlMs,
-        maxEntries: SEND_IDEMPOTENCY_MAX_ENTRIES,
-        persistence: sendStore,
-        now: options.now
-    });
+/**
+ * Stands in for a send-history file that could not be opened. It refuses every send, so nothing is
+ * sent without a send history.
+ */
+function unavailableSendHistory(): IdempotencyPersistence<unknown> {
+    const refuse = (): never => {
+        throw new Error("send history is unavailable");
+    };
+    return {
+        load: () => [],
+        lookup: refuse,
+        reserve: refuse,
+        settleProvisional: refuse,
+        settleSuccess: refuse,
+        settleFailure: refuse,
+        remove: refuse,
+        isOpen: () => false,
+        close: () => {}
+    };
+}
 
-    let scheduled: IdempotencyCache<unknown>;
-    let scheduledStore: SqliteIdempotencyStore<unknown>;
+/**
+ * Own both durable send-deduplication databases as one lifecycle unit. Each file is opened on its
+ * own. A file that cannot be opened no longer stops Gator: its sends are refused (or, for scheduled
+ * messages, wait) until Gator restarts with a working file, and the send-idempotency row is Degraded.
+ * Both constructors close a half-opened file before they throw.
+ */
+export function composeSendIdempotency(options: SendIdempotencyCompositionOptions): SendIdempotencyComposition {
+    let sendHistoryFailed = false;
+    let send: IdempotencyCache<unknown>;
     try {
-        scheduledStore = new SqliteIdempotencyStore<unknown>(
-            path.join(options.directory, "scheduled-send-idempotency.db"),
-            isScheduledReplayValue
+        send = new IdempotencyCache<unknown>({
+            ttlMs: options.ttlMs,
+            maxEntries: SEND_IDEMPOTENCY_MAX_ENTRIES,
+            now: options.now,
+            persistence: new SqliteIdempotencyStore<unknown>(
+                path.join(options.directory, "send-idempotency.db"),
+                isSendReplayValue
+            )
+        });
+    } catch (error) {
+        sendHistoryFailed = true;
+        options.logger?.warn(
+            "send history: send-idempotency.db could not be opened, so sends from phones are refused " +
+                "(receiving messages still works) until Gator restarts with a working file; " +
+                formatStartupCause(error)
+        );
+        send = new IdempotencyCache<unknown>({
+            ttlMs: options.ttlMs,
+            maxEntries: SEND_IDEMPOTENCY_MAX_ENTRIES,
+            now: options.now,
+            persistence: unavailableSendHistory()
+        });
+    }
+
+    let scheduledHistoryFailed = false;
+    let scheduled: IdempotencyCache<unknown>;
+    try {
+        scheduled = new IdempotencyCache<unknown>({
+            ttlMs: options.ttlMs,
+            now: options.now,
+            persistence: new SqliteIdempotencyStore<unknown>(
+                path.join(options.directory, "scheduled-send-idempotency.db"),
+                isScheduledReplayValue
+            )
+        });
+    } catch (error) {
+        scheduledHistoryFailed = true;
+        options.logger?.warn(
+            "send history: scheduled-send-idempotency.db could not be opened, so scheduled messages wait and " +
+                "stay pending until Gator restarts with a working file; " +
+                formatStartupCause(error)
         );
         scheduled = new IdempotencyCache<unknown>({
             ttlMs: options.ttlMs,
-            persistence: scheduledStore,
-            now: options.now
+            now: options.now,
+            persistence: unavailableSendHistory()
         });
-    } catch (error) {
-        // Preserve the scheduled-cache construction failure while releasing the first database.
-        try {
-            send.close();
-        } catch {
-            // The construction failure is the startup authority.
-        }
-        throw error;
     }
 
     let closeRequested = false;
@@ -197,8 +246,15 @@ export function composeSendIdempotency(options: SendIdempotencyCompositionOption
         }
         if (firstError !== undefined) throw firstError;
     };
-    const health = (): HealthStatus =>
-        !closeRequested && sendStore.isOpen() && scheduledStore.isOpen()
+    const health = (): HealthStatus => {
+        if (!closeRequested && (sendHistoryFailed || scheduledHistoryFailed)) {
+            return {
+                ok: false,
+                detail: "Send idempotency persistence is unavailable for some sends; they are refused or paused",
+                classification: { state: "degraded", requirement: "required" }
+            };
+        }
+        return !closeRequested && send.isPersistenceAvailable() && scheduled.isPersistenceAvailable()
             ? {
                   ok: true,
                   detail: "Send idempotency persistence is active",
@@ -209,6 +265,7 @@ export function composeSendIdempotency(options: SendIdempotencyCompositionOption
                   detail: "Send idempotency persistence is unavailable",
                   classification: { state: "unhealthy", requirement: "required" }
               };
+    };
 
     return {
         send,

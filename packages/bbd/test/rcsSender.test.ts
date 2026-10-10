@@ -8,7 +8,11 @@ import { buildActionOperations, type RcsChatCache } from "../src/api/operations/
 import { executeOperation } from "../src/api/execute";
 import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
 import { composeSendIdempotency } from "../src/messaging/composeSendIdempotency";
-import { IdempotencyCache, IdempotencyOutcomeUnknownError } from "../src/messaging/IdempotencyCache";
+import {
+    IdempotencyCache,
+    IdempotencyCacheError,
+    IdempotencyOutcomeUnknownError
+} from "../src/messaging/IdempotencyCache";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import {
     isRetryableRcsSendError,
@@ -958,7 +962,20 @@ test("durable RCS replay values remain bound to their database key and attempt t
         } finally {
             db.close();
         }
-        assert.throws(() => composeSendIdempotency({ directory: dir, ttlMs: 60_000 }), /invalid replay value/);
+        // The tampered row is never replayed. Its file can no longer be loaded, so the whole send
+        // history refuses every send (it used to stop Gator at startup instead).
+        const reopened = composeSendIdempotency({ directory: dir, ttlMs: 60_000 });
+        try {
+            assert.equal(reopened.send.isPersistenceAvailable(), false);
+            await assert.rejects(
+                reopened.send.run("logical-two", "request-two", async () => {
+                    throw new Error("a refused send history must not run work");
+                }),
+                error => error instanceof IdempotencyCacheError && error.type === "idempotency_persistence_unavailable"
+            );
+        } finally {
+            reopened.close();
+        }
     } finally {
         await fs.rm(dir, { recursive: true, force: true });
     }

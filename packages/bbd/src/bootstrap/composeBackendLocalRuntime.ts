@@ -56,7 +56,8 @@ export function composeBackendLocalRuntime(options: BackendLocalRuntimeOptions):
 
     const sendIdempotencyRuntime = composeSendIdempotency({
         directory: options.sendIdempotencyDirectory,
-        ttlMs: options.readSendIdempotencyTtlMs()
+        ttlMs: options.readSendIdempotencyTtlMs(),
+        logger: options.logger
     });
     const sendIdempotency = sendIdempotencyRuntime.send;
     const scheduledSendIdempotency = sendIdempotencyRuntime.scheduled;
