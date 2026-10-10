@@ -1950,6 +1950,49 @@ test("messages retention removed are not stored, announced or walked again", asy
     }
 });
 
+test("a quiet chat's expired messages stay expired after more newer ids expire than the cache holds", async () => {
+    // Chat a is quiet: its messages 1..3 expire first. Later 101..103 expire in chat b, which is
+    // more ids than the cache holds (maxMessages 2). The daily check re-reads each chat's newest
+    // page, and for a that is still 1..3. Google ids rise across all chats, so a quiet chat's ids
+    // are the lowest, and a cap on the expired-id list would drop them first and bring them back.
+    const firstCached = 1_000_000;
+    const day = 24 * 60 * 60_000;
+    let retentionNow = firstCached;
+    const h = harness({
+        now: 25 * 60 * 60_000, // past the daily check for both chats
+        storeOptions: { now: () => retentionNow, maxMessages: 2 },
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("a", "3"), conv("b", "103")],
+            "folder=archive": [],
+            "/conversations/a/messages": { messages: ["3", "2", "1"].map(id => message(id, "a")) },
+            "/conversations/b/messages": { messages: ["103", "102", "101"].map(id => message(id, "b")) }
+        }
+    });
+    try {
+        for (const id of ["1", "2", "3"]) h.store.upsertMessage(message(id, "a"));
+        h.store.recordSweep("a", { outcome: "clean", newMax: 3, newMaxTsMs: 30, deep: true, now: 0 });
+        retentionNow = firstCached + 91 * day;
+        assert.equal(h.store.runRetention().ageRemoved, 3, "a's messages expire");
+
+        for (const id of ["101", "102", "103"]) h.store.upsertMessage(message(id, "b"));
+        h.store.recordSweep("b", { outcome: "clean", newMax: 103, newMaxTsMs: 1030, deep: true, now: 0 });
+        retentionNow = firstCached + 182 * day;
+        assert.equal(h.store.runRetention().ageRemoved, 3, "then b's messages expire");
+
+        await h.rec.tick();
+        assert.equal(h.calls.filter(call => call.includes("/messages")).length, 2, "each chat's newest page was read");
+        assert.deepEqual(
+            h.recovered.map(r => r.id),
+            [],
+            "no expired message is announced again"
+        );
+        for (const id of ["1", "2", "3"]) assert.equal(h.store.getMessage(id), undefined, `${id} stays expired`);
+    } finally {
+        h.cleanup();
+    }
+});
+
 /**
  * AN EMPTY PAGE CARRYING A NEXT CURSOR ENDED THE SWEEP AS `clean`, advancing the watermark over
  * ground that was never read. Google can return an empty page mid-walk; end-of-history is the

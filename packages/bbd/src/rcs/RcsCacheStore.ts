@@ -1766,8 +1766,8 @@ export class RcsCacheStore {
      * rows can carry 1970 or 0 timestamps. Non-numeric ids fall back to first-cache time.
      *
      * Attachments (including decryption keys), reactions, and journal rows are deleted with their
-     * message. The removed ids (no content) are remembered in `rcs_expired_messages`, newest
-     * `maxMessages` only, so a sweep that reads them from the phone again does not store them again.
+     * message. The removed ids (no content) are remembered in `rcs_expired_messages`, so a sweep
+     * that reads them from the phone again does not store them again.
      * Forward/backfill cursor tables deliberately survive: deleting them would make the
      * reconciler re-download intentionally expired history. When journaled history is removed, the
      * existing generation UUID rotates once to preserve an unambiguous reset boundary for any
@@ -1854,20 +1854,14 @@ export class RcsCacheStore {
                     const messagesRemoved = ageRemoved + countRemoved;
 
                     // Remember the removed ids (no content), so a sweep that reads them from the
-                    // phone again does not store them again. Keep only the newest maxMessages ids.
+                    // phone again does not store them again. The list has no cap: any id dropped
+                    // from it could come back and be announced as new. Unpair or a new phone
+                    // empties it.
                     this.#sqlite
                         .prepare(
                             "INSERT OR IGNORE INTO rcs_expired_messages (msg_id) SELECT msg_id FROM rcs_retention_pruned"
                         )
                         .run();
-                    this.#sqlite
-                        .prepare(
-                            `DELETE FROM rcs_expired_messages WHERE msg_id IN (
-                         SELECT msg_id FROM rcs_expired_messages
-                         ORDER BY CAST(msg_id AS INTEGER) DESC, msg_id DESC
-                         LIMIT -1 OFFSET ?)`
-                        )
-                        .run(this.#maxMessages);
 
                     let dependentRowsRemoved = 0;
                     for (const sql of [

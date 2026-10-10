@@ -3208,41 +3208,6 @@ test("the count cap compares ids as numbers", () => {
     }
 });
 
-test("the expired-id list is bounded", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-expired-bound-"));
-    const dbPath = path.join(dir, "rcs.db");
-    const firstCached = 1_000_000;
-    let now = firstCached;
-    let store: RcsCacheStore | undefined;
-    try {
-        store = new RcsCacheStore(dbPath, { now: () => now, maxMessages: 2 });
-        for (const id of ["1", "2"]) store.upsertMessage(msg({ messageID: id }));
-        now = firstCached + 10 * RETENTION_DAY_MS;
-        for (const id of ["3", "4"]) store.upsertMessage(msg({ messageID: id }));
-        // Two retention passes expire two messages each; the list must stay bounded across passes.
-        now = firstCached + 91 * RETENTION_DAY_MS;
-        assert.equal(store.runRetention().ageRemoved, 2);
-        now = firstCached + 101 * RETENTION_DAY_MS;
-        assert.equal(store.runRetention().ageRemoved, 2);
-        store.close();
-        store = undefined;
-
-        const raw = new Database(dbPath, { readonly: true });
-        try {
-            assert.deepEqual(
-                raw.prepare("SELECT msg_id FROM rcs_expired_messages ORDER BY msg_id").pluck().all(),
-                ["3", "4"],
-                "only the newest maxMessages expired ids are kept"
-            );
-        } finally {
-            raw.close();
-        }
-    } finally {
-        store?.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
 // ---- regressions found by the adversarial review of Phase 3 (all previously shipping bugs) ----
 
 /**
