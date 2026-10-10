@@ -11,11 +11,16 @@ import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledM
 import { composeScheduledMessages } from "../src/scheduled/composeScheduledMessages";
 import { buildScheduledOperations } from "../src/api/operations/scheduledOperations";
 import { executeOperation } from "../src/api/execute";
+import { UploadStagingError } from "../src/api/attachmentUploadRoutes";
 import { MessageDispatchError, MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
-import { IdempotencyCache, type IdempotencyPersistence } from "../src/messaging/IdempotencyCache";
+import {
+    IdempotencyCache,
+    IdempotencyCacheError,
+    type IdempotencyPersistence
+} from "../src/messaging/IdempotencyCache";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
@@ -2870,4 +2875,274 @@ test("a scheduler whose send history could not be opened keeps due messages pend
                 "scheduler: paused because scheduled-send-idempotency.db could not be opened; due messages stay pending"
         }
     ]);
+});
+
+const NARROW_CHAT = "iMessage;-;+15551234567";
+const SCHEDULED_BUSY_WARNING =
+    "scheduler: a due message waits because attachment uploads or the send history are busy; " +
+    "retrying on later ticks for up to 15 minutes; status=503";
+
+/**
+ * A due narrow scheduled JPEG, and a sender that records each handoff to Messages. `attachmentData:
+ * null` stores the row without its bytes; `handoffError` makes every handoff fail after it started.
+ */
+async function dueNarrowAttachment(
+    options: { scheduledFor?: number; attachmentData?: string | null; handoffError?: Error } = {}
+) {
+    const store = new InMemoryScheduledMessageStore();
+    const attachmentData =
+        options.attachmentData === undefined
+            ? Buffer.from([0xff, 0xd8, 0xff, 0x00]).toString("base64")
+            : options.attachmentData;
+    const created = await store.create({
+        chatGuid: NARROW_CHAT,
+        text: "",
+        scheduledFor: options.scheduledFor ?? 1000,
+        method: "narrow-attachment",
+        attachmentName: "photo.jpg",
+        ...(attachmentData !== null ? { attachmentData } : {})
+    });
+    const handoffs: string[] = [];
+    const sender = {
+        canSendNarrowAttachment: () => true,
+        sendNarrowAttachmentFile: async (input: { filePath: string }) => {
+            handoffs.push(input.filePath);
+            if (options.handoffError) throw options.handoffError;
+            return { guid: "GUID", viaPrivateApi: true };
+        }
+    } as unknown as MessageSender;
+    return { store, id: created.id, handoffs, sender };
+}
+
+/** Stages like FakeAttachmentStager, except that its first `busyCalls` calls find every upload slot taken. */
+class BusyAttachmentStager extends FakeAttachmentStager {
+    #busyCalls: number;
+
+    constructor(busyCalls: number) {
+        super();
+        this.#busyCalls = busyCalls;
+    }
+
+    override async stage(name: string, data: Buffer) {
+        if (this.#busyCalls > 0) {
+            this.#busyCalls -= 1;
+            throw new UploadStagingError("staging_object_limit", "too many attachment uploads are already in progress");
+        }
+        return super.stage(name, data);
+    }
+}
+
+/** A stager that refuses every attachment as too large, which no retry can fix. */
+class TooLargeAttachmentStager extends FakeAttachmentStager {
+    override async stage(): Promise<never> {
+        throw new UploadStagingError("staging_request_too_large", "upload exceeds the maximum staging capacity");
+    }
+}
+
+test("a scheduled attachment waits while uploads are busy and is sent on the next tick", async () => {
+    const { store, id, handoffs, sender } = await dueNarrowAttachment();
+    const capture = makeSchedulerLogCapture();
+    const scheduler = new Scheduler(store, sender, capture.logger, {
+        now: () => 5000,
+        idempotency: new IdempotencyCache<unknown>({ now: () => 5000 }),
+        attachmentStager: new BusyAttachmentStager(1),
+        isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+    });
+
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal((await store.get(id))!.status, "pending", "before this fix it was marked failed");
+    assert.deepEqual(handoffs, [], "nothing reached Messages");
+
+    assert.equal(await scheduler.tick(), 1, "the next tick retries through the same ledger key");
+    assert.equal((await store.get(id))!.status, "sent");
+    assert.deepEqual(handoffs, ["/test-secure-staging/photo.jpg"]);
+    assertReviewedSchedulerLogs(capture, [{ level: "warn", message: SCHEDULED_BUSY_WARNING }]);
+});
+
+test("a scheduled attachment that stays busy for two ticks warns once, then is sent", async () => {
+    const { store, id, handoffs, sender } = await dueNarrowAttachment();
+    const capture = makeSchedulerLogCapture();
+    const scheduler = new Scheduler(store, sender, capture.logger, {
+        now: () => 5000,
+        idempotency: new IdempotencyCache<unknown>({ now: () => 5000 }),
+        attachmentStager: new BusyAttachmentStager(2),
+        isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+    });
+
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal((await store.get(id))!.status, "pending");
+    assert.equal(await scheduler.tick(), 1);
+    assert.equal((await store.get(id))!.status, "sent");
+    assert.equal(handoffs.length, 1);
+    assertReviewedSchedulerLogs(capture, [{ level: "warn", message: SCHEDULED_BUSY_WARNING }]);
+});
+
+test("a scheduled attachment still busy 15 minutes after its time is marked failed", async () => {
+    const { store, id, handoffs, sender } = await dueNarrowAttachment({ scheduledFor: 1000 });
+    let now = 1000 + 14 * 60_000;
+    const capture = makeSchedulerLogCapture();
+    const scheduler = new Scheduler(store, sender, capture.logger, {
+        now: () => now,
+        idempotency: new IdempotencyCache<unknown>({ now: () => now }),
+        attachmentStager: new BusyAttachmentStager(Number.POSITIVE_INFINITY),
+        isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+    });
+
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal((await store.get(id))!.status, "pending", "still waiting 14 minutes after its time");
+
+    now = 1000 + 16 * 60_000;
+    assert.equal(await scheduler.tick(), 0);
+    const failed = (await store.get(id))!;
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error, SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE, "the stored failure text is unchanged");
+    assert.deepEqual(handoffs, []);
+    assertReviewedSchedulerLogs(capture, [
+        { level: "warn", message: SCHEDULED_BUSY_WARNING },
+        { level: "error", message: "scheduler: send failed; terminalIntent=failed; completedParts=0; status=503" }
+    ]);
+});
+
+test("a scheduled message waits while its send history briefly refuses, then is sent once", async t => {
+    for (const type of ["idempotency_capacity_exhausted", "idempotency_persistence_unavailable"] as const) {
+        await t.test(type, async () => {
+            const store = new InMemoryScheduledMessageStore();
+            const created = await store.create({ chatGuid: "c", text: "send once", scheduledFor: 1000 });
+            const transport = new FakeTransport();
+            const idempotency = new IdempotencyCache<unknown>({ now: () => 5000 });
+            const realRun = idempotency.run.bind(idempotency);
+            let refusals = 1;
+            // Like the real run(), refuse before the work starts.
+            idempotency.run = (key, fingerprint, work) => {
+                if (refusals === 0) return realRun(key, fingerprint, work);
+                refusals -= 1;
+                return Promise.reject(new IdempotencyCacheError(type, "send idempotency is briefly unavailable"));
+            };
+            const capture = makeSchedulerLogCapture();
+            const scheduler = new Scheduler(store, senderWith(transport), capture.logger, {
+                now: () => 5000,
+                idempotency
+            });
+
+            assert.equal(await scheduler.tick(), 0);
+            assert.equal((await store.get(created.id))!.status, "pending", "before this fix it was marked failed");
+            assert.equal(transport.requests.length, 0);
+            assert.equal(await scheduler.tick(), 1);
+            assert.equal((await store.get(created.id))!.status, "sent");
+            assert.equal(transport.requests.length, 1, "sent exactly once");
+            assertReviewedSchedulerLogs(capture, [{ level: "warn", message: SCHEDULED_BUSY_WARNING }]);
+        });
+    }
+});
+
+test("a scheduled send that may have been sent, or cannot work, still fails at once (pinning: passes before and after)", async t => {
+    const cases = [
+        {
+            name: "a lost helper acknowledgement may have sent it, so it is never retried",
+            fixture: { handoffError: new MessageDispatchError("helper acknowledgement was lost") },
+            stager: new FakeAttachmentStager(),
+            handoffs: ["/test-secure-staging/photo.jpg"]
+        },
+        {
+            name: "missing attachment data cannot work",
+            fixture: { attachmentData: null },
+            stager: new FakeAttachmentStager(),
+            handoffs: []
+        },
+        {
+            name: "an attachment too large to stage cannot work",
+            fixture: {},
+            stager: new TooLargeAttachmentStager(),
+            handoffs: []
+        }
+    ];
+    for (const { name, fixture, stager, handoffs: expectedHandoffs } of cases) {
+        await t.test(name, async () => {
+            const { store, id, handoffs, sender } = await dueNarrowAttachment({ scheduledFor: 1000, ...fixture });
+            const scheduler = new Scheduler(store, sender, silent, {
+                now: () => 1000 + 60_000,
+                idempotency: new IdempotencyCache<unknown>({ now: () => 1000 + 60_000 }),
+                attachmentStager: stager,
+                isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+            });
+
+            assert.equal(await scheduler.tick(), 0);
+            const failed = (await store.get(id))!;
+            assert.equal(failed.status, "failed", "failed at once, one minute after its time");
+            assert.equal(failed.error, SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
+            assert.equal(await scheduler.tick(), 0);
+            assert.deepEqual(handoffs, expectedHandoffs, "never attempted again");
+        });
+    }
+});
+
+test("a waiting message that cannot be put back is left for startup recovery, like an unconfirmed terminal write", async t => {
+    for (const mode of ["not-current", "write-error"] as const) {
+        await t.test(mode, async () => {
+            const { store, id, handoffs, sender } = await dueNarrowAttachment();
+            const realReleaseClaim = store.releaseClaim.bind(store);
+            store.releaseClaim =
+                mode === "not-current"
+                    ? async () => false
+                    : async () => {
+                          throw schedulerPrivateError("release write rejected", "EIO");
+                      };
+            const capture = makeSchedulerLogCapture();
+            const scheduler = new Scheduler(store, sender, capture.logger, {
+                intervalMs: 60_000,
+                now: () => 5000,
+                idempotency: new IdempotencyCache<unknown>({ now: () => 5000 }),
+                attachmentStager: new BusyAttachmentStager(1),
+                isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+            });
+            try {
+                await scheduler.start();
+                await assert.rejects(scheduler.tick(), {
+                    name: "Error",
+                    message: SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE
+                });
+                assert.equal((await store.get(id))!.status, "sending", "nothing else rewrites the claim");
+                assert.deepEqual(scheduler.health(), {
+                    ok: false,
+                    detail: "scheduled-message scheduler has an unconfirmed terminal write",
+                    classification: { state: "degraded", requirement: "required" }
+                });
+                assertReviewedSchedulerLogs(
+                    capture,
+                    [
+                        { level: "warn", message: SCHEDULED_BUSY_WARNING },
+                        {
+                            level: "error",
+                            message:
+                                "scheduler: a waiting message could not be put back in the queue; " +
+                                "it is retried after Gator restarts; " +
+                                (mode === "not-current" ? "reason=not-current" : "code=EIO errno=5")
+                        }
+                    ],
+                    [id]
+                );
+            } finally {
+                await scheduler.stop();
+            }
+
+            // A restart's startup recovery returns the row to pending, and it is then sent once.
+            store.releaseClaim = realReleaseClaim;
+            const restarted = new Scheduler(store, sender, silent, {
+                intervalMs: 60_000,
+                now: () => 5000,
+                idempotency: new IdempotencyCache<unknown>({ now: () => 5000 }),
+                attachmentStager: new FakeAttachmentStager(),
+                isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+            });
+            try {
+                await restarted.start();
+                assert.equal(await restarted.tick(), 1);
+            } finally {
+                await restarted.stop();
+            }
+            assert.equal((await store.get(id))!.status, "sent");
+            assert.deepEqual(handoffs, ["/test-secure-staging/photo.jpg"]);
+        });
+    }
 });

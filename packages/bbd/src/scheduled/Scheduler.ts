@@ -1,8 +1,9 @@
+import { UploadStagingError } from "../api/attachmentUploadRoutes";
 import type { Logger } from "../core/logger";
 import type { HealthStatus } from "../core/lifecycle";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import { messageDispatchMayHaveOccurred, type AttachmentStager, type MessageSender } from "../messaging/MessageSender";
-import type { IdempotencyCache, IdempotencyLease } from "../messaging/IdempotencyCache";
+import { IdempotencyCacheError, type IdempotencyCache, type IdempotencyLease } from "../messaging/IdempotencyCache";
 import { idempotencyFingerprint } from "../messaging/idempotencyFingerprint";
 import {
     appleScriptCannotHonor,
@@ -35,6 +36,22 @@ export interface SchedulerOptions {
 const DEFAULT_CHANGE_NOTIFICATION_TIMEOUT_MS = 5_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const SCHEDULER_TICK_OVERDUE_MS = 60_000;
+/** How long after its time a message whose send found everything busy is still retried. */
+const SCHEDULED_BUSY_RETRY_MS = 15 * 60_000;
+
+/**
+ * True only for errors thrown before anything is handed to Messages that usually clear within
+ * minutes: every attachment upload slot is taken (or staging is briefly unavailable), or the send
+ * history is full or briefly cannot be used. A retry goes through the same ledger key, so it can
+ * never send twice.
+ */
+function isBusyBeforeSending(error: unknown): boolean {
+    return (
+        (error instanceof UploadStagingError && error.retryable) ||
+        (error instanceof IdempotencyCacheError &&
+            (error.type === "idempotency_capacity_exhausted" || error.type === "idempotency_persistence_unavailable"))
+    );
+}
 
 interface CompletedScheduledPart {
     key: string;
@@ -78,8 +95,11 @@ type TerminalPersistenceOutcome = "committed" | "reconciled" | "not-current" | "
  * from a persisted `scheduledFor`, a restart resumes correctly (the legacy
  * ScheduledMessagesService used calendar-naive math; due-by-timestamp avoids that).
  *
- * While the scheduled send history (scheduled-send-idempotency.db) could not be opened, ticks send
- * nothing and due messages stay pending, because Gator cannot prove they were not already sent.
+ * A send that provably sent nothing because attachment uploads or the send history were busy goes
+ * back to pending and is retried on later ticks for up to 15 minutes after its time; every other
+ * failure is marked failed as before. While the scheduled send history
+ * (scheduled-send-idempotency.db) could not be opened, ticks send nothing and due messages stay
+ * pending, because Gator cannot prove they were not already sent.
  */
 export class Scheduler {
     readonly #store: ScheduledMessageStore;
@@ -108,6 +128,11 @@ export class Scheduler {
     #terminalWriteUnconfirmed = false;
     /** Set once ticks found the scheduled send history unavailable, so the pause is logged once. */
     #pausedForSendHistory = false;
+    /**
+     * Occurrences (`id:scheduledFor`) that waited during the last tick, used only to warn once per
+     * occurrence. Kept in memory and never logged.
+     */
+    #postponed = new Set<string>();
 
     constructor(store: ScheduledMessageStore, sender: MessageSender, logger: Logger, opts: SchedulerOptions = {}) {
         this.#store = store;
@@ -687,6 +712,43 @@ export class Scheduler {
         this.#confirmCompleted(completedParts);
     }
 
+    /**
+     * Put a claimed message back to pending after a send that provably sent nothing because
+     * attachment uploads or the send history were busy. Later ticks retry it with the same ledger
+     * key. Edits and deletes refuse rows in `sending`, so a failed release is not a normal race: it is
+     * handled like an unconfirmed terminal write, and startup recovery returns the row to pending.
+     */
+    async #postpone(claimed: ScheduledMessage, cause: unknown, stillPostponed: Set<string>): Promise<void> {
+        const occurrence = `${claimed.id}:${claimed.scheduledFor}`;
+        if (!this.#postponed.has(occurrence)) {
+            this.#logSafely(
+                "warn",
+                () =>
+                    "scheduler: a due message waits because attachment uploads or the send history are busy; " +
+                    "retrying on later ticks for up to 15 minutes; " +
+                    formatSafeErrorMetadata(cause)
+            );
+        }
+        stillPostponed.add(occurrence);
+        let released = false;
+        let releaseError: unknown;
+        try {
+            released = await this.#store.releaseClaim(claimed.id, claimed.scheduledFor);
+        } catch (error) {
+            releaseError = error;
+        }
+        if (!released) {
+            this.#logSafely(
+                "error",
+                () =>
+                    "scheduler: a waiting message could not be put back in the queue; it is retried after Gator restarts; " +
+                    (releaseError === undefined ? "reason=not-current" : formatSafeErrorMetadata(releaseError))
+            );
+            this.#terminalWriteUnconfirmed = true;
+            throw new Error(SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
+        }
+    }
+
     /** Send every currently-due message; returns the count sent. */
     tick(): Promise<number> {
         if (this.#stopping) return Promise.resolve(0);
@@ -713,96 +775,117 @@ export class Scheduler {
         const dueAt = this.#now();
         const due = await this.#store.due(dueAt);
         let sent = 0;
-        for (const candidate of due) {
-            // Claim returns the CURRENT due row, not the earlier due() snapshot. If an edit changed
-            // its content, this send uses the edit; if it moved scheduledFor past the cutoff, claim
-            // returns null. A concurrent tick also gets null after the first pending->sending win.
-            const claim = await this.#store.claim(candidate.id, dueAt);
-            if (!claim) continue;
-            const { message: msg, attachmentData } = claim;
-            const completedParts: CompletedScheduledPart[] = [];
-            let terminalIntent: TerminalIntent;
-            try {
-                // New API writes reject this combination. Keep the dispatch boundary defensive for
-                // legacy/corrupt rows too: silently switching an AppleScript request to Private API,
-                // or dropping subject/effect/reply fidelity, would send something the user did not
-                // authorize.
-                if (msg.method === "apple-script" && appleScriptCannotHonor(msg)) {
-                    throw new Error(
-                        "scheduled apple-script message contains unsupported attachment or subject/effect/reply fidelity"
-                    );
-                }
-                const occurrence = {
-                    id: msg.id,
-                    chatGuid: msg.chatGuid,
-                    text: msg.text,
-                    scheduledFor: msg.scheduledFor,
-                    schedule: msg.schedule,
-                    subject: msg.subject,
-                    method: msg.method,
-                    effectId: msg.effectId,
-                    selectedMessageGuid: msg.selectedMessageGuid,
-                    partIndex: msg.partIndex,
-                    attachmentName: msg.attachmentName
-                };
-                // Carry the stored send fidelity (subject/effect/reply/partIndex) and chosen
-                // transport into the send. The store rejects unknown persisted method values before
-                // dispatch; a genuinely absent method keeps the sender's normal Private-API-first behavior.
-                const method = msg.method === "narrow-attachment" ? undefined : msg.method;
-                if (msg.attachmentName) {
-                    // Only the separately admitted narrow mode may dispatch a stored attachment.
-                    // Legacy private-api rows remain inert; captions go in the SAME message.
-                    if (msg.method !== "narrow-attachment") {
-                        throw new Error("legacy scheduled attachment transport is retired");
+        // Rebuilt every tick, so an occurrence that no longer waits is forgotten.
+        const stillPostponed = new Set<string>();
+        try {
+            for (const candidate of due) {
+                // Claim returns the CURRENT due row, not the earlier due() snapshot. If an edit changed
+                // its content, this send uses the edit; if it moved scheduledFor past the cutoff, claim
+                // returns null. A concurrent tick also gets null after the first pending->sending win.
+                const claim = await this.#store.claim(candidate.id, dueAt);
+                if (!claim) continue;
+                const { message: msg, attachmentData } = claim;
+                const completedParts: CompletedScheduledPart[] = [];
+                let terminalIntent: TerminalIntent;
+                try {
+                    // New API writes reject this combination. Keep the dispatch boundary defensive for
+                    // legacy/corrupt rows too: silently switching an AppleScript request to Private API,
+                    // or dropping subject/effect/reply fidelity, would send something the user did not
+                    // authorize.
+                    if (msg.method === "apple-script" && appleScriptCannotHonor(msg)) {
+                        throw new Error(
+                            "scheduled apple-script message contains unsupported attachment or subject/effect/reply fidelity"
+                        );
                     }
-                    const data = attachmentData;
-                    if (!data) throw new Error("scheduled attachment data is missing or empty");
-                    const key = `scheduled:${msg.id}:${msg.scheduledFor}:attachment`;
-                    const completed = await this.#sendPart(key, "scheduled-attachment", { ...occurrence, data }, () =>
-                        this.#sendNarrowScheduledAttachment(msg, data)
-                    );
-                    if (completed) completedParts.push(completed);
-                } else {
-                    if (msg.method === "narrow-attachment") {
-                        throw new Error("scheduled narrow attachment data is missing");
+                    const occurrence = {
+                        id: msg.id,
+                        chatGuid: msg.chatGuid,
+                        text: msg.text,
+                        scheduledFor: msg.scheduledFor,
+                        schedule: msg.schedule,
+                        subject: msg.subject,
+                        method: msg.method,
+                        effectId: msg.effectId,
+                        selectedMessageGuid: msg.selectedMessageGuid,
+                        partIndex: msg.partIndex,
+                        attachmentName: msg.attachmentName
+                    };
+                    // Carry the stored send fidelity (subject/effect/reply/partIndex) and chosen
+                    // transport into the send. The store rejects unknown persisted method values before
+                    // dispatch; a genuinely absent method keeps the sender's normal Private-API-first behavior.
+                    const method = msg.method === "narrow-attachment" ? undefined : msg.method;
+                    if (msg.attachmentName) {
+                        // Only the separately admitted narrow mode may dispatch a stored attachment.
+                        // Legacy private-api rows remain inert; captions go in the SAME message.
+                        if (msg.method !== "narrow-attachment") {
+                            throw new Error("legacy scheduled attachment transport is retired");
+                        }
+                        const data = attachmentData;
+                        if (!data) throw new Error("scheduled attachment data is missing or empty");
+                        const key = `scheduled:${msg.id}:${msg.scheduledFor}:attachment`;
+                        const completed = await this.#sendPart(
+                            key,
+                            "scheduled-attachment",
+                            { ...occurrence, data },
+                            () => this.#sendNarrowScheduledAttachment(msg, data)
+                        );
+                        if (completed) completedParts.push(completed);
+                    } else {
+                        if (msg.method === "narrow-attachment") {
+                            throw new Error("scheduled narrow attachment data is missing");
+                        }
+                        const key = `scheduled:${msg.id}:${msg.scheduledFor}:text`;
+                        const completed = await this.#sendPart(key, "scheduled-text", occurrence, tempGuid =>
+                            this.#sender.sendText({
+                                chatGuid: msg.chatGuid,
+                                text: msg.text,
+                                subject: msg.subject,
+                                effectId: msg.effectId,
+                                selectedMessageGuid: msg.selectedMessageGuid,
+                                partIndex: msg.partIndex,
+                                method,
+                                tempGuid
+                            })
+                        );
+                        if (completed) completedParts.push(completed);
                     }
-                    const key = `scheduled:${msg.id}:${msg.scheduledFor}:text`;
-                    const completed = await this.#sendPart(key, "scheduled-text", occurrence, tempGuid =>
-                        this.#sender.sendText({
-                            chatGuid: msg.chatGuid,
-                            text: msg.text,
-                            subject: msg.subject,
-                            effectId: msg.effectId,
-                            selectedMessageGuid: msg.selectedMessageGuid,
-                            partIndex: msg.partIndex,
-                            method,
-                            tempGuid
-                        })
-                    );
-                    if (completed) completedParts.push(completed);
+                    // Capture one completion time and reuse it in the conditional write and any
+                    // read-after-error proof. Recurrence catch-up uses that same instant.
+                    const sentAt = this.#now();
+                    const next = this.#nextFuture(msg.scheduledFor, msg.schedule, sentAt);
+                    terminalIntent =
+                        next == null
+                            ? { kind: "sent", sentAt }
+                            : { kind: "rescheduled", nextScheduledFor: next, sentAt };
+                } catch (e) {
+                    // Nothing was sent, and uploads or the send history were only busy: wait for a
+                    // later tick instead of failing the message for good, for up to 15 minutes.
+                    if (
+                        completedParts.length === 0 &&
+                        isBusyBeforeSending(e) &&
+                        dueAt - msg.scheduledFor < SCHEDULED_BUSY_RETRY_MS
+                    ) {
+                        await this.#postpone(msg, e, stillPostponed);
+                        continue;
+                    }
+                    await this.#recordFailure(msg, completedParts, e);
+                    continue;
                 }
-                // Capture one completion time and reuse it in the conditional write and any
-                // read-after-error proof. Recurrence catch-up uses that same instant.
-                const sentAt = this.#now();
-                const next = this.#nextFuture(msg.scheduledFor, msg.schedule, sentAt);
-                terminalIntent =
-                    next == null ? { kind: "sent", sentAt } : { kind: "rescheduled", nextScheduledFor: next, sentAt };
-            } catch (e) {
-                await this.#recordFailure(msg, completedParts, e);
-                continue;
-            }
 
-            // Terminal persistence is outside the delivery catch. A lost markSent/reschedule
-            // response can be reconciled, but an unproved outcome must never be overwritten by a
-            // broad id-only markFailed fallback.
-            const outcome = await this.#persistTerminal(msg, terminalIntent);
-            if (outcome !== "committed" && outcome !== "reconciled") {
-                this.#terminalWriteUnconfirmed = true;
-                throw new Error(SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
+                // Terminal persistence is outside the delivery catch. A lost markSent/reschedule
+                // response can be reconciled, but an unproved outcome must never be overwritten by a
+                // broad id-only markFailed fallback.
+                const outcome = await this.#persistTerminal(msg, terminalIntent);
+                if (outcome !== "committed" && outcome !== "reconciled") {
+                    this.#terminalWriteUnconfirmed = true;
+                    throw new Error(SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
+                }
+                await this.#notifyChange();
+                this.#confirmCompleted(completedParts);
+                sent++;
             }
-            await this.#notifyChange();
-            this.#confirmCompleted(completedParts);
-            sent++;
+        } finally {
+            this.#postponed = stillPostponed;
         }
         return sent;
     }
