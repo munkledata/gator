@@ -1182,7 +1182,11 @@ export class RcsCacheStore {
                  msg_id TEXT PRIMARY KEY,
                  seq    INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS rcs_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`
+             CREATE TABLE IF NOT EXISTS rcs_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             -- Ids (no content) of messages retention removed, so a later sweep does not store them
+             -- again. ensureExactRcsIndexes checks only its own index list, and an older Gator
+             -- ignores an extra table.
+             CREATE TABLE IF NOT EXISTS rcs_expired_messages (msg_id TEXT PRIMARY KEY);`
                     );
                     ensureExactRcsIndexes(sqlite);
                     const migratedAt = this.#retentionNow();
@@ -1736,7 +1740,9 @@ export class RcsCacheStore {
      * `(cached_at_ms, ts_ms, id)` descending.
      *
      * Attachments (including decryption keys), reactions, and journal rows are deleted with their
-     * message. Forward/backfill cursor tables deliberately survive: deleting them would make the
+     * message. The removed ids (no content) are remembered in `rcs_expired_messages`, newest
+     * `maxMessages` only, so a sweep that reads them from the phone again does not store them again.
+     * Forward/backfill cursor tables deliberately survive: deleting them would make the
      * reconciler re-download intentionally expired history. When journaled history is removed, the
      * existing generation UUID rotates once to preserve an unambiguous reset boundary for any
      * consumer of the journal API. That API is not currently exposed by a production route, so this
@@ -1820,6 +1826,22 @@ export class RcsCacheStore {
                         )
                         .run(this.#maxMessages).changes;
                     const messagesRemoved = ageRemoved + countRemoved;
+
+                    // Remember the removed ids (no content), so a sweep that reads them from the
+                    // phone again does not store them again. Keep only the newest maxMessages ids.
+                    this.#sqlite
+                        .prepare(
+                            "INSERT OR IGNORE INTO rcs_expired_messages (msg_id) SELECT msg_id FROM rcs_retention_pruned"
+                        )
+                        .run();
+                    this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_expired_messages WHERE msg_id IN (
+                         SELECT msg_id FROM rcs_expired_messages
+                         ORDER BY CAST(msg_id AS INTEGER) DESC, msg_id DESC
+                         LIMIT -1 OFFSET ?)`
+                        )
+                        .run(this.#maxMessages);
 
                     let dependentRowsRemoved = 0;
                     for (const sql of [
@@ -2011,6 +2033,10 @@ export class RcsCacheStore {
             const conversationsRemoved = this.#sqlite.prepare("DELETE FROM rcs_conversations").run().changes;
             const cursorsRemoved = this.#sqlite.prepare("DELETE FROM rcs_cursor").run().changes;
             const syncStatesRemoved = this.#sqlite.prepare("DELETE FROM rcs_sync_state").run().changes;
+            // Unpair, a new phone and a new pairing all clear the expired ids, because message ids
+            // only mean something within one pairing. The file swap below would drop them too, but
+            // if that swap fails, this emptied file stays in use.
+            this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
 
             this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)").run(randomUUID());
             this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seq', '0')").run();
@@ -2630,8 +2656,12 @@ export class RcsCacheStore {
      * It then delegates to the same already-classified write path as the live upsert, so the
      * attachment COALESCE merge — which is what stops a keyless re-delivery erasing a learned
      * decryption key — remains shared rather than duplicated.
+     *
+     * A message that retention already removed is skipped and returns `expired: true` without
+     * writing: a history read must not bring back intentionally expired content or restart its
+     * retention clock.
      */
-    upsertMessageFromSweep(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
+    upsertMessageFromSweep(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean; expired?: boolean } {
         const classified = classifyMessageForPersistence(msg);
         if (!classified) throw new Error(INVALID_MESSAGE_SNAPSHOT_MESSAGE);
         msg = classified;
@@ -2648,7 +2678,13 @@ export class RcsCacheStore {
             .from(rcsMessagesTable)
             .where(eq(rcsMessagesTable.id, msg.messageID))
             .get();
-        if (!existing) return this.#upsertClassifiedMessage(msg);
+        if (!existing) {
+            const expired = this.#sqlite
+                .prepare("SELECT 1 FROM rcs_expired_messages WHERE msg_id = ?")
+                .get(msg.messageID);
+            if (expired !== undefined) return { isNew: false, changed: false, expired: true };
+            return this.#upsertClassifiedMessage(msg);
+        }
 
         const guarded: RcsSidecarMessage = { ...msg };
         const existingStatusPair = classifyRcsMessageStatusPair(

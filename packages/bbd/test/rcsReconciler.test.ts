@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
-import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { RcsCacheStore, type RcsCacheStoreOptions } from "../src/rcs/RcsCacheStore";
 import { RcsListener } from "../src/rcs/RcsListener";
 import { RcsPhoneEpochGate } from "../src/rcs/RcsPhoneEpochGate";
 import { ConfigService, type ConfigEvents } from "../src/config/ConfigService";
@@ -96,9 +96,11 @@ function harness(opts: {
     /** Most tests model one already-known phone; null exercises first-observation migration. */
     initialPhoneId?: string | null;
     resetPhoneEpoch?: (phoneId: string, providerEpoch: string, store: RcsCacheStore) => Promise<boolean>;
+    /** Cache options, e.g. a separate retention clock. */
+    storeOptions?: RcsCacheStoreOptions;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
-    const store = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const store = new RcsCacheStore(path.join(dir, "rcs.db"), opts.storeOptions);
     const phoneEpochGate = new RcsPhoneEpochGate();
     if (opts.initialPhoneId !== null) {
         const initialPhoneId = opts.initialPhoneId ?? "p1";
@@ -1863,6 +1865,65 @@ test("a failed page-2 fetch resumes without walking the whole history", async ()
         const done = h.store.getSyncState("c1")!;
         assert.equal(done.outcome, "clean");
         assert.equal(done.hwMsgId, 400);
+    } finally {
+        h.cleanup();
+    }
+});
+
+// ---- messages that retention removed stay removed (A08a-2) ----
+
+test("messages retention removed are not stored, announced or walked again", async () => {
+    // We held and had proven 1..60. Retention has since removed all of them, 90 days after they
+    // were first cached, and then 61 reaches the phone. The sweep must store and announce only 61.
+    // The expired messages must not come back with a fresh retention clock, be announced as new,
+    // have their media downloaded or reactions restored, or keep the walk going as "new" ground.
+    const firstCached = 1_000_000;
+    let retentionNow = firstCached;
+    const phone = range(1, 61);
+    const h = harness({
+        storeOptions: { now: () => retentionNow },
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "61")],
+            "folder=archive": [],
+            "/conversations/c1/messages": (url: string) => {
+                const page = phonePage(phone, url) as { messages: RcsSidecarMessage[]; cursor?: string };
+                const withMedia = page.messages.map(m => ({
+                    ...m,
+                    attachments: [
+                        {
+                            mediaID: `media-${m.messageID}`,
+                            mimeType: "image/jpeg",
+                            fileName: "a.jpg",
+                            decryptionKey: "a2V5"
+                        }
+                    ],
+                    reactions: [{ emoji: "👍", sender: "+15550001" }]
+                }));
+                return { ...page, messages: withMedia };
+            }
+        }
+    });
+    try {
+        for (const id of range(1, 60)) h.store.upsertMessage(message(String(id), "c1"));
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 60, newMaxTsMs: 600, deep: true, now: 1_000_000 });
+        retentionNow = firstCached + 91 * 24 * 60 * 60_000;
+        assert.equal(h.store.runRetention().ageRemoved, 60, "retention removed every stored message");
+
+        await h.rec.tick();
+        assert.deepEqual(
+            h.recovered.map(r => r.id),
+            ["61"],
+            "only the new message is announced"
+        );
+        assert.equal(h.store.getMessage("60"), undefined, "an expired message is not stored again");
+        assert.deepEqual(h.prefetched, ["61:media-61"], "an expired message's media is not downloaded again");
+        assert.deepEqual(h.store.getReactions("60"), [], "nor are its reactions restored");
+        const pages = h.calls.filter(call => call.includes("/conversations/c1/messages"));
+        assert.equal(pages.length, 2, "the second page holds only expired ids, so the walk stops there");
+        const st = h.store.getSyncState("c1")!;
+        assert.equal(st.outcome, "clean");
+        assert.equal(st.hwMsgId, 61);
     } finally {
         h.cleanup();
     }

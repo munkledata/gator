@@ -3053,6 +3053,116 @@ test("RCS retention rolls back and reports failure when dependent deletion canno
     }
 });
 
+const RETENTION_DAY_MS = 24 * 60 * 60_000;
+
+test("a message retention removed is not stored again by a sweep", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-expired-"));
+    const firstCached = 1_000_000;
+    let now = firstCached;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(path.join(dir, "rcs.db"), { now: () => now });
+        for (const id of ["10", "11", "12"]) store.upsertMessage(msg({ messageID: id }));
+        now = firstCached + 91 * RETENTION_DAY_MS;
+        assert.equal(store.runRetention().ageRemoved, 3);
+
+        // A sweep reads the expired message from the phone again. Retention removed it on
+        // purpose, so it must not come back with a fresh retention clock.
+        assert.deepEqual(store.upsertMessageFromSweep(msg({ messageID: "10" })), {
+            isNew: false,
+            changed: false,
+            expired: true
+        });
+        assert.equal(store.getMessage("10"), undefined);
+        assert.equal(store.upsertMessageFromSweep(msg({ messageID: "13" })).isNew, true, "a new message still is");
+
+        // Message ids only mean something within one pairing, so unpair forgets the expired ids.
+        store.clearForUnpair();
+        assert.equal(store.upsertMessageFromSweep(msg({ messageID: "10" })).isNew, true);
+        assert.ok(store.getMessage("10"));
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a failed unpair file swap still forgets the expired ids", { concurrency: false }, () => {
+    // Unpair empties every table in one transaction and then swaps in a fresh database file. If the
+    // swap fails, the emptied old file stays in use, so the expired ids must be emptied in that same
+    // transaction. Otherwise sweeps would skip the next pairing's messages that reuse those ids.
+    // (Pins the new expired-id cleanup; before this change there were no expired ids to forget.)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-expired-swap-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
+    const originalRenameSync = fs.renameSync;
+    const originalRenameDescriptor = Object.getOwnPropertyDescriptor(fs, "renameSync");
+    assert.ok(originalRenameDescriptor);
+    const firstCached = 1_000_000;
+    let now = firstCached;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath, { now: () => now });
+        store.upsertMessage(msg({ messageID: "10" }));
+        now = firstCached + 91 * RETENTION_DAY_MS;
+        assert.equal(store.runRetention().ageRemoved, 1);
+
+        Object.defineProperty(fs, "renameSync", {
+            ...originalRenameDescriptor,
+            value: ((...args: Parameters<typeof fs.renameSync>) => {
+                const source = path.basename(String(args[0]));
+                const destination = path.resolve(String(args[1]));
+                if (source.startsWith(".rcs.db-reset-") && destination === canonicalDbPath) {
+                    throw new Error("injected database rotation failure");
+                }
+                return Reflect.apply(originalRenameSync, fs, args);
+            }) as typeof fs.renameSync
+        });
+        assert.throws(() => store?.clearForUnpair(), /injected database rotation failure/);
+        Object.defineProperty(fs, "renameSync", originalRenameDescriptor);
+
+        assert.equal(store.upsertMessageFromSweep(msg({ messageID: "10" })).isNew, true);
+    } finally {
+        Object.defineProperty(fs, "renameSync", originalRenameDescriptor);
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("the expired-id list is bounded", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-expired-bound-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const firstCached = 1_000_000;
+    let now = firstCached;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath, { now: () => now, maxMessages: 2 });
+        for (const id of ["1", "2"]) store.upsertMessage(msg({ messageID: id }));
+        now = firstCached + 10 * RETENTION_DAY_MS;
+        for (const id of ["3", "4"]) store.upsertMessage(msg({ messageID: id }));
+        // Two retention passes expire two messages each; the list must stay bounded across passes.
+        now = firstCached + 91 * RETENTION_DAY_MS;
+        assert.equal(store.runRetention().ageRemoved, 2);
+        now = firstCached + 101 * RETENTION_DAY_MS;
+        assert.equal(store.runRetention().ageRemoved, 2);
+        store.close();
+        store = undefined;
+
+        const raw = new Database(dbPath, { readonly: true });
+        try {
+            assert.deepEqual(
+                raw.prepare("SELECT msg_id FROM rcs_expired_messages ORDER BY msg_id").pluck().all(),
+                ["3", "4"],
+                "only the newest maxMessages expired ids are kept"
+            );
+        } finally {
+            raw.close();
+        }
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 // ---- regressions found by the adversarial review of Phase 3 (all previously shipping bugs) ----
 
 /**

@@ -1239,7 +1239,11 @@ export class RcsReconciler implements Service {
     }
 
     /** Store one swept message + its reactions, fan it out, and journal it. */
-    #ingest(m: RcsSidecarMessage, generation: number, providerEpoch: string): { isNew: boolean; changed: boolean } {
+    #ingest(
+        m: RcsSidecarMessage,
+        generation: number,
+        providerEpoch: string
+    ): { isNew: boolean; changed: boolean; expired?: boolean } {
         if (!this.#canReconcile(generation)) return { isNew: false, changed: false };
         // NEVER RESURRECT A DELETED MESSAGE. libgm's MESSAGE_DELETED (status 300) falls into
         // shortStatus's `>= 100 -> "received"` bucket, so a tombstone reaches us looking like an
@@ -1250,6 +1254,9 @@ export class RcsReconciler implements Service {
         if (m.statusRaw === "MESSAGE_DELETED") return { isNew: false, changed: false };
         try {
             const res = this.#deps.cache.upsertMessageFromSweep(m);
+            // Retention already removed this message, so do not restore its reactions, announce
+            // it, or download its media again. Because it is not new, the walk can stop here.
+            if (res.expired) return res;
             // Only replace reactions when the incoming snapshot is non-empty: an empty list is
             // indistinguishable from "no data" on this path, and wiping a live snapshot would be
             // a regression caused by the recovery itself.
