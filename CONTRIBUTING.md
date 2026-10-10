@@ -98,7 +98,10 @@ in `rcs-session.json`), a PEM private key, an AWS, GitHub, Google or Slack token
 `*session.json`, `.env`, key files (`*.pem`, `*.p12`, `*.pfx`, `*.keystore`, keychains), databases
 (`*.db`, `*.sqlite`, `*.sqlite3` and their `-wal`/`-shm`/`-journal` files), `*-private.*` and
 anything under `FindMyKeys/`. File names are checked for binary files too. The root `.gitignore`
-also ignores Gator's state files, so a copied app-state folder does not show up in `git status`.
+also ignores the state files that hold credentials or messages (databases, `*session.json`,
+`FindMyKeys/` and key files), so those do not show up in `git status`. Still never copy Gator's
+app-state folder into the repository: its other folders, such as `cache/` and `error-reports/`, are
+not ignored.
 
 The guard reads the staged diff with fixed options, so personal git settings such as `diff.noprefix`,
 `diff.external`, `core.quotePath` or `core.bigFileThreshold` cannot change what it sees. It also reads

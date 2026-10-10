@@ -1262,7 +1262,10 @@ and clients retry automatically. Signed-in connections never count. Only local r
 `X-Forwarded-For` header at all, such as the local dashboard's, are not limited per address. Requests
 whose `X-Forwarded-For` bbd cannot use (a junk entry, more than 32 entries, more than 4 KB, or only
 loopback addresses) are limited too: they all share one allowance of 8. A flood from many addresses
-still needs an edge rate limit at the proxy.
+can still fill the 64 slots: per-address limits, here or at the proxy, only raise how many addresses
+that takes. This limit also assumes IPv4: one IPv6 machine usually owns a whole /64 block of
+addresses, so revisit it before Gator is published over IPv6 (an AAAA record). Closing the gap fully
+needs the phone app to sign in before it opens a Socket.IO connection, which is a phone-app change.
 
 Authentication finishes before the client receives `connect`. Missing, invalid, locked-out, or revoked
 credentials produce `connect_error`; clients must not wait for a later `unauthorized` event.

@@ -35,6 +35,7 @@ release/
 *.sqlite3
 *-private.*
 **/FindMyKeys/
+*.pem
 *.p12
 *.pfx
 *.keystore

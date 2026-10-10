@@ -431,6 +431,8 @@ export async function readBoundedResponseBytes(
  * (127.0.0.1, or 0.0.0.0 in LAN mode), so always name it by 127.0.0.1, which reaches it in both cases.
  * With "localhost", Chromium tries the IPv6 address [::1] first, where any other local program could
  * listen and would then receive the dashboard, its session header and the local-admin token.
+ * In LAN mode macOS still lets another program bind the more specific 127.0.0.1:<port> ahead of
+ * bbd's 0.0.0.0 listener, so this protection is complete only with LAN mode off.
  */
 export function daemonOrigin(port: number): string {
     return `http://127.0.0.1:${port}`;

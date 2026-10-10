@@ -157,8 +157,9 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 **Reach the admin dashboard privately** (it's no longer on the public URL):
 
 - open the **Gator app window** directly on the Mac, or
-- tunnel over SSH/Tailscale: `ssh -L 1235:localhost:1235 bubbles@100.88.163.43`, then open
-  `http://localhost:1235` in your browser.
+- share the Mac's screen (for example macOS Screen Sharing over Tailscale) and use the Gator window
+  there. A browser tunnel to port 1235 does not work: the dashboard signs in only inside the Gator
+  window (it has no login page), so a plain browser cannot load its data.
 
 **Revert to serving the dashboard publicly** (not recommended): restore a
 `~/caddy/caddyfile.json.bak-*` backup and reload.
