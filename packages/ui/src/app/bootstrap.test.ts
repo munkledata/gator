@@ -32,6 +32,7 @@ vi.mock("./utils/IpcUtils", () => ({
 }));
 vi.mock("./utils/WebhooksApi", () => ({ listWebhooks: vi.fn() }));
 
+import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubbles/admin-contract";
 import {
     checkPermissions,
     getAlerts,
@@ -44,6 +45,7 @@ import { ApiError } from "lib/apiClient";
 import { listWebhooks } from "./utils/WebhooksApi";
 import BootstrapReducer, {
     acceptLiveConfigSnapshot,
+    acceptLiveVersionedConfigSnapshot,
     bootstrapApplication,
     BOOTSTRAP_RESOURCE_TIMEOUT_MS,
     refreshAlertsFromEvent,
@@ -53,7 +55,7 @@ import BootstrapReducer, {
     selectFailedBootstrapResources,
     selectProblemBootstrapResources
 } from "./bootstrap";
-import { createConfigPersistenceListener } from "./configPersistence";
+import { createConfigPersistenceListener, serverConfigSnapshotReceived } from "./configPersistence";
 import type { ConfigValueMap } from "./configContract";
 import ConfigReducer, { setConfig } from "./slices/ConfigSlice";
 import ConfigMutationReducer from "./slices/ConfigMutationSlice";
@@ -123,6 +125,20 @@ const notificationItem = (id: string, message: string, timestamp: number) => ({
     message,
     timestamp: new Date(timestamp),
     read: false
+});
+
+// Two daemon boots ("generations"). Each boot numbers its saved config changes 1, 2, 3, ...
+const GEN_A = "11111111-1111-4111-8111-111111111111";
+const GEN_B = "22222222-2222-4222-8222-222222222222";
+
+// What the daemon's GET /api/v1/config/snapshot and its live config-snapshot event carry.
+const versionedSnapshot = (
+    generation: string,
+    revision: number,
+    overrides: Partial<ConfigSnapshotResult["config"]> = {}
+): ConfigSnapshotResult => ({
+    authority: { generation, revision },
+    config: { ...SANITIZED_CONFIG_FIXTURE, ...overrides }
 });
 
 const makeStore = () => {
@@ -1027,5 +1043,146 @@ describe("application bootstrap coordinator", () => {
         ]);
         expect("permissions" in store.getState().config).toBe(false);
         expect("private_api_requirements" in store.getState().config).toBe(false);
+    });
+});
+
+describe("versioned config authority (the path production uses)", () => {
+    // The tests above answer the snapshot route with 404 to reach the legacy path. A shipped
+    // daemon always serves it, so production starts here, at generation A revision 4.
+    beforeEach(() => {
+        mockGetConfigSnapshot.mockResolvedValue(versionedSnapshot(GEN_A, 4, { socketPort: 2468 }));
+    });
+
+    const bootstrapVersioned = async () => {
+        const store = makeStore();
+        await store.dispatch(bootstrapApplication());
+        return store;
+    };
+
+    it("loads startup config from the versioned snapshot without the legacy reads", async () => {
+        const store = await bootstrapVersioned();
+
+        expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
+        expect(mockGetConfig).not.toHaveBeenCalled();
+        expect(mockAdminGetConfig).not.toHaveBeenCalled();
+        expect(selectBootstrapPhase(store.getState())).toBe("ready");
+        expect(store.getState().config.socket_port).toBe(2468);
+    });
+
+    it("applies a newer same-generation event and ignores equal and older revisions", async () => {
+        const store = await bootstrapVersioned();
+        const startingConfigRevision = store.getState().bootstrap.configRevision ?? 0;
+
+        store.dispatch(
+            acceptLiveVersionedConfigSnapshot(
+                versionedSnapshot(GEN_A, 5, { serverAddress: "https://new.example.test" })
+            )
+        );
+
+        expect(store.getState().config.server_address).toBe("https://new.example.test");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 5 });
+        expect(store.getState().bootstrap.configRevision).toBe(startingConfigRevision + 1);
+
+        store.dispatch(
+            acceptLiveVersionedConfigSnapshot(
+                versionedSnapshot(GEN_A, 5, { serverAddress: "https://equal.example.test" })
+            )
+        );
+        store.dispatch(
+            acceptLiveVersionedConfigSnapshot(
+                versionedSnapshot(GEN_A, 3, { serverAddress: "https://older.example.test" })
+            )
+        );
+
+        expect(store.getState().config.server_address).toBe("https://new.example.test");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 5 });
+        expect(store.getState().bootstrap.configRevision).toBe(startingConfigRevision + 1);
+    });
+
+    it("rereads a new daemon generation before showing its values", async () => {
+        const store = await bootstrapVersioned();
+        const reread = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(reread.promise);
+
+        // Revision numbers restart when the daemon restarts, so an event from another generation
+        // is never compared with the current revision. It only asks for a fresh read.
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_B, 2, { socketPort: 3579 })));
+
+        expect(store.getState().config.socket_port).toBe(2468);
+        expect(store.getState().bootstrap).toMatchObject({
+            configAuthority: { generation: GEN_A, revision: 4 },
+            configAuthorityRereadInFlight: true,
+            configAuthorityRereadTargetGeneration: GEN_B,
+            configAuthorityRereadTargetRevision: 2
+        });
+
+        reread.resolve(versionedSnapshot(GEN_B, 2, { socketPort: 3579 }));
+        await vi.waitFor(() => {
+            expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+        });
+
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_B, revision: 2 });
+        expect(store.getState().config.socket_port).toBe(3579);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+    });
+
+    it("never lets a legacy event replace versioned authority", async () => {
+        const store = await bootstrapVersioned();
+        const startingConfigRevision = store.getState().bootstrap.configRevision;
+
+        // The live legacy event a v2 daemon still sends, then the same downgrade sent straight
+        // to the reducer and the persistence listener.
+        store.dispatch(acceptLiveConfigSnapshot({ ...validConfigSnapshot(), socket_port: 4321 }));
+        store.dispatch(
+            serverConfigSnapshotReceived({
+                mode: "legacy",
+                items: [{ name: "socket_port", value: 4321, saveToDb: false }],
+                advanceRevision: true,
+                diagnostics: []
+            })
+        );
+
+        expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
+        expect(store.getState().bootstrap.configRevision).toBe(startingConfigRevision);
+        expect(store.getState().config.socket_port).toBe(2468);
+    });
+
+    it("reports a versioned event whose config is not an object and keeps the current authority", async () => {
+        const store = await bootstrapVersioned();
+
+        store.dispatch(
+            acceptLiveVersionedConfigSnapshot({
+                authority: { generation: GEN_A, revision: 5 },
+                config: "not an object"
+            } as never)
+        );
+
+        expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
+            "startup.config.invalid_versioned_update_ignored"
+        );
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
+        expect(store.getState().config.socket_port).toBe(2468);
+    });
+
+    it("ignores a snapshot dispatched straight to the reducer with an equal revision", async () => {
+        const store = await bootstrapVersioned();
+        const before = store.getState();
+
+        store.dispatch(
+            serverConfigSnapshotReceived({
+                mode: "versioned",
+                authority: { generation: GEN_A, revision: 4 },
+                items: [{ name: "socket_port", value: 9999, saveToDb: false }],
+                advanceRevision: true,
+                allowGenerationChange: false,
+                diagnostics: []
+            })
+        );
+
+        expect(store.getState().config).toEqual(before.config);
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
+        expect(store.getState().bootstrap.configRevision).toBe(before.bootstrap.configRevision);
     });
 });
