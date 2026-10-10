@@ -63,14 +63,12 @@ function formatSafeErrorMetadata(error: unknown): string {
 export type SafeShellErrorContext =
     | "unhandledRejection"
     | "uncaughtException"
-    | "autoLockFailed"
     | "backendRespawnFailed"
     | "backendStartupFailed";
 
 const CONTEXT_LABELS: Record<SafeShellErrorContext, string> = {
     unhandledRejection: "unhandledRejection",
     uncaughtException: "uncaughtException",
-    autoLockFailed: "auto-lock failed",
     backendRespawnFailed: "backend respawn failed",
     backendStartupFailed: "backend failed to start"
 };

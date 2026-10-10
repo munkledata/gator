@@ -188,9 +188,9 @@ test("Electron startup-log formatters omit private prose and identifier-shaped f
         status: 503
     });
 
-    for (const context of ["autoLockFailed", "backendRespawnFailed", "backendStartupFailed"] as const) {
+    for (const context of ["backendRespawnFailed", "backendStartupFailed"] as const) {
         const diagnostic = formatSafeShellError(context, error);
-        assert.match(diagnostic, /(?:auto-lock failed|backend (?:respawn failed|failed to start))/);
+        assert.match(diagnostic, /backend (?:respawn failed|failed to start)/);
         assert.match(diagnostic, /status=503/);
         assert.doesNotMatch(diagnostic, /PRIVATE_MESSAGE_CANARY|violet otter|stderr-secret|alice|private-message/);
     }
