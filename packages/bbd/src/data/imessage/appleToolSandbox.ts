@@ -17,11 +17,8 @@ import { minimalChildProcessEnv } from "../../core/childProcessEnv";
  * size, the original file served, no chat background). The tools never run unsandboxed.
  *
  * Checked on macOS 27 with synthetic files: sizes for PNG, JPEG, GIF, TIFF and HEIC; conversions
- * to JPEG, PNG and GIF; and aa list/extract all work. Two HEIC conversions are refused by this
- * sandbox (HEIC to PNG, and a resize that keeps HEIC) because they need the IOSurface kernel
- * driver, which the profile deliberately does not open; those requests serve the original file.
- * When that happens sips leaves one small (under 1 KB) temp file in the per-user temp folder,
- * which macOS clears on its own.
+ * to JPEG, PNG and GIF, from HEIC too and with resize; and aa list/extract all work. Decoding HEIC
+ * needs the IOSurface graphics driver, so sips conversions may open that one driver as well.
  */
 
 const execFileAsync = promisify(execFile);
@@ -61,6 +58,9 @@ export function appleToolSandboxProfile(tool: AppleToolRun["tool"], hasOutput: b
         lines.push(
             '(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/\\.?[0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+(-[A-Za-z0-9]+)?$"))'
         );
+        // Decoding HEIC needs the IOSurface graphics driver, which Apple's App Sandbox lets every
+        // sandboxed app open. Without it sips still exits 0 but writes an empty or all-black picture.
+        lines.push('(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))');
     }
     return lines.join("\n");
 }

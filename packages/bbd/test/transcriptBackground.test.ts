@@ -12,6 +12,7 @@ import {
     TRANSCRIPT_BACKGROUND_MAX_SOURCE_BYTES,
     type TranscriptBackgroundCommandRunner
 } from "../src/data/imessage/transcriptBackground";
+import { assertGrayPicture, writeGrayHeic } from "./fixtures/grayImages";
 
 const VALID_GUID = "A2EA440B-8005-460A-A0DC-3E5CC25F0DEB";
 const ARCHIVE_BACKGROUND_PATH = "output.layerStack/portrait-layer_background.HEIC";
@@ -344,28 +345,26 @@ test("resolveBackgroundJpeg: filters AppleArchive entries and caches only verifi
     }
 });
 
-test("resolveBackgroundJpeg: a real bounded AppleArchive produces one owner-only JPEG", async () => {
+test("resolveBackgroundJpeg: a real bounded AppleArchive produces one owner-only JPEG", async t => {
     const fixture = transcriptBackgroundFixture("tbg-real-archive-");
-    const archiveSource = path.join(fixture.root, "archive-source");
-    const layerDirectory = path.join(archiveSource, "output.layerStack");
-    fs.mkdirSync(layerDirectory, { recursive: true });
-    fs.writeFileSync(
-        path.join(layerDirectory, "portrait-layer_background.HEIC"),
-        Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-            "base64"
-        )
-    );
-    fs.unlinkSync(sourceArchivePath(fixture.messagesDir));
-    execFileSync("/usr/bin/aa", [
-        "archive",
-        "-d",
-        archiveSource,
-        "-o",
-        sourceArchivePath(fixture.messagesDir)
-    ]);
-
     try {
+        // A real HEIC, like the background Messages caches, made with plain sips as test setup.
+        const archiveSource = path.join(fixture.root, "archive-source");
+        const layerDirectory = path.join(archiveSource, "output.layerStack");
+        fs.mkdirSync(layerDirectory, { recursive: true });
+        if (!writeGrayHeic(path.join(layerDirectory, "portrait-layer_background.HEIC"))) {
+            t.skip("this Mac cannot encode HEIC");
+            return;
+        }
+        fs.unlinkSync(sourceArchivePath(fixture.messagesDir));
+        execFileSync("/usr/bin/aa", [
+            "archive",
+            "-d",
+            archiveSource,
+            "-o",
+            sourceArchivePath(fixture.messagesDir)
+        ]);
+
         const result = await resolveBackgroundJpeg({
             messagesDir: fixture.messagesDir,
             cacheDir: fixture.cacheDir,
@@ -378,6 +377,8 @@ test("resolveBackgroundJpeg: a real bounded AppleArchive produces one owner-only
         assert.equal(fs.statSync(output).mode & 0o777, 0o600);
         assert.equal(fs.statSync(output).nlink, 1);
         assert.deepEqual(fs.readdirSync(fixture.cacheDir), [`${VALID_GUID}.jpg`]);
+        // The cached JPEG holds the real picture, not an empty or all-black one.
+        assertGrayPicture(output, 64, 48);
     } finally {
         fs.rmSync(fixture.root, { recursive: true, force: true });
     }
