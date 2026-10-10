@@ -1,4 +1,4 @@
-import * as bplist from "bplist-parser";
+import { parseBoundedBplist } from "./boundedBplist";
 
 /**
  * Parse the chat.db `message.payload_data` BLOB of a URL balloon
@@ -130,7 +130,7 @@ export function parsePayloadData(blob: unknown): PayloadDataV1 | null {
     if (!Buffer.isBuffer(blob) || blob.length < 8) return null;
     if (blob.toString("utf8", 0, 6) !== "bplist") return null;
     try {
-        const archives = bplist.parseBuffer<unknown>(blob);
+        const archives = parseBoundedBplist(blob);
         if (!Array.isArray(archives)) return null;
         const urlData: UrlPreviewV1[] = [];
         for (const archive of archives) {

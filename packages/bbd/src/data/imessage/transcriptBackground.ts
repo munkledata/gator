@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import * as bplist from "bplist-parser";
 import { minimalChildProcessEnv } from "../../core/childProcessEnv";
 import {
     assertOwnerOnlyDirectory,
@@ -14,6 +13,7 @@ import {
     writeOwnerOnlyFileAtomic,
     type OwnerOnlyDirectory
 } from "../../core/ownerOnlyFs";
+import { parseBoundedBplist } from "./boundedBplist";
 
 const execFileAsync = promisify(execFile);
 
@@ -81,14 +81,15 @@ const GUID_RE = /^[A-Za-z0-9._-]{8,128}$/;
 /**
  * Pull the active background's channel GUID out of a chat's `properties` BLOB. The blob
  * is a plain binary plist (a flat dict, NOT an NSKeyedArchiver) whose `backgroundChannelGUID`
- * key is present iff the chat currently has a synced background. Returns null otherwise.
- * Sync (bplist-parser parseBuffer is synchronous) so it can run inside serializeChat.
+ * key is present iff the chat currently has a synced background. Returns null otherwise,
+ * including for a blob that would be too costly to parse. Sync (the bounded plist parse is
+ * synchronous) so it can run inside serializeChat.
  */
 export function extractBackgroundChannelGuid(propertiesBlob: unknown): string | null {
     if (!Buffer.isBuffer(propertiesBlob) || propertiesBlob.length < 8) return null;
     if (propertiesBlob.toString("utf8", 0, 6) !== "bplist") return null;
     try {
-        const res = bplist.parseBuffer<unknown>(propertiesBlob);
+        const res = parseBoundedBplist(propertiesBlob);
         const root = (Array.isArray(res) ? res[0] : res) as Record<string, unknown> | undefined;
         const g = root?.["backgroundChannelGUID"];
         return typeof g === "string" && GUID_RE.test(g) ? g : null;

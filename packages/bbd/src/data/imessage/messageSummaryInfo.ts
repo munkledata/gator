@@ -1,4 +1,3 @@
-import * as bplist from "bplist-parser";
 import {
     MESSAGE_PART_INDEX_MAX,
     MESSAGE_PART_TOPOLOGY_MAX_PARTS,
@@ -8,6 +7,7 @@ import {
 } from "@bluebubbles/protocol";
 import { appleDateToUnixMs } from "./appleConstants";
 import { attributedBodyText, MESSAGE_METADATA_BLOB_MAX_BYTES } from "./attributedBody";
+import { parseBoundedBplist } from "./boundedBplist";
 
 const CANONICAL_PART_INDEX = /^(?:0|[1-9][0-9]*)$/;
 export {
@@ -199,7 +199,7 @@ function parseRetractedPartIndexes(root: Record<string, unknown>): {
 
 /**
  * Decode a binary-plist summary into both the public history and private completeness evidence.
- * Total: malformed or oversized input returns null and never throws.
+ * Total: malformed, oversized or too-costly-to-parse input returns null and never throws.
  */
 export function parseMessageSummaryMetadata(blob: unknown): ParsedMessageSummaryMetadata | null {
     if (
@@ -211,7 +211,7 @@ export function parseMessageSummaryMetadata(blob: unknown): ParsedMessageSummary
         return null;
     }
     try {
-        const parsed = bplist.parseBuffer<unknown>(blob);
+        const parsed = parseBoundedBplist(blob);
         const root = (Array.isArray(parsed) ? parsed[0] : parsed) as unknown;
         if (!isRecord(root)) return null;
 
