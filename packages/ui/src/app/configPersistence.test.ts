@@ -15,8 +15,10 @@ vi.mock("lib/adminContractClient", () => ({
 }));
 vi.mock("./utils/IpcUtils", () => ({ updateConfig: vi.fn() }));
 
+import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubbles/admin-contract";
 import { updateConfig } from "./utils/IpcUtils";
 import {
+    configAuthorityRereadRequested,
     createConfigPersistenceListener,
     serverConfigSnapshotReceived
 } from "./configPersistence";
@@ -63,6 +65,22 @@ async function flushEffects(): Promise<void> {
     for (let turn = 0; turn < 4; turn += 1) {
         await new Promise(resolve => setTimeout(resolve, 0));
     }
+}
+
+// Two daemon boots ("generations"). Each boot numbers its saved config changes 1, 2, 3, ...
+const GEN_A = "11111111-1111-4111-8111-111111111111";
+const GEN_B = "22222222-2222-4222-8222-222222222222";
+
+// What the daemon's GET /api/v1/config/snapshot returns.
+function versionedSnapshot(
+    generation: string,
+    revision: number,
+    overrides: Partial<ConfigSnapshotResult["config"]> = {}
+): ConfigSnapshotResult {
+    return {
+        authority: { generation, revision },
+        config: { ...SANITIZED_CONFIG_FIXTURE, ...overrides }
+    };
 }
 
 beforeEach(() => {
@@ -413,5 +431,173 @@ describe("config persistence listener", () => {
             status: "confirmed",
             error: null
         });
+    });
+});
+
+describe("versioned authority", () => {
+    // Production's starting point: revision 1 of daemon generation A is the accepted config.
+    function versionedStore() {
+        const store = testStore();
+        store.dispatch(serverConfigSnapshotReceived({
+            mode: "versioned",
+            authority: { generation: GEN_A, revision: 1 },
+            items: [
+                { name: "server_address", value: "https://rev1.example.test", saveToDb: false },
+                { name: "socket_port", value: 1234, saveToDb: false }
+            ],
+            advanceRevision: true,
+            allowGenerationChange: false,
+            diagnostics: []
+        }));
+        return store;
+    }
+
+    it("adopts a newer revision from a commit reread", async () => {
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 2, { serverAddress: "https://rev2.example.test" })
+        );
+        const store = versionedStore();
+
+        store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+        expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(true);
+        await flushEffects();
+
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
+        expect(store.getState().config.server_address).toBe("https://rev2.example.test");
+        expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it("treats an answer older than the reread target as stale and keeps the current config", async () => {
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 4, { serverAddress: "https://rev4.example.test" })
+        );
+        const store = versionedStore();
+
+        // The reread was asked for revision 5, so a revision-4 answer is already out of date.
+        store.dispatch(configAuthorityRereadRequested({
+            reason: "generation",
+            targetGeneration: GEN_A,
+            targetRevision: 5
+        }));
+        await flushEffects();
+
+        expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
+            "startup.config.authority_reread_stale"
+        );
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 1 });
+        expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+        expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+    });
+
+    it("accepts the new generation's answer to a generation reread", async () => {
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_B, 3, { serverAddress: "https://gen-b.example.test" })
+        );
+        const store = versionedStore();
+
+        store.dispatch(configAuthorityRereadRequested({
+            reason: "generation",
+            targetGeneration: GEN_B,
+            targetRevision: 3
+        }));
+        await flushEffects();
+
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_B, revision: 3 });
+        expect(store.getState().config.server_address).toBe("https://gen-b.example.test");
+        expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+    });
+
+    it("reports a reread that never answers after 15 seconds and keeps the last good config", async () => {
+        vi.useFakeTimers();
+        try {
+            mockGetConfigSnapshot.mockReturnValueOnce(new Promise(() => undefined));
+            const store = versionedStore();
+
+            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+            await vi.advanceTimersByTimeAsync(14_999);
+            expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(true);
+
+            await vi.advanceTimersByTimeAsync(1);
+            expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
+                "startup.config.authority_reread_timed_out"
+            );
+            expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+            expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 1 });
+            expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("confirms a write with one POST, then one reread that supplies the other fields", async () => {
+        const post = deferred<Record<string, unknown>>();
+        mockUpdateConfig.mockReturnValueOnce(post.promise);
+        const reread = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(reread.promise);
+        const store = versionedStore();
+
+        store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+        await flushEffects();
+        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ server_address: "https://x.example.test" });
+        expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
+
+        // The POST answer carries no revision, so its unrelated socket_port is not shown.
+        post.resolve({ server_address: "https://x.example.test", socket_port: 1111 });
+        await flushEffects();
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+        expect(store.getState().config.socket_port).toBe(1234);
+
+        reread.resolve(versionedSnapshot(GEN_A, 2, {
+            serverAddress: "https://x.example.test",
+            socketPort: 2222
+        }));
+        await flushEffects();
+
+        expect(mockUpdateConfig).toHaveBeenCalledTimes(1);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
+        expect(store.getState().config.server_address).toBe("https://x.example.test");
+        expect(store.getState().config.socket_port).toBe(2222);
+    });
+
+    it("reveals a snapshot accepted during a pending write once that write settles", async () => {
+        const post = deferred<Record<string, unknown>>();
+        mockUpdateConfig.mockReturnValueOnce(post.promise);
+        const reread = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(reread.promise);
+        const store = versionedStore();
+
+        store.dispatch(setConfig({ name: "server_address", value: "https://mine.example.test" }));
+        // Another change to the same field is saved and announced while this write is pending.
+        store.dispatch(serverConfigSnapshotReceived({
+            mode: "versioned",
+            authority: { generation: GEN_A, revision: 2 },
+            items: [
+                { name: "server_address", value: "https://theirs.example.test", saveToDb: false },
+                { name: "socket_port", value: 1234, saveToDb: false }
+            ],
+            advanceRevision: true,
+            allowGenerationChange: false,
+            diagnostics: []
+        }));
+
+        expect(store.getState().config.server_address).toBe("https://mine.example.test");
+        expect(store.getState().configMutations.server_address?.status).toBe("pending");
+
+        // The POST answer carries no revision, so it cannot outrank the revision-2 snapshot.
+        post.resolve({ server_address: "https://mine.example.test" });
+        await flushEffects();
+
+        expect(store.getState().config.server_address).toBe("https://theirs.example.test");
+        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+
+        // The reread that follows every versioned write then shows the daemon's latest config.
+        reread.resolve(versionedSnapshot(GEN_A, 3, { serverAddress: "https://mine.example.test" }));
+        await flushEffects();
+
+        expect(store.getState().config.server_address).toBe("https://mine.example.test");
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
     });
 });
