@@ -17,8 +17,9 @@ import { SqliteIdempotencyStore, type IdempotencyReplayValueContext } from "./Sq
 /**
  * The shared client-send ledger stays above the RCS cache's 50,000-message window. Most confirmed
  * sends from the app now keep 90-day replay windows, so a busy phone can still fill it. When the
- * ledger is full, the confirmed sends closest to expiry are forgotten first. New sends are refused
- * only when the ledger is full of unfinished or unknown sends, which need operator review.
+ * ledger is full, the oldest confirmed sends are forgotten first, so a phone retrying a send that old
+ * could send it twice. New sends are refused only when the ledger is full of unfinished or unknown
+ * sends, which need operator review.
  * Scheduled sends use their separate default-sized ledger below.
  */
 export const SEND_IDEMPOTENCY_MAX_ENTRIES = 65_536;

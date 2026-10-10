@@ -58,8 +58,9 @@ export interface IdempotencyPersistence<T> {
  * Reservations, provisional acknowledgements, and unknown outcomes do not expire automatically:
  * deleting one could permit an unsafe duplicate after a crash. Confirmed successes retain a bounded
  * replay TTL. The global entry cap bounds persistent storage even when failures accumulate. When a
- * durable ledger is full, its confirmed successes closest to expiry make room for new keys; work is
- * refused only when the ledger is full of unfinished or unknown entries.
+ * durable ledger is full, its oldest confirmed successes make room for new keys, so a client retrying
+ * a send that old could send it twice; work is refused only when the ledger is full of unfinished or
+ * unknown entries.
  */
 export interface IdempotencyCacheOptions<T = unknown> {
     /** How long a confirmed replayable success is kept. Default 5 minutes. */

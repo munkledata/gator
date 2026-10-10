@@ -1131,7 +1131,7 @@ test("nonexpiring unknown rows remain capacity-bounded after arbitrarily large c
     }
 });
 
-test("a full durable ledger forgets the confirmed send closest to expiry instead of refusing", async () => {
+test("a full durable ledger forgets its oldest confirmed send instead of refusing", async () => {
     const { dir, dbPath } = tempDb();
     let now = 1_000;
     try {
@@ -1152,9 +1152,68 @@ test("a full durable ledger forgets the confirmed send closest to expiry instead
 
         const reopened = new SqliteIdempotencyStore<number>(dbPath);
         try {
-            assert.equal(reopened.lookup("a", now), undefined, "the send closest to expiry made room");
+            assert.equal(reopened.lookup("a", now), undefined, "the oldest confirmed send made room");
             assert.notEqual(reopened.lookup("b", now), undefined);
             assert.notEqual(reopened.lookup("c", now), undefined);
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a full durable ledger forgets its oldest confirmed send even when a newer one expires sooner", async () => {
+    // Real sends mix lifetimes: most sends from the app keep 90 days, but a /message/text send keeps
+    // the 15-minute default. A group text confirmed seconds ago expires before a 90-day send from
+    // months ago, yet it is the one a phone may still retry, so it must not be the one forgotten.
+    const { dir, dbPath } = tempDb();
+    const dayMs = 24 * 60 * 60 * 1000;
+    let now = 1_000_000;
+    try {
+        const cache = new IdempotencyCache<number>({
+            ttlMs: 15 * 60_000,
+            maxEntries: 3,
+            now: () => now,
+            persistence: new SqliteIdempotencyStore<number>(dbPath)
+        });
+        let calls = 0;
+        const sendKeptFor90Days = (key: string, value: number): Promise<number> =>
+            cache.run(key, `request-${key}`, async lease => {
+                calls += 1;
+                lease.retainSuccessFor(90 * dayMs);
+                return value;
+            });
+        const sendGroupText = (value: number): Promise<number> =>
+            cache.run("group-text", "request-group-text", async () => {
+                calls += 1;
+                return value;
+            });
+
+        assert.equal(await sendKeptFor90Days("old-90-day", 1), 1);
+        now += dayMs;
+        assert.equal(await sendKeptFor90Days("newer-90-day", 2), 2);
+        now += 80 * dayMs;
+        assert.equal(await sendGroupText(3), 3);
+        now += 5_000;
+        // The ledger is full, so this send makes room by forgetting one confirmed send.
+        assert.equal(await sendKeptFor90Days("next", 4), 4);
+        assert.equal(calls, 4);
+
+        // The group text's response was lost, so 30 seconds after sending it the phone retries
+        // with the same key.
+        now += 25_000;
+        assert.equal(await sendGroupText(33), 3, "the retry replays the confirmed group text");
+        assert.equal(calls, 4, "the retry does not send the group text again");
+        assert.equal(cache.size, 3);
+        cache.close();
+
+        const reopened = new SqliteIdempotencyStore<number>(dbPath);
+        try {
+            assert.equal(reopened.lookup("old-90-day", now), undefined, "the oldest confirmed send made room");
+            assert.notEqual(reopened.lookup("newer-90-day", now), undefined);
+            assert.notEqual(reopened.lookup("group-text", now), undefined);
+            assert.notEqual(reopened.lookup("next", now), undefined);
         } finally {
             reopened.close();
         }
@@ -1173,8 +1232,8 @@ test("a full durable ledger never forgets an unfinished or unknown send to make 
             now: () => now,
             persistence: new SqliteIdempotencyStore<number>(dbPath)
         });
-        // An unknown outcome has no expiry, so it sorts before every confirmed send. It must still
-        // never be chosen, because forgetting it could send that message twice.
+        // The unknown outcome is the oldest row, so it is first in line. It must still never be
+        // chosen, because forgetting it could send that message twice.
         await assert.rejects(
             cache.run("unknown", "request-unknown", async lease => {
                 lease.retainRejection();
