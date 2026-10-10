@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { TextDecoder } from "node:util";
+import { withSafeErrorCode } from "../core/safeError";
 
 /**
  * The incremental-state manifest, stored ON THE DESTINATION (`attachments-manifest.json`
@@ -108,8 +109,8 @@ export async function loadManifest(backupRoot: string): Promise<BackupManifest> 
         const bytes = await readManifestSnapshot(backupRoot);
         if (bytes === null) return emptyManifest();
         return parseManifest(bytes);
-    } catch {
-        throw new Error(LOAD_ERROR);
+    } catch (error) {
+        throw withSafeErrorCode(new Error(LOAD_ERROR), error);
     }
 }
 
@@ -130,10 +131,10 @@ export async function saveManifest(
         if (bytes.byteLength > MAX_MANIFEST_BYTES) throw new Error("Manifest exceeds its size limit.");
         await writeDestinationSnapshot(backupRoot, MANIFEST_NAME, bytes, hooks);
     } catch (error) {
-        // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
-        if (error instanceof SaveOutcomeUnknownError) throw new Error(SAVE_OUTCOME_UNKNOWN_ERROR);
-        // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
-        throw new Error(SAVE_ERROR);
+        if (error instanceof SaveOutcomeUnknownError) {
+            throw withSafeErrorCode(new Error(SAVE_OUTCOME_UNKNOWN_ERROR), error);
+        }
+        throw withSafeErrorCode(new Error(SAVE_ERROR), error);
     }
 }
 
@@ -149,11 +150,9 @@ export async function saveBackupInfo(
         await writeDestinationSnapshot(backupRoot, BACKUP_INFO_NAME, Buffer.from(serialized, "utf8"), hooks);
     } catch (error) {
         if (error instanceof SaveOutcomeUnknownError) {
-            // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
-            throw new Error(BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR);
+            throw withSafeErrorCode(new Error(BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR), error);
         }
-        // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
-        throw new Error(BACKUP_INFO_SAVE_ERROR);
+        throw withSafeErrorCode(new Error(BACKUP_INFO_SAVE_ERROR), error);
     }
 }
 
@@ -167,11 +166,9 @@ export async function probeBackupDestination(backupRoot: string): Promise<void> 
         await writeBackupDestinationProbe(backupRoot);
     } catch (error) {
         if (error instanceof ProbeOutcomeUnknownError) {
-            // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
-            throw new Error(BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR);
+            throw withSafeErrorCode(new Error(BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR), error);
         }
-        // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
-        throw new Error(BACKUP_DESTINATION_PROBE_ERROR);
+        throw withSafeErrorCode(new Error(BACKUP_DESTINATION_PROBE_ERROR), error);
     }
 }
 

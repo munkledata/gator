@@ -8,6 +8,7 @@ import {
     ownerOnlyFileStats,
     removeOwnerOnlyFile
 } from "../core/ownerOnlyFs";
+import { withSafeErrorCode } from "../core/safeError";
 
 /**
  * Produces a consistent standalone snapshot of the live Apple chat.db.
@@ -132,7 +133,8 @@ interface ExpectedSourceFile {
     size: bigint;
 }
 
-class SourceAccessError extends Error {}
+/** Gator could not open the Messages database, usually because Full Disk Access is missing. */
+export class SourceAccessError extends Error {}
 class SnapshotOutcomeUnknownError extends Error {}
 
 /**
@@ -573,7 +575,7 @@ function isMissing(error: unknown): boolean {
 function publicSnapshotError(error: unknown): Error {
     if (error instanceof SourceAccessError) return error;
     if (error instanceof SnapshotOutcomeUnknownError) {
-        return new Error(SNAPSHOT_OUTCOME_UNKNOWN_ERROR);
+        return withSafeErrorCode(new Error(SNAPSHOT_OUTCOME_UNKNOWN_ERROR), error);
     }
-    return new Error(SNAPSHOT_SAVE_ERROR);
+    return withSafeErrorCode(new Error(SNAPSHOT_SAVE_ERROR), error);
 }

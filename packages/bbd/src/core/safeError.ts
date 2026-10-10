@@ -86,6 +86,16 @@ export function formatSafeErrorMetadata(error: unknown): string {
     return fields.length > 0 ? fields.join(" ") : "details=omitted";
 }
 
+/**
+ * Let a fixed public error keep a reviewed code such as EACCES or ENOSPC for the log, never the
+ * original message. Only a string code on the allowlist above is copied; `fixed` is returned.
+ */
+export function withSafeErrorCode<E extends Error>(fixed: E, cause: unknown): E {
+    const code = readField(cause, "code");
+    if (typeof code === "string" && SAFE_ERROR_CODES.has(code)) Object.assign(fixed, { code });
+    return fixed;
+}
+
 /** Build a single sanitized stderr line without ever incorporating arbitrary error prose. */
 export function formatSafeConsoleError(context: SafeConsoleErrorContext, error: unknown): string {
     return sanitizeLogText(`[bbd] ${CONTEXT_LABELS[context]}; ${formatSafeErrorMetadata(error)}`);

@@ -4,6 +4,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { types as utilTypes } from "node:util";
 import type DatabaseType from "better-sqlite3";
+import { withSafeErrorCode } from "../core/safeError";
 import { ChatReader } from "../data/imessage/ChatReader";
 import { AttachmentReader } from "../data/imessage/AttachmentReader";
 import { hasRecoverableMessageIdentity, introspectSchema, type IMessageSchema } from "../data/imessage/schema";
@@ -697,8 +698,8 @@ function isAlreadyExists(error: unknown): boolean {
 
 function publicExportError(error: unknown): Error {
     return error instanceof ConversationExportOutcomeUnknownError
-        ? new Error(EXPORT_OUTCOME_UNKNOWN_ERROR)
-        : new Error(EXPORT_SAVE_ERROR);
+        ? withSafeErrorCode(new Error(EXPORT_OUTCOME_UNKNOWN_ERROR), error)
+        : withSafeErrorCode(new Error(EXPORT_SAVE_ERROR), error);
 }
 
 /**

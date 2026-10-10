@@ -2,7 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import Database from "better-sqlite3";
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    readdirSync,
+    rmSync,
+    statSync,
+    writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { InMemoryBackupRunStore } from "../src/message-backup/BackupRun";
@@ -62,9 +71,10 @@ async function withDiskImage(fsName: string, body: (dir: string, mnt: string) =>
 
 /**
  * A synthetic chat.db with one conversation and one attachment on the local disk, backing up to
- * `<mnt>/backup`. `emptyAttachment` adds a second, zero-byte attachment.
+ * `<mnt>/backup`. `emptyAttachment` adds a second, zero-byte attachment; `paddingBytes` makes the
+ * database bigger.
  */
-function makeFixture(dir: string, mnt: string, options: { emptyAttachment?: boolean } = {}) {
+function makeFixture(dir: string, mnt: string, options: { emptyAttachment?: boolean; paddingBytes?: number } = {}) {
     const chatDbPath = path.join(dir, "chat.db");
     const attRoot = path.join(dir, "Attachments");
     const dest = path.join(mnt, "backup");
@@ -104,6 +114,9 @@ function makeFixture(dir: string, mnt: string, options: { emptyAttachment?: bool
         insertAttachment.run("att-2", path.join(attRoot, "cd", "empty.txt"), "text/plain", "empty.txt", 0);
         db.prepare("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1,2)").run();
     }
+    if (options.paddingBytes) {
+        db.exec(`CREATE TABLE padding(data BLOB); INSERT INTO padding VALUES (zeroblob(${options.paddingBytes}));`);
+    }
     db.close();
     return { chatDbPath, attRoot, dest, tmp };
 }
@@ -129,6 +142,23 @@ function makeService(f: ReturnType<typeof makeFixture>, logger: Logger) {
         logger
     });
     return { service, runStore };
+}
+
+/** Fill the volume with a filler file until only about `leaveBytes` stay free. */
+function fillVolume(mnt: string, leaveBytes: number): void {
+    const fd = fs.openSync(path.join(mnt, "filler.bin"), "w");
+    try {
+        const chunk = Buffer.alloc(1024 * 1024);
+        for (;;) {
+            const { bavail, bsize } = fs.statfsSync(mnt);
+            const toWrite = Math.min(chunk.length, bavail * bsize - leaveBytes);
+            if (toWrite <= 0) break;
+            fs.writeSync(fd, chunk, 0, toWrite);
+            fs.fsyncSync(fd);
+        }
+    } finally {
+        fs.closeSync(fd);
+    }
 }
 
 /** Names of the backup writers' temporary files left anywhere on the volume. */
@@ -193,3 +223,32 @@ test("a zero-byte attachment backs up on exFAT and FAT32 drives", { skip: SKIP }
         );
     }
 });
+
+test("a full exFAT drive fails the run at the snapshot step and leaves no temporary file", { skip: SKIP }, () =>
+    withDiskImage("ExFAT", async (dir, mnt) => {
+        const f = makeFixture(dir, mnt, { paddingBytes: 2 * 1024 * 1024 });
+        const capture = makeLogCapture();
+        const { service, runStore } = makeService(f, capture.logger);
+        // Leave room for the first 1 MiB chunk of the 2 MiB snapshot copy but not the rest, so the
+        // copy fails part-way with data already in its temporary file.
+        fillVolume(mnt, 1536 * 1024);
+
+        const started = await service.runNow("manual");
+        await started.completion;
+
+        const [run] = await runStore.list();
+        assert.equal(run?.status, "failed");
+        assert.deepEqual(leftoverTempFiles(mnt), []);
+        const { bavail, bsize } = fs.statfsSync(mnt);
+        assert.deepEqual(
+            capture.entries,
+            [
+                {
+                    level: "error",
+                    message: "message-backup: pipeline failed; trigger=manual; step=snapshot; code=ENOSPC"
+                }
+            ],
+            `free bytes after the run: ${bavail * bsize}`
+        );
+    })
+);

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fsp from "node:fs/promises";
 import { normalizeCredentialFreeSmbUrl } from "../config/sanitize";
 import { minimalChildProcessEnv } from "../core/childProcessEnv";
+import { withSafeErrorCode } from "../core/safeError";
 import type { AppleScriptRunner } from "../messaging/appleScriptFallback";
 
 /**
@@ -30,14 +31,14 @@ export class FolderMounter implements Mounter {
         let stat;
         try {
             stat = await fsp.stat(this.#path);
-        } catch {
-            throw new Error(`The backup folder does not exist: ${this.#path}`);
+        } catch (error) {
+            throw withSafeErrorCode(new Error(`The backup folder does not exist: ${this.#path}`), error);
         }
         if (!stat.isDirectory()) throw new Error(`The backup destination is not a folder: ${this.#path}`);
         try {
             await fsp.access(this.#path, fsp.constants.W_OK);
-        } catch {
-            throw new Error(`The backup folder is not writable: ${this.#path}`);
+        } catch (error) {
+            throw withSafeErrorCode(new Error(`The backup folder is not writable: ${this.#path}`), error);
         }
         return { root: this.#path, cleanup: async () => {} };
     }

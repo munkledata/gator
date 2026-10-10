@@ -255,6 +255,7 @@ async function assertBackupInfoFailureTruth(
     runStore: BackupRunStore,
     events: { event: string; data: Record<string, unknown> }[],
     capture: LogCapture,
+    expectedLogLine: string,
     forbidden: readonly string[] = []
 ): Promise<void> {
     const [run] = await runStore.list();
@@ -269,17 +270,10 @@ async function assertBackupInfoFailureTruth(
     for (const canary of forbidden) {
         assert.equal(retainedTruth.includes(canary), false, `terminal truth leaked private value: ${canary}`);
     }
-    assertReviewedLogs(
-        capture,
-        [
-            {
-                level: "error",
-                message: "message-backup: pipeline failed; trigger=manual; details=omitted"
-            }
-        ],
-        forbidden
-    );
+    assertReviewedLogs(capture, [{ level: "error", message: expectedLogLine }], forbidden);
 }
+
+const BACKUP_INFO_FAILURE_LOG = "message-backup: pipeline failed; trigger=manual; step=backup-info; details=omitted";
 
 function overrideStore(base: BackupRunStore, overrides: Partial<BackupRunStore>): BackupRunStore {
     return {
@@ -377,7 +371,11 @@ test("backup-info rejects unsafe final entries without touching outside canaries
                 if (kind === "hardlink") assert.equal(lstatSync(infoPath).nlink, 2);
                 if (kind === "fifo") assert.equal(lstatSync(infoPath).isFIFO(), true);
                 assert.deepEqual(randomBackupInfoStages(f), []);
-                await assertBackupInfoFailureTruth(runStore, events, capture, [canary, outside, infoPath]);
+                await assertBackupInfoFailureTruth(runStore, events, capture, BACKUP_INFO_FAILURE_LOG, [
+                    canary,
+                    outside,
+                    infoPath
+                ]);
             } finally {
                 if (fifoReader) await fifoReader.close();
                 f.cleanup();
@@ -452,7 +450,11 @@ test("backup-info staging failures preserve the prior valid summary and clean th
                 assert.equal(readFileSync(infoPath, "utf8"), prior);
                 assert.equal(stageCloseCalls, 1);
                 assert.deepEqual(randomBackupInfoStages(f), []);
-                await assertBackupInfoFailureTruth(runStore, events, capture, [privateCanary, infoPath, prior]);
+                await assertBackupInfoFailureTruth(runStore, events, capture, BACKUP_INFO_FAILURE_LOG, [
+                    privateCanary,
+                    infoPath,
+                    prior
+                ]);
             } finally {
                 mutableFsp.open = originalOpen;
                 f.cleanup();
@@ -495,7 +497,10 @@ test("backup-info rename commit followed by rejection reports failure without fa
             "bytesCopied"
         ]);
         assert.deepEqual(randomBackupInfoStages(f), []);
-        await assertBackupInfoFailureTruth(runStore, events, capture, [privateCanary, infoPath]);
+        await assertBackupInfoFailureTruth(runStore, events, capture, BACKUP_INFO_FAILURE_LOG, [
+            privateCanary,
+            infoPath
+        ]);
     } finally {
         mutableFsp.rename = originalRename;
         f.cleanup();
@@ -930,7 +935,7 @@ test("SMB URL selection is fresh before a run, pinned per attempt, and private a
     assert.equal(capture.entries.length, 3, "one pipeline and two operation failures are retained");
     assert.deepEqual(capture.entries[0], {
         level: "error",
-        message: "message-backup: pipeline failed; trigger=scheduled; details=omitted",
+        message: "message-backup: pipeline failed; trigger=scheduled; step=mount; details=omitted",
         args: []
     });
     for (const entry of capture.entries.slice(1)) {
@@ -1723,7 +1728,7 @@ test("logging security: pipeline failures publish and persist only fixed product
             [
                 {
                     level: "error",
-                    message: "message-backup: pipeline failed; trigger=manual; errno=5"
+                    message: "message-backup: pipeline failed; trigger=manual; step=mount; errno=5"
                 }
             ],
             [accepted.runId!, f.root, f.chatDbPath, f.attRoot, f.dest]
@@ -1774,7 +1779,7 @@ test("logging security: the outer pipeline boundary omits private error and run 
             [
                 {
                     level: "error",
-                    message: "message-backup: pipeline failed; trigger=manual; errno=5"
+                    message: "message-backup: pipeline failed; trigger=manual; step=mount; errno=5"
                 },
                 {
                     level: "error",
@@ -1782,6 +1787,61 @@ test("logging security: the outer pipeline boundary omits private error and run 
                 }
             ],
             [accepted.runId!, f.root, f.chatDbPath, f.attRoot, f.dest]
+        );
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("a run that cannot open the Messages database logs its step and the Full Disk Access reason", async () => {
+    const f = makeFixture();
+    try {
+        rmSync(f.chatDbPath);
+        const capture = makeLogCapture();
+        const { service, runStore, events } = makeService(f, { logger: capture.logger });
+
+        await completeManualBackup(service);
+
+        const [run] = await runStore.list();
+        assert.equal(run?.status, "failed");
+        assert.equal(run?.error, BACKUP_FAILURE_MESSAGE);
+        assert.equal(events.at(-1)?.data.error, BACKUP_FAILURE_MESSAGE);
+        assertReviewedLogs(
+            capture,
+            [
+                {
+                    level: "error",
+                    message:
+                        "message-backup: pipeline failed; trigger=manual; step=snapshot; reason=messages-database-unreadable"
+                }
+            ],
+            [f.root, f.chatDbPath, f.dest]
+        );
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("a missing backup folder logs the mount step and its safe error code", async () => {
+    const f = makeFixture();
+    try {
+        const missingFolder = path.join(f.root, "missing-backup-folder");
+        const capture = makeLogCapture();
+        const { service, runStore, events } = makeService(f, {
+            logger: capture.logger,
+            settings: { folderPath: missingFolder }
+        });
+
+        await completeManualBackup(service);
+
+        const [run] = await runStore.list();
+        assert.equal(run?.status, "failed");
+        assert.equal(run?.error, BACKUP_FAILURE_MESSAGE);
+        assert.equal(events.at(-1)?.data.error, BACKUP_FAILURE_MESSAGE);
+        assertReviewedLogs(
+            capture,
+            [{ level: "error", message: "message-backup: pipeline failed; trigger=manual; step=mount; code=ENOENT" }],
+            [f.root, missingFolder]
         );
     } finally {
         f.cleanup();

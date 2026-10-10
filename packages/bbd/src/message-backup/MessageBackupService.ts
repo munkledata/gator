@@ -23,7 +23,7 @@ import {
     type BackupTrigger
 } from "./BackupRun";
 import { AttachmentCopier } from "./AttachmentCopier";
-import { ChatDbSnapshotter } from "./ChatDbSnapshotter";
+import { ChatDbSnapshotter, SourceAccessError } from "./ChatDbSnapshotter";
 import { ConversationExporter } from "./ConversationExporter";
 import { FolderMounter, SmbMounter, type Mounter } from "./SmbMounter";
 import { loadManifest, probeBackupDestination, saveBackupInfo, saveManifest } from "./manifest";
@@ -89,6 +89,19 @@ type MessageBackupTerminalStatusEvent = Extract<
     MessageBackupStatusEvent,
     { state: "success" | "failed" }
 >;
+
+/** Fixed label for the pipeline step a failed run was in. Logged only; run rows keep the fixed message. */
+type BackupStep =
+    | "mount"
+    | "backup-folder"
+    | "manifest-load"
+    | "snapshot"
+    | "open-messages-database"
+    | "conversations"
+    | "attachments"
+    | "manifest-save"
+    | "retention"
+    | "backup-info";
 
 /** A temporary conflict: a backup or destination probe already owns the shared mount lifecycle. */
 export class MessageBackupBusyError extends Error {
@@ -651,14 +664,18 @@ export class MessageBackupService {
         let chatDb: InstanceType<typeof Database> | null = null;
         let outcome: BackupRunOutcome;
         let terminalEvent: MessageBackupTerminalStatusEvent;
+        let step: BackupStep = "mount";
         try {
             const settings = this.#deps.settings();
             handle = await this.#mounter(settings).prepare();
             const backupRoot = path.join(handle.root, BACKUP_DIR_NAME);
+            step = "backup-folder";
             await fsp.mkdir(backupRoot, { recursive: true });
+            step = "manifest-load";
             const manifest = await loadManifest(backupRoot);
 
             // 1. Full chat.db snapshot (dated, standalone).
+            step = "snapshot";
             this.#emitStatus({
                 state: "running",
                 phase: "snapshot",
@@ -679,17 +696,21 @@ export class MessageBackupService {
 
             // Fresh dedicated read-only connection for the export/copy queries — never
             // the live read path's connection (a backup must not affect API reads).
+            step = "open-messages-database";
             try {
                 chatDb = new Database(this.#deps.chatDbPath, {
                     readonly: true,
                     fileMustExist: true
                 });
             } catch (_error) {
-                // eslint-disable-next-line preserve-caught-error -- Do not retain sensitive SQLite or filesystem details.
-                throw new Error("Cannot open the Messages database — verify that Full Disk Access is granted.");
+                // Do not retain sensitive SQLite or filesystem details.
+                throw new SourceAccessError(
+                    "Cannot open the Messages database — verify that Full Disk Access is granted."
+                );
             }
 
             // 2. Readable JSON per changed conversation.
+            step = "conversations";
             this.#emitStatus({
                 state: "running",
                 phase: "conversations",
@@ -702,6 +723,7 @@ export class MessageBackupService {
             });
 
             // 3. Incremental attachment copy (throttled live progress).
+            step = "attachments";
             this.#emitStatus({
                 state: "running",
                 phase: "attachments",
@@ -727,11 +749,14 @@ export class MessageBackupService {
                     }
                 }
             });
+            step = "manifest-save";
             await saveManifest(backupRoot, manifest);
 
             // 4. Retention: keep the newest N snapshots (names sort lexically by date).
+            step = "retention";
             await this.#pruneSnapshots(path.join(backupRoot, "snapshots"), settings.retainSnapshots);
 
+            step = "backup-info";
             const summary = {
                 finishedAt: this.#now(),
                 snapshotName,
@@ -759,9 +784,15 @@ export class MessageBackupService {
                     `attachmentsCopied=${copyResult.copied}; bytesCopied=${copyResult.bytesCopied}`
             );
         } catch (e) {
+            // The step and a reviewed reason or error code go to the log only. The run row and the
+            // status event keep the one fixed failure message that the admin contract requires.
             this.#logSafely(
                 "error",
-                () => `message-backup: pipeline failed; trigger=${trigger}; ${formatSafeErrorMetadata(e)}`
+                () =>
+                    `message-backup: pipeline failed; trigger=${trigger}; step=${step}; ` +
+                    (e instanceof SourceAccessError
+                        ? "reason=messages-database-unreadable"
+                        : formatSafeErrorMetadata(e))
             );
             outcome = { status: "failed", error: BACKUP_FAILURE_MESSAGE };
             terminalEvent = {
