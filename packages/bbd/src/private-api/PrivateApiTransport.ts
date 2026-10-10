@@ -83,13 +83,61 @@ export interface FramedUdsTransportOptions {
     eventDrainTimeoutMs?: number;
     /** Bound caller wait without releasing ownership of unresolved physical lifecycle work. */
     lifecycleDeadlineMs?: number;
+    /** Test seam only; production always uses HELPER_ACTIONS_BY_ROLE for its role. */
+    isActionAllowed?: (action: string) => boolean;
 }
+
+/**
+ * These are the only actions bbd's narrow senders send (src/private-api/IMessage*.ts and
+ * FaceTime*.ts). The pinned helpers still run older broad actions, such as delete-chat,
+ * delete-message, send-message and send-multipart. This list, not whichever code holds the
+ * transport, keeps those off the socket. A new narrow sender must add its action here.
+ */
+export const HELPER_ACTIONS_BY_ROLE: Readonly<Record<HelperHandshake["process"], ReadonlySet<string>>> = {
+    messages: new Set([
+        "check-imessage-availability",
+        "get-account-info",
+        "modify-active-alias",
+        "mark-chat-read",
+        "mark-chat-unread",
+        "start-typing",
+        "stop-typing",
+        "send-narrow-plain-message",
+        "send-narrow-formatted-message",
+        "send-narrow-effect",
+        "send-narrow-mention",
+        "send-narrow-reply",
+        "send-narrow-reaction",
+        "send-narrow-contact",
+        "send-narrow-location",
+        "send-attachment",
+        "create-chat",
+        "edit-narrow-message",
+        "unsend-narrow-message",
+        "delete-narrow-whole-message",
+        "rename-narrow-group",
+        "set-narrow-group-photo",
+        "remove-narrow-group-photo",
+        "add-narrow-group-participant",
+        "remove-narrow-group-participant",
+        "leave-narrow-group"
+    ]),
+    facetime: new Set([
+        "create-narrow-facetime-link",
+        "start-narrow-facetime-call",
+        "answer-narrow-facetime-call",
+        "leave-narrow-facetime-call"
+    ])
+};
 
 const PRIVATE_API_CAPACITY_MESSAGE =
     "the private API request was not dispatched because the helper is busy; retry shortly";
 const PRIVATE_API_INVALID_REPLY_MESSAGE = "helper returned an invalid reply; request outcome is unknown";
 const PRIVATE_API_INVALID_REQUEST_MESSAGE =
     "the private API request was not dispatched because its envelope is invalid";
+/** Fixed text; it never names the refused action. */
+const PRIVATE_API_ACTION_NOT_ALLOWED_MESSAGE =
+    "the private API request was not dispatched because this helper does not accept that action";
 const PRIVATE_API_START_CANCELLED_MESSAGE =
     "private-api transport startup was cancelled because the transport is stopping";
 const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE = "private-api event handler shutdown did not complete";
@@ -108,8 +156,9 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
 }
 
 /**
- * Validate only the generic envelope owned by this transport. Whether an action is supported and
- * which fields its data needs remain the responsibility of the role-specific helper.
+ * Validate only the generic envelope owned by this transport. send() separately decides which
+ * actions this helper role may be sent, and which fields an action's data needs remains the
+ * responsibility of the role-specific helper.
  */
 function isValidTransportRequest(value: unknown): value is TransportRequest {
     if (!isRecord(value)) return false;
@@ -215,6 +264,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
     readonly #socketPath: string;
     readonly #secret: string;
     readonly #expectedProcess: HelperHandshake["process"];
+    readonly #isActionAllowed: (action: string) => boolean;
     readonly #artifactOwnership: PrivateApiArtifactOwnership;
     readonly #logger: Logger;
     readonly #txn: TransactionManager<TransportResponse>;
@@ -237,6 +287,8 @@ export class FramedUdsTransport implements PrivateApiTransport {
             throw new RangeError("private API expected process must be messages or facetime");
         }
         this.#expectedProcess = opts.expectedProcess;
+        this.#isActionAllowed =
+            opts.isActionAllowed ?? (action => HELPER_ACTIONS_BY_ROLE[this.#expectedProcess].has(action));
         this.#artifactOwnership = opts.artifactOwnership;
         this.#logger = opts.logger.child({ component: "FramedUdsTransport" });
         this.#eventDrainTimeoutMs = opts.eventDrainTimeoutMs ?? PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS;
@@ -700,6 +752,12 @@ export class FramedUdsTransport implements PrivateApiTransport {
     send(request: TransportRequest, timeoutMs?: number): Promise<TransportResponse> {
         if (!isValidTransportRequest(request)) {
             return Promise.reject(new PrivateApiTransportError("not_dispatched", PRIVATE_API_INVALID_REQUEST_MESSAGE));
+        }
+        // Refused before anything is written, whoever holds this transport (see HELPER_ACTIONS_BY_ROLE).
+        if (!this.#isActionAllowed(request.action)) {
+            return Promise.reject(
+                new PrivateApiTransportError("not_dispatched", PRIVATE_API_ACTION_NOT_ALLOWED_MESSAGE)
+            );
         }
         const connection = this.#activeClient;
         if (!connection?.authenticated) {

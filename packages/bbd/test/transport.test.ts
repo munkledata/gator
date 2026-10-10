@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import {
     FramedUdsTransport,
+    HELPER_ACTIONS_BY_ROLE,
     PRIVATE_API_HANDSHAKE_TIMEOUT_MS,
     PrivateApiTransportError,
     type FramedUdsTransportOptions
@@ -93,6 +94,8 @@ type TransportFixtureOptions = Omit<FramedUdsTransportOptions, "artifactOwnershi
     expectedProcess?: HelperHandshake["process"];
     handshakeFilePath?: string;
     onArtifactOwnershipCall?: (call: ArtifactOwnershipCall) => void;
+    /** Keep the production helper action list instead of admitting every action. */
+    useProductionActionList?: boolean;
 };
 
 const fixtureOwnershipRoots = new Set<string>();
@@ -128,10 +131,14 @@ function createTransportFixture(options: TransportFixtureOptions): FramedUdsTran
         expectedProcess = "messages",
         handshakeFilePath = path.join(ownershipRoot, "handshake.json"),
         onArtifactOwnershipCall,
+        useProductionActionList = false,
         ...transportOptions
     } = options;
     return new FramedUdsTransport({
         ...transportOptions,
+        // Most tests here exercise the transport itself with made-up action names, so they admit
+        // every action. The tests of the helper action list keep the production list.
+        isActionAllowed: useProductionActionList ? undefined : () => true,
         expectedProcess,
         artifactOwnership: new ObservedArtifactOwnership(
             {
@@ -802,6 +809,167 @@ test("send rejects malformed transport envelopes before dispatch", async () => {
         client?.destroy();
         await transport.stop().catch(() => undefined);
     }
+});
+
+const ACTION_REFUSED_MESSAGE =
+    "the private API request was not dispatched because this helper does not accept that action";
+
+test("the Messages helper socket never writes a broad action, even to an authenticated helper", async () => {
+    const socketPath = sockPath();
+    const transport = createTransportFixture({
+        socketPath,
+        secret: "s",
+        logger: silent,
+        useProductionActionList: true
+    });
+    const receivedActions: string[] = [];
+    let client: net.Socket | undefined;
+
+    try {
+        await transport.start();
+        client = await fakeDylib(socketPath, "s", (message, reply) => {
+            receivedActions.push(String(message["action"]));
+            reply({ transactionId: message["transactionId"], identifier: "ok" });
+        });
+
+        // The pinned helper still runs these older broad actions. None of them may be sent.
+        for (const action of [
+            "send-message",
+            "send-multipart",
+            "delete-chat",
+            "delete-message",
+            "edit-message",
+            "unsend-message",
+            "set-display-name",
+            "search-messages",
+            "refresh-findmy-friends"
+        ]) {
+            const error = await transport.send({ action, data: {} }).then(
+                () => undefined,
+                reason => reason
+            );
+            assert.ok(error instanceof PrivateApiTransportError, `${action} must be refused`);
+            assert.equal(error.dispatchState, "not_dispatched");
+            assert.equal(error.message, ACTION_REFUSED_MESSAGE);
+        }
+
+        assert.equal((await transport.send({ action: "check-imessage-availability" })).identifier, "ok");
+        assert.deepEqual(receivedActions, ["check-imessage-availability"], "only the narrow action reached the helper");
+    } finally {
+        client?.destroy();
+        await transport.stop().catch(() => undefined);
+    }
+});
+
+test("the FaceTime helper socket refuses actions that are not on the FaceTime list", async () => {
+    const socketPath = sockPath();
+    const transport = createTransportFixture({
+        socketPath,
+        secret: "s",
+        expectedProcess: "facetime",
+        logger: silent,
+        useProductionActionList: true
+    });
+    const receivedActions: string[] = [];
+    let client: net.Socket | undefined;
+
+    try {
+        await transport.start();
+        client = await fakeDylib(
+            socketPath,
+            "s",
+            (message, reply) => {
+                receivedActions.push(String(message["action"]));
+                reply({ transactionId: message["transactionId"], identifier: "ok" });
+            },
+            "facetime"
+        );
+
+        const error = await transport.send({ action: "send-narrow-plain-message" }).then(
+            () => undefined,
+            reason => reason
+        );
+        assert.ok(error instanceof PrivateApiTransportError, "a Messages action must be refused");
+        assert.equal(error.dispatchState, "not_dispatched");
+        assert.equal(error.message, ACTION_REFUSED_MESSAGE);
+
+        assert.equal((await transport.send({ action: "create-narrow-facetime-link" })).identifier, "ok");
+        assert.deepEqual(receivedActions, ["create-narrow-facetime-link"]);
+    } finally {
+        client?.destroy();
+        await transport.stop().catch(() => undefined);
+    }
+});
+
+test("the helper allowlist matches the narrow senders", async () => {
+    const sorted = (actions: Iterable<string>): string[] => [...actions].sort();
+    assert.deepEqual(
+        sorted(HELPER_ACTIONS_BY_ROLE.messages),
+        sorted([
+            "check-imessage-availability",
+            "get-account-info",
+            "modify-active-alias",
+            "mark-chat-read",
+            "mark-chat-unread",
+            "start-typing",
+            "stop-typing",
+            "send-narrow-plain-message",
+            "send-narrow-formatted-message",
+            "send-narrow-effect",
+            "send-narrow-mention",
+            "send-narrow-reply",
+            "send-narrow-reaction",
+            "send-narrow-contact",
+            "send-narrow-location",
+            "send-attachment",
+            "create-chat",
+            "edit-narrow-message",
+            "unsend-narrow-message",
+            "delete-narrow-whole-message",
+            "rename-narrow-group",
+            "set-narrow-group-photo",
+            "remove-narrow-group-photo",
+            "add-narrow-group-participant",
+            "remove-narrow-group-participant",
+            "leave-narrow-group"
+        ])
+    );
+    assert.deepEqual(
+        sorted(HELPER_ACTIONS_BY_ROLE.facetime),
+        sorted([
+            "create-narrow-facetime-link",
+            "start-narrow-facetime-call",
+            "answer-narrow-facetime-call",
+            "leave-narrow-facetime-call"
+        ])
+    );
+
+    // Read every action name the narrow senders can send straight from their source files. If a
+    // real sender is missing from the list, the list is wrong: fix the list, never the sender.
+    const senderDirectory = new URL("../src/private-api/", import.meta.url);
+    const actionsSentBy = async (filePrefix: string): Promise<Set<string>> => {
+        const actions = new Set<string>();
+        for (const file of await fs.readdir(senderDirectory)) {
+            if (!file.startsWith(filePrefix) || !file.endsWith(".ts")) continue;
+            const source = await fs.readFile(new URL(file, senderDirectory), "utf8");
+            for (const pattern of [
+                /action:\s*"([^"]+)"/g, // action: "send-narrow-reply"
+                /const\s+\w+_ACTION\s*=\s*"([^"]+)"/g, // const ALIAS_ACTION = "modify-active-alias"
+                /"([^"]*-narrow-[^"]*)"/g, // action: set ? "set-narrow-group-photo" : "remove-narrow-group-photo"
+                /"(start-typing|stop-typing|mark-chat-read|mark-chat-unread)"/g
+            ]) {
+                for (const match of source.matchAll(pattern)) actions.add(match[1]!);
+            }
+        }
+        return actions;
+    };
+    // Exactly equal: a missing action would break its sender, and an extra one would let through an
+    // action that nothing in Gator needs.
+    assert.deepEqual(sorted(await actionsSentBy("IMessage")), sorted(HELPER_ACTIONS_BY_ROLE.messages));
+    assert.deepEqual(sorted(await actionsSentBy("FaceTime")), sorted(HELPER_ACTIONS_BY_ROLE.facetime));
+
+    const runtimeSource = await fs.readFile(new URL("composePrivateApiRuntime.ts", senderDirectory), "utf8");
+    assert.equal(runtimeSource.includes("isActionAllowed"), false, "production must keep the fixed list");
 });
 
 test("surfaces top-level reply siblings via `extra` (helper replies like { transactionId, available })", async () => {
