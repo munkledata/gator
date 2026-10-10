@@ -810,51 +810,77 @@ export class RcsListener implements Service {
         this.#deps.logger.debug("rcs-listener: stream opened; event=events");
 
         const reader = (res.body as ReadableStream<Uint8Array>).getReader();
-        const decoder = new TextDecoder();
-        let pending = new Uint8Array(Math.min(this.#eventFrameMaxBytes, 4096));
-        let pendingBytes = 0;
-        const append = (bytes: Uint8Array): boolean => {
-            const nextLength = pendingBytes + bytes.length;
-            if (nextLength > this.#eventFrameMaxBytes) return false;
-            if (nextLength > pending.length) {
-                const nextCapacity = Math.min(this.#eventFrameMaxBytes, Math.max(nextLength, pending.length * 2));
-                const grown = new Uint8Array(nextCapacity);
-                grown.set(pending.subarray(0, pendingBytes));
-                pending = grown;
-            }
-            pending.set(bytes, pendingBytes);
-            pendingBytes = nextLength;
-            return true;
-        };
-        const rejectOversizedFrame = (): void => {
-            this.#deps.logger.warn("rcs-listener: stream frame rejected; classification=too-large");
-            try {
-                void reader.cancel().catch(() => undefined);
-            } catch {
-                // The exact fetch is also aborted below; cancellation diagnostics remain value-free.
-            }
-            abort.abort();
-        };
-        for (;;) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value || value.length === 0) continue;
-            let start = 0;
-            for (let index = 0; index < value.length; index += 1) {
-                if (value[index] !== 0x0a) continue;
-                if (!append(value.subarray(start, index))) {
+        try {
+            const decoder = new TextDecoder();
+            let pending = new Uint8Array(Math.min(this.#eventFrameMaxBytes, 4096));
+            let pendingBytes = 0;
+            const append = (bytes: Uint8Array): boolean => {
+                const nextLength = pendingBytes + bytes.length;
+                if (nextLength > this.#eventFrameMaxBytes) return false;
+                if (nextLength > pending.length) {
+                    const nextCapacity = Math.min(this.#eventFrameMaxBytes, Math.max(nextLength, pending.length * 2));
+                    const grown = new Uint8Array(nextCapacity);
+                    grown.set(pending.subarray(0, pendingBytes));
+                    pending = grown;
+                }
+                pending.set(bytes, pendingBytes);
+                pendingBytes = nextLength;
+                return true;
+            };
+            const rejectOversizedFrame = (): void => {
+                this.#deps.logger.warn("rcs-listener: stream frame rejected; classification=too-large");
+                try {
+                    void reader.cancel().catch(() => undefined);
+                } catch {
+                    // The exact fetch is also aborted below; cancellation diagnostics remain value-free.
+                }
+                abort.abort();
+            };
+            let frameFailureLogged = false;
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (!value || value.length === 0) continue;
+                let start = 0;
+                for (let index = 0; index < value.length; index += 1) {
+                    if (value[index] !== 0x0a) continue;
+                    if (!append(value.subarray(start, index))) {
+                        rejectOversizedFrame();
+                        return;
+                    }
+                    const line = decoder.decode(pending.subarray(0, pendingBytes)).trim();
+                    pendingBytes = 0;
+                    if (line && this.#canIngest(generation)) {
+                        try {
+                            this.#handleLine(line, generation);
+                        } catch (error) {
+                            // One frame that cannot be handled (usually a local database error) must not end
+                            // the stream or drop the frames after it. Warn once per stream; later ones go to debug.
+                            const text = `rcs-listener: stream frame failed; classification=handler-error; ${formatSafeErrorMetadata(error)}`;
+                            if (frameFailureLogged) {
+                                this.#deps.logger.debug(text);
+                            } else {
+                                frameFailureLogged = true;
+                                this.#deps.logger.warn(text);
+                            }
+                        }
+                    }
+                    start = index + 1;
+                }
+                if (!append(value.subarray(start))) {
                     rejectOversizedFrame();
                     return;
                 }
-                const line = decoder.decode(pending.subarray(0, pendingBytes)).trim();
-                pendingBytes = 0;
-                if (line && this.#canIngest(generation)) this.#handleLine(line, generation);
-                start = index + 1;
             }
-            if (!append(value.subarray(start))) {
-                rejectOversizedFrame();
-                return;
+        } finally {
+            // Whatever ended this read (end of stream, a network error, a stop or an oversized frame),
+            // release the request so the sidecar drops this subscriber instead of filling it for ever.
+            try {
+                void reader.cancel().catch(() => undefined);
+            } catch {
+                // Best effort; the abort below also ends the request.
             }
+            abort.abort();
         }
     }
 
@@ -1080,7 +1106,16 @@ export class RcsListener implements Service {
         }
 
         const type = isNew ? "new-message" : "updated-message";
-        const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
+        let conversation: RcsSidecarConversation | undefined;
+        let lookupFailed = false;
+        try {
+            conversation = this.#deps.cache.getConversation(msg.conversationID);
+        } catch {
+            lookupFailed = true;
+        }
+        // A failed read must not stop delivery of a message we already stored, and must not
+        // overwrite the saved conversation, so its stand-in is used for this fanout only.
+        const conv = conversation ?? this.#syntheticConv(msg, !lookupFailed);
         const chat = mapRcsConversationToChat(conv, providerEpoch);
         const dto = {
             ...mapRcsMessageToMessageV1(this.#cachedMessageForFanout(msg), providerEpoch, chat),
@@ -1310,9 +1345,11 @@ export class RcsListener implements Service {
      * app — confirmed in production 2026-07-27 for conversations 221, 822 and 94.
      *
      * Safe to write: we only get here when `getConversation()` returned undefined, so this can
-     * never clobber a real snapshot, and the next real `ready` snapshot upserts over it.
+     * never clobber a real snapshot, and the next real `ready` snapshot upserts over it. When the
+     * lookup itself failed, the caller passes `persist = false`: the conversation may exist, so the
+     * stand-in serves this one fanout and is not saved.
      */
-    #syntheticConv(msg: RcsSidecarMessage): RcsSidecarConversation {
+    #syntheticConv(msg: RcsSidecarMessage, persist = true): RcsSidecarConversation {
         const conv: RcsSidecarConversation = {
             conversationID: msg.conversationID,
             type: msg.type,
@@ -1325,6 +1362,7 @@ export class RcsListener implements Service {
             unread: false,
             providerEpoch: msg.providerEpoch
         };
+        if (!persist) return conv;
         try {
             this.#deps.cache.upsertConversation(conv);
         } catch (e) {

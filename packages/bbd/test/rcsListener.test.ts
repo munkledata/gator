@@ -712,6 +712,176 @@ test("RcsListener bounds incomplete NDJSON frames and recovers on reconnect", as
     }
 });
 
+test("RcsListener: a frame that cannot be stored does not end the stream or drop the frames after it", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-frame-failure-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const emitted: Array<{ event: string; data: unknown }> = [];
+    cache.upsertConversation = () => {
+        throw Object.assign(new Error("PRIVATE_CONVERSATION_CANARY"), { code: "SQLITE_FULL" });
+    };
+    const conversationFrame = JSON.stringify({
+        kind: "conversation",
+        conversationID: "conv1",
+        type: "RCS",
+        name: "Alice",
+        participants: ["+15551234567"],
+        isGroup: false,
+        lastMessageSnippet: "hi",
+        lastMessageTimestampMs: 1000,
+        unread: false,
+        providerEpoch: PROVIDER_EPOCH
+    });
+    const eventSignals: AbortSignal[] = [];
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventSignals.push(opts!.signal!);
+        const first = eventSignals.length === 1;
+        return {
+            ok: true,
+            body: new ReadableStream<Uint8Array>({
+                start(controller) {
+                    // One chunk: two conversation frames the cache refuses, then a valid message frame.
+                    if (first) {
+                        const message = msgLine({ messageID: "after-bad-frame" });
+                        controller.enqueue(
+                            encoder.encode([conversationFrame, conversationFrame, message].join("\n") + "\n")
+                        );
+                    }
+                    opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                }
+            })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: (event, data) => emitted.push({ event, data }), webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => emitted.some(entry => entry.event === "new-message"));
+        // Give a stream that wrongly ended time to reconnect (the reconnect delay is 5 ms).
+        await new Promise(resolve => setTimeout(resolve, 30));
+
+        assert.ok(cache.getMessage("after-bad-frame"), "the frame after the failed one was stored");
+        assert.deepEqual(
+            emitted.filter(entry => entry.event === "new-message").map(entry => (entry.data as { guid: string }).guid),
+            [rcsMessageGuid("after-bad-frame", PROVIDER_EPOCH)]
+        );
+        assert.equal(eventSignals.length, 1, "the stream stayed open instead of reconnecting");
+        assertReviewedRcsLogs(
+            capture,
+            [
+                { level: "debug", message: "rcs-listener: stream opened; event=events" },
+                {
+                    level: "warn",
+                    message: "rcs-listener: stream frame failed; classification=handler-error; details=omitted"
+                },
+                // A second failure on the same stream is not a new warning.
+                {
+                    level: "debug",
+                    message: "rcs-listener: stream frame failed; classification=handler-error; details=omitted"
+                },
+                {
+                    level: "info",
+                    message:
+                        "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=0; reactionCount=0"
+                },
+                { level: "error", message: "rcs-listener: synthetic conversation persist failed; details=omitted" }
+            ],
+            ["PRIVATE_CONVERSATION_CANARY"]
+        );
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+    assert.equal(eventSignals[0]!.aborted, true, "stop() still reaches the first request");
+});
+
+test("RcsListener: the /events request is released when the stream ends with an error", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-stream-error-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const eventSignals: AbortSignal[] = [];
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventSignals.push(opts!.signal!);
+        if (eventSignals.length > 1) return { ok: true, body: pendingStream(opts?.signal) } as unknown as Response;
+        return {
+            ok: true,
+            body: new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encoder.encode(JSON.stringify({ kind: "heartbeat", timestampMs: 1 }) + "\n"));
+                    // The connection then fails part-way through the stream.
+                    setTimeout(() => controller.error(new Error("network")), 5);
+                }
+            })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => eventSignals.length === 2);
+        assert.equal(eventSignals.length, 2, "the listener reconnected after the error");
+        assert.equal(eventSignals[0]!.aborted, true, "the failed request was released");
+        assert.equal(eventSignals[1]!.aborted, false, "the new request stays open");
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a failed conversation lookup still delivers a stored message", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-lookup-failure-"));
+    let conversationUpserts = 0;
+    const h = runFixture([msgLine({ messageID: "lookup-failed" })], dir, silent, cache => {
+        const realGetConversation = cache.getConversation.bind(cache);
+        let lookups = 0;
+        cache.getConversation = id => {
+            lookups += 1;
+            if (lookups === 1) throw Object.assign(new Error("PRIVATE_LOOKUP_CANARY"), { code: "SQLITE_IOERR" });
+            return realGetConversation(id);
+        };
+        const realUpsertConversation = cache.upsertConversation.bind(cache);
+        cache.upsertConversation = conversation => {
+            conversationUpserts += 1;
+            realUpsertConversation(conversation);
+        };
+    });
+    try {
+        await waitFor(() => h.emitted.some(entry => entry.event === "new-message"));
+        const delivered = h.emitted.filter(entry => entry.event === "new-message");
+        assert.deepEqual(
+            delivered.map(entry => (entry.data as { guid: string; chatGuid: string }).chatGuid),
+            [rcsChatGuid("conv1", PROVIDER_EPOCH)]
+        );
+        assert.equal((delivered[0]!.data as { guid: string }).guid, rcsMessageGuid("lookup-failed", PROVIDER_EPOCH));
+        assert.deepEqual(h.notifyCalls, ["new-message"], "the new message is still pushed");
+        assert.ok(h.cache.getMessage("lookup-failed"));
+        assert.equal(conversationUpserts, 0, "a stand-in from a failed lookup is not saved over the real conversation");
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener: reaction snapshots diff into add + remove reaction messages (iMessage assoc shape)", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-react-"));
     const lines = [
