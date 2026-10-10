@@ -73,3 +73,27 @@ test("fingerprint is deterministic 16-hex-char id", () => {
     assert.equal(a.fingerprint, b.fingerprint);
     assert.match(a.fingerprint, /^[0-9a-f]{16}$/);
 });
+
+test("topFrame stays fast on a long line of @ characters", () => {
+    // The old Hermes-frame regex retried every way of splitting such a line: 2,000 '@' took about 4 s.
+    const started = performance.now();
+    assert.equal(topFrame("@".repeat(2_000)), "");
+    const elapsedMs = performance.now() - started;
+    assert.ok(elapsedMs < 100, `topFrame took ${elapsedMs.toFixed(0)} ms`);
+});
+
+test("Hermes frame detection matches the old regex", () => {
+    // The old pattern is kept here only as an oracle: the linear check must give the same answers.
+    const OLD = /\S+@\S+:\d+:\d+$/;
+    const alphabet = ["a", "@", ":", "1", " ", "\t", "\u00a0"];
+    let checked = 0;
+    const visit = (line: string): void => {
+        if (line.trim() !== "") {
+            assert.equal(topFrame(line) !== "", OLD.test(line.trim()), JSON.stringify(line));
+            checked += 1;
+        }
+        if (line.length < 6) for (const character of alphabet) visit(line + character);
+    };
+    visit("");
+    assert.ok(checked > 100_000, "every string of up to 6 characters is checked");
+});

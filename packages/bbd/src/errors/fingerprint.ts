@@ -27,7 +27,20 @@ export interface Fingerprint {
 
 const MAX_TITLE = 200;
 const MAX_NORM = 200;
-const HERMES_FRAME = /\S+@\S+:\d+:\d+$/;
+const HERMES_POSITION = /:\d+:\d+$/;
+
+/**
+ * A Hermes frame ends with `name@source:line:column`. This gives the same answers as the old
+ * regex /\S+@\S+:\d+:\d+$/, but reads the line once; the old regex retried every way of splitting
+ * the line and took seconds on one long line of '@' characters.
+ */
+function isHermesFrame(line: string): boolean {
+    const token = line.split(/\s/).pop() ?? ""; // the last run of non-space characters
+    const at = token.indexOf("@", 1); // an '@' with at least one character before it
+    const position = HERMES_POSITION.exec(token); // the trailing ":line:column"
+    // At least one character must sit between the '@' and the ":line:column".
+    return at !== -1 && position !== null && position.index > at + 1;
+}
 
 /**
  * Strip the volatile parts of a string so logically-identical errors normalize to the same text:
@@ -58,7 +71,7 @@ export function topFrame(stack: string | undefined): string {
         const line = raw.trim();
         if (!line) continue;
         // Skip leading message lines. Hermes frames end with `name@source:line:column`.
-        if (line.startsWith("at ") || HERMES_FRAME.test(line)) {
+        if (line.startsWith("at ") || isHermesFrame(line)) {
             return normalize(line);
         }
     }

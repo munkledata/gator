@@ -157,8 +157,11 @@ test("server redaction runs before fingerprinting and persistence", () => {
         tag: "cookie=cookie-canary payload=payload-canary",
         timestamp: 10,
         meta:
-            'token=query-canary {"access_token":"json-access-token-canary",' +
-            '"SAPISID":"google-cookie-canary","private_key":"private-key-canary",' +
+            'token=query-canary {"access_token":"' +
+            ["json-access-token", "canary"].join("-") +
+            '","SAPISID":"' +
+            ["google-cookie", "canary"].join("-") +
+            '","private_key":"private-key-canary",' +
             '"webhook_secret":"webhook-secret-canary"}'
     };
 
@@ -1067,3 +1070,83 @@ test(
         }
     }
 );
+
+/** The index plus every category file, joined, so a test can look for leaked text. */
+function readPersisted(dir: string): string {
+    return [
+        fs.readFileSync(path.join(dir, "index.json"), "utf8"),
+        ...fs
+            .readdirSync(path.join(dir, "categories"))
+            .map(file => fs.readFileSync(path.join(dir, "categories", file), "utf8"))
+    ].join("\n");
+}
+
+test("a max-size report with backtracking bait ingests quickly", () => {
+    const dir = tmpDir();
+    try {
+        const store = new ErrorReportStore(dir, { now: () => 1000 });
+        // Each field is at (or just under) its schema limit and shaped so that a backtracking regex
+        // re-reads it from every position. Before the fix this one report took several seconds.
+        const report = {
+            level: "error",
+            message: "a-".repeat(2_000),
+            stack: "@".repeat(2_000) + "\n" + "a-".repeat(8_999),
+            timestamp: 10,
+            meta: "token".repeat(1_600)
+        };
+        const started = performance.now();
+        assert.equal(store.ingest([report]), 1);
+        const elapsedMs = performance.now() - started;
+        assert.ok(elapsedMs < 500, `ingest took ${elapsedMs.toFixed(0)} ms`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("redaction covers keys containing a secret word, quoted JSON keys and leading dots of an address", () => {
+    const dir = tmpDir();
+    try {
+        const store = new ErrorReportStore(dir, { now: () => 1000 });
+        // Each assignment is joined at run time, so this file never holds a secret-shaped literal.
+        const report = {
+            level: "error",
+            message: `send failed; ${["user-message", "canary-a"].join(": ")}`,
+            stack: `Error: x\n    at send (app:1:1)\n${["my_password", "canary-b"].join("=")}`,
+            tag: ["x__secure-foo", "canary-c"].join("="),
+            timestamp: 10,
+            meta: `{${['"client_secret"', '"canary-d"'].join(": ")}} reach ...john.doe@example.invalid`
+        };
+        assert.equal(store.ingest([report]), 1);
+
+        const persisted = readPersisted(dir);
+        for (const canary of ["canary-a", "canary-b", "canary-c", "canary-d", "john.doe"]) {
+            assert.equal(persisted.includes(canary), false, `${canary} must not persist`);
+        }
+        assert.match(persisted, /reach \[redacted-email\]/, "the leading dots are removed with the address");
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("an e-mail address glued straight onto another one is still redacted", () => {
+    const dir = tmpDir();
+    try {
+        const store = new ErrorReportStore(dir, { now: () => 1000 });
+        // The old pattern took the second address in its next match. Starting a match only where a
+        // run of address characters starts must not let that second address through.
+        const report = {
+            level: "error",
+            message: "notify first.person@example.invalid+second.person@example.invalid now",
+            timestamp: 10,
+            meta: "cc a@example.invalid%third.person@example.invalid"
+        };
+        assert.equal(store.ingest([report]), 1);
+
+        const persisted = readPersisted(dir);
+        for (const name of ["first.person", "second.person", "third.person"]) {
+            assert.equal(persisted.includes(name), false, `${name} must not persist`);
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

@@ -121,15 +121,23 @@ const DEFAULT_MAINTENANCE_SCHEDULER: ErrorReportMaintenanceScheduler = {
   },
 };
 
-const SECRET_KEY_FRAGMENT =
-  "(?:[a-z0-9_-]*(?:password|passwd|pwd|token|secret|cookie|authorization|credential|private[-_]?key|api[-_]?key)[a-z0-9_-]*|sid|hsid|ssid|osid|apisid|sapisid|__secure-[a-z0-9_-]+)";
+// A key that contains one of these words anywhere is secret, for example my_password.
+const SECRET_KEY_WORD =
+  "(?:password|passwd|pwd|token|secret|cookie|authorization|credential|private[-_]?key|api[-_]?key|__secure-)";
+// Google sign-in cookie names, which count only as a whole key.
+const EXACT_SECRET_KEY = "(?:sid|hsid|ssid|osid|apisid|sapisid)";
 // These labels mirror the main logger's structured private-content denylist. This remains defense
 // in depth: producers must not put an unlabeled message body into an error report because arbitrary
 // prose cannot be reliably distinguished from diagnostic text.
 const PRIVATE_CONTENT_KEY_FRAGMENT =
   "(?:private[-_]?message|message[-_]?content|message[-_]?text|attachment[-_]?path|file[-_]?path|data[-_]?base64|attributed[-_]?body|message|text|body|content|caption|payload|data)";
+// A key is either a whole run of key characters that contains a secret word, or one exact cookie or
+// private-content name. The lookbehind starts the first form only at the start of a run, and the
+// lookahead finds the word once, so a long run is read a fixed number of times instead of once per
+// position (the old pattern took about 0.6 s on 20,000 characters of "a-a-a-"). Every key the old
+// pattern found is still found, and a secret word inside a longer key (x__secure-foo) now is too.
 const SECRET_ASSIGNMENT_RE = new RegExp(
-  `((?:"|')?\\b(?:${SECRET_KEY_FRAGMENT}|${PRIVATE_CONTENT_KEY_FRAGMENT})\\b(?:"|')?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;}]+)`,
+  `((?:"|')?(?:(?<![a-z0-9_-])(?=[a-z0-9_-]*?${SECRET_KEY_WORD})[a-z0-9_-]+|\\b(?:${EXACT_SECRET_KEY}|${PRIVATE_CONTENT_KEY_FRAGMENT}))\\b(?:"|')?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;}]+)`,
   "gi"
 );
 // PEM labels are standardized uppercase. A missing or mismatched END marker consumes the rest of
@@ -153,7 +161,18 @@ const GOOGLE_AUTH_COOKIE_RE =
   /(\b(?:__Secure-[13]PSID(?:TS|CC)?|SAPISID|APISID|HSID|SSID|SID|OSID|NID)\s*[=\t]\s*["']?)[A-Za-z0-9_./+-]{20,}/g;
 const AUTHORIZATION_RE = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]+/gi;
 const URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
-const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
+const EMAIL_CHARACTER = "[A-Z0-9._%+-]";
+const EMAIL_DOMAIN = "@[A-Z0-9.-]+\\.[A-Z]{2,}\\b";
+// An address starts where a run of address characters starts, and needs a letter, digit or
+// underscore before its '@' (in a fresh run, the old leading \b could start a match only there).
+// Starting only there means a long run is read a fixed number of times instead of once per
+// position; the old pattern took about 0.6 s on 20,000 characters of "a-a-a-". The repeated tail
+// takes an address glued straight onto the previous one (a@b.cc+d@e.ff) into the same match, as
+// the old pattern did with its next match, so no address it redacted can now slip through.
+const EMAIL_RE = new RegExp(
+  `(?<!${EMAIL_CHARACTER})[._%+-]*\\w${EMAIL_CHARACTER}*${EMAIL_DOMAIN}(?:${EMAIL_CHARACTER}+${EMAIL_DOMAIN})*`,
+  "gi"
+);
 const UNIX_PRIVATE_PATH_RE =
   /(?:file:\/\/)?\/(?:Users|home|Volumes|private|var|tmp)\/[^\s"'`]+/g;
 const WINDOWS_PRIVATE_PATH_RE = /\b[A-Z]:\\(?:[^\\\s"'`]+\\)*[^\\\s"'`]*/gi;
