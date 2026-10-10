@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { test } from "node:test";
 import {
     URL_PREVIEW_MAX_HTML_BYTES,
@@ -69,6 +69,31 @@ function publicResolver(hostnames: string[] = []) {
     };
 }
 
+/** Load one preview through the proxy, answering the page request with `page`. */
+async function previewOf(page: FakeResponseOptions) {
+    const proxy = urlPreviewProxyTestAdapter.create({
+        resolver: publicResolver(),
+        request: async target => fakeResponse(target, page)
+    });
+    await proxy.service.start();
+    try {
+        return await proxy.preview("https://page.example.test/article", "source-a");
+    } finally {
+        await proxy.service.stop?.();
+    }
+}
+
+/** An article of about 300 KiB whose preview metadata sits in its head, like an ordinary news page. */
+function largeArticle(): Buffer {
+    const head =
+        "<html><head><title>Fallback title</title>" +
+        '<meta property="og:title" content="Large article">' +
+        '<meta property="og:description" content="Found in the head">' +
+        "</head><body>";
+    const paragraph = `<p>${"Ordinary article text. ".repeat(40)}</p>\n`;
+    return Buffer.from(head + paragraph.repeat(Math.ceil((300 * 1_024) / paragraph.length)));
+}
+
 test("metadata parsing applies reviewed priority, normalization, and field bounds", () => {
     const parsed = parsePreviewMetadata(`
         <html><head>
@@ -92,17 +117,42 @@ test("metadata parsing applies reviewed priority, normalization, and field bound
     assert.equal([...bounded.title!].length, 300);
 });
 
-test("streaming metadata parsing rejects maximum-body deep nesting before it can block the deadline", () => {
+test("maximum-body deep nesting stops at the token budget well before the deadline", () => {
     const token = "<div>";
     const html = token.repeat(Math.floor(URL_PREVIEW_MAX_HTML_BYTES / token.length));
     assert.ok(Buffer.byteLength(html, "utf8") <= URL_PREVIEW_MAX_HTML_BYTES);
     assert.ok(Buffer.byteLength(html, "utf8") > URL_PREVIEW_MAX_HTML_BYTES - token.length);
     const startedAt = performance.now();
-    assert.throws(
-        () => parsePreviewMetadata(html),
-        (error: unknown) => error instanceof UrlPreviewProxyError && error.type === "url_preview_too_large"
-    );
-    assert.ok(performance.now() - startedAt < 1_000, "bounded token/depth parsing must fail well before 10 seconds");
+    assert.deepEqual(parsePreviewMetadata(html), { title: null, description: null, siteName: null, imageUrl: null });
+    assert.ok(performance.now() - startedAt < 1_000, "bounded token parsing must finish well before 10 seconds");
+});
+
+test("a long article keeps the metadata in its head", () => {
+    // About 5,000 words is roughly 10,000 tokens, more than the parser reads.
+    const article =
+        '<html><head><meta property="og:title" content="Long article">' +
+        '<meta property="og:description" content="About five thousand words"></head>' +
+        `<body><p>${"word ".repeat(5_000)}</p></body></html>`;
+    assert.deepEqual(parsePreviewMetadata(article), {
+        title: "Long article",
+        description: "About five thousand words",
+        siteName: null,
+        imageUrl: null
+    });
+});
+
+test("a long list without closing tags keeps its metadata", () => {
+    // HTML lets </li> be left out, so these 130 items are valid even though none is closed.
+    const page =
+        '<meta property="og:title" content="Long list">' +
+        '<meta property="og:description" content="Items without end tags">' +
+        `<ul>${"<li>item".repeat(130)}</ul>`;
+    assert.deepEqual(parsePreviewMetadata(page), {
+        title: "Long list",
+        description: "Items without end tags",
+        siteName: null,
+        imageUrl: null
+    });
 });
 
 test("proxy revalidates redirects, decompresses bounded HTML, and embeds verified image bytes", async () => {
@@ -231,28 +281,62 @@ test("a response with mismatched peer attestation is discarded before failure", 
     }
 });
 
-test("decompressed HTML is capped and never reaches metadata parsing", async () => {
-    const compressed = gzipSync(Buffer.alloc(URL_PREVIEW_MAX_HTML_BYTES + 1, 0x61));
-    const proxy = urlPreviewProxyTestAdapter.create({
-        resolver: publicResolver(),
-        request: async target =>
-            fakeResponse(target, {
-                headers: {
-                    "content-type": "text/html",
-                    "content-encoding": "gzip"
-                },
-                body: compressed
-            })
+test("decompression stops at 256 KiB, so a compression bomb resolves quickly with no metadata", async () => {
+    // 1 MiB of "a" shrinks to about 1 KiB. Its last 8 bytes (the gzip checksum) are broken on purpose:
+    // Gator stops decompressing at 256 KiB, long before it would reach and check them.
+    const compressed = gzipSync(Buffer.alloc(4 * URL_PREVIEW_MAX_HTML_BYTES, 0x61));
+    compressed.fill(0, compressed.length - 8);
+    const result = await previewOf({
+        headers: { "content-type": "text/html", "content-encoding": "gzip" },
+        body: compressed
     });
-    await proxy.service.start();
-    try {
-        await assert.rejects(
-            proxy.preview("https://page.example.test", "source-a"),
-            (error: unknown) => error instanceof UrlPreviewProxyError && error.type === "url_preview_too_large"
-        );
-    } finally {
-        await proxy.service.stop?.();
+    assert.equal(result.title, null);
+    assert.equal(result.description, null);
+});
+
+test("a page over 256 KiB is read only up to 256 KiB instead of being rejected", async () => {
+    const page = largeArticle();
+    let cancelled = false;
+    const result = await previewOf({
+        headers: { "content-type": "text/html", "content-length": String(page.length) },
+        chunks: [page.subarray(0, 100_000), page.subarray(100_000, 200_000), page.subarray(200_000)],
+        onCancel: () => {
+            cancelled = true;
+        }
+    });
+    assert.equal(result.title, "Large article");
+    assert.equal(result.description, "Found in the head");
+    assert.equal(cancelled, true, "Gator stops reading the rest of the page");
+});
+
+test("a gzip page over 256 KiB keeps its head metadata", async () => {
+    const result = await previewOf({
+        headers: { "content-type": "text/html", "content-encoding": "gzip" },
+        body: gzipSync(largeArticle())
+    });
+    assert.equal(result.title, "Large article");
+    assert.equal(result.description, "Found in the head");
+});
+
+test("deflate and brotli pages over 256 KiB keep their head metadata too", async () => {
+    for (const [encoding, body] of [
+        ["deflate", deflateSync(largeArticle())],
+        ["br", brotliCompressSync(largeArticle())]
+    ] as const) {
+        const result = await previewOf({ headers: { "content-type": "text/html", "content-encoding": encoding }, body });
+        assert.equal(result.title, "Large article", encoding);
+        assert.equal(result.description, "Found in the head", encoding);
     }
+});
+
+test("a cut-off gzip page still gives the metadata from the part that arrived", async () => {
+    const compressed = gzipSync(largeArticle());
+    const result = await previewOf({
+        headers: { "content-type": "text/html", "content-encoding": "gzip" },
+        body: compressed.subarray(0, Math.floor(compressed.length / 2))
+    });
+    assert.equal(result.title, "Large article");
+    assert.equal(result.description, "Found in the head");
 });
 
 test("unsafe or oversized optional image responses degrade to text-only metadata", async () => {
@@ -671,7 +755,8 @@ test("post-download charset and parse failures accumulate in the circuit breaker
         },
         {
             headers: { "content-type": "text/html" },
-            body: Buffer.from("<div>".repeat(129))
+            // One tag with 65 attributes, one over the per-tag limit.
+            body: Buffer.from(`<div ${Array.from({ length: 65 }, (_, index) => `a${index}="x"`).join(" ")}>`)
         }
     ];
     for (const [caseIndex, invalidPage] of invalidPages.entries()) {

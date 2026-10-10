@@ -1,4 +1,5 @@
-import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
+import type { Transform } from "node:stream";
+import { constants, createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { Tokenizer, TokenizerMode, type TokenHandler } from "parse5";
 import type { Service } from "../core/lifecycle";
 import {
@@ -20,6 +21,7 @@ import {
 import { DecodingGroupIconImageValidator, type GroupIconImageValidator } from "../api/groupIconImageValidator";
 
 export const URL_PREVIEW_MAX_URL_LENGTH = 2_048;
+/** How much of a page is read: only the first 256 KiB of HTML are read and decoded. */
 export const URL_PREVIEW_MAX_HTML_BYTES = 256 * 1_024;
 export const URL_PREVIEW_MAX_IMAGE_BYTES = 512 * 1_024;
 export const URL_PREVIEW_MAX_IMAGE_BASE64_LENGTH = 4 * Math.ceil(URL_PREVIEW_MAX_IMAGE_BYTES / 3);
@@ -37,8 +39,8 @@ export const URL_PREVIEW_MAX_PHYSICAL_DNS_RESOLUTIONS = 3;
 
 const URL_PREVIEW_MAX_REDIRECTS = 3;
 const URL_PREVIEW_MAX_IN_FLIGHT_KEYS = 15;
+/** Parsing stops after this many tokens and keeps the metadata found so far. */
 const URL_PREVIEW_MAX_DOCUMENT_TOKENS = 8_192;
-const URL_PREVIEW_MAX_DOCUMENT_DEPTH = 128;
 const URL_PREVIEW_MAX_ATTRIBUTES_PER_TAG = 64;
 const URL_PREVIEW_MAX_RESPONSE_CHUNKS = 4_096;
 const URL_PREVIEW_MAX_IMAGE_PIXELS = 4_000_000;
@@ -393,6 +395,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
             rawUrl,
             HTML_HEADERS,
             URL_PREVIEW_MAX_HTML_BYTES,
+            "truncate",
             response => {
                 assertHtmlContentType(response);
                 return {
@@ -406,7 +409,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
         let metadata: ParsedPreviewMetadata;
         try {
             throwIfAborted(signal);
-            const htmlBytes = decodeHtmlBody(page.bytes, page.inspected.contentEncoding);
+            const htmlBytes = await decodeHtmlPrefix(page.bytes, page.inspected.contentEncoding);
             const html = decodeUtf8Html(htmlBytes, page.inspected.contentType);
             metadata = parsePreviewMetadata(html);
             throwIfAborted(signal);
@@ -448,6 +451,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
             resolved.href,
             IMAGE_HEADERS,
             URL_PREVIEW_MAX_IMAGE_BYTES,
+            "reject",
             imageContentType,
             generation,
             signal
@@ -478,6 +482,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
         rawUrl: string,
         headers: Readonly<Record<string, string>>,
         maxBytes: number,
+        overLimit: "reject" | "truncate",
         inspect: (response: OutboundResponseLike) => T,
         generation: UrlPreviewGeneration,
         signal: AbortSignal
@@ -492,7 +497,16 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
                 hop = await withOutboundTimeout(
                     this.#hopTimeoutMs,
                     hopSignal =>
-                        this.#requestHop(generation, circuitAttempt, hopUrl, headers, maxBytes, inspect, hopSignal),
+                        this.#requestHop(
+                            generation,
+                            circuitAttempt,
+                            hopUrl,
+                            headers,
+                            maxBytes,
+                            overLimit,
+                            inspect,
+                            hopSignal
+                        ),
                     signal
                 );
                 throwIfAborted(signal);
@@ -515,6 +529,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
         rawUrl: string,
         headers: Readonly<Record<string, string>>,
         maxBytes: number,
+        overLimit: "reject" | "truncate",
         inspect: (response: OutboundResponseLike) => T,
         signal: AbortSignal
     ): Promise<PreviewHopResult<T>> {
@@ -574,7 +589,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
 
         try {
             const inspected = inspect(response);
-            const bytes = await readBoundedResponseBytes(response, maxBytes);
+            const bytes = await readBoundedResponseBytes(response, maxBytes, overLimit);
             throwIfAborted(signal);
             return { kind: "final", url: target.url, bytes, inspected, circuitAttempt };
         } catch (error) {
@@ -671,9 +686,17 @@ function classifyPreviewError(error: unknown): UrlPreviewProxyError {
     return new UrlPreviewProxyError("url_preview_unavailable");
 }
 
-async function readBoundedResponseBytes(response: OutboundResponseLike, limit: number): Promise<Buffer> {
+/**
+ * Read at most `limit` bytes. With "reject", a larger response is an error. With "truncate", the
+ * first `limit` bytes are kept and the rest of the response is not read.
+ */
+async function readBoundedResponseBytes(
+    response: OutboundResponseLike,
+    limit: number,
+    overLimit: "reject" | "truncate"
+): Promise<Buffer> {
     const declaredHeader = response.headers?.get("content-length");
-    if (declaredHeader && /^\d+$/.test(declaredHeader)) {
+    if (overLimit === "reject" && declaredHeader && /^\d+$/.test(declaredHeader)) {
         const declared = Number(declaredHeader);
         if (!Number.isSafeInteger(declared) || declared > limit) {
             await discardOutboundResponse(response);
@@ -701,8 +724,15 @@ async function readBoundedResponseBytes(response: OutboundResponseLike, limit: n
                 throw new OutboundRequestError("RESPONSE_READ_FAILED");
             }
             if (value.byteLength > limit - total) {
+                if (overLimit === "reject") {
+                    await reader.cancel().catch(() => undefined);
+                    throw new OutboundRequestError("RESPONSE_TOO_LARGE");
+                }
+                chunks.push(Buffer.from(value.subarray(0, limit - total)));
+                total = limit;
                 await reader.cancel().catch(() => undefined);
-                throw new OutboundRequestError("RESPONSE_TOO_LARGE");
+                await response.closed?.catch(() => undefined);
+                break;
             }
             total += value.byteLength;
             chunks.push(Buffer.from(value));
@@ -746,32 +776,40 @@ function normalizedContentEncoding(value: string | null | undefined): string {
     return encoding || "identity";
 }
 
-function decodeHtmlBody(encoded: Buffer, header: string | null | undefined): Buffer {
+/**
+ * Preview metadata sits near the top of a page, so only the first 256 KiB are read and decoded.
+ * A cut-off compressed stream does not error, and output stops at 256 KiB, so a compression bomb
+ * cannot grow memory.
+ */
+async function decodeHtmlPrefix(encoded: Buffer, header: string | null | undefined): Promise<Buffer> {
     const encoding = normalizedContentEncoding(header);
-    try {
-        let decoded: Buffer;
-        if (encoding === "identity") decoded = encoded;
-        else if (encoding === "gzip" || encoding === "x-gzip") {
-            decoded = gunzipSync(encoded, { maxOutputLength: URL_PREVIEW_MAX_HTML_BYTES });
-        } else if (encoding === "deflate") {
-            decoded = inflateSync(encoded, { maxOutputLength: URL_PREVIEW_MAX_HTML_BYTES });
-        } else if (encoding === "br") {
-            decoded = brotliDecompressSync(encoded, { maxOutputLength: URL_PREVIEW_MAX_HTML_BYTES });
-        } else {
-            throw new UrlPreviewProxyError("url_preview_blocked");
-        }
-        if (decoded.byteLength > URL_PREVIEW_MAX_HTML_BYTES) {
-            throw new UrlPreviewProxyError("url_preview_too_large");
-        }
-        return decoded;
-    } catch (error) {
-        if (error instanceof UrlPreviewProxyError) throw error;
-        const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-        if (code === "ERR_BUFFER_TOO_LARGE") {
-            throw new UrlPreviewProxyError("url_preview_too_large");
-        }
+    if (encoding === "identity") return encoded.subarray(0, URL_PREVIEW_MAX_HTML_BYTES);
+    let decoder: Transform;
+    if (encoding === "gzip" || encoding === "x-gzip") {
+        decoder = createGunzip({ finishFlush: constants.Z_SYNC_FLUSH });
+    } else if (encoding === "deflate") {
+        decoder = createInflate({ finishFlush: constants.Z_SYNC_FLUSH });
+    } else if (encoding === "br") {
+        decoder = createBrotliDecompress({ finishFlush: constants.BROTLI_OPERATION_FLUSH });
+    } else {
         throw new UrlPreviewProxyError("url_preview_blocked");
     }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+        decoder.end(encoded);
+        for await (const chunk of decoder) {
+            const kept = (chunk as Buffer).subarray(0, URL_PREVIEW_MAX_HTML_BYTES - total);
+            chunks.push(kept);
+            total += kept.byteLength;
+            if (total >= URL_PREVIEW_MAX_HTML_BYTES) break;
+        }
+    } catch {
+        throw new UrlPreviewProxyError("url_preview_blocked");
+    } finally {
+        decoder.destroy();
+    }
+    return Buffer.concat(chunks, total);
 }
 
 function decodeUtf8Html(bytes: Buffer, contentType: string | null | undefined): string {
@@ -783,10 +821,11 @@ function decodeUtf8Html(bytes: Buffer, contentType: string | null | undefined): 
     return bytes.toString("utf8");
 }
 
+/** Thrown from inside the tokenizer to stop parsing once the token budget is used up. */
+class PreviewTokenBudgetReached extends Error {}
+
 export function parsePreviewMetadata(html: string): ParsedPreviewMetadata {
-    if (Buffer.byteLength(html, "utf8") > URL_PREVIEW_MAX_HTML_BYTES) {
-        throw new UrlPreviewProxyError("url_preview_too_large");
-    }
+    if (html.length > URL_PREVIEW_MAX_HTML_BYTES) html = html.slice(0, URL_PREVIEW_MAX_HTML_BYTES);
     let documentTitle: string | null = null;
     let openGraphTitle: string | null = null;
     let twitterTitle: string | null = null;
@@ -798,14 +837,13 @@ export function parsePreviewMetadata(html: string): ParsedPreviewMetadata {
     let openGraphImage: string | null = null;
     let twitterImage: string | null = null;
     let tokenCount = 0;
-    const openTags: string[] = [];
     let titleText: string | null = null;
     const tokenizerRef: { current?: Tokenizer } = {};
 
     const countToken = (): void => {
         tokenCount += 1;
         if (tokenCount > URL_PREVIEW_MAX_DOCUMENT_TOKENS) {
-            throw new UrlPreviewProxyError("url_preview_too_large");
+            throw new PreviewTokenBudgetReached();
         }
     };
     const appendTitle = (value: string): void => {
@@ -853,12 +891,6 @@ export function parsePreviewMetadata(html: string): ParsedPreviewMetadata {
                 }
             }
 
-            if (!token.selfClosing && !HTML_VOID_TAGS.has(tag)) {
-                openTags.push(tag);
-                if (openTags.length > URL_PREVIEW_MAX_DOCUMENT_DEPTH) {
-                    throw new UrlPreviewProxyError("url_preview_too_large");
-                }
-            }
             const textMode = HTML_TEXT_TOKENIZER_MODES.get(tag);
             if (textMode !== undefined) tokenizerRef.current!.state = textMode;
         },
@@ -866,8 +898,6 @@ export function parsePreviewMetadata(html: string): ParsedPreviewMetadata {
             countToken();
             const tag = token.tagName.toLowerCase();
             if (tag === "title") finishTitle();
-            const openIndex = openTags.lastIndexOf(tag);
-            if (openIndex >= 0) openTags.length = openIndex;
         },
         onCharacter(token) {
             countToken();
@@ -895,7 +925,13 @@ export function parsePreviewMetadata(html: string): ParsedPreviewMetadata {
     };
     const tokenizer = new Tokenizer({ sourceCodeLocationInfo: false }, handler);
     tokenizerRef.current = tokenizer;
-    tokenizer.write(html, true);
+    try {
+        tokenizer.write(html, true);
+    } catch (error) {
+        // Metadata sits near the top of a page, so a page that uses up the budget keeps what was found.
+        if (!(error instanceof PreviewTokenBudgetReached)) throw error;
+        finishTitle();
+    }
 
     return {
         title: openGraphTitle ?? twitterTitle ?? documentTitle,
@@ -904,27 +940,6 @@ export function parsePreviewMetadata(html: string): ParsedPreviewMetadata {
         imageUrl: secureImage ?? openGraphImage ?? twitterImage
     };
 }
-
-const HTML_VOID_TAGS = new Set([
-    "area",
-    "base",
-    "basefont",
-    "bgsound",
-    "br",
-    "col",
-    "embed",
-    "frame",
-    "hr",
-    "img",
-    "input",
-    "keygen",
-    "link",
-    "meta",
-    "param",
-    "source",
-    "track",
-    "wbr"
-]);
 
 const HTML_TEXT_TOKENIZER_MODES = new Map<string, (typeof TokenizerMode)[keyof typeof TokenizerMode]>([
     ["title", TokenizerMode.RCDATA],
