@@ -827,6 +827,28 @@ describe("RcsLayout", () => {
         expect(laterFocusTarget).toHaveFocus();
     });
 
+    test("the cookie warning describes how the sign-in cookies are really stored", async () => {
+        getRcsStatus.mockResolvedValue({
+            available: true,
+            enabled: true,
+            running: true,
+            paired: false,
+            connected: false,
+            state: "unpaired"
+        });
+        getRcsPairStatus.mockResolvedValue({ state: "awaiting_cookies" });
+        renderWithProviders(<RcsLayout />);
+
+        await screen.findByLabelText("Paste the copied cURL command or raw cookie header");
+        // The RCS bridge saves the cookies in rcs-session.json, an owner-only file that is NOT
+        // encrypted. The warning must say so, and must not promise "never stored in plaintext".
+        const warning = screen.getAllByRole("alert").find(alert => alert.textContent?.includes("Google"));
+        expect(warning).toHaveTextContent("not encrypted");
+        expect(warning).toHaveTextContent("rcs-session.json");
+        expect(warning).toHaveTextContent("FileVault");
+        expect(warning).not.toHaveTextContent(/stored in plaintext|never logged or stored|localhost/i);
+    });
+
     test("start-pairing preserves daemon-vetted ApiError guidance", async () => {
         getRcsStatus.mockResolvedValue({
             available: true,

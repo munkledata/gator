@@ -95,8 +95,11 @@ const CookieInstructions = (): React.JSX.Element => (
             </List.Item>
         </List>
         <Alert color="yellow" variant="light" icon={<AiOutlineWarning />}>
-            The pasted value contains live Google session credentials. It is sent only to this server on{' '}
-            <Code>localhost</Code> and is never logged or stored in plaintext.
+            The pasted text contains live Google sign-in cookies. Gator sends it only to its RCS bridge on this Mac,
+            which uses it to sign in to Google Messages, and it is never written to a log. To stay signed in, Gator
+            saves the cookies in a file called <Code>rcs-session.json</Code> in its app-data folder. Only your macOS
+            account can open that file, but it is not encrypted: treat every copy or backup of Gator&apos;s app data as
+            containing your Google sign-in, and keep FileVault turned on.
         </Alert>
     </Stack>
 );
