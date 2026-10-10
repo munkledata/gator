@@ -527,6 +527,23 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             return row ? admittedRowToMessage(row) : null;
         });
     }
+
+    async releaseClaim(id: string, claimedScheduledFor: number): Promise<boolean> {
+        // One conditional write: only the exact claimed occurrence, still sending, goes back to
+        // pending, so a stale caller can never reopen another occurrence or a finished row.
+        const result = this.#db
+            .update(scheduledMessagesTable)
+            .set({ status: "pending" })
+            .where(
+                and(
+                    eq(scheduledMessagesTable.id, id),
+                    eq(scheduledMessagesTable.status, "sending"),
+                    eq(scheduledMessagesTable.scheduledFor, claimedScheduledFor)
+                )
+            )
+            .run();
+        return result.changes === 1;
+    }
 }
 
 /** Serialize a message to its DB row (schedule → JSON; undefined optional fields → null). */

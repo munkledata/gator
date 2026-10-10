@@ -296,6 +296,11 @@ export interface ScheduledMessageStore {
     markSent(id: string, claimedScheduledFor: number, sentAt: number): Promise<ScheduledMessage | null>;
     /** Fail only the exact claimed occurrence; null means this caller no longer owns it. */
     markFailed(id: string, claimedScheduledFor: number, error: string): Promise<ScheduledMessage | null>;
+    /**
+     * Put the exact claimed occurrence back from sending to pending so a later tick retries it. Used
+     * only when nothing was sent. False when it is no longer this caller's sending occurrence.
+     */
+    releaseClaim(id: string, claimedScheduledFor: number): Promise<boolean>;
 }
 
 export class InMemoryScheduledMessageStore implements ScheduledMessageStore {
@@ -431,5 +436,12 @@ export class InMemoryScheduledMessageStore implements ScheduledMessageStore {
         m.status = "failed";
         m.error = error;
         return { ...m };
+    }
+
+    async releaseClaim(id: string, claimedScheduledFor: number): Promise<boolean> {
+        const m = this.#items.get(id);
+        if (!m || m.status !== "sending" || m.scheduledFor !== claimedScheduledFor) return false;
+        m.status = "pending";
+        return true;
     }
 }

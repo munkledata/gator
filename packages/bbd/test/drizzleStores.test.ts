@@ -609,6 +609,34 @@ test(
 );
 
 test(
+    "releaseClaim returns only the exact claimed occurrence to pending",
+    withDb(async (dbPath, database) => {
+        const store = new DrizzleScheduledMessageStore(database.connection);
+        const waiting = await store.create({ chatGuid: "c", text: "wait for uploads", scheduledFor: 1000 });
+        const finished = await store.create({ chatGuid: "c", text: "already sent", scheduledFor: 1000 });
+        assert.equal(await store.releaseClaim(waiting.id, 1000), false, "a pending row is not a claim");
+        await store.claim(waiting.id, 1000);
+        await store.claim(finished.id, 1000);
+        await store.markSent(finished.id, 1000, 2000);
+
+        assert.equal(await store.releaseClaim(waiting.id, 999), false, "another occurrence is not this claim");
+        assert.equal((await store.get(waiting.id))!.status, "sending");
+        assert.equal(await store.releaseClaim(waiting.id, 1000), true);
+        const released = (await store.get(waiting.id))!;
+        assert.equal(released.status, "pending");
+        assert.equal(released.scheduledFor, 1000);
+        assert.equal("error" in released, false, "a released claim carries no error");
+
+        assert.equal(await store.releaseClaim(waiting.id, 1000), false, "a second release finds no claim");
+        assert.equal(await store.releaseClaim(finished.id, 1000), false, "a finished occurrence is never reopened");
+        assert.equal((await store.get(finished.id))!.status, "sent");
+        assert.equal(await store.releaseClaim(scheduledUuid(999), 1000), false, "a missing row is not a claim");
+        assert.ok(await store.claim(waiting.id, 1000), "the released occurrence can be claimed again");
+        void dbPath;
+    })
+);
+
+test(
     "claim is a one-shot pending->sending compare-and-set (audit F11)",
     withDb(async (dbPath, database) => {
         const store = new DrizzleScheduledMessageStore(database.connection);

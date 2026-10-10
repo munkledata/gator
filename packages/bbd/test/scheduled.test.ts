@@ -2807,6 +2807,29 @@ test("create-scheduled-message rejects retired attachment fidelity without stori
 
 // ── Waiting instead of failing ───────────────────────────────────────────────────────
 
+test("in-memory releaseClaim returns only the exact claimed occurrence to pending", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const waiting = await store.create({ chatGuid: "c", text: "wait for uploads", scheduledFor: 1000 });
+    const finished = await store.create({ chatGuid: "c", text: "already sent", scheduledFor: 1000 });
+    assert.equal(await store.releaseClaim(waiting.id, 1000), false, "a pending row is not a claim");
+    await store.claim(waiting.id, 1000);
+    await store.claim(finished.id, 1000);
+    await store.markSent(finished.id, 1000, 2000);
+
+    assert.equal(await store.releaseClaim(waiting.id, 999), false, "another occurrence is not this claim");
+    assert.equal((await store.get(waiting.id))!.status, "sending");
+    assert.equal(await store.releaseClaim(waiting.id, 1000), true);
+    const released = (await store.get(waiting.id))!;
+    assert.equal(released.status, "pending");
+    assert.equal(released.scheduledFor, 1000);
+
+    assert.equal(await store.releaseClaim(waiting.id, 1000), false, "a second release finds no claim");
+    assert.equal(await store.releaseClaim(finished.id, 1000), false, "a finished occurrence is never reopened");
+    assert.equal((await store.get(finished.id))!.status, "sent");
+    assert.equal(await store.releaseClaim("missing", 1000), false, "a missing row is not a claim");
+    assert.ok(await store.claim(waiting.id, 1000), "the released occurrence can be claimed again");
+});
+
 /** A send history whose file could not be opened: it refuses every reservation. */
 function unopenedSendHistory(): IdempotencyCache<unknown> {
     const refuse = (): never => {
