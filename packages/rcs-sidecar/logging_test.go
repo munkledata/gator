@@ -359,20 +359,10 @@ func TestSlowSubscriberLogOmitsSubscriberID(t *testing.T) {
 	}
 }
 
-func TestSlowSubscriberDropsAreLoggedOncePerEpisode(t *testing.T) {
-	log, sink := captureLogger()
-	bridge := NewBridge(log, "")
-	_, ch := bridge.Subscribe()
-
-	// Fill the subscriber's buffer, then drop three more lines.
-	for i := 0; i < eventBufferPerSub+3; i++ {
-		bridge.broadcast("message", map[string]any{"sequence": i})
-	}
-	// The consumer reads one line, so the next line fits again.
-	<-ch
-	bridge.broadcast("message", map[string]any{"sequence": "after"})
-
-	var started, caughtUp []map[string]any
+// dropLogEntries returns the "Dropping events" and "caught up" entries in the log sink.
+// It fails the test if any entry carries a subscriber ID.
+func dropLogEntries(t *testing.T, sink *bytes.Buffer) (started, caughtUp []map[string]any) {
+	t.Helper()
 	for _, line := range strings.Split(strings.TrimSpace(sink.String()), "\n") {
 		var entry map[string]any
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
@@ -388,11 +378,66 @@ func TestSlowSubscriberDropsAreLoggedOncePerEpisode(t *testing.T) {
 			caughtUp = append(caughtUp, entry)
 		}
 	}
+	return started, caughtUp
+}
+
+func TestSlowSubscriberDropsAreLoggedOncePerEpisode(t *testing.T) {
+	log, sink := captureLogger()
+	bridge := NewBridge(log, "")
+	_, ch := bridge.Subscribe()
+
+	// Fill the subscriber's buffer, then drop three more lines.
+	for i := 0; i < eventBufferPerSub+3; i++ {
+		bridge.broadcast("message", map[string]any{"sequence": i})
+	}
+	// The consumer works its backlog down below half the buffer, so the next line
+	// ends the episode.
+	for len(ch) >= eventBufferPerSub/2 {
+		<-ch
+	}
+	bridge.broadcast("message", map[string]any{"sequence": "after"})
+
+	started, caughtUp := dropLogEntries(t, sink)
 	if len(started) != 1 || started[0]["event_kind"] != "message" {
 		t.Fatalf("drop-start entries = %v, want exactly one with event_kind message; log: %s", started, sink.String())
 	}
 	if len(caughtUp) != 1 || caughtUp[0]["count"] != float64(3) {
 		t.Fatalf("caught-up entries = %v, want exactly one with count 3; log: %s", caughtUp, sink.String())
+	}
+}
+
+func TestSlowSubscriberThatBarelyKeepsUpLogsOneEpisode(t *testing.T) {
+	log, sink := captureLogger()
+	bridge := NewBridge(log, "")
+	_, ch := bridge.Subscribe()
+
+	// Fill the subscriber's buffer.
+	for i := 0; i < eventBufferPerSub; i++ {
+		bridge.broadcast("message", map[string]any{"sequence": i})
+	}
+	// Overload: the consumer reads one line for every two that arrive. Each cycle
+	// frees one slot, the first line fills it, and the second line is dropped.
+	const cycles = 1000
+	for i := 0; i < cycles; i++ {
+		<-ch
+		bridge.broadcast("message", map[string]any{"sequence": "first"})
+		bridge.broadcast("message", map[string]any{"sequence": "second"})
+	}
+	// The overload ends: the consumer empties its backlog, then one more line arrives.
+	for len(ch) > 0 {
+		<-ch
+	}
+	bridge.broadcast("message", map[string]any{"sequence": "after"})
+
+	started, caughtUp := dropLogEntries(t, sink)
+	if len(started) != 1 {
+		t.Fatalf("got %d drop-start entries, want 1", len(started))
+	}
+	if len(caughtUp) != 1 {
+		t.Fatalf("got %d caught-up entries, want 1", len(caughtUp))
+	}
+	if caughtUp[0]["count"] != float64(cycles) {
+		t.Fatalf("caught-up count = %v, want %d (every dropped line)", caughtUp[0]["count"], cycles)
 	}
 }
 

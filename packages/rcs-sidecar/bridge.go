@@ -458,7 +458,7 @@ type Bridge struct {
 
 	hubMu         sync.Mutex
 	subscribers   map[int]chan []byte
-	droppedEvents map[int]int // lines dropped per /events subscriber since it last kept up; guarded by hubMu
+	droppedEvents map[int]int // lines dropped per /events subscriber in its current drop episode; guarded by hubMu
 	nextSubID     int
 }
 
@@ -2469,8 +2469,8 @@ func (b *Bridge) closeAllSubscribers() {
 // broadcast marshals one NDJSON line ({"kind":..., ...payload}) and pushes it to
 // every subscriber non-blockingly, so the libgm callback never stalls. When a
 // consumer's buffer is full the line is dropped for that consumer only. Drops are
-// logged once when they start and once, with a count, when the consumer keeps up
-// again. The consumer itself is never closed or blocked.
+// logged once when they start and once, with a count, when the consumer has worked
+// its backlog down to half the buffer. The consumer itself is never closed or blocked.
 func (b *Bridge) broadcast(kind string, payload any) {
 	env := map[string]any{"kind": kind}
 	if payload != nil {
@@ -2502,7 +2502,10 @@ func (b *Bridge) broadcast(kind string, payload any) {
 	for id, ch := range b.subscribers {
 		select {
 		case ch <- line:
-			if dropped := b.droppedEvents[id]; dropped > 0 {
+			// Wait for half the buffer to be free, not just one slot. A consumer that only
+			// just keeps up frees one slot at a time, and would otherwise start and end a
+			// new episode (two warnings) for almost every dropped line.
+			if dropped := b.droppedEvents[id]; dropped > 0 && len(ch) <= cap(ch)/2 {
 				delete(b.droppedEvents, id)
 				b.log.Warn().Int("count", boundedLogCount(dropped)).Msg("Slow /events consumer caught up after dropping events")
 			}
