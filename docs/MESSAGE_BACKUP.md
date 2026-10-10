@@ -50,9 +50,13 @@ messages and attachments"**.
 
 ## Destinations
 
-**Local folder** — any writable directory, including a share you mounted yourself in
-Finder (`/Volumes/...`). The server validates existence/writability and warns if it's
-missing.
+**Local folder** — any writable folder, including a share you mounted yourself in
+Finder (`/Volumes/...`) and USB drives formatted as exFAT or FAT32. The server validates
+existence/writability and warns if it's missing.
+
+> Known limitation: on an exFAT or FAT32 drive, a run currently fails when it has to copy
+> an attachment file that is empty (0 bytes); the log line shows `step=attachments`. APFS
+> folders are not affected.
 
 **Windows share (SMB)** — enter `smb://server/share` (Windows `\\server\share` is
 accepted), a username, and a password. Per run the server:
@@ -78,7 +82,13 @@ every config read path; the dashboard never echoes it back.
 - One backup at a time: an overlapping request returns `already_running`.
 - A daemon crash mid-run marks that run `failed: "interrupted by restart"` on the next
   boot.
-- Missing Full Disk Access fails fast with a hint in the run history.
+- A failed run shows **Last backup failed** in Settings, and its run-history entry
+  always holds the same fixed message, whatever the cause. Gator's log line
+  `message-backup: pipeline failed; trigger=…; step=…` names the failing step and, when
+  known, a safe error code such as `ENOSPC` (destination full) or `EACCES` (permission
+  denied). `reason=messages-database-unreadable` means Gator could not open the Messages
+  database, usually because Full Disk Access is missing. See
+  [Troubleshooting](#troubleshooting).
 - Live progress streams over the `message-backup-status` socket event (throttled
   during the attachment phase); history keeps the last 50 runs.
 
@@ -103,10 +113,26 @@ Restoring this archive does not restore Gator's configuration or its Keychain da
 
 ## Troubleshooting
 
-- **"Cannot open the Messages database — is Full Disk Access granted?"** — grant Full
-  Disk Access to the app (System Settings → Privacy & Security), then retry.
-- **"Could not connect to smb://…"** — the OS error text is included (wrong password,
-  host unreachable). Use _Test connection_ to check credentials without a full run.
+When a run fails, open Gator's log folder (**Debug & Logs → Manage → Open Log Location**).
+In the newest `bbd.log`, find the last line that contains
+`message-backup: pipeline failed`. Its `step=` is one of `mount`, `backup-folder`,
+`manifest-load`, `snapshot`, `open-messages-database`, `conversations`, `attachments`,
+`manifest-save`, `retention` or `backup-info`, in the order a run does them. What the
+common ones usually mean:
+
+- **`step=mount`** — the backup folder is missing or not writable (`code=ENOENT` or
+  `code=EACCES`), or the SMB share could not be mounted.
+- **`step=snapshot` or `step=open-messages-database` with
+  `reason=messages-database-unreadable`** — Gator cannot open the Messages database.
+  Grant Full Disk Access (System Settings → Privacy & Security → Full Disk Access →
+  Gator), then use **Back up now**.
+- **`step=snapshot`, `conversations`, `attachments`, `manifest-save` or `backup-info`
+  with a code** — writing to the destination failed. `code=ENOSPC` means the destination
+  is full.
+- **`step=attachments` without a code on an exFAT or FAT32 drive** — most likely the
+  empty-attachment limitation described under [Destinations](#destinations).
+- **SMB problems** — failures never include the SMB server's own error text. Use
+  _Test connection_ to check the address, user name and password without a full run.
 - **Backup seems to re-copy everything** — the destination's
   `attachments-manifest.json` was deleted/corrupted or the destination changed; this
   is by design and harmless (one slow run, then incremental again).
