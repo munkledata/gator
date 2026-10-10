@@ -1333,9 +1333,11 @@ visibly fail the registration-time rule; DNS and connected-peer failures still b
 when the hostname itself looks valid. The old upstream localhost webhook-server guide is not
 compatible with Gator.
 
-On **API & Webhooks**, **Last Used** is the approximate time a matched delivery attempt settled. It
-is updated at most once per minute and is not a delivery receipt. Deleting a webhook prevents new
-matching work, but an attempt already admitted before deletion may finish.
+On **API & Webhooks**, **Last delivered** is the approximate time of the latest delivery the
+receiver accepted (HTTP 2xx). It is updated at most once per minute. A webhook that keeps failing
+writes one warning to the log when it starts failing and one info line when it recovers, and the
+webhook service shows as degraded meanwhile (**Home → Service Status**). Deleting a webhook prevents
+new matching work, but an attempt already admitted before deletion may finish.
 
 The remote API and Socket.IO surface use one shared server password as a single authentication
 factor. Every new password save must contain at least 15 Unicode characters; use a long generated

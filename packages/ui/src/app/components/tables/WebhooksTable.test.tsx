@@ -37,6 +37,18 @@ describe("WebhooksTable", () => {
         expect(screen.getByText("Not configured")).toBeInTheDocument();
     });
 
+    test("says Last delivered means an accepted delivery and where repeated failures show up", () => {
+        renderWithProviders(<WebhooksTable webhooks={webhooks} />);
+
+        expect(screen.getByRole("columnheader", { name: "Last delivered" })).toBeInTheDocument();
+        expect(screen.queryByRole("columnheader", { name: "Last Used" })).not.toBeInTheDocument();
+        expect(screen.getByText(/^These callbacks receive Gator events\./)).toHaveTextContent(
+            "These callbacks receive Gator events. Last delivered is the last time the receiver accepted an event " +
+                "(updated at most once a minute). When deliveries keep failing, Gator writes a warning to its log " +
+                "and shows webhooks as degraded in the service status on the Home page."
+        );
+    });
+
     test("marks an unsafe legacy destination as blocked until it is edited or deleted", () => {
         const legacyWebhook: WebhookItem = {
             ...webhooks[0],

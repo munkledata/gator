@@ -8,7 +8,10 @@ export interface Webhook {
     /** Optional HMAC-SHA256 signing secret. */
     secret?: string;
     createdAt: number;
-    /** Approximate time the latest matched delivery attempt settled; null until first use. */
+    /**
+     * Approximate time of the latest delivery the receiver accepted (HTTP 2xx), written at most once
+     * a minute; null until then.
+     */
     lastUsedAt?: number | null;
 }
 
@@ -34,7 +37,7 @@ export interface WebhookStore {
     update(id: string, patch: UpdateWebhook): Promise<Webhook | null>;
     list(): Promise<Webhook[]>;
     delete(id: string): Promise<boolean>;
-    /** Record approximate delivery-attempt settlement without exposing endpoint or payload data. */
+    /** Record when the receiver accepted a delivery, without exposing endpoint or payload data. */
     markUsed(id: string, usedAt: number): Promise<void>;
 }
 

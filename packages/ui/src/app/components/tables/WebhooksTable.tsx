@@ -18,14 +18,16 @@ export const WebhooksTable = ({
     <TableScrollRegion label="Webhooks table">
         <Table>
             <Table.Caption>
-                These callbacks receive Gator events. Last Used is approximate and does not prove receipt.
+                These callbacks receive Gator events. Last delivered is the last time the receiver accepted an event
+                (updated at most once a minute). When deliveries keep failing, Gator writes a warning to its log and
+                shows webhooks as degraded in the service status on the Home page.
             </Table.Caption>
             <Table.Thead>
                 <Table.Tr>
                     <Table.Th>URL</Table.Th>
                     <Table.Th>Event Subscriptions</Table.Th>
                     <Table.Th>Signing Secret</Table.Th>
-                    <Table.Th>Last Used</Table.Th>
+                    <Table.Th>Last delivered</Table.Th>
                     <Table.Th>Actions</Table.Th>
                 </Table.Tr>
             </Table.Thead>

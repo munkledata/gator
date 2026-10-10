@@ -44,12 +44,22 @@ export function composeWebhooks(options: WebhookCompositionOptions): WebhookComp
             stop: () => dispatcher.stop(),
             health: () => {
                 const status = dispatcher.health();
-                if (!status.ok || !store.startupMaintenanceFailed) return status;
-                return {
-                    ok: false,
-                    detail: "webhook startup checks did not finish; webhooks may not send until Gator restarts",
-                    classification: { state: "degraded", requirement: "optional" }
-                };
+                if (!status.ok) return status;
+                if (store.startupMaintenanceFailed) {
+                    return {
+                        ok: false,
+                        detail: "webhook startup checks did not finish; webhooks may not send until Gator restarts",
+                        classification: { state: "degraded", requirement: "optional" }
+                    };
+                }
+                if (subscriber.failingWebhookCount() > 0) {
+                    return {
+                        ok: false,
+                        detail: "webhook deliveries are failing; check Last delivered under API & Webhooks and the Gator log",
+                        classification: { state: "degraded", requirement: "optional" }
+                    };
+                }
+                return status;
             }
         }
     };

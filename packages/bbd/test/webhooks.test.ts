@@ -76,6 +76,26 @@ function recordingLogger(): { logger: Logger; calls: Array<{ message: string; ar
     return { logger, calls };
 }
 
+/** Like recordingLogger, but keeps each line's level so warn-once / info-once can be checked. */
+function levelRecordingLogger(): { logger: Logger; lines: Array<{ level: string; message: string }> } {
+    const lines: Array<{ level: string; message: string }> = [];
+    const at =
+        (level: string) =>
+        (message: string): void => {
+            lines.push({ level, message });
+        };
+    const logger: Logger = {
+        trace: at("trace"),
+        debug: at("debug"),
+        info: at("info"),
+        warn: at("warn"),
+        error: at("error"),
+        fatal: at("fatal"),
+        child: () => logger
+    };
+    return { logger, lines };
+}
+
 test("webhook create/list/delete operations", async () => {
     const store = new InMemoryWebhookStore();
     const ops = buildWebhookOperations({ store });
@@ -248,6 +268,74 @@ test("a failing webhook store skips fanout and logs only when it fails and when 
     for (const canary of [privateCanary, privatePath, privateUrl, "password", "token=secret"]) {
         assert.ok(!rendered.includes(canary), `logger must omit private canary: ${canary}`);
     }
+});
+
+test("a webhook that keeps failing logs one warning, leaves Last delivered unset, and logs once when it recovers", async () => {
+    const store = new InMemoryWebhookStore();
+    const webhook = await store.create({
+        url: "https://hooks.example.com/private-path?token=PRIVATE_TOKEN",
+        events: ["new-message"]
+    });
+    // The receiver refuses every event, for example after its token was rotated.
+    let response = { ok: false, status: 401, peerAddress: "93.184.216.34" };
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        resolver: resolvePublic,
+        maxRetries: 0,
+        sleep: async () => {},
+        testOnlyFetch: async () => response
+    });
+    const { logger, lines } = levelRecordingLogger();
+    const subscriber = new WebhookSubscriber(store, dispatcher, logger);
+
+    await subscriber.onEvent("new-message", { text: "PRIVATE_MESSAGE_TEXT" });
+    await subscriber.onEvent("new-message", { text: "PRIVATE_MESSAGE_TEXT" });
+    assert.deepEqual(lines, [
+        {
+            level: "warn",
+            message: "webhook delivery failed; Gator logs this webhook again only after it recovers; failing_webhooks=1"
+        }
+    ]);
+    assert.equal((await store.list())[0]?.lastUsedAt, null, "a refused delivery is not a delivery");
+    assert.equal(subscriber.failingWebhookCount(), 1);
+
+    response = { ok: true, status: 200, peerAddress: "93.184.216.34" };
+    await subscriber.onEvent("new-message", { text: "PRIVATE_MESSAGE_TEXT" });
+    assert.deepEqual(lines.slice(1), [{ level: "info", message: "webhook delivery recovered; failing_webhooks=0" }]);
+    assert.equal(typeof (await store.list())[0]?.lastUsedAt, "number", "an accepted delivery sets Last delivered");
+    assert.equal(subscriber.failingWebhookCount(), 0);
+
+    const rendered = JSON.stringify(lines);
+    for (const privateValue of [webhook.id, webhook.url, "hooks.example.com", "PRIVATE_TOKEN", "PRIVATE_MESSAGE_TEXT"]) {
+        assert.ok(!rendered.includes(privateValue), `logs must omit ${privateValue}`);
+    }
+});
+
+test("a deleted webhook or a stopped dispatcher does not leave a webhook counted as failing", async () => {
+    const store = new InMemoryWebhookStore();
+    const webhook = await store.create({ url: "https://hooks.example.com/failing", events: ["*"] });
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        resolver: resolvePublic,
+        maxRetries: 0,
+        sleep: async () => {},
+        testOnlyFetch: async () => ({ ok: false, status: 401, peerAddress: "93.184.216.34" })
+    });
+    const { logger, lines } = levelRecordingLogger();
+    const subscriber = new WebhookSubscriber(store, dispatcher, logger);
+
+    await subscriber.onEvent("new-message", {});
+    assert.equal(subscriber.failingWebhookCount(), 1);
+    await store.delete(webhook.id);
+    await subscriber.onEvent("new-message", {});
+    assert.equal(subscriber.failingWebhookCount(), 0, "a deleted webhook stops counting at the next event");
+
+    // A stopped or stopping dispatcher answers false without trying, which says nothing about the receiver.
+    await store.create({ url: "https://hooks.example.com/other", events: ["*"] });
+    await dispatcher.stop();
+    await subscriber.onEvent("new-message", {});
+    assert.equal(subscriber.failingWebhookCount(), 0);
+    assert.equal(lines.length, 1, "only the first real failure was logged");
 });
 
 test("message fanout serializes once and delivers to both sinks", () => {
@@ -937,5 +1025,28 @@ test("an edit that leaves the secret alone keeps a legacy signing secret that co
             [["https://hooks.example.com/moved", "legacy-signing-secret"]],
             "the edit keeps the signing secret instead of silently turning signing off"
         );
+    });
+});
+
+test("the webhook service shows as degraded while a webhook keeps failing", async () => {
+    await withConfigDatabase(async database => {
+        await new DrizzleWebhookStore(database.connection).create({
+            url: "https://hooks.example.com/refused",
+            events: ["*"]
+        });
+        // The allow rule refuses every destination, so each delivery fails without any network use.
+        const webhooks = composeWebhooks({ connection: database.connection, logger: silent, allow: () => false });
+        await webhooks.service.start();
+        try {
+            assert.equal((await webhooks.service.health!()).ok, true);
+            await webhooks.subscriber.onEvent("new-message", {});
+            assert.deepEqual(await webhooks.service.health!(), {
+                ok: false,
+                detail: "webhook deliveries are failing; check Last delivered under API & Webhooks and the Gator log",
+                classification: { state: "degraded", requirement: "optional" }
+            });
+        } finally {
+            await webhooks.service.stop!();
+        }
     });
 });
