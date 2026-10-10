@@ -1448,6 +1448,17 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         .optional()
                 })
                 .superRefine((input, context) => {
+                    // Only the retired Private API used this field. Refusing it here, before the
+                    // handler, also keeps a deeply nested value away from the idempotency fingerprint.
+                    if (input.attributedBody !== undefined) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["attributedBody"],
+                            message:
+                                "attributedBody is no longer supported; send plain text or use /api/v1/message/formatted"
+                        });
+                        return;
+                    }
                     const hasTarget = input.selectedMessageGuid !== undefined;
                     const hasPart = input.partIndex !== undefined;
                     if (hasTarget !== hasPart) {

@@ -3222,3 +3222,28 @@ test("two CONCURRENT retries of the same tempGuid collapse to a single send", as
     assert.equal((r2.data as { guid: string }).guid, "GUID-9");
     assert.equal(transport.requests.length, 1, "only one send should reach the transport");
 });
+
+test("send-message refuses the retired attributedBody before any send work", async () => {
+    const { transport, by } = setupIdempotent();
+    // A deeply nested value used to stall the daemon while its idempotency fingerprint was built.
+    let nested: unknown = "x";
+    for (let level = 0; level < 30; level += 1) nested = [nested];
+
+    for (const attributedBody of [{ x: 1 }, nested]) {
+        const started = performance.now();
+        const response = await executeOperation(
+            by("send-message"),
+            {
+                input: { chatGuid: fakeOneToOneGuid, text: "hi", tempGuid: "attributed-body-retired", attributedBody },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        const elapsedMs = performance.now() - started;
+        assert.equal(response.status, 400);
+        assert.equal(response.error?.type, "validation");
+        assert.ok(elapsedMs < 200, `refusal took ${elapsedMs.toFixed(0)} ms`);
+    }
+    assert.equal(transport.requests.length, 0, "a refused send never reaches the message transport");
+});
