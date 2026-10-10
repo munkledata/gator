@@ -1164,9 +1164,10 @@ test("a full durable ledger forgets its oldest confirmed send instead of refusin
 });
 
 test("a full durable ledger forgets its oldest confirmed send even when a newer one expires sooner", async () => {
-    // Real sends mix lifetimes: most sends from the app keep 90 days, but a /message/text send keeps
-    // the 15-minute default. A group text confirmed seconds ago expires before a 90-day send from
-    // months ago, yet it is the one a phone may still retry, so it must not be the one forgotten.
+    // Real sends mix lifetimes: most sends from the app keep 90 days, but an iMessage group text sent
+    // through /message/text keeps the 15-minute default. A group text confirmed seconds ago expires
+    // before a 90-day send from months ago, yet it is the one a phone may still retry, so it must not
+    // be the one forgotten.
     const { dir, dbPath } = tempDb();
     const dayMs = 24 * 60 * 60 * 1000;
     let now = 1_000_000;

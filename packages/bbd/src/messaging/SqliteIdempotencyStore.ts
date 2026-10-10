@@ -332,10 +332,10 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                 // sends are the least likely to be retried, so they make room. A send's row is
                 // inserted when it is reserved and only updated after that, and SQLite gives each new
                 // row a rowid one above the largest in the table, so the smallest rowids are the
-                // oldest sends. Expiry order would be wrong: a group text confirmed a minute ago keeps
-                // only 15 minutes, so it would go before a 90-day send from months ago. Reserved,
-                // provisional and unknown rows are never removed here, because removing one could
-                // send a message twice.
+                // oldest sends. Expiry order would be wrong: an iMessage group text confirmed a minute
+                // ago keeps only 15 minutes, so it would go before a 90-day send from months ago.
+                // Reserved, provisional and unknown rows are never removed here, because removing one
+                // could send a message twice.
                 const needed = count.count - maxEntries + 1;
                 const oldest = this.#sqlite
                     .prepare(
