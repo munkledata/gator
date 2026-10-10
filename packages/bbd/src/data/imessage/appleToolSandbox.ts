@@ -20,6 +20,8 @@ import { minimalChildProcessEnv } from "../../core/childProcessEnv";
  * to JPEG, PNG and GIF; and aa list/extract all work. Two HEIC conversions are refused by this
  * sandbox (HEIC to PNG, and a resize that keeps HEIC) because they need the IOSurface kernel
  * driver, which the profile deliberately does not open; those requests serve the original file.
+ * When that happens sips leaves one small (under 1 KB) temp file in the per-user temp folder,
+ * which macOS clears on its own.
  */
 
 const execFileAsync = promisify(execFile);
