@@ -626,7 +626,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                     </Group>
                 ) : null}
 
-                <Divider label="or upload the service account from your app's Firebase project" labelPosition='center' />
+                <Divider label="or upload your app's service account" labelPosition='center' />
 
                 {/* Manual upload */}
                 <Box
