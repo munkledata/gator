@@ -131,7 +131,9 @@ export function countBplistWork(buffer: Buffer): BplistWork {
                 add(1, 0);
                 break;
             case 0x1: // integer of 2^n bytes, read byte by byte on every visit
-                add(1, 2 ** lowNibble);
+                // A 16-byte integer becomes a big-integer object on every visit, which costs about as
+                // much as copying 4 KiB, so it is charged that way. One such integer still parses.
+                add(1, lowNibble === 4 ? 4096 : 2 ** lowNibble);
                 break;
             case 0x5: // ASCII string: one byte per character
                 add(1, lengthAndStart(offset, lowNibble).length);

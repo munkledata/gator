@@ -139,6 +139,18 @@ test("a date whose marker is not 0x33 is refused, so bplist-parser never prints 
     assert.equal(printed.mock.callCount(), 0);
 });
 
+test("many references to one 16-byte integer are refused, while a single one still parses", () => {
+    // bplist-parser turns a 16-byte integer into a big-integer object on every visit, about 25 times
+    // the cost of any other type. Three nested arrays of 46 references visit it 97,336 times, under
+    // the visit limit; that used to take about 0.4 s in each reader.
+    const wideInteger = [0x14, ...Array<number>(16).fill(0x7f)];
+    const blob = plist([wideInteger, arrayOf(46, 0), arrayOf(46, 1), arrayOf(46, 2)], 3);
+    assert.throws(() => countBplistWork(blob), /too costly to parse/);
+    assertReadersReturnNullQuickly(blob);
+
+    assert.doesNotThrow(() => parseBoundedBplist(plist([wideInteger, arrayOf(3, 0)], 1)));
+});
+
 test("a dictionary key that is not a string is refused before bplist-parser turns it into text", () => {
     // Object 0 is 16,383 bytes of data; object 1 is a dictionary of 49,999 entries whose keys and
     // values are all object 0. bplist-parser would decode the data to text for every key: seconds.
