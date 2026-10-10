@@ -7,6 +7,7 @@ import { buildGoogleAuthUrl, exchangeCodeForToken, type OAuthFetch, type OAuthFe
 import { provisionFirebase } from "../src/notifications/fcm/firebaseProvisioner";
 import { FirebaseSetupService, type SetupState } from "../src/notifications/fcm/FirebaseSetupService";
 import type { Logger } from "../src/core/logger";
+import { formatSafeErrorMetadata } from "../src/core/safeError";
 
 const jsonRes = (v: unknown): OAuthFetchResponse => ({
     ok: true,
@@ -220,9 +221,20 @@ test("exchangeCodeForToken cancels an oversized token response without exposing 
     assert.equal(failure.message.includes(tokenCanary), false);
 });
 
-/** A fake Google that walks the whole provisioning state machine to a key. */
+/**
+ * A fake Google that walks the whole provisioning state machine to a key.
+ * firebaseAlreadyAdded: addFirebase answers 409, as Google does for a project that already has Firebase.
+ * servicesAlreadyEnabled: each enable answers with an operation that is already done, as Google does
+ * for an API that is already on.
+ */
 function googleFake(
-    options: { existingProjectId?: string; serviceAccountId?: string; existingUserManagedKeyName?: string } = {}
+    options: {
+        existingProjectId?: string;
+        serviceAccountId?: string;
+        existingUserManagedKeyName?: string;
+        firebaseAlreadyAdded?: boolean;
+        servicesAlreadyEnabled?: boolean;
+    } = {}
 ) {
     const projectId = options.existingProjectId ?? "gator-abcd";
     const serviceAccountId = options.serviceAccountId ?? "SA123";
@@ -244,9 +256,25 @@ function googleFake(
         }
         if (url.endsWith("/v1/projects") && init.method === "POST") return jsonRes({ name: "operations/crm-1" });
         if (url.includes("cloudresourcemanager.googleapis.com/v1/operations/")) return jsonRes({ done: true });
-        if (url.endsWith(":enable")) return jsonRes({ name: "operations/su-1" });
+        if (url.endsWith(":enable")) {
+            return jsonRes(
+                options.servicesAlreadyEnabled
+                    ? { name: "operations/noop.DONE_OPERATION", done: true }
+                    : { name: "operations/su-1" }
+            );
+        }
         if (url.includes("serviceusage.googleapis.com/v1/operations/")) return jsonRes({ done: true });
-        if (url.includes(":addFirebase")) return jsonRes({ name: "operations/fb-1" });
+        if (url.includes(":addFirebase")) {
+            if (options.firebaseAlreadyAdded) {
+                return {
+                    ok: false,
+                    status: 409,
+                    text: async () => '{"error":{"code":409,"status":"ALREADY_EXISTS"}}',
+                    json: async () => ({})
+                };
+            }
+            return jsonRes({ name: "operations/fb-1" });
+        }
         if (url.includes("firebase.googleapis.com/v1beta1/operations/")) return jsonRes({ done: true });
         if (url.includes("/serviceAccounts") && !url.includes("/keys")) {
             return jsonRes({ accounts: [{ displayName: "firebase-adminsdk-x", uniqueId: serviceAccountId }] });
@@ -333,6 +361,72 @@ test("provisionFirebase preserves every pre-existing service-account key", async
     assert.equal(keyRequests.some(call => call.method === "GET"), false, "existing keys are never listed");
     assert.equal(keyRequests.some(call => call.method === "DELETE"), false, "existing keys are never deleted");
     assert.equal(JSON.stringify(g.calls).includes(existingKeyCanary), false, "the old key is never targeted");
+});
+
+test("provisionFirebase re-runs on a Gator project that already has Firebase and its APIs on", async () => {
+    const existingProjectId = "gator-existing-42";
+    const g = googleFake({ existingProjectId, firebaseAlreadyAdded: true, servicesAlreadyEnabled: true });
+    const steps: string[] = [];
+
+    const result = await provisionFirebase({
+        accessToken: "ACCESS",
+        fetch: g.fetch,
+        projectName: "Gator",
+        onProgress: s => steps.push(s),
+        sleep: async () => undefined,
+        suffix: () => "abcd",
+        pollAttempts: 3,
+        pollDelayMs: 0
+    });
+
+    assert.equal(result.projectId, existingProjectId);
+    assert.deepEqual(result.serviceAccount, g.SA);
+    assert.ok(
+        g.calls.some(
+            call => call.method === "GET" && call.url === `https://iam.googleapis.com/v1/projects/${existingProjectId}/serviceAccounts`
+        ),
+        "setup goes on to look up the Firebase service account"
+    );
+    assert.ok(
+        g.calls.some(
+            call =>
+                call.method === "POST" &&
+                call.url === `https://iam.googleapis.com/v1/projects/${existingProjectId}/serviceAccounts/SA123/keys`
+        ),
+        "setup mints a key"
+    );
+    assert.equal(
+        g.calls.some(call => call.url.includes("noop.DONE_OPERATION")),
+        false,
+        "an enable answer that is already done is not polled"
+    );
+    assert.ok(steps.includes("Firebase was already added to this project."));
+});
+
+test("provisionFirebase still fails on any other addFirebase error and keeps its HTTP status for the log", async () => {
+    const g = googleFake();
+    const fetch: OAuthFetch = async (url, init) => {
+        if (url.includes(":addFirebase")) {
+            return { ok: false, status: 500, text: async () => "PRIVATE_PROVIDER_PROSE", json: async () => ({}) };
+        }
+        return g.fetch(url, init);
+    };
+
+    const failure = await rejectedError(
+        provisionFirebase({
+            accessToken: "ACCESS",
+            fetch,
+            projectName: "Gator",
+            sleep: async () => undefined,
+            suffix: () => "abcd",
+            pollAttempts: 3,
+            pollDelayMs: 0
+        })
+    );
+
+    assert.equal(failure.message, "Firebase provisioning request failed; operation=firebase-add; http_status=500");
+    assert.equal(formatSafeErrorMetadata(failure), "status=500");
+    assert.equal(g.calls.some(call => call.url.includes("/serviceAccounts")), false, "setup stops at the failed step");
 });
 
 test("provisionFirebase safely propagates key-create quota and network failures", async () => {

@@ -15,7 +15,8 @@ import {
  * needs: create (or reuse) the project → enable the required Google APIs → addFirebase →
  * find the auto-created `firebase-adminsdk` service account → mint a key. The old
  * extras (Firestore database/rules, the google-services.json Android app config) are
- * dropped — none are required to send a notification.
+ * dropped — none are required to send a notification. A phone still accepts these pushes
+ * only if its app was built from this same Firebase project (see the README's push setup).
  *
  * Everything is fetch-injected and the inter-poll wait is injectable, so the request
  * sequence unit-tests without real network or real time.
@@ -78,7 +79,15 @@ type ProvisionOperation =
     | "service-account-key-create";
 
 /** Marker for reviewed failure text that cannot contain credentials or provider-controlled prose. */
-class SafeFirebaseProvisioningError extends Error {}
+class SafeFirebaseProvisioningError extends Error {
+    /**
+     * @param status Google's HTTP status when the failure was an HTTP answer, a plain number
+     * that formatSafeErrorMetadata logs as status=N.
+     */
+    constructor(message: string, readonly status?: number) {
+        super(message);
+    }
+}
 
 type ProvisionResponse = Record<string, unknown>;
 
@@ -144,8 +153,8 @@ function boundedInteger(value: number | undefined, fallback: number, min: number
     return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
-function safeHttpStatus(status: number): string {
-    return Number.isInteger(status) && status >= 100 && status <= 599 ? String(status) : "invalid";
+function safeHttpStatus(status: number): number | undefined {
+    return Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
 }
 
 export async function provisionFirebase(deps: ProvisionerDeps): Promise<ProvisionResult> {
@@ -187,7 +196,8 @@ async function runProvisioning(deps: ProvisionerDeps): Promise<ProvisionResult> 
                     const status = safeHttpStatus(res.status);
                     await discardOutboundResponse(res);
                     throw new SafeFirebaseProvisioningError(
-                        `Firebase provisioning request failed; operation=${operation}; http_status=${status}`
+                        `Firebase provisioning request failed; operation=${operation}; http_status=${status ?? "invalid"}`,
+                        status
                     );
                 }
                 return readBoundedResponseText(res, maxResponseBytes);
@@ -249,15 +259,30 @@ async function runProvisioning(deps: ProvisionerDeps): Promise<ProvisionResult> 
         const op = await api("service-enable", "POST", `${SU}/projects/${projectId}/services/${service}:enable`);
         const operationName = optionalNonEmptyString(op, "name", "service-enable") ??
             invalidResponse("service-enable");
-        await pollOperation(`${SU}/${operationName}`, "service-enable-poll");
+        // Google answers done:true (for example 'operations/noop.DONE_OPERATION') for an API that
+        // is already on; the legacy server also skipped those.
+        if (!(op["done"] === true && (op["error"] === undefined || op["error"] === null))) {
+            await pollOperation(`${SU}/${operationName}`, "service-enable-poll");
+        }
     }
 
     // 3) Add Firebase to the project (auto-creates the firebase-adminsdk service account).
     progress("Adding Firebase to the project…");
-    const fbOp = await api("firebase-add", "POST", `${FB}/projects/${projectId}:addFirebase`);
-    const firebaseOperationName = optionalNonEmptyString(fbOp, "name", "firebase-add") ??
-        invalidResponse("firebase-add");
-    await pollOperation(`${FB}/${firebaseOperationName}`, "firebase-add-poll");
+    let fbOp: ProvisionResponse | undefined;
+    try {
+        fbOp = await api("firebase-add", "POST", `${FB}/projects/${projectId}:addFirebase`);
+    } catch (error) {
+        // 409 means the project already has Firebase (a reused "Gator" project, or a retry after an
+        // earlier run got past this step). If Firebase is not actually ready, step 4's wait for the
+        // service account still fails with its fixed error.
+        if (!(error instanceof SafeFirebaseProvisioningError && error.status === 409)) throw error;
+        progress("Firebase was already added to this project.");
+    }
+    if (fbOp) {
+        const firebaseOperationName = optionalNonEmptyString(fbOp, "name", "firebase-add") ??
+            invalidResponse("firebase-add");
+        await pollOperation(`${FB}/${firebaseOperationName}`, "firebase-add-poll");
+    }
 
     // 4) Find the auto-created firebase-adminsdk service account.
     progress("Locating the Firebase service account…");
