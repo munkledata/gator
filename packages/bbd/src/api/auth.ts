@@ -405,7 +405,7 @@ function normalizeIp(ip: string | undefined): string {
     return canonical;
 }
 
-function isLoopbackIp(ip: string): boolean {
+export function isLoopbackIp(ip: string): boolean {
     return ip === "::1" || ip.startsWith("127.");
 }
 

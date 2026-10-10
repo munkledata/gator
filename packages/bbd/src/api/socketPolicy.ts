@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import { Server as SocketServer } from "socket.io";
 
 import type { Logger } from "../core/logger";
+import { clientIpForRateLimit, isLoopbackIp } from "./auth";
 
 /**
  * These are Socket.IO 4.8's existing defaults, made explicit so upgrades cannot silently turn a
@@ -15,6 +16,13 @@ export const SOCKET_POLICY_TIMEOUTS = {
 } as const;
 /** Per-listener cap across established clients and asynchronous handshake reservations. */
 export const SOCKET_POLICY_MAX_CONNECTIONS = 64;
+/**
+ * One client address may hold at most this many connections that have not signed in yet, so a
+ * single client cannot fill the shared cap above. Signed-in connections never count, so several
+ * devices behind one home router are unaffected. Behind Caddy, the address is the one Caddy writes
+ * in X-Forwarded-For.
+ */
+export const SOCKET_POLICY_MAX_UNAUTHENTICATED_PER_SOURCE = 8;
 /**
  * A new connection must authenticate within this time or it is closed, so a client without
  * credentials cannot hold a slot under the cap above for longer than this.
@@ -63,6 +71,7 @@ interface EngineConnectionErrorObservation {
 interface EngineConnection {
     close(discard?: boolean): void;
     once(event: "close", listener: () => void): unknown;
+    request?: IncomingMessage;
 }
 
 type ObservedHeaders = Readonly<Record<string, string | string[] | undefined>>;
@@ -380,6 +389,42 @@ export function createPolicySocketServer(
         pendingAdmissions -= 1;
     };
 
+    /**
+     * How many connections from each client address have not signed in yet. It holds at most
+     * maxConnections keys, because every counted connection also holds a slot, and a key is deleted
+     * when its count reaches 0.
+     */
+    const unauthenticatedBySource = new Map<string, number>();
+    /**
+     * The client address a handshake counts against, or null when it is not counted. The local
+     * dashboard and any proxy that sends no usable X-Forwarded-For all share one loopback address,
+     * and a request without a readable address gets the shared "global" key. Limiting such a shared
+     * key would let one client lock everyone out, so those requests keep only the shared cap, exactly
+     * as before.
+     */
+    const sourceOf = (request: IncomingMessage): string | null => {
+        const source = clientIpForRateLimit(request.socket?.remoteAddress, request.headers["x-forwarded-for"]);
+        return source === "global" || isLoopbackIp(source) ? null : source;
+    };
+    /**
+     * Count one more connection for this address. The returned function removes it again, and does
+     * nothing when it is called a second time.
+     */
+    const countUnauthenticated = (source: string): (() => void) => {
+        unauthenticatedBySource.set(source, (unauthenticatedBySource.get(source) ?? 0) + 1);
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            const remaining = (unauthenticatedBySource.get(source) ?? 0) - 1;
+            if (remaining > 0) unauthenticatedBySource.set(source, remaining);
+            else unauthenticatedBySource.delete(source);
+        };
+    };
+    /** Each counted handshake's release function, first by its request and then by its connection. */
+    const uncountByRequest = new WeakMap<IncomingMessage, () => void>();
+    const uncountByConnection = new WeakMap<EngineConnection, () => void>();
+
     const io = new SocketServer(server, {
         ...createSocketServerOptions(deps.maxHttpBufferSize),
         // Engine.IO calls this only for a new polling/WebSocket handshake, not for an existing
@@ -394,12 +439,27 @@ export function createPolicySocketServer(
                 callback(SOCKET_POLICY_CAPACITY_MESSAGE, false);
                 return;
             }
+            // A connection counts against its address from here until it signs in, its connection
+            // closes, or its handshake fails.
+            const source = sourceOf(request);
+            if (
+                source !== null &&
+                (unauthenticatedBySource.get(source) ?? 0) >= SOCKET_POLICY_MAX_UNAUTHENTICATED_PER_SOURCE
+            ) {
+                callback(SOCKET_POLICY_CAPACITY_MESSAGE, false);
+                return;
+            }
+            const uncount = source === null ? () => undefined : countUnauthenticated(source);
+            uncountByRequest.set(request, uncount);
             // Engine.IO normally settles a reservation through the connection/connection_error
             // events below. It emits neither when its `ws` WebSocket library refuses an upgrade (for
             // example a bad Sec-WebSocket-Key), or when `ws` accepts a WebSocket sent for the polling
-            // transport and Engine.IO then closes it. So the slot also comes back when the request's
-            // connection closes, and at the latest at the authentication deadline.
-            const release = (): void => releaseReservation(request);
+            // transport and Engine.IO then closes it. So the slot, and the address's count, also come
+            // back when the request's connection closes, and at the latest at the authentication deadline.
+            const release = (): void => {
+                releaseReservation(request);
+                uncount();
+            };
             const deadline = setTimeout(release, authenticationDeadlineMs).unref();
             request.socket?.once("close", release);
             reservations.set(request, () => {
@@ -411,13 +471,17 @@ export function createPolicySocketServer(
                 callback(null, true);
             } catch (error) {
                 releaseReservation(request);
+                uncount();
                 throw error;
             }
         }
     });
     const engine = io.engine;
     engine.on("connection", (socket: EngineSocketObservation) => releaseReservation(socket.request));
-    engine.on("connection_error", (error: EngineConnectionErrorObservation) => releaseReservation(error.req));
+    engine.on("connection_error", (error: EngineConnectionErrorObservation) => {
+        releaseReservation(error.req);
+        if (error.req) uncountByRequest.get(error.req)?.();
+    });
     // Authentication is Socket.IO namespace middleware (socketAdapter.ts), so a client reaches io's
     // "connection" event only after it has authenticated. Any Engine.IO connection that has not got
     // there by the deadline is closed. `close(true)` drops the transport at once; a plain close can
@@ -427,8 +491,19 @@ export function createPolicySocketServer(
         const deadline = setTimeout(() => socket.close(true), authenticationDeadlineMs).unref();
         authenticationDeadlines.set(socket, deadline);
         socket.once("close", () => clearTimeout(deadline));
+        // The first "connection" handler above has already cancelled the request's fallback
+        // releases, so from here the address's count belongs to this connection.
+        const uncount = socket.request ? uncountByRequest.get(socket.request) : undefined;
+        if (uncount) {
+            uncountByConnection.set(socket, uncount);
+            socket.once("close", uncount);
+        }
     });
-    io.on("connection", socket => clearTimeout(authenticationDeadlines.get(socket.conn)));
+    io.on("connection", socket => {
+        clearTimeout(authenticationDeadlines.get(socket.conn));
+        // This connection has signed in, so it no longer counts against its address.
+        uncountByConnection.get(socket.conn)?.();
+    });
     attachSocketPolicyTelemetry(io, deps.listener, deps.logger);
     return io;
 }

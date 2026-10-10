@@ -16,6 +16,7 @@ import {
     SOCKET_POLICY_AUTHENTICATION_DEADLINE_MS,
     SOCKET_POLICY_CAPACITY_MESSAGE,
     SOCKET_POLICY_MAX_CONNECTIONS,
+    SOCKET_POLICY_MAX_UNAUTHENTICATED_PER_SOURCE,
     SOCKET_POLICY_REQUEST_REJECTION_MESSAGE,
     SocketPolicyTelemetry,
     SOCKET_POLICY_TIMEOUTS,
@@ -72,13 +73,18 @@ function sendUpgrade(
 }
 
 /** Connect one real Socket.IO client over WebSocket; rejects if it is refused. */
-async function connectClient(baseUrl: string, auth: Record<string, string> = {}): Promise<ClientSocket> {
+async function connectClient(
+    baseUrl: string,
+    auth: Record<string, string> = {},
+    extraHeaders: Record<string, string> = {}
+): Promise<ClientSocket> {
     const socket = createSocketClient(baseUrl, {
         autoConnect: false,
         reconnection: false,
         timeout: 2_000,
         transports: ["websocket"],
-        auth
+        auth,
+        extraHeaders
     });
     try {
         await new Promise<void>((resolve, reject) => {
@@ -469,6 +475,110 @@ test("connections that never authenticate lose their slot at the authentication 
         assert.equal(io.engine.clientsCount, 1);
     } finally {
         client?.disconnect();
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
+test("one client address cannot hold more than eight connections that have not signed in", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576,
+        authenticationDeadlineMs: 300
+    });
+    // Production authenticates in Socket.IO namespace middleware (socketAdapter.ts); model that here.
+    io.use((socket, next) => {
+        next(socket.handshake.auth.token === "synthetic-token" ? undefined : new Error("authentication required"));
+    });
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        // A credential-free polling handshake. With a client address, it arrives as it would through
+        // Caddy; without one, it is a local request such as the dashboard's.
+        const handshake = async (clientAddress?: string): Promise<{ status: number; body: string }> => {
+            const response = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`, {
+                headers: clientAddress ? { "x-forwarded-for": clientAddress } : {}
+            });
+            return { status: response.status, body: await response.text() };
+        };
+        assert.equal(SOCKET_POLICY_MAX_UNAUTHENTICATED_PER_SOURCE, 8);
+
+        // Sent together, so all eight are still waiting to sign in when the ninth arrives.
+        const firstEight = await Promise.all(Array.from({ length: 8 }, () => handshake("203.0.113.9")));
+        assert.deepEqual(
+            firstEight.map(result => result.status),
+            Array.from({ length: 8 }, () => 200)
+        );
+        const ninth = await handshake("203.0.113.9");
+        assert.equal(ninth.status, 403, "a ninth connection from the same address is refused");
+        assert.deepEqual(JSON.parse(ninth.body), { code: 4, message: SOCKET_POLICY_CAPACITY_MESSAGE });
+
+        assert.equal((await handshake("198.51.100.7")).status, 200, "another address has its own allowance");
+        for (let index = 0; index < 9; index += 1) {
+            assert.equal((await handshake()).status, 200, "local requests keep only the shared cap");
+        }
+
+        await waitFor(() => io.engine.clientsCount === 0, "unauthenticated sessions kept their slots");
+        assert.equal(
+            (await handshake("203.0.113.9")).status,
+            200,
+            "once its sessions have closed, the address can connect again"
+        );
+    } finally {
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
+test("a handshake that fails after admission gives its address's count back", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576
+    });
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        const clientAddress = { "x-forwarded-for": "203.0.113.12" };
+        // For example an outdated client that keeps retrying with Engine.IO 3, which is refused only
+        // after the handshake has been admitted and counted.
+        for (let index = 0; index < SOCKET_POLICY_MAX_UNAUTHENTICATED_PER_SOURCE + 1; index += 1) {
+            const refused = await fetch(`${baseUrl}/socket.io/?EIO=3&transport=polling`, { headers: clientAddress });
+            await refused.text();
+            assert.equal(refused.status, 400);
+        }
+
+        const handshake = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`, { headers: clientAddress });
+        await handshake.text();
+        assert.equal(handshake.status, 200, "failed handshakes do not use up the address's allowance");
+    } finally {
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
+test("signed-in connections do not count against their address", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576
+    });
+    io.use((socket, next) => {
+        next(socket.handshake.auth.token === "synthetic-token" ? undefined : new Error("authentication required"));
+    });
+    const clients: ClientSocket[] = [];
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        const clientAddress = { "x-forwarded-for": "203.0.113.11" };
+        // For example nine devices behind one home router, each signing in.
+        for (let index = 0; index < 9; index += 1) {
+            clients.push(await connectClient(baseUrl, { token: "synthetic-token" }, clientAddress));
+        }
+
+        const handshake = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`, { headers: clientAddress });
+        await handshake.text();
+        assert.equal(handshake.status, 200, "signed-in connections leave the address its full allowance");
+    } finally {
+        for (const client of clients) client.disconnect();
         await new Promise<void>(resolve => io.close(() => resolve()));
     }
 });

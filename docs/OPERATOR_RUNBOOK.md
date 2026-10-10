@@ -1254,6 +1254,14 @@ React Native WebSocket handshake; when present, including for browser clients, i
 duplicated `Host`, and a malformed, duplicated, or cross-host `Origin`, are rejected before Socket.IO
 reserves connection capacity.
 
+Each listener accepts at most 64 Socket.IO connections and closes a connection that has not signed in
+within 10 seconds. One client address may hold at most 8 connections that have not signed in yet;
+behind Caddy, this is the address Caddy writes in `X-Forwarded-For`. Further handshakes from that
+address get HTTP 403 (polling) or 400 (WebSocket) until one of those connections signs in or closes,
+and clients retry automatically. Signed-in connections never count, and requests from this Mac that
+carry no `X-Forwarded-For`, such as the local dashboard, are not limited per address. A flood from
+many addresses still needs an edge rate limit at the proxy.
+
 Authentication finishes before the client receives `connect`. Missing, invalid, locked-out, or revoked
 credentials produce `connect_error`; clients must not wait for a later `unauthorized` event.
 Use the stable `data.code` for admission recovery, rather than parsing the human-readable message:
