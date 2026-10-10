@@ -78,6 +78,7 @@ import {
     MAX_BRIDGE_RESPONSE_BYTES,
     applyRendererSessionHeader,
     createGenerationScopedSingleFlight,
+    daemonOrigin,
     isBoundedBridgePayload,
     isExactEmptyBridgeRecord,
     isPrivilegedRoute,
@@ -537,7 +538,7 @@ function forkBackend(): Promise<number> {
         });
         child.on("exit", code => {
             closeBootstrapChannel();
-            // Stop header injection and privileged proxying while the localhost port is vacant.
+            // Stop header injection and privileged proxying while the daemon's loopback port is vacant.
             // A stale child's late exit cannot clear or respawn over its replacement authority.
             if (!invalidateBackendAuthority(child)) return;
             if (!becameReady) {
@@ -575,7 +576,7 @@ function onUnexpectedExit(code: number | undefined): void {
         forkBackend()
             .then(port => {
                 backendPort = port;
-                const origin = `http://localhost:${port}`;
+                const origin = daemonOrigin(port);
                 backendOrigin = origin;
                 const currentWindow = win;
                 if (currentWindow) {
@@ -672,7 +673,7 @@ function discardFailedRendererWindow(failedWindow: BrowserWindow): void {
 }
 
 function createWindow(port: number): void {
-    const origin = `http://localhost:${port}`;
+    const origin = daemonOrigin(port);
     backendPort = port;
     backendOrigin = origin;
     const createdWindow = new BrowserWindow({

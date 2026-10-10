@@ -426,6 +426,16 @@ export async function readBoundedResponseBytes(
     return joined;
 }
 
+/**
+ * The daemon's origin: what the window loads and the admin proxy calls. bbd listens on IPv4 only
+ * (127.0.0.1, or 0.0.0.0 in LAN mode), so always name it by 127.0.0.1, which reaches it in both cases.
+ * With "localhost", Chromium tries the IPv6 address [::1] first, where any other local program could
+ * listen and would then receive the dashboard, its session header and the local-admin token.
+ */
+export function daemonOrigin(port: number): string {
+    return `http://127.0.0.1:${port}`;
+}
+
 /** A normal SPA document on the exact current backend origin. */
 export function isSafeRendererUrl(value: unknown, expectedOrigin: unknown): boolean {
     if (typeof value !== "string" || typeof expectedOrigin !== "string") return false;

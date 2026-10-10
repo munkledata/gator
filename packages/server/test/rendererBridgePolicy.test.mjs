@@ -278,6 +278,25 @@ test("sender validation requires a live matching main frame on a safe exact-orig
     }
 });
 
+test("the daemon origin names 127.0.0.1, so a listener on [::1] never receives the session header", () => {
+    const origin = policy.daemonOrigin(4321);
+    assert.equal(origin, "http://127.0.0.1:4321");
+    // The session header goes only to that exact origin. "localhost" can resolve to [::1], where any
+    // other local program could listen, so a request that names it gets no header.
+    const genuine = { ...requestBase, expectedOrigin: origin, frameUrl: `${origin}/settings` };
+    assert.equal(policy.applyRendererSessionHeader({ ...genuine, url: `${origin}/api/v1/ping` }).injected, true);
+    for (const url of ["http://localhost:4321/api/v1/ping", "http://[::1]:4321/api/v1/ping"]) {
+        assert.equal(policy.applyRendererSessionHeader({ ...genuine, url }).injected, false, url);
+    }
+});
+
+test("main builds the window, session and admin-proxy origin with daemonOrigin, never with localhost", () => {
+    const mainSource = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    assert.doesNotMatch(mainSource, /\/\/localhost/i, "no http:// or ws:// URL in main may name localhost");
+    const daemonOriginCalls = mainSource.match(/daemonOrigin\(port\)/g) ?? [];
+    assert.ok(daemonOriginCalls.length >= 2, "first start and crash respawn must both use daemonOrigin(port)");
+});
+
 test("navigation guards consult the mutable backend origin after a daemon respawn", () => {
     const listeners = new Map();
     const external = [];
