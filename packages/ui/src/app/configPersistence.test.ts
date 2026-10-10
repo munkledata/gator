@@ -562,7 +562,7 @@ describe("versioned authority", () => {
         expect(store.getState().config.socket_port).toBe(2222);
     });
 
-    it("reveals a snapshot accepted during a pending write once that write settles", async () => {
+    it("lets the follow-up reread settle a save announced while this POST was in flight", async () => {
         const post = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(post.promise);
         const reread = deferred<ConfigSnapshotResult>();
@@ -570,7 +570,11 @@ describe("versioned authority", () => {
         const store = versionedStore();
 
         store.dispatch(setConfig({ name: "server_address", value: "https://mine.example.test" }));
-        // Another change to the same field is saved and announced while this write is pending.
+        // Let the write leave the queue, so the POST is really on its way before anything else happens.
+        await flushEffects();
+        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ server_address: "https://mine.example.test" });
+
+        // While the POST is in flight, another save of the same field is announced as revision 2.
         store.dispatch(serverConfigSnapshotReceived({
             mode: "versioned",
             authority: { generation: GEN_A, revision: 2 },
@@ -586,10 +590,13 @@ describe("versioned authority", () => {
         expect(store.getState().config.server_address).toBe("https://mine.example.test");
         expect(store.getState().configMutations.server_address?.status).toBe("pending");
 
-        // The POST answer carries no revision, so it cannot outrank the revision-2 snapshot.
         post.resolve({ server_address: "https://mine.example.test" });
         await flushEffects();
 
+        // Known limitation, not a requirement: the POST answer carries no revision, so the dashboard
+        // does not know which save the daemon applied last. For now it briefly shows the revision-2
+        // value, marked confirmed, until the reread below (review findings A16-4 and A16-2). A fix
+        // that gives the POST answer its own revision may rightly change what these two checks see.
         expect(store.getState().config.server_address).toBe("https://theirs.example.test");
         expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
 
