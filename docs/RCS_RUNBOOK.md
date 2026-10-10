@@ -123,6 +123,7 @@ application build: deploy/reload and live-host verification remain explicit oper
 | `PhoneNotResponding` / phone-offline alert                                | Phone offline/asleep/battery-optimized                                                                    | Bring the phone online; disable battery optimization for Messages; keep on charger                                                  |
 | No new messages but connected                                             | Phone offline, or RCS off on the phone                                                                    | Check phone connectivity + RCS chats enabled                                                                                        |
 | Sidecar process not running                                               | Crash / disabled                                                                                          | `RcsSidecarService` auto-restarts (capped backoff); check server logs; confirm `rcsEnabled`                                         |
+| Health says `rcs sidecar has not reported its loopback port yet`          | Bundled `gator-rcs` is older than bbd (never prints `GATOR_RCS_LISTENING_PORT`), or cannot bind port 8099 | Rebuild and re-pin `gator-rcs` from `packages/rcs-sidecar`; if `lsof -nP -iTCP:8099 -sTCP:LISTEN` shows another program, stop it    |
 | Reactions from your OTHER Google surfaces look like they're from the peer | libgm can't always resolve `me` for reaction senders                                                      | Cosmetic, documented limitation                                                                                                     |
 
 Notes:
@@ -174,7 +175,9 @@ back to the last-good version.
 - **`packages/rcs-sidecar/`** — Go daemon embedding libgm (AGPL-3.0-or-later) as a separate
   supervised process over loopback HTTP with a bearer credential. Routes: pairing, `/reauth-cookies`, `/status`,
   conversations/messages, `/send`, `/send-media`, `/send-reaction`, `/mark-read`, `/typing`,
-  `/media`, and the `/events` NDJSON stream.
+  `/media`, and the `/events` NDJSON stream. bbd sends the sidecar nothing until the child reports
+  on its own stdout (`GATOR_RCS_LISTENING_PORT=<port>`) that it holds its port, and each child
+  gets a new bearer.
 - **`packages/bbd/src/rcs/`** — `RcsSidecarService` (spawn/health/restart supervision),
   `RcsRefreshIpcService` (owner-only, single-capability scheduled-refresh socket),
   `RcsListener` (single `/events` consumer → `rcs.db` cache + fanout to socket/webhook/FCM),
