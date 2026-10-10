@@ -101,9 +101,11 @@ anything under `FindMyKeys/`. File names are checked for binary files too. The r
 also ignores Gator's state files, so a copied app-state folder does not show up in `git status`.
 
 The guard reads the staged diff with fixed options, so personal git settings such as `diff.noprefix`,
-`diff.external` or `core.quotePath` cannot change what it sees. If git cannot show it the staged
-changes at all (for example outside a repository, or when the staged diff is larger than 64 MiB), it
-blocks the commit rather than letting it through unchecked.
+`diff.external`, `core.quotePath` or `core.bigFileThreshold` cannot change what it sees. It also reads
+every staged file as text, so a file that git would otherwise show only as "Binary files … differ"
+(for example because of a `-diff` or `binary` attribute) is still scanned. If git cannot show it the
+staged changes at all (for example outside a repository, or when the staged diff, binary files
+included, is larger than 64 MiB), it blocks the commit rather than letting it through unchecked.
 
 After the secret check, the same hook runs each workspace's ESLint configuration against only the
 staged UI, protocol, daemon, and Electron files. It does not run Prettier, auto-fix files, tests, or

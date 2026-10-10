@@ -12,10 +12,14 @@
  *  - Scans the STAGED content (`git diff --cached`), not the working tree, so it sees exactly
  *    what is about to be committed.
  *  - Reads the diff with fixed options, so a developer's personal git settings (diff.noprefix,
- *    diff.mnemonicPrefix, diff.external, textconv, core.quotePath, ...) cannot change the format
- *    this script parses. An added line is never skipped, even when its file name cannot be read.
- *  - Reads the staged file NAMES separately (`--name-only -z`). That list also covers binary
- *    files, which have no `+++` line in the diff, so a binary `config.db` or `cert.p12` is caught.
+ *    diff.mnemonicPrefix, diff.external, textconv, core.quotePath, core.bigFileThreshold, ...)
+ *    and attributes such as `-diff` or `binary` cannot change the format this script parses.
+ *    `--text` shows the lines of every file, binary ones included, so git never reduces a file to
+ *    "Binary files ... differ". An added line is never skipped, even when its file name cannot
+ *    be read.
+ *  - Reads the staged file NAMES separately (`--name-only -z`). That list is never quoted, and it
+ *    also covers files that have no `+++` line in the diff (an empty file or a pure rename), so
+ *    every staged name is checked, for example an empty `config.db-wal`.
  *  - Every pattern requires an actual VALUE, not just a well-known key name. Otherwise this file,
  *    `config/sanitize.ts`, the audit reports and the tests — all of which legitimately name these
  *    keys — would trip the guard and train everyone to bypass it.
@@ -136,13 +140,15 @@ function main() {
     let names;
     let diff;
     try {
-        // The staged names, as a separate NUL-separated list: never quoted, and it includes binary
-        // files, which get no "+++" line in the diff below.
+        // The staged names, as a separate NUL-separated list: never quoted, and it includes files
+        // that get no "+++" line in the diff below, such as an empty file or a pure rename.
         names = git(["diff", "--cached", "--name-only", "-z", "--no-relative", "--diff-filter=ACMRT"])
             .split("\0")
             .filter(Boolean);
         // Fixed options, so personal settings (diff.noprefix, diff.mnemonicPrefix, diff.dstPrefix,
         // diff.relative, diff.external, textconv, core.quotePath) cannot change what scanDiff reads.
+        // --text shows the lines of every file, even one that an attribute (-diff, binary) or
+        // core.bigFileThreshold would otherwise reduce to "Binary files ... differ".
         diff = git([
             "-c",
             "core.quotePath=false",
@@ -153,6 +159,7 @@ function main() {
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--text",
             "--src-prefix=a/",
             "--dst-prefix=b/"
         ]);
@@ -163,7 +170,8 @@ function main() {
             [
                 "",
                 "\x1b[31m✖ The secret check could not read the staged changes, so the commit is blocked.\x1b[0m",
-                "  Any error from git is shown above. A staged diff larger than 64 MiB also causes this.",
+                "  Any error from git is shown above. A staged diff larger than 64 MiB also causes this;",
+                "  binary files count toward that size.",
                 "",
                 "  If you have checked the staged changes yourself: git commit --no-verify",
                 ""

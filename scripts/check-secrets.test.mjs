@@ -186,31 +186,40 @@ function runGuard({ config = {}, files = {}, gitRepository = true } = {}) {
 }
 
 test("the real hook blocks a staged key whatever the developer's own diff settings are", () => {
-    const leak = `const id = "${fakeAwsKey()}";\n`;
+    // Over 1 KiB, so that core.bigFileThreshold=1k below makes git treat leak.js as a binary file.
+    const leak = `const id = "${fakeAwsKey()}";\n` + "// filler\n".repeat(150);
     const personalSettings = [
         {},
         { "diff.noprefix": "true" },
         { "diff.mnemonicPrefix": "true" },
-        { "diff.external": "/usr/bin/true" }
+        { "diff.external": "/usr/bin/true" },
+        { "core.bigFileThreshold": "1k" }
     ];
     for (const config of personalSettings) {
         assert.equal(runGuard({ config, files: { "leak.js": leak } }), 1, JSON.stringify(config));
     }
     // By default git quotes a non-ASCII folder name in the diff.
     assert.equal(runGuard({ files: { "café/leak.js": leak } }), 1, "café/leak.js");
+    // A -diff attribute also makes git treat a text file as binary.
+    assert.equal(runGuard({ files: { ".gitattributes": "* -diff\n", "leak.js": leak } }), 1, ".gitattributes * -diff");
 });
 
-test("the real hook blocks binary state databases and key files whose path has a space", () => {
-    // A SQLite database is binary (it contains NUL bytes), so its diff has no "+++" line.
+test("the real hook blocks state databases, even binary or empty ones, and key files whose path has a space", () => {
+    // A SQLite database is binary (it contains NUL bytes).
     const binary = Buffer.from([0x53, 0x51, 0x4c, 0x00, 0xff, 0x00]);
     assert.equal(runGuard({ files: { "state/config.db": binary } }), 1, "state/config.db");
     assert.equal(runGuard({ files: { "state/rcs.db": binary } }), 1, "state/rcs.db");
+    // An empty file has no "+++" line in the diff, so only the separate list of staged names catches it.
+    assert.equal(runGuard({ files: { "state/config.db-wal": "" } }), 1, "empty state/config.db-wal");
     assert.equal(runGuard({ files: { "my dir/key.pem": "not a real key\n" } }), 1, "my dir/key.pem");
 });
 
 test("the real hook allows a clean commit, and blocks when git cannot read the staged changes", () => {
     assert.equal(runGuard(), 0, "nothing staged");
     assert.equal(runGuard({ files: { "README.md": "# Hello\n" } }), 0, "clean README.md");
+    // Binary files are scanned as text too, and an ordinary one must still pass.
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+    assert.equal(runGuard({ files: { "logo.png": png } }), 0, "binary logo.png");
     // Outside a git repository git fails, so nothing can be checked and the commit must not go ahead.
     assert.equal(runGuard({ gitRepository: false, files: { "README.md": "# Hello\n" } }), 1, "not a repository");
 });
