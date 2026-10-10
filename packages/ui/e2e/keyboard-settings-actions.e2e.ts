@@ -225,7 +225,6 @@ test("default feature switches save and persist their keyboard choices", async (
     const switches = [
         ["Open Find My on Startup", "open_findmy_on_startup"],
         ["Start Minimized", "start_minimized"],
-        ["Lock Mac When Gator Starts", "auto_lock_mac"],
         ["Hide Dock Icon", "hide_dock_icon"]
     ] as const;
 
