@@ -19,8 +19,9 @@ export const WebhooksTable = ({
         <Table>
             <Table.Caption>
                 These callbacks receive Gator events. Last delivered is the last time the receiver accepted an event
-                (updated at most once a minute). When deliveries keep failing, Gator writes a warning to its log and
-                shows webhooks as degraded in the service status on the Home page.
+                (updated at most once a minute). A time saved by an older version of Gator can be from an attempt that
+                failed; the next accepted delivery replaces it. When deliveries keep failing, Gator writes a warning to
+                its log and shows webhooks as degraded in the service status on the Home page.
             </Table.Caption>
             <Table.Thead>
                 <Table.Tr>
@@ -48,7 +49,10 @@ export const WebhooksTable = ({
                             <Text>{item.secretConfigured ? 'Configured' : 'Not configured'}</Text>
                         </Table.Td>
                         <Table.Td>
-                            {item.lastUsedAt === null ? 'Never' : new Date(item.lastUsedAt).toLocaleString()}
+                            {/* A blocked row is never delivered, even if an older version saved a time for it. */}
+                            {item.lastUsedAt === null || !isPublicHttpsUrl(item.url)
+                                ? 'Never'
+                                : new Date(item.lastUsedAt).toLocaleString()}
                         </Table.Td>
                         <Table.Td>
                             <Group gap="xs" wrap="nowrap" justify="flex-end">

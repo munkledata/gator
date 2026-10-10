@@ -1335,9 +1335,10 @@ when the hostname itself looks valid. The old upstream localhost webhook-server 
 compatible with Gator.
 
 On **API & Webhooks**, **Last delivered** is the approximate time of the latest delivery the
-receiver accepted (HTTP 2xx). It is updated at most once per minute. A webhook that keeps failing
-writes one warning to the log when it starts failing and one info line when it recovers, and the
-webhook service shows as degraded meanwhile (**Home → Service Status**; see
+receiver accepted (HTTP 2xx). It is updated at most once per minute. A time saved by an older
+version can be from an attempt that failed; the next accepted delivery replaces it. A webhook that
+keeps failing writes one warning to the log when it starts failing and one info line when it
+recovers, and the webhook service shows as degraded meanwhile (**Home → Service Status**; see
 [Gator is running but Service Status shows Degraded or Unhealthy](#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
 Deleting a webhook prevents new matching work, but an attempt already admitted before deletion may
 finish.

@@ -343,10 +343,11 @@ registration-time URL guard; DNS and connected-peer checks remain authoritative 
 original BlueBubbles localhost/plain-HTTP webhook guide is not a supported Gator workflow.
 
 The **API & Webhooks** table also shows **Last delivered**: the approximate time of the latest
-delivery the receiver accepted (HTTP 2xx), written at most once per minute. A webhook that keeps
-failing writes one warning to the log when it starts failing and one info line when it recovers,
-and the webhook service shows as degraded meanwhile. Deleting a webhook stops new matching
-admissions, while an attempt already admitted before deletion may finish.
+delivery the receiver accepted (HTTP 2xx), written at most once per minute. A time saved by an
+older version can be from an attempt that failed; the next accepted delivery replaces it. A webhook
+that keeps failing writes one warning to the log when it starts failing and one info line when it
+recovers, and the webhook service shows as degraded meanwhile. Deleting a webhook stops new
+matching admissions, while an attempt already admitted before deletion may finish.
 
 ### Per-device FCM payload encryption
 

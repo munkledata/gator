@@ -44,8 +44,9 @@ describe("WebhooksTable", () => {
         expect(screen.queryByRole("columnheader", { name: "Last Used" })).not.toBeInTheDocument();
         expect(screen.getByText(/^These callbacks receive Gator events\./)).toHaveTextContent(
             "These callbacks receive Gator events. Last delivered is the last time the receiver accepted an event " +
-                "(updated at most once a minute). When deliveries keep failing, Gator writes a warning to its log " +
-                "and shows webhooks as degraded in the service status on the Home page."
+                "(updated at most once a minute). A time saved by an older version of Gator can be from an attempt " +
+                "that failed; the next accepted delivery replaces it. When deliveries keep failing, Gator writes a " +
+                "warning to its log and shows webhooks as degraded in the service status on the Home page."
         );
     });
 
@@ -63,6 +64,26 @@ describe("WebhooksTable", () => {
         expect(within(row as HTMLElement).getByText(/Delivery blocked by current policy/)).toHaveTextContent(
             "Edit to a public HTTPS URL or delete this legacy webhook."
         );
+    });
+
+    test("shows Never as Last delivered for a blocked row, even when an older version saved a time", () => {
+        // Older versions saved a time after every attempt, including the blocked ones.
+        const savedAt = 1_800_000_000_000;
+        const blockedWebhook: WebhookItem = {
+            ...webhooks[0],
+            id: "legacy-blocked-webhook",
+            url: "http://192.168.1.20:8000/hook",
+            lastUsedAt: savedAt
+        };
+        const deliveredWebhook: WebhookItem = { ...webhooks[1], lastUsedAt: savedAt };
+
+        renderWithProviders(<WebhooksTable webhooks={[blockedWebhook, deliveredWebhook]} />);
+
+        const blockedRow = screen.getByText(blockedWebhook.url).closest("tr") as HTMLElement;
+        expect(within(blockedRow).getByText("Never")).toBeInTheDocument();
+        expect(within(blockedRow).queryByText(new Date(savedAt).toLocaleString())).not.toBeInTheDocument();
+        const deliveredRow = screen.getByText(deliveredWebhook.url).closest("tr") as HTMLElement;
+        expect(within(deliveredRow).getByText(new Date(savedAt).toLocaleString())).toBeInTheDocument();
     });
 
     test("uses stable named native buttons with decorative icons", () => {
