@@ -61,8 +61,8 @@ const deferred = <T>() => {
     return { promise, resolve };
 };
 
-// A real store with the slices this action reads. Like production after startup, it holds
-// revision 1 of generation A, where setup is still "required".
+// A real store with the slices this action reads. It has accepted revision 1 of generation A,
+// where setup is still "required", so it is in versioned mode like a shipped dashboard.
 const versionedStore = () => {
     const configPersistence = createConfigPersistenceListener();
     const store = configureStore({

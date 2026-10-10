@@ -65,7 +65,7 @@ const makeStore = (bootstrap: BootstrapState = initialBootstrapState) => {
     });
 };
 
-// Like production after startup: revision 1 of generation A is the accepted config.
+// Versioned mode like a shipped dashboard: revision 1 of generation A is the accepted config.
 const versionedStore = () => {
     const store = makeStore();
     store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 1)));

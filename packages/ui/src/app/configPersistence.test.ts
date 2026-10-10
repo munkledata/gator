@@ -435,7 +435,7 @@ describe("config persistence listener", () => {
 });
 
 describe("versioned authority", () => {
-    // Production's starting point: revision 1 of daemon generation A is the accepted config.
+    // Like a running dashboard: revision 1 of daemon generation A is the accepted config.
     function versionedStore() {
         const store = testStore();
         store.dispatch(serverConfigSnapshotReceived({

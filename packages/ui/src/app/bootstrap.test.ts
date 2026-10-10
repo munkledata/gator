@@ -1048,7 +1048,7 @@ describe("application bootstrap coordinator", () => {
 
 describe("versioned config authority (the path production uses)", () => {
     // The tests above answer the snapshot route with 404 to reach the legacy path. A shipped
-    // daemon always serves it, so production starts here, at generation A revision 4.
+    // daemon always serves it, so production takes this path. Here startup reads revision 4.
     beforeEach(() => {
         mockGetConfigSnapshot.mockResolvedValue(versionedSnapshot(GEN_A, 4, { socketPort: 2468 }));
     });
