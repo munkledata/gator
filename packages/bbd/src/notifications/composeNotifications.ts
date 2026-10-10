@@ -717,9 +717,16 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         if (devices.length === 0) return;
         // Send errors are state corrections like edits/deletions, not display notifications.
         const priority = type === "new-message" ? "high" : "normal";
+        // One size rule for both message events, because FCM refuses a data message over 4,096
+        // bytes. An update's long text is emptied instead of cut (see pushPayloadCap.ts).
+        // message-deleted and message-send-error are small and go out as they are.
         const data =
-            type === "new-message" && dto !== null && typeof dto === "object"
-                ? capMessagePushPayload(dto as Record<string, unknown>)
+            (type === "new-message" || type === "updated-message") && dto !== null && typeof dto === "object"
+                ? capMessagePushPayload(
+                      dto as Record<string, unknown>,
+                      undefined,
+                      type === "updated-message" ? "drop" : "shorten"
+                  )
                 : dto;
         const results = await registry.dispatch(devices, {
             type,

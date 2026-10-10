@@ -11,6 +11,7 @@ import {
 } from "@bluebubbles/protocol";
 import { FcmProvider, type FcmFetch, type FcmResponse } from "../src/notifications/FcmProvider";
 import { parseServiceAccount, type FcmServiceAccount } from "../src/notifications/fcm/serviceAccount";
+import { decryptFcmPayload } from "../src/notifications/fcm/fcmPayloadCrypto";
 import { NotificationRegistry } from "../src/notifications/NotificationRegistry";
 import { buildNotificationRegistry } from "../src/notifications/buildNotificationRegistry";
 import { composeNotifications } from "../src/notifications/composeNotifications";
@@ -2727,6 +2728,66 @@ test("unreadable device credentials keep the warm-up row optional while notifica
         },
         "a turned-off feature must not make Gator report Not ready"
     );
+    await notifications.beginStop();
+});
+
+test("long new and updated message pushes stay under FCM's 4,096-byte data limit", async () => {
+    const key = Buffer.alloc(32, 0x44).toString("base64url");
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+    await store.setConfig({ notifications: notificationsConfig });
+    await store.upsertDevice({ ...fcmDevice, pushEncryptionKey: key, pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE });
+    const transport = fakeTransport();
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger: silent,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG"
+    });
+    // FCM counts every key and value of the data map.
+    const dataMapBytes = (data: Record<string, string>): number =>
+        Object.entries(data).reduce(
+            (total, [name, value]) => total + Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8"),
+            0
+        );
+    const longText = "x".repeat(3000);
+    const message = {
+        guid: "long-message",
+        chatGuid: "iMessage;-;+15551234567",
+        chats: [{ guid: "iMessage;-;+15551234567", participants: [{ address: "+15551234567" }] }],
+        handle: { address: "+15551234567" },
+        text: longText
+    };
+
+    await notifications.pushMessage("updated-message", {
+        ...message,
+        dateDelivered: 1,
+        attributedBody: [{ string: longText, runs: [] }]
+    });
+    await notifications.pushMessage("new-message", {
+        ...message,
+        attributedBody: [{ string: longText, runs: [{ range: [0, 3000], attributes: { bold: true } }] }]
+    });
+    const [update, created] = fcmSends(transport);
+    assert.ok(update && created, "both pushes were sent");
+
+    assert.ok(dataMapBytes(update.data) <= 4096, `updated-message data map is ${dataMapBytes(update.data)} bytes`);
+    const sentUpdate = JSON.parse(decryptFcmPayload(update.data.data!, key, "updated-message"));
+    assert.equal(sentUpdate.text, "", "an update's text is emptied, so the phone keeps its stored text");
+    assert.equal(sentUpdate.textTruncated, true);
+    assert.equal(sentUpdate.attributedBody, undefined);
+    assert.equal(sentUpdate.dateDelivered, 1, "the receipt itself still arrives");
+    assert.deepEqual(sentUpdate.chats, message.chats);
+
+    assert.ok(dataMapBytes(created.data) <= 4096, `new-message data map is ${dataMapBytes(created.data)} bytes`);
+    const sentMessage = JSON.parse(decryptFcmPayload(created.data.data!, key, "new-message"));
+    assert.ok(sentMessage.text.length > 0 && sentMessage.text.endsWith("…"), "the notification keeps a preview");
+    assert.equal(sentMessage.textTruncated, true, "the phone fetches the full message");
+    assert.equal(sentMessage.attributedBody, undefined);
     await notifications.beginStop();
 });
 
