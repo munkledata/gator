@@ -125,6 +125,34 @@ test("malformed plists are refused: a loop, a missing object, deep nesting and a
     assert.throws(() => countBplistWork(chain(257)), /nests too deeply/);
 });
 
+test("a URL preview whose UID pointers fan out is refused quickly by parsePayloadData", () => {
+    // NSKeyedArchiver objects point at each other with UID values, which bplist-parser leaves alone.
+    // Here $objects[k] is an array of four UIDs that all point at $objects[k-1], twelve levels deep.
+    const objects: number[][] = [];
+    const add = (bytes: number[]): number => objects.push(bytes) - 1;
+    const ascii = (text: string): number[] => [0x50 | text.length, ...Buffer.from(text, "ascii")];
+    const topKey = add(ascii("$top"));
+    const rootKey = add(ascii("root"));
+    const objectsKey = add(ascii("$objects"));
+    const uids: number[] = [];
+    for (let k = 0; k <= 12; k++) uids.push(add([0x80, k]));
+    const entries = [add(ascii("x"))];
+    for (let k = 1; k <= 12; k++) entries.push(add([0xa4, uids[k - 1]!, uids[k - 1]!, uids[k - 1]!, uids[k - 1]!]));
+    const objectTable = add([0xa0 | entries.length, ...entries]);
+    const top = add([0xd1, rootKey, uids[12]!]);
+    const archive = add([0xd2, topKey, objectsKey, top, objectTable]);
+    const blob = plist(objects, archive);
+
+    // The plist itself is cheap to parse, so only the archive walk can stop this one.
+    assert.ok(countBplistWork(blob).visits < 100);
+    let result: unknown = "not run";
+    const ms = elapsedMs(() => {
+        result = parsePayloadData(blob);
+    });
+    assert.equal(result, null);
+    assert.ok(ms < 250, `parsePayloadData took ${ms.toFixed(1)} ms`);
+});
+
 test("the chat.db plist readers no longer call bplist-parser directly", () => {
     for (const file of ["payloadData.ts", "messageSummaryInfo.ts", "transcriptBackground.ts"]) {
         const source = fs.readFileSync(path.resolve(import.meta.dirname, "../src/data/imessage", file), "utf8");
