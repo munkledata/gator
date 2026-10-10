@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
+    FORWARDED_SIDECAR_MESSAGES,
     RcsSidecarService,
     type ChildHandle,
     type RcsSettings,
@@ -1418,4 +1420,147 @@ test("sidecar output and process errors retain safe metadata without sending pri
         captured.every(call => call.args.length === 1),
         "no arbitrary Error or output object reached Logger"
     );
+});
+
+/** Start a sidecar whose Logger records every call, for the output-forwarding tests below. */
+async function startSidecarWithCapturedLogs() {
+    const captured: { level: string; args: unknown[] }[] = [];
+    const record =
+        (level: string) =>
+        (...args: unknown[]) =>
+            captured.push({ level, args });
+    const capturing = {
+        ...silent,
+        debug: record("debug"),
+        info: record("info"),
+        warn: record("warn"),
+        error: record("error")
+    } as unknown as typeof silent;
+    const fc = fakeChild();
+    const svc = new RcsSidecarService({
+        onFault: () => undefined,
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true }) as RcsSettings,
+        logger: capturing,
+        spawn: () => fc.child,
+        statusProbe: async () => null,
+        healthPollMs: 1_000_000,
+        restartDelayMs: () => 1_000_000
+    });
+    await svc.start();
+    return { fc, svc, captured };
+}
+
+/**
+ * One bridge log line as the sidecar's zerolog console writer prints it: a grey time, a coloured
+ * level label, a bold message, then cyan field names in zerolog's alphabetical order.
+ */
+function bridgeLogLine(level: "INF" | "WRN" | "ERR", message: string, fields: Record<string, string>): string {
+    const colour = level === "ERR" ? 31 : level === "WRN" ? 33 : 32;
+    const fieldParts = Object.entries({ component: "gator-rcs", ...fields }).map(
+        ([name, value]) => `\u001b[36m${name}=\u001b[0m${value}`
+    );
+    const parts = [
+        "\u001b[90m2026-10-04T16:44:01-06:00\u001b[0m",
+        `\u001b[${colour}m${level}\u001b[0m`,
+        `\u001b[1m${message}\u001b[0m`
+    ];
+    return [...parts, ...fieldParts].join(" ") + "\n";
+}
+
+test("a coloured ERR line from the bridge is copied to the log as its fixed sentence at error level", async () => {
+    const { fc, svc, captured } = await startSidecarWithCapturedLogs();
+    try {
+        fc.emitStdout(
+            "\u001b[90m2026-10-04T16:44:01-06:00\u001b[0m \u001b[31mERR\u001b[0m \u001b[1mGaia logged out\u001b[0m " +
+                "\u001b[36mcomponent=\u001b[0mgator-rcs\n"
+        );
+    } finally {
+        await svc.stop();
+    }
+
+    assert.deepEqual(
+        captured.filter(call => call.level === "error"),
+        [{ level: "error", args: ["rcs sidecar: Gaia logged out"] }]
+    );
+    assert.equal(
+        captured.some(call => String(call.args[0]).includes("output received")),
+        false,
+        "a forwarded line is not also counted in the summary"
+    );
+});
+
+test("a forwarded bridge line keeps only reviewed fields whose values are short labels or numbers", async () => {
+    const { fc, svc, captured } = await startSidecarWithCapturedLogs();
+    try {
+        fc.emitStdout(
+            bridgeLogLine("WRN", "RCS operation failed", {
+                error_class: "authentication",
+                operation: "list_conversations",
+                status: "401",
+                text_length: "12"
+            })
+        );
+        fc.emitStdout(
+            bridgeLogLine("WRN", "RCS operation failed", { operation: "/Users/alice/private", status: "401" })
+        );
+    } finally {
+        await svc.stop();
+    }
+
+    assert.deepEqual(
+        captured.filter(call => String(call.args[0]).startsWith("rcs sidecar: ")),
+        [
+            {
+                level: "warn",
+                args: [
+                    "rcs sidecar: RCS operation failed; error_class=authentication; operation=list_conversations; status=401"
+                ]
+            },
+            { level: "warn", args: ["rcs sidecar: RCS operation failed; status=401"] }
+        ]
+    );
+    assert.doesNotMatch(JSON.stringify(captured), /alice|text_length/);
+});
+
+test("an unknown coloured WRN line from the sidecar is summarised at warn without its text", async () => {
+    const { fc, svc, captured } = await startSidecarWithCapturedLogs();
+    try {
+        fc.emitStdout(
+            bridgeLogLine("WRN", "PRIVATE_UNKNOWN_SIDECAR_SENTENCE about the violet otter", { status: "401" })
+        );
+    } finally {
+        await svc.stop();
+    }
+
+    const outputCalls = captured.filter(call => String(call.args[0]).includes("output received"));
+    assert.equal(outputCalls.length, 1);
+    assert.equal(outputCalls[0]!.level, "warn", "the colour-stripped WRN label sets the severity");
+    assert.match(
+        String(outputCalls[0]!.args[0]),
+        /^rcs sidecar output received source=stdout severity=warn bytes=\d+ lines=1$/
+    );
+    assert.equal(
+        captured.some(call => String(call.args[0]).startsWith("rcs sidecar: ")),
+        false
+    );
+    assert.doesNotMatch(JSON.stringify(captured), /PRIVATE_UNKNOWN_SIDECAR_SENTENCE|violet otter/);
+});
+
+test("every forwarded sidecar sentence is a fixed Msg() sentence in the Go bridge source", () => {
+    const sidecarDir = new URL("../../rcs-sidecar/", import.meta.url);
+    const goSource = fs
+        .readdirSync(sidecarDir)
+        .filter(name => name.endsWith(".go") && !name.endsWith("_test.go"))
+        .map(name => fs.readFileSync(new URL(name, sidecarDir), "utf8"))
+        .join("\n");
+
+    for (const sentence of FORWARDED_SIDECAR_MESSAGES) {
+        assert.ok(goSource.includes(`Msg("${sentence}")`), `not a Msg() sentence in the Go source: ${sentence}`);
+        // The lookup takes the first matching sentence, so none may be another one plus more words.
+        for (const other of FORWARDED_SIDECAR_MESSAGES) {
+            assert.ok(other === sentence || !other.startsWith(`${sentence} `), `"${other}" starts with "${sentence}"`);
+        }
+    }
 });

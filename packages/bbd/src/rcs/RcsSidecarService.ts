@@ -377,12 +377,104 @@ function isCookieApplyAcknowledgement(value: unknown): boolean {
     }
 }
 
+/** The colour codes the sidecar's console logger puts around each part of a line. */
+// eslint-disable-next-line no-control-regex -- Matches the ESC byte that starts each ANSI colour code.
+const ANSI_ESCAPES = /\u001b\[[0-9;]*m/g;
+
+/**
+ * The bridge's own fixed log sentences that bbd copies into its log, so RCS sign-in and
+ * connection trouble is visible in bbd.log. Each one is copied exactly from a `Msg("…")` call in
+ * packages/rcs-sidecar/*.go (a test checks this). No sentence is another sentence followed by a
+ * space, so their order does not matter.
+ *
+ * The older per-line "Dropping event for slow /events consumer" is left out on purpose: an older
+ * sidecar binary prints it once for every dropped line and would flood bbd.log.
+ */
+export const FORWARDED_SIDECAR_MESSAGES: readonly string[] = [
+    "Gaia logged out",
+    "Gaia pairing failed",
+    "RCS cookies expired — dashboard re-auth required",
+    "Refreshing RCS auth token (Reconnect, reusing stored cookies — no re-pair)",
+    "RCS auth token refreshed — reconnected without re-pairing",
+    "Auth token refreshed but the session could not be saved",
+    "RCS operation hit an auth error — refreshing token and retrying once",
+    "RCS operation still failed after an automatic token refresh",
+    "RCS operation succeeded after an automatic token refresh",
+    "RCS auth-retry ladder hit its overall budget — giving up rather than outliving the caller",
+    "RCS operation failed",
+    "Cookie reauth applied — reconnected without re-pairing",
+    "Some required cookies missing; reauth may fail",
+    "Some required cookies missing; pairing may fail",
+    "Could not connect with the saved session — staying up so fresh cookies can repair it",
+    "Failed to load session — staying up unpaired so the session can be repaired",
+    "Bridge startup reported an error — staying up so it can be repaired over HTTP",
+    "Resumed saved session — connecting without re-pairing",
+    "No session file — starting unpaired (awaiting cookies)",
+    "Phone not responding",
+    "Phone responding again",
+    // Bounded by libgm's own growing reconnect backoff (15 s, 20 s, 25 s and so on).
+    "Temporary listen error",
+    "Fatal listen error",
+    "RCS bridge is disconnected before a send — reconnecting first",
+    "pre-send reconnect failed — the send will surface its own error",
+    "Gave up waiting for in-flight Google calls; the session was left unchanged",
+    "Pairing completed but the session could not be saved",
+    "Recovered panic in handler",
+    "Initial conversation snapshot failed",
+    "Failed to save the session during shutdown",
+    "Dropping events for slow /events consumer",
+    "Slow /events consumer caught up after dropping events"
+];
+
+/** The bridge log fields bbd keeps, and only when the value is a short lowercase label or number. */
+const FORWARDED_SIDECAR_FIELDS = new Set([
+    "operation",
+    "event_kind",
+    "error_class",
+    "status",
+    "attempt",
+    "count",
+    "missing_count",
+    "connected"
+]);
+const SAFE_SIDECAR_FIELD_VALUE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/**
+ * Read one line of sidecar output. When it is one of the bridge's own fixed sentences, return the
+ * text to log and its level; otherwise return null. Only reviewed fields with safe values are kept,
+ * for example "rcs sidecar: RCS operation failed; error_class=authentication;
+ * operation=list_conversations; status=401".
+ */
+export function readForwardableSidecarLine(rawLine: string): { level: "info" | "warn" | "error"; text: string } | null {
+    // The bridge prints "<time> <LVL> <message> name=value …", with colour codes around the parts.
+    const line = rawLine.replace(ANSI_ESCAPES, "").trim();
+    const match = /^\S+ (INF|WRN|ERR|FTL|PNC) (.+)$/.exec(line);
+    const label = match?.[1];
+    const rest = match?.[2];
+    if (label === undefined || rest === undefined) return null;
+
+    const message = FORWARDED_SIDECAR_MESSAGES.find(sentence => rest === sentence || rest.startsWith(`${sentence} `));
+    if (message === undefined) return null;
+
+    const parts = [`rcs sidecar: ${message}`];
+    for (const field of rest.slice(message.length).matchAll(/ ([a-z_]+)=(\S+)/g)) {
+        const name = field[1];
+        const value = field[2];
+        if (name && value && FORWARDED_SIDECAR_FIELDS.has(name) && SAFE_SIDECAR_FIELD_VALUE.test(value)) {
+            parts.push(`${name}=${value}`);
+        }
+    }
+    const level = label === "INF" ? "info" : label === "WRN" ? "warn" : "error";
+    return { level, text: parts.join("; ") };
+}
+
 /**
  * Supervises the `gator-rcs` sidecar (the standalone AGPL Go binary that embeds libgm and
  * bridges Google Messages RCS/SMS). Modeled directly on {@link ZrokTunnel}: it spawns the
  * child, scrubs unrelated `BBD_*` secrets from its environment (only the RCS contract is
- * passed), records only safe metadata about stdout/stderr, health-polls `GET /status` to confirm
- * liveness, and relaunches a crashed child with capped exponential backoff — but never after
+ * passed), copies only the bridge's own fixed log sentences ({@link FORWARDED_SIDECAR_MESSAGES})
+ * and records only safe metadata about other stdout/stderr output, health-polls `GET /status` to
+ * confirm liveness, and relaunches a crashed child with capped exponential backoff — but never after
  * an intentional `stop()`. The per-boot bearer `secret` and the chosen `port` are exposed via
  * getters so later prompts (pairing ops, the RcsListener) can reach the sidecar's HTTP API.
  *
@@ -654,26 +746,35 @@ export class RcsSidecarService implements Service {
 
         const onOut = (source: "stdout" | "stderr", chunk: unknown): void => {
             const output = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : "";
-            const lines = output.split(/\r\n|\r|\n/).filter(line => /\S/.test(line)).length;
-            if (lines === 0) return;
 
-            // Child output is untrusted and may contain credentials or message bodies. Retain only
-            // its fixed source/severity labels and safe numeric volume metadata.
-            const severity = /\bFTL\b|\bfatal\b/i.test(output)
+            // Child output is untrusted and may contain credentials or message bodies. Only fixed
+            // sentences from the bridge's own source, with reviewed label or number fields, are
+            // copied to the log. Every other line is kept only as source/severity labels and counts.
+            const otherLines: string[] = [];
+            for (const line of output.split(/\r\n|\r|\n/)) {
+                if (!/\S/.test(line)) continue;
+                const forwarded = readForwardableSidecarLine(line);
+                if (forwarded) this.#logSafely(forwarded.level, () => forwarded.text);
+                else otherLines.push(line);
+            }
+            if (otherLines.length === 0) return;
+
+            // Remove the colour codes first: in "ESC[33mWRN" the "m" hides the label from \bWRN\b.
+            const plain = otherLines.join("\n").replace(ANSI_ESCAPES, "");
+            const severity = /\bFTL\b|\bfatal\b/i.test(plain)
                 ? "fatal"
-                : /\bERR\b|\berror\b/i.test(output)
+                : /\bERR\b|\berror\b/i.test(plain)
                   ? "error"
-                  : /\bWRN\b|\bwarn(?:ing)?\b/i.test(output)
+                  : /\bWRN\b|\bwarn(?:ing)?\b/i.test(plain)
                     ? "warn"
                     : source === "stderr"
                       ? "warn"
                       : "info";
+            const bytes = otherLines.reduce((total, line) => total + Buffer.byteLength(line), 0);
             this.#logSafely(
                 severity === "info" ? "info" : "warn",
                 () =>
-                    `rcs sidecar output received source=${source} severity=${severity} bytes=${Buffer.byteLength(
-                        output
-                    )} lines=${lines}`
+                    `rcs sidecar output received source=${source} severity=${severity} bytes=${bytes} lines=${otherLines.length}`
             );
         };
         child.stdout?.on("data", chunk => onOut("stdout", chunk));
