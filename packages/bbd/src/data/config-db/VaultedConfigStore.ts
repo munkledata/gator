@@ -1245,6 +1245,16 @@ export class VaultedConfigStore implements ConfigStore {
             normalizedPatch[alias] = undefined;
         }
         const merged = parseConfig({ ...this.#config, ...normalizedPatch });
+        // Fail safe: a patch that does not name a secret leaf keeps that secret, even if a caller
+        // bypassed ConfigService. Only a patch that names the leaf (including an explicit clear)
+        // may change or delete it.
+        for (const spec of SECRET_SPECS) {
+            if (spec.hasOwnPatch(normalizedPatch)) continue;
+            const current = spec.read(this.#config);
+            if (isNonEmpty(current) && !isNonEmpty(spec.read(merged))) {
+                spec.hydrateSerialized(merged, spec.serialize(current));
+            }
+        }
         const durable: ConfigPersistenceSnapshot = { ...merged };
         // The vault persists a full parsed snapshot through another shallow-merging store. Carry
         // reviewed optional-field deletion markers across that decorator boundary or the inner

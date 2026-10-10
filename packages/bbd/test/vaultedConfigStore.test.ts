@@ -8,6 +8,7 @@ import { defineOperation } from "../src/api/Operation";
 import { executeOperation } from "../src/api/execute";
 import { buildAdminOperations } from "../src/api/operations/adminOperations";
 import { ConfigService, type ConfigEvents } from "../src/config/ConfigService";
+import { sanitizeConfig } from "../src/config/sanitize";
 import { EventBus } from "../src/core/bus";
 import { type ConfigStore, InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
@@ -321,6 +322,75 @@ test("setConfig vaults a newly-set secret and keeps it off disk", async () => {
     assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), "new-token");
     assert.notEqual((inner.getConfig() as Record<string, unknown>).cloudflareDdnsApiToken, "new-token");
     assert.ok(!rawPersisted(inner).includes("new-token"), "plaintext never hits the store");
+});
+
+test("a notifications patch that leaves out secret leaves keeps every saved push credential", async () => {
+    const secrets = new InMemorySecretStore();
+    const inner = seeded();
+    const store = await VaultedConfigStore.create(inner, secrets, silent);
+    const blobBefore = inner.getSecretsBlob();
+
+    // Bypass ConfigService on purpose: the vault itself must never delete a secret by omission.
+    await store.setConfig({ notifications: { webpush: { enabled: false } } } as never);
+
+    const live = store.getConfig().notifications;
+    assert.equal(live.webpush.enabled, false, "the field the patch names still changes");
+    assert.deepEqual(live.fcm.serviceAccount, SA);
+    assert.equal(live.fcm.oauthClientSecret, "oauth-secret");
+    assert.equal(live.webpush.vapidPrivateKey, "vapid-priv");
+    assert.equal(await storedSecret(inner, secrets, "fcm.serviceAccount"), JSON.stringify(SA));
+    assert.equal(await storedSecret(inner, secrets, "fcm.oauthClientSecret"), "oauth-secret");
+    assert.equal(await storedSecret(inner, secrets, "webpush.vapidPrivateKey"), "vapid-priv");
+    assert.deepEqual(inner.getSecretsBlob(), blobBefore, "no envelope is deleted or rewritten");
+    const persisted = rawPersisted(inner);
+    for (const leak of ["oauth-secret", "vapid-priv", "BEGIN PRIVATE KEY"]) {
+        assert.ok(!persisted.includes(leak), `"${leak}" must not appear in persisted bytes`);
+    }
+
+    const restarted = (await VaultedConfigStore.create(inner, secrets, silent)).getConfig().notifications;
+    assert.deepEqual(restarted.fcm.serviceAccount, SA);
+    assert.equal(restarted.fcm.oauthClientSecret, "oauth-secret");
+    assert.equal(restarted.webpush.vapidPrivateKey, "vapid-priv");
+});
+
+test("writing back the exact public notifications block changes no secret", async () => {
+    const secrets = new InMemorySecretStore();
+    const inner = seeded();
+    const store = await VaultedConfigStore.create(inner, secrets, silent);
+    const blobBefore = inner.getSecretsBlob();
+    const operation = buildAdminOperations({
+        configService: new ConfigService(store, new EventBus<ConfigEvents>(), silent),
+        health: () => ({}),
+        version: "test",
+        startedAt: 0,
+        emit: () => {}
+    }).find(candidate => candidate.name === "admin-update-config")!;
+
+    const response = await executeOperation(
+        operation,
+        { input: { notifications: sanitizeConfig(store.getConfig()).notifications }, trusted: true },
+        { logger: silent },
+        { password: "pw" }
+    );
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(inner.getSecretsBlob(), blobBefore, "every encrypted credential stays exactly as it was");
+});
+
+test("an explicit clear still deletes only the service account", async () => {
+    const secrets = new InMemorySecretStore();
+    const inner = seeded();
+    const store = await VaultedConfigStore.create(inner, secrets, silent);
+    const cfg = store.getConfig();
+
+    await store.setConfig({
+        notifications: { ...cfg.notifications, fcm: { ...cfg.notifications.fcm, serviceAccount: undefined } }
+    });
+
+    assert.equal(store.getConfig().notifications.fcm.serviceAccount, undefined);
+    assert.equal(await storedSecret(inner, secrets, "fcm.serviceAccount"), null);
+    assert.equal(await storedSecret(inner, secrets, "fcm.oauthClientSecret"), "oauth-secret");
+    assert.equal(await storedSecret(inner, secrets, "webpush.vapidPrivateKey"), "vapid-priv");
 });
 
 test("Auto Lock tombstones cross ordinary and atomic-password Vault writes", async () => {
