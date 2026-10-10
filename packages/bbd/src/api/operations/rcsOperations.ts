@@ -346,7 +346,7 @@ function sidecarOperationName(path: string): string {
 }
 
 /**
- * Proxy a request to the loopback sidecar with the per-boot bearer. NEVER logs the body (it may
+ * Proxy a request to the loopback sidecar with the current child's bearer. NEVER logs the body (it may
  * carry Google session cookies) or the secret. A non-2xx body is canceled without being read and
  * never promoted into an Error or public response; only its validated numeric status crosses this
  * boundary.

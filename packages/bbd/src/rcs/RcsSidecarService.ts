@@ -445,7 +445,9 @@ export const FORWARDED_SIDECAR_MESSAGES: readonly string[] = [
     "Initial conversation snapshot failed",
     "Failed to save the session during shutdown",
     "Dropping events for slow /events consumer",
-    "Slow /events consumer caught up after dropping events"
+    "Slow /events consumer caught up after dropping events",
+    // The child exits with this when another program already holds its loopback port.
+    "Failed to bind loopback listener"
 ];
 
 /** The bridge log fields bbd keeps, and only when the value is a short lowercase label or number. */

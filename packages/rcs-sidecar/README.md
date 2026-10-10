@@ -53,6 +53,11 @@ fails to bind, prints nothing and exits, and bbd sends that program nothing. bbd
 `BBD_RCS_SECRET` for every child, so a bearer seen by anything else is useless against the next
 child. The port stays fixed at 8099 on purpose: it is the fence described above.
 
+Left for later: if gator-rcs crashes unexpectedly, a request bbd started in the same few
+milliseconds can reach a program that grabs the freed port. Its bearer is useless, but its body
+(message text, a media key, or Google cookies during a replay) is exposed. Serving the API on a
+Unix socket inside the owner-only state folder would close this.
+
 ## HTTP API
 
 All routes require `Authorization: Bearer $BBD_RCS_SECRET`. Requests and responses are JSON except

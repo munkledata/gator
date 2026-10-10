@@ -6,7 +6,8 @@ import { isRcsProviderEpoch, isRcsSourceId, RCS_PROVIDER_EPOCH_HEADER } from "./
 
 /**
  * The narrow slice of {@link RcsSidecarService} the sender needs — just the loopback base URL
- * and the per-boot bearer. Supplied as a getter so composition can attach the sidecar instance
+ * and the current child's bearer (a new one for each child, and "" until that child reports its
+ * port). Supplied as a getter so composition can attach the sidecar instance
  * after operation wiring without exposing its bearer or using a lexical forward reference. The
  * getter is dereferenced only at request time. `RcsSidecarService` satisfies this interface.
  */

@@ -1724,6 +1724,13 @@ test("an unknown coloured WRN line from the sidecar is summarised at warn withou
     assert.doesNotMatch(JSON.stringify(captured), /PRIVATE_UNKNOWN_SIDECAR_SENTENCE|violet otter/);
 });
 
+test("bbd parses the exact port line the Go sidecar prints", () => {
+    // If either side renames the line, bbd would never accept a child and RCS would stay down.
+    const mainGo = fs.readFileSync(new URL("../../rcs-sidecar/main.go", import.meta.url), "utf8");
+    const prefix = /listeningPortReportPrefix = "([^"]+)"/.exec(mainGo)?.[1];
+    assert.equal(readListeningPortReport(`${prefix}8099`), 8099);
+});
+
 test("every forwarded sidecar sentence is a fixed Msg() sentence in the Go bridge source", () => {
     const sidecarDir = new URL("../../rcs-sidecar/", import.meta.url);
     const goSource = fs
