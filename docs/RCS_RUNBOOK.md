@@ -224,13 +224,15 @@ the ops-relevant summary of what the server half now does.
 - The streamed upload route is idempotent by client `tempGuid` and shares the client-send ledger.
   Reservations are committed to an owner-only SQLite file before dispatch. In-flight,
   crash-interrupted, and ambiguous records do **not** expire; only a confirmed result receives the
-  bounded replay TTL. Ordinary confirmed sends keep the 15-minute default; attempt-aware RCS sends
-  keep the same 90-day horizon as their correlation rows. The shared client-send ledger holds 65,536
-  entries—above the correlation cache's entire 50,000-message supported set, with headroom for
-  short-lived ordinary sends and operator-reviewed unknown outcomes. A retry therefore replays a
-  confirmed/provisional acknowledgement or returns `idempotency_outcome_unknown` with
-  `retryable: false` instead of sending the picture twice. A key reused for different content returns
-  `409 idempotency_key_reused`.
+  bounded replay TTL. Most confirmed sends from the app (RCS, the app's iMessage text route,
+  attachments, replies, new chats and other actions) keep a 90-day replay window; only
+  `/message/text` keeps the 15-minute default. The shared client-send ledger holds 65,536 entries.
+  When it is full, Gator forgets the confirmed sends closest to expiry to make room, so a phone
+  retrying one of those much later could send it twice; it refuses new sends
+  (`idempotency_capacity_exhausted`) only when every entry is an unfinished or unknown send. A retry
+  therefore replays a confirmed/provisional acknowledgement or returns
+  `idempotency_outcome_unknown` with `retryable: false` instead of sending the picture twice. A key
+  reused for different content returns `409 idempotency_key_reused`.
 - Each admitted RCS send receives one server-owned UUID attempt identity. BBD combines that identity
   with the logical `tempGuid` inside the sidecar's opaque `tmpID`, then decodes the echoed value from
   outbound status frames. The sidecar atomically stamps each live message event with the paired
@@ -289,8 +291,9 @@ native/service evidence.
 
 Unknown/crash records deliberately consume one of 65,536 bounded client-send slots indefinitely
 (scheduled sends have a separate 4,096-slot ledger). There is no automatic or public clear endpoint
-because deleting an unresolved record can send the same message twice. If the server reports
-`idempotency_capacity_exhausted`:
+because deleting an unresolved record can send the same message twice. Confirmed sends no longer
+fill the ledger (Gator forgets the oldest ones to make room), so this error now means it is full of
+unfinished or unknown sends. If the server reports `idempotency_capacity_exhausted`:
 
 1. Stop Gator and back up `send-idempotency.db` and `scheduled-send-idempotency.db` from the daemon's
    application-data directory.

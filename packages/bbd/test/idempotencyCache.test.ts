@@ -1112,6 +1112,90 @@ test("nonexpiring unknown rows remain capacity-bounded after arbitrarily large c
     }
 });
 
+test("a full durable ledger forgets the confirmed send closest to expiry instead of refusing", async () => {
+    const { dir, dbPath } = tempDb();
+    let now = 1_000;
+    try {
+        const cache = new IdempotencyCache<number>({
+            ttlMs: 1_000,
+            maxEntries: 2,
+            now: () => now,
+            persistence: new SqliteIdempotencyStore<number>(dbPath)
+        });
+        assert.equal(await cache.run("a", "request-a", async () => 1), 1);
+        now += 10;
+        assert.equal(await cache.run("b", "request-b", async () => 2), 2);
+
+        // Before this fix the full ledger refused "c" with idempotency_capacity_exhausted.
+        assert.equal(await cache.run("c", "request-c", async () => 3), 3);
+        assert.equal(cache.size, 2, "the forgotten send leaves memory too");
+        cache.close();
+
+        const reopened = new SqliteIdempotencyStore<number>(dbPath);
+        try {
+            assert.equal(reopened.lookup("a", now), undefined, "the send closest to expiry made room");
+            assert.notEqual(reopened.lookup("b", now), undefined);
+            assert.notEqual(reopened.lookup("c", now), undefined);
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a full durable ledger never forgets an unfinished or unknown send to make room", async () => {
+    const { dir, dbPath } = tempDb();
+    const now = 1_000;
+    try {
+        const cache = new IdempotencyCache<number>({
+            ttlMs: 1_000,
+            maxEntries: 3,
+            now: () => now,
+            persistence: new SqliteIdempotencyStore<number>(dbPath)
+        });
+        // An unknown outcome has no expiry, so it sorts before every confirmed send. It must still
+        // never be chosen, because forgetting it could send that message twice.
+        await assert.rejects(
+            cache.run("unknown", "request-unknown", async lease => {
+                lease.retainRejection();
+                throw new Error("ack lost");
+            }),
+            IdempotencyOutcomeUnknownError
+        );
+        void cache.run("in-flight", "request-in-flight", () => new Promise<number>(() => {}));
+        assert.equal(await cache.run("confirmed", "request-confirmed", async () => 1), 1);
+
+        let calls = 0;
+        void cache.run("next", "request-next", () => {
+            calls += 1;
+            return new Promise<number>(() => {});
+        });
+        assert.equal(calls, 1, "the only confirmed send made room");
+        await assert.rejects(
+            cache.run("refused", "request-refused", async () => {
+                calls += 1;
+                return 2;
+            }),
+            error => error instanceof IdempotencyCacheError && error.type === "idempotency_capacity_exhausted"
+        );
+        assert.equal(calls, 1, "with no confirmed send left, new work is refused before it starts");
+        cache.close();
+
+        const reopened = new SqliteIdempotencyStore<number>(dbPath);
+        try {
+            assert.equal(reopened.lookup("unknown", now)?.state, "failure");
+            assert.equal(reopened.lookup("in-flight", now)?.state, "reserved");
+            assert.equal(reopened.lookup("next", now)?.state, "reserved");
+            assert.equal(reopened.lookup("confirmed", now), undefined);
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("a second live cache refreshes a restored reservation after its owner confirms success", async () => {
     const { dir, dbPath } = tempDb();
     let calls = 0;

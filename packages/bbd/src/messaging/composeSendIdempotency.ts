@@ -13,10 +13,11 @@ import { isValidIMessageTextAcknowledgement } from "../private-api/IMessageTextS
 import { SqliteIdempotencyStore, type IdempotencyReplayValueContext } from "./SqliteIdempotencyStore";
 
 /**
- * The RCS cache supports 50,000 correlated messages over its 90-day window. Keep the shared
- * client-send ledger above that whole supported set, with headroom for short-lived iMessage
- * successes and the fail-closed unknown outcomes that require operator review. Scheduled sends use
- * their separate default-sized ledger below.
+ * The shared client-send ledger stays above the RCS cache's 50,000-message window. Most confirmed
+ * sends from the app now keep 90-day replay windows, so a busy phone can still fill it. When the
+ * ledger is full, the confirmed sends closest to expiry are forgotten first. New sends are refused
+ * only when the ledger is full of unfinished or unknown sends, which need operator review.
+ * Scheduled sends use their separate default-sized ledger below.
  */
 export const SEND_IDEMPOTENCY_MAX_ENTRIES = 65_536;
 

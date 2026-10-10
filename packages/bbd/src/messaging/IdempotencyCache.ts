@@ -14,7 +14,11 @@ export interface StoredIdempotencyEntry<T> {
 }
 
 export type IdempotencyReserveResult<T> =
-    | { kind: "reserved" }
+    | {
+          kind: "reserved";
+          /** Confirmed successes that a full store forgot to make room for this key. */
+          evictedKeys?: readonly string[];
+      }
     | { kind: "existing"; entry: StoredIdempotencyEntry<T> }
     | { kind: "capacity" };
 
@@ -51,7 +55,9 @@ export interface IdempotencyPersistence<T> {
  *
  * Reservations, provisional acknowledgements, and unknown outcomes do not expire automatically:
  * deleting one could permit an unsafe duplicate after a crash. Confirmed successes retain a bounded
- * replay TTL. The global entry cap bounds persistent storage even when failures accumulate.
+ * replay TTL. The global entry cap bounds persistent storage even when failures accumulate. When a
+ * durable ledger is full, its confirmed successes closest to expiry make room for new keys; work is
+ * refused only when the ledger is full of unfinished or unknown entries.
  */
 export interface IdempotencyCacheOptions<T = unknown> {
     /** How long a confirmed replayable success is kept. Default 5 minutes. */
@@ -616,6 +622,18 @@ export class IdempotencyCache<T> {
         this.#scheduleExpiry(key, current.token, current);
     }
 
+    /**
+     * Drop a confirmed success that a full store forgot to make room. The row is gone, and
+     * SqliteIdempotencyStore.remove() refuses to delete a missing row, so an entry left in memory
+     * would retry its removal every minute until restart.
+     */
+    #forgetEvictedSuccess(key: string): void {
+        const entry = this.#pending.get(key);
+        if (!entry || entry.state !== "success") return;
+        if (entry.timer) clearTimeout(entry.timer);
+        this.#pending.delete(key);
+    }
+
     /** Run work once per key+fingerprint, replaying its bounded or fail-closed outcome. */
     run(key: string, fingerprint: string, work: (lease: IdempotencyLease) => Promise<T>): Promise<T> {
         if (key.length === 0 || Buffer.byteLength(key, "utf8") > this.#maxKeyBytes) {
@@ -666,6 +684,7 @@ export class IdempotencyCache<T> {
                     )
                 );
             }
+            for (const evicted of reserved.evictedKeys ?? []) this.#forgetEvictedSuccess(evicted);
         } else if (this.#pending.size >= this.#maxEntries) {
             return Promise.reject(
                 new IdempotencyCacheError(

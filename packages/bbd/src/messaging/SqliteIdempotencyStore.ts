@@ -326,7 +326,25 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             const count = this.#sqlite.prepare("SELECT COUNT(*) AS count FROM send_idempotency").get() as {
                 count: number;
             };
-            if (count.count >= maxEntries) return { kind: "capacity" };
+            let evictedKeys: string[] = [];
+            if (count.count >= maxEntries) {
+                // A confirmed success only stops a late retry from sending twice, and the ones closest
+                // to expiry protect least, so they make room. Reserved, provisional and unknown rows
+                // are never removed here, because removing one could send a message twice.
+                const needed = count.count - maxEntries + 1;
+                const oldest = this.#sqlite
+                    .prepare(
+                        `SELECT key FROM send_idempotency
+                          WHERE state = 'success'
+                          ORDER BY expires_at ASC, key ASC
+                          LIMIT ?`
+                    )
+                    .all(needed) as { key: string }[];
+                if (oldest.length < needed) return { kind: "capacity" };
+                const forget = this.#sqlite.prepare("DELETE FROM send_idempotency WHERE key = ? AND state = 'success'");
+                for (const row of oldest) forget.run(row.key);
+                evictedKeys = oldest.map(row => row.key);
+            }
             this.#sqlite
                 .prepare(
                     `INSERT INTO send_idempotency
@@ -334,7 +352,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                      VALUES (?, ?, ?, 'reserved', NULL, NULL)`
                 )
                 .run(key, fingerprint, token);
-            return { kind: "reserved" };
+            return evictedKeys.length > 0 ? { kind: "reserved", evictedKeys } : { kind: "reserved" };
         });
         return reserve();
     }
