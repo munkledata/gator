@@ -8,6 +8,7 @@ import {
     safeEqual,
     RateLimiter
 } from "../src/api/auth";
+import type { DeviceCredentialAuthority } from "../src/api/authPrincipal";
 import { composeBackendAccess } from "../src/bootstrap/composeBackendAccess";
 
 class TrackingRateLimiter extends RateLimiter {
@@ -172,6 +173,70 @@ test("a revoked bearer is admitted only by the explicit self-revocation gate", (
     if (admitted.result !== "ok" || admitted.principal.kind !== "device") return;
     assert.equal(authorizeDevicePrincipal(admitted.principal, ["push:self"], deviceCredentials), "unauthorized");
     assert.equal(authorizeDevicePrincipal(admitted.principal, ["push:self"], deviceCredentials, true), "ok");
+});
+
+test("a device bearer, valid or revoked, never clears a shared-password lockout", async () => {
+    const limiter = new TrackingRateLimiter(2, 60_000, () => 0);
+    limiter.recordFailure("client");
+    limiter.recordFailure("client");
+    limiter.calls.length = 0;
+    // Built at run time so the repository never holds anything that looks like a real bearer.
+    const valid = `bbd_device_v1_${"V".repeat(43)}`;
+    const revoked = `bbd_device_v1_${"R".repeat(43)}`;
+    const identity = {
+        credentialId: "00000000-0000-4000-8000-000000000001",
+        deviceId: "00000000-0000-4000-8000-000000000002",
+        scopes: ["push:self" as const]
+    };
+    const deviceCredentials: DeviceCredentialAuthority = {
+        authenticate: presented => (presented === valid ? identity : null),
+        authenticateForSelfRevocation: presented => (presented === revoked ? identity : null),
+        authorize: () => ({ result: "ok" }),
+        authorizeForSelfRevocation: () => ({ result: "ok" })
+    };
+    const passwordNeverAccepted = async () => "unauthorized" as const;
+
+    assert.equal(checkApiCredential(valid, "secret", "client", limiter, deviceCredentials).result, "ok");
+    assert.equal(checkApiCredential(revoked, "secret", "client", limiter, deviceCredentials, true).result, "ok");
+    assert.equal(
+        (
+            await checkApiCredentialAsync(
+                valid,
+                "secret",
+                "client",
+                limiter,
+                deviceCredentials,
+                false,
+                passwordNeverAccepted
+            )
+        ).result,
+        "ok"
+    );
+    assert.equal(
+        (
+            await checkApiCredentialAsync(
+                revoked,
+                "secret",
+                "client",
+                limiter,
+                deviceCredentials,
+                true,
+                passwordNeverAccepted
+            )
+        ).result,
+        "ok"
+    );
+
+    assert.equal(
+        limiter.calls.some(call => call.startsWith("reset:")),
+        false,
+        "device sign-in must not clear the address's password-guess record"
+    );
+    assert.equal(
+        checkPasswordAuth("secret", "secret", "client", limiter),
+        "locked",
+        "a lost phone's revoked bearer cannot unlock password guessing"
+    );
 });
 
 test("RateLimiter locks after max failures and expires", () => {

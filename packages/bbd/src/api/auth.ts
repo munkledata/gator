@@ -268,10 +268,12 @@ export function checkPasswordAuth(
 }
 
 /**
- * Authenticate a high-entropy device bearer before consulting the shared-password limiter. A
- * valid device cannot be locked out by password guesses from the same network address. The exact
- * device-token namespace is reserved: an unknown or revoked device bearer fails closed instead of
- * falling through to shared-password authority. Other values retain the legacy password path.
+ * Check a request's credential. Device bearers, valid or revoked, are checked before the
+ * shared-password limiter, so password guesses from the same network address can never lock a
+ * valid device out. Device sign-in also neither spends nor clears that address's shared-password
+ * guess budget, so a lost phone's revoked bearer cannot be used to unlock password guessing. The
+ * exact device-token namespace is reserved: an unknown or revoked device bearer fails closed instead
+ * of falling through to shared-password authority. Other values retain the legacy password path.
  */
 export function checkApiCredential(
     presented: string | undefined,
@@ -283,13 +285,11 @@ export function checkApiCredential(
 ): ApiCredentialAuthResult {
     const device = deviceCredentials?.authenticate(presented);
     if (device) {
-        rateLimiter?.reset(key);
         return { result: "ok", principal: { kind: "device", ...device } };
     }
     if (allowRevokedSelfRevocation) {
         const revokedDevice = deviceCredentials?.authenticateForSelfRevocation?.(presented);
         if (revokedDevice) {
-            rateLimiter?.reset(key);
             return {
                 result: "ok",
                 principal: { kind: "device", ...revokedDevice, revocationOnly: true }
@@ -319,13 +319,11 @@ export async function checkApiCredentialAsync(
 ): Promise<ApiCredentialAuthResult> {
     const device = deviceCredentials?.authenticate(presented);
     if (device) {
-        rateLimiter?.reset(key);
         return { result: "ok", principal: { kind: "device", ...device } };
     }
     if (allowRevokedSelfRevocation) {
         const revokedDevice = deviceCredentials?.authenticateForSelfRevocation?.(presented);
         if (revokedDevice) {
-            rateLimiter?.reset(key);
             return {
                 result: "ok",
                 principal: { kind: "device", ...revokedDevice, revocationOnly: true }
