@@ -262,6 +262,8 @@ test("read-path shutdown drains an accepted cursor save before reporting a watch
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-stop-"));
     const db = seed();
     const cursorFile = path.join(dir, "cursor.json");
+    // A cursor saved by an earlier run, so the first poll sends g1 (a missing file would skip it).
+    fs.writeFileSync(cursorFile, JSON.stringify(INITIAL_CURSOR), { mode: 0o600 });
     const closeError = new Error("synthetic watcher close failure");
     const listeners: IMessageListener[] = [];
     const originalInit = IMessageListener.prototype.init;
@@ -327,7 +329,11 @@ test("read-path shutdown drains an accepted cursor save before reporting a watch
             false,
             "a watcher close failure must not release the accepted poll's drain barrier"
         );
-        assert.equal(fs.existsSync(cursorFile), false, "the held save has not committed a durable cursor");
+        assert.equal(
+            (await new FileCursorStore(cursorFile).load()).lastRowId,
+            0,
+            "the held save has not committed a durable cursor"
+        );
 
         releaseSave();
         await assert.rejects(stopping, error => error === closeError);
@@ -412,6 +418,31 @@ test("an unusable saved cursor catches up once without sending existing messages
         await listener.init();
         await listener.poll();
         assert.equal(news.length, 0, "messages already in chat.db are not sent again");
+        assert.equal(updates.length, 0);
+        assert.equal(store.saved.lastRowId, 3, "the cursor still moves past the skipped history");
+
+        db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g4", 4000);
+        await listener.poll();
+        assert.equal(news.length, 1, "a message that arrives afterwards is delivered normally");
+        assert.equal(updates.length, 0);
+    } finally {
+        db.close();
+    }
+});
+
+/** A store that found no saved cursor.json at all (a new install, or the file was removed). */
+class NoSavedCursorStore extends FakeCursorStore {
+    readonly missingCursorFile = true;
+}
+
+test("a missing saved cursor catches up once without sending existing messages", async () => {
+    const db = seedThreeMessages();
+    const store = new NoSavedCursorStore();
+    const { listener, news, updates } = listenerFor(db, store);
+    try {
+        await listener.init();
+        await listener.poll();
+        assert.equal(news.length, 0, "messages already in chat.db are not sent as new");
         assert.equal(updates.length, 0);
         assert.equal(store.saved.lastRowId, 3, "the cursor still moves past the skipped history");
 
@@ -567,6 +598,48 @@ test("the read path warns once and skips the history when cursor.json cannot be 
         assert.equal(await listeners[0]!.poll(), 3);
         assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent again");
         assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the repaired cursor is saved");
+    } finally {
+        await service.stop?.();
+        db.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("the read path skips the history once when there is no cursor.json", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-cursor-"));
+    const cursorFile = path.join(dir, "cursor.json"); // never created: a new install, or the file was removed
+    const db = seedThreeMessages();
+    const listeners: IMessageListener[] = [];
+    const originalInit = IMessageListener.prototype.init;
+    t.mock.method(IMessageListener.prototype, "init", function (this: IMessageListener) {
+        listeners.push(this);
+        return originalInit.call(this);
+    });
+    const { logger, calls } = recordingLogger();
+    const bus = new EventBus<DomainEvents>();
+    const delivered: unknown[] = [];
+    bus.on("new-message", message => delivered.push(message));
+    const { service } = composeReadPath({
+        chatDatabaseUnavailable: false,
+        cursorFilePath: cursorFile,
+        messagesDirectory: dir,
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: new DeletedMessageReader(db),
+        bus,
+        logger
+    });
+    try {
+        await service.start();
+        assert.deepEqual(
+            calls.map(call => `${call.level}:${String(call.args[0])}`),
+            [
+                "info:read path: no saved cursor.json (a new install, or the file was removed), so messages " +
+                    "already in chat.db are skipped instead of being sent as new; new messages are delivered normally"
+            ]
+        );
+        assert.equal(await listeners[0]!.poll(), 3);
+        assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent as new");
+        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the caught-up cursor is saved");
     } finally {
         await service.stop?.();
         db.close();
@@ -1065,8 +1138,8 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
         await listener.poll(); // historical deletions (<= 300) must NOT replay
         assert.deepEqual(
             news.map(message => message["guid"]),
-            ["m3"],
-            "fresh-install fanout includes only messages outside Recently Deleted"
+            [],
+            "a fresh install sends no message history: the missing cursor.json is caught up once"
         );
         assert.equal(deleted.length, 0, "no replay of pre-existing deletions on first run");
 

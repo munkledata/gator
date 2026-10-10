@@ -130,6 +130,12 @@ test("a missing cursor.json is a fresh install and is not flagged as discarded",
         const store = new FileCursorStore(path.join(root, "state", "cursor.json"));
         assert.deepEqual(await store.load(), INITIAL_CURSOR);
         assert.equal(store.discardedUnreadableCursor, false);
+        assert.equal(store.missingCursorFile, true, "so the listener skips the history once");
+
+        // For example, the read path is stopped and started again after its first save.
+        await store.save({ ...INITIAL_CURSOR, lastRowId: 5 });
+        assert.equal((await store.load()).lastRowId, 5);
+        assert.equal(store.missingCursorFile, false, "a later load of the saved file clears the flag");
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
@@ -149,15 +155,18 @@ test("a hard-linked or malformed cursor.json is flagged as discarded until a val
 
         assert.deepEqual(await store.load(), { ...INITIAL_CURSOR, maxDeleteDate: 77 });
         assert.equal(store.discardedUnreadableCursor, true, "a hard-linked file is a saved cursor that was discarded");
+        assert.equal(store.missingCursorFile, false, "a file that exists is never flagged as missing");
 
         fs.rmSync(secondLink);
         fs.writeFileSync(file, "{not json");
         assert.equal((await store.load()).lastRowId, 0);
         assert.equal(store.discardedUnreadableCursor, true, "malformed JSON is a saved cursor that was discarded");
+        assert.equal(store.missingCursorFile, false);
 
         fs.writeFileSync(file, JSON.stringify({ ...INITIAL_CURSOR, lastRowId: 9 }));
         assert.equal((await store.load()).lastRowId, 9);
         assert.equal(store.discardedUnreadableCursor, false, "a later valid load clears the flag");
+        assert.equal(store.missingCursorFile, false);
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }

@@ -136,10 +136,10 @@ function requireCursorForSave(value: unknown): Cursor {
 
 /**
  * Persists the detection cursor to a JSON file, so a restart resumes exactly where
- * it left off. A missing file is a fresh install and starts from the initial cursor
- * (a one-time backfill). A file that exists but cannot be used also starts from the
- * initial cursor, but sets {@link discardedUnreadableCursor} so the listener skips the
- * existing history instead of sending it all again. Neither case is a crash.
+ * it left off. A missing file starts from the initial cursor and sets
+ * {@link missingCursorFile}. A file that exists but cannot be used also starts from the
+ * initial cursor, but sets {@link discardedUnreadableCursor}. Either way the listener skips
+ * the existing history once instead of sending it all. Neither case is a crash.
  */
 export class FileCursorStore implements CursorStore {
     readonly #directoryPath: string;
@@ -148,10 +148,15 @@ export class FileCursorStore implements CursorStore {
     #directory: OwnerOnlyDirectory | null = null;
     /**
      * True after the last load() could not use the saved cursor.json: it (or its folder) could
-     * not be read safely, or its contents were invalid. A missing file is a fresh install and
-     * leaves this false.
+     * not be read safely, or its contents were invalid. A missing file sets
+     * {@link missingCursorFile} instead.
      */
     discardedUnreadableCursor = false;
+    /**
+     * True after the last load() found no cursor.json at all (a new install, or the file was
+     * removed). The listener then catches up once without sending, as for an unusable file.
+     */
+    missingCursorFile = false;
 
     constructor(filePath: string, opts: FileCursorStoreOptions = {}) {
         this.#directoryPath = path.dirname(filePath);
@@ -166,6 +171,7 @@ export class FileCursorStore implements CursorStore {
 
     async load(): Promise<Cursor> {
         this.discardedUnreadableCursor = false;
+        this.missingCursorFile = false;
         // The message marks restart at 0, but deletions must NOT backfill: seed maxDeleteDate to
         // the current max so pre-existing Recently-Deleted rows don't emit.
         const initialCursor = (): Cursor => ({
@@ -187,8 +193,13 @@ export class FileCursorStore implements CursorStore {
             this.discardedUnreadableCursor = true;
             return initialCursor();
         }
-        // A missing file is a fresh install: the intended one-time backfill of new-message events.
-        if (contents === null) return initialCursor();
+        // A missing file starts from the initial cursor too, and the listener skips the history once.
+        // On a new install there is nobody to send it to; after a lost file it would push every old
+        // message to every phone.
+        if (contents === null) {
+            this.missingCursorFile = true;
+            return initialCursor();
+        }
 
         let classified: ReturnType<typeof classifyCursor>;
         try {

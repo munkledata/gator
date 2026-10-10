@@ -17,6 +17,11 @@ export interface CursorStore {
      * chat.db again. Stores that never discard a saved cursor can leave this out.
      */
     readonly discardedUnreadableCursor?: boolean;
+    /**
+     * True when the last load() found no saved cursor at all; the listener then catches up once.
+     * Stores that cannot tell leave this out.
+     */
+    readonly missingCursorFile?: boolean;
 }
 
 export type DeletionObservationWriter = (rows: readonly ExactDeletedMessageRow[]) => void;
@@ -78,7 +83,7 @@ export class IMessageListener {
     #messageStateReadFailed = false;
     #pollFailed = false;
     #cursorSaveFailed = false;
-    /** Set when init() got the initial cursor in place of an unusable saved one. */
+    /** Set when init() got the initial cursor in place of a missing or unusable saved cursor. */
     #skipHistoryOnce = false;
 
     constructor(
@@ -103,7 +108,8 @@ export class IMessageListener {
 
     async init(): Promise<void> {
         this.#cursor = await this.#cursorStore.load();
-        this.#skipHistoryOnce = this.#cursorStore.discardedUnreadableCursor === true;
+        this.#skipHistoryOnce =
+            this.#cursorStore.discardedUnreadableCursor === true || this.#cursorStore.missingCursorFile === true;
     }
 
     get cursor(): Cursor {
@@ -195,8 +201,8 @@ export class IMessageListener {
 
     async #pollOnce(): Promise<number> {
         const previous = this.#cursor;
-        // After an unusable saved cursor, the first successful read only catches up: it moves the
-        // marks past the messages already in chat.db without sending them again.
+        // After a missing or unusable saved cursor, the first successful read only catches up: it
+        // moves the marks past the messages already in chat.db without sending them.
         const skipHistory = this.#skipHistoryOnce;
         // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must degrade
         // to "no message changes this tick" + a log, never throw out of poll (audit F19). We do NOT
