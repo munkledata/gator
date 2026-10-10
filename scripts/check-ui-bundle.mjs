@@ -6,7 +6,9 @@ import { pathToFileURL } from "node:url";
 export const DEFAULT_INITIAL_UI_JS_BUDGET_BYTES = 625 * 1024;
 // The shared Messages helper status panel adds 2.24 KiB to the 849.71 KiB reviewed
 // baseline. Allow 3 KiB for that feature while preserving the initial-load ceiling.
-export const DEFAULT_TOTAL_UI_JS_BUDGET_BYTES = 853 * 1024;
+// The Scheduled Messages RCS fix (LIVE-1, the browser's providerEpoch check) adds
+// 0.25 KiB to the 852.83 KiB baseline that followed. Allow 1 KiB more for that fix.
+export const DEFAULT_TOTAL_UI_JS_BUDGET_BYTES = 854 * 1024;
 
 function javascriptFiles(root) {
     const pending = [root];
