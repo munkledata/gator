@@ -214,3 +214,19 @@ test("the real hook allows a clean commit, and blocks when git cannot read the s
     // Outside a git repository git fails, so nothing can be checked and the commit must not go ahead.
     assert.equal(runGuard({ gitRepository: false, files: { "README.md": "# Hello\n" } }), 1, "not a repository");
 });
+
+test("the root .gitignore ignores copied Gator app state", () => {
+    const stateFiles = [
+        "state/rcs-session.json",
+        "state/config.db",
+        "state/config.db-wal",
+        "x/FindMyKeys/k",
+        "notes-private.json"
+    ];
+    for (const name of stateFiles) {
+        // core.excludesFile=/dev/null: only the repository's own rules count, not this machine's.
+        const args = ["-c", "core.excludesFile=/dev/null", "check-ignore", "-q", "--no-index", name];
+        const result = spawnSync("git", args, { cwd: repositoryRoot, env: isolatedGitEnv() });
+        assert.equal(result.status, 0, `${name} must be ignored`);
+    }
+});

@@ -23,6 +23,22 @@ release/
 *.cookies
 *cookies*.txt
 
+# Gator app state must never be committed: rcs-session.json holds live Google sign-in cookies,
+# and the databases hold messages and credentials. scripts/check-secrets.mjs also blocks these
+# names at commit time, even if someone adds them with `git add -f`.
+**/*session.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*-private.*
+**/FindMyKeys/
+*.p12
+*.pfx
+*.keystore
+
 # Private API native code is default-deny. Admit only the reviewed Messages helper path;
 # FaceTime, historical builds, and local audit material remain excluded.
 /packages/server/appResources/private-api/**/*.dylib
