@@ -9,8 +9,9 @@
  *
  * Over budget, the push first drops what the phone can fetch later: the formatted copy of the
  * text (attributedBody), link previews (payloadData) and edit history (messageSummaryInfo).
- * chats[], the handle, guids, attachments and dates always stay, so the phone can place the
- * message. The summary of an unsent message stays too: the phone reads its retractedParts.
+ * chats[], the handle, guids, attachments and dates stay, so the phone can place the message
+ * (only "drop", below, also leaves out dateEdited). The summary of an unsent message stays too:
+ * the phone reads its retractedParts.
  *
  * `textTruncated: true` tells the phone to fetch the full message. It runs a chat sync for a
  * new-message with textTruncated. The phone keeps its stored copy of any of those fields that an
@@ -20,6 +21,12 @@
  * new-message shortens it ("shorten"), so the notification keeps a preview. An update's text is
  * emptied, not cut ("drop"): the phone keeps its stored text when an update's text is empty, but
  * would store a cut text as the whole message. The text of an unsent message is never touched.
+ *
+ * "drop" also leaves out dateEdited. The phone clears an old formatted copy only when an edit
+ * arrives with its text and a newer dateEdited, so storing the date alone would keep showing the
+ * old wording for good. The phone applies both copies of an update, the lean push and the full
+ * one, in the order they arrive. So when the lean push of a long edit comes first, the phone shows
+ * the text from before the edit, with no new edit date, until the full copy or the next sync.
  *
  * The default budget (2,500 bytes of DTO JSON) leaves room for the FCM envelope keys, the
  * encryption frame and base64, so the encrypted data map stays under 4,096 bytes.
@@ -34,7 +41,8 @@ type CappedPushPayload<T> = T & { textTruncated?: boolean };
 /**
  * Return `dto` unchanged when it already fits. Otherwise return a copy without the fields the
  * phone can fetch later, marked `textTruncated: true`; if that is still too big, its text is
- * shortened ("shorten") or emptied ("drop"). Pure — never mutates the input.
+ * shortened ("shorten") or emptied along with its edit date ("drop"). Pure — never mutates the
+ * input.
  */
 export function capMessagePushPayload<T extends Record<string, unknown>>(
     dto: T,
@@ -57,6 +65,9 @@ export function capMessagePushPayload<T extends Record<string, unknown>>(
     if (retracted || utf8Len(JSON.stringify(lean)) <= maxBytes) return lean as CappedPushPayload<T>;
     if (longText === "drop") {
         lean["text"] = "";
+        // The phone must never record an edit date without the edited text; it keeps its stored
+        // dateEdited when the field is absent.
+        delete lean["dateEdited"];
         return lean as CappedPushPayload<T>;
     }
 

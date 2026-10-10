@@ -111,6 +111,30 @@ test("'drop' empties an over-long text instead of cutting it", () => {
     assert.ok(bytes(out) <= 2500, "fits the budget");
 });
 
+test("'drop' leaves out the edit date of a long edit but keeps its receipts", () => {
+    // The phone clears an old formatted copy only when an edit arrives with its text and a newer
+    // dateEdited, so it must never store the new edit date without the edited text.
+    const dto = {
+        guid: "g1",
+        chatGuid: "c1",
+        text: "n".repeat(3000),
+        dateDelivered: 3,
+        dateRead: 4,
+        dateEdited: 2,
+        messageSummaryInfo: { editedParts: { 0: [{ date: 1, text: "o".repeat(3000) }] } }
+    };
+    const out = capMessagePushPayload(dto, 2500, "drop");
+
+    assert.equal(out.text, "", "the long edited text is emptied");
+    assert.equal(out.dateEdited, undefined, "no edit date without the edited text");
+    assert.equal(out.guid, "g1");
+    assert.equal(out.dateDelivered, 3, "the receipts still arrive");
+    assert.equal(out.dateRead, 4);
+    assert.equal(out.textTruncated, true);
+    assert.equal(dto.dateEdited, 2, "the input keeps its edit date");
+    assert.ok(bytes(out) <= 2500, "fits the budget");
+});
+
 test("a long edit history is dropped while a short text is kept", () => {
     const dto = {
         guid: "g1",
