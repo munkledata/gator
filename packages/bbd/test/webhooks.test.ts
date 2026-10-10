@@ -175,11 +175,13 @@ test("a legacy public HTTP webhook stays visible but sends only after repair to 
     assert.deepEqual(hits, ["https://hooks.example.com/repaired"]);
 });
 
-test("subscriber degrades (no throw, no fanout) when the store read fails (audit F19)", async () => {
+test("a failing webhook store skips fanout and logs only when it fails and when it recovers (audit F19)", async () => {
     const privateCanary = "PRIVATE_WEBHOOK_STORE_2e9a";
     const privatePath = "/Users/private-person/Library/webhooks.db";
     const privateUrl = "https://user:password@example.invalid/hook?token=secret";
     // A transient store-read failure on the per-message path must not abort delivery.
+    // The store fails twice (for example a locked Keychain), then can be read again.
+    let listCalls = 0;
     const failingStore = {
         async create() {
             throw new Error("unused");
@@ -187,7 +189,9 @@ test("subscriber degrades (no throw, no fanout) when the store read fails (audit
         async update() {
             throw new Error("unused");
         },
-        async list(): Promise<never> {
+        async list() {
+            listCalls++;
+            if (listCalls > 2) return [];
             const error = new Error(`${privateCanary} ${privatePath} ${privateUrl}`) as Error & { code: string };
             error.code = "EIO";
             throw error;
@@ -207,25 +211,39 @@ test("subscriber degrades (no throw, no fanout) when the store read fails (audit
     };
     const dispatcher = new WebhookDispatcher({ logger: silent, testOnlyFetch: fetchImpl, sleep: async () => {} });
     const logCalls: unknown[][] = [];
-    const record = (message: string, ...args: unknown[]): void => {
-        logCalls.push([message, ...args]);
-    };
+    const logLevels: string[] = [];
+    const recordAt =
+        (level: string) =>
+        (message: string, ...args: unknown[]): void => {
+            logLevels.push(level);
+            logCalls.push([message, ...args]);
+        };
     const logger: Logger = {
-        trace: record,
-        debug: record,
-        info: record,
-        warn: record,
-        error: record,
-        fatal: record,
+        trace: recordAt("trace"),
+        debug: recordAt("debug"),
+        info: recordAt("info"),
+        warn: recordAt("warn"),
+        error: recordAt("error"),
+        fatal: recordAt("fatal"),
         child: () => logger
     };
     const sub = new WebhookSubscriber(failingStore, dispatcher, logger);
 
     // Must resolve (not reject) despite the store rejecting...
     await assert.doesNotReject(() => sub.onEvent(`new-message-${privateCanary}`, { text: privateCanary }));
+    await assert.doesNotReject(() => sub.onEvent("new-message", { text: privateCanary }));
     // ...and must never dispatch when it couldn't read the subscriber list.
     assert.equal(fetchCalls, 0, "no webhook fetched when the store read failed");
-    assert.deepEqual(logCalls, [["webhook store list failed; fanout skipped; code=EIO"]]);
+    await sub.onEvent("new-message", { text: privateCanary });
+    assert.deepEqual(
+        logCalls,
+        [["webhook store list failed; fanout skipped; code=EIO"], ["webhook store list recovered; fanout resumed"]],
+        "a failing store logs once when it starts failing and once when it recovers, not on every event"
+    );
+    assert.deepEqual(logLevels, ["warn", "info"]);
+    await sub.onEvent("new-message", { text: privateCanary });
+    assert.equal(logCalls.length, 2, "a healthy store logs nothing more");
+    assert.equal(fetchCalls, 0);
     const rendered = JSON.stringify(logCalls);
     for (const canary of [privateCanary, privatePath, privateUrl, "password", "token=secret"]) {
         assert.ok(!rendered.includes(canary), `logger must omit private canary: ${canary}`);
