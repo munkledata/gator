@@ -1,6 +1,5 @@
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import type { HelperReinjectionCoordinator } from "../api/operations/adminOperations";
 import type { Logger } from "../core/logger";
 import type { HealthStatus, Service } from "../core/lifecycle";
 import { formatSafeErrorMetadata } from "../core/safeError";
@@ -219,7 +218,6 @@ export interface PrivateApiRuntimeComposition {
     supportsFaceTimeCallStart(): boolean;
     supportsFaceTimeCallAnswer(): boolean;
     supportsFaceTimeCallLeave(): boolean;
-    helperReinjection: HelperReinjectionCoordinator;
     services: {
         messagesTransport: Service;
         faceTimeNarrowTransport: Service;
@@ -738,17 +736,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         () => injector.refresh()
     );
 
-    // The legacy broad reinject control remains closed. Lifecycle startup alone owns narrowly
-    // admitted fixed-command helpers; no public/admin command can widen or inject them.
-    const helperControl: HelperReinjectionCoordinator = {
-        reinject: async () => ({
-            success: false,
-            injected: [],
-            skipped: [],
-            unavailable_reason: "trusted_helper_unavailable"
-        })
-    };
-
     const sender = new MessageSender(
         messagesTransport,
         new AppleScriptFallback(options.appleScriptRunner ?? new OsascriptRunner(), options.logger),
@@ -827,7 +814,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         supportsFaceTimeCallStart: () => faceTimeCallStarter.isConnected(),
         supportsFaceTimeCallAnswer: () => faceTimeCallAnswerer.isConnected(),
         supportsFaceTimeCallLeave: () => faceTimeCallLeaver.isConnected(),
-        helperReinjection: helperControl,
         services: {
             messagesTransport: {
                 name: "imessage-availability-helper",

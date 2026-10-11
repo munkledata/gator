@@ -11,7 +11,6 @@ import type { FirebaseSetupService } from "../../notifications/fcm/FirebaseSetup
 import type { Logger } from "../../core/logger";
 import type { HealthStatus } from "../../core/lifecycle";
 import { formatSafeErrorMetadata } from "../../core/safeError";
-import type { HelperInjector } from "../../host-platform/HelperInjector";
 import type { CloudflareDdns, DdnsSyncResult } from "../../networking/CloudflareDdns";
 import type { ZrokTunnel } from "../../networking/ZrokTunnel";
 import { normalizedCertificateHost, type TlsMaterial } from "../../networking/CertificateService";
@@ -140,7 +139,6 @@ const WEBPUSH_SUBJECT_VALIDATION_ERROR = {
 } as const satisfies OperationErrorContract;
 
 export const HELPER_REINJECT_FAILED_MESSAGE = "Failed to re-inject the helper. Try again.";
-const HELPER_REINJECT_DEADLINE_MS = 5_000;
 export const HELPER_REINJECT_ERROR = {
     status: 503,
     description: "The trusted helper could not be scheduled for re-injection.",
@@ -150,131 +148,12 @@ export const HELPER_REINJECT_ERROR = {
     fallbackMessage: HELPER_REINJECT_FAILED_MESSAGE
 } as const satisfies OperationErrorContract;
 
-class HelperReinjectError extends Error {
-    readonly status = 503;
-    readonly type = "helper_reinject_failed";
-    readonly retryable = true;
-
-    constructor() {
-        super(HELPER_REINJECT_FAILED_MESSAGE);
-        this.name = "HelperReinjectError";
-    }
-}
-
-type HelperReinjectHandle = Pick<HelperInjector, "isAvailable" | "refresh" | "reinject">;
-
-export interface HelperReinjectionCoordinator {
-    reinject(): Promise<ReinjectHelperResult>;
-}
-
-export interface HelperControlCoordinator extends HelperReinjectionCoordinator {
-    refresh(): Promise<void>;
-}
-
-/** Serialize helper control, coalesce manual relaunches, and expose only fixed public failures. */
-export function createHelperReinjectCoordinator(deps: {
-    helperInjector: HelperReinjectHandle;
-}): HelperControlCoordinator {
-    let inFlight: {
-        work: Promise<ReinjectHelperResult>;
-        response: Promise<ReinjectHelperResult>;
-    } | null = null;
-    let tail: Promise<void> = Promise.resolve();
-
-    const enqueue = <T>(action: () => Promise<T>): Promise<T> => {
-        const work = tail.then(action);
-        // Every admission keeps its own rejecting Promise, while the shared tail is normalized so
-        // one failed refresh or re-injection cannot poison later helper-control work.
-        tail = work.then(
-            () => undefined,
-            () => undefined
-        );
-        return work;
-    };
-
-    return {
-        refresh(): Promise<void> {
-            // Do not coalesce refreshes: a later config event may represent a newer toggle value
-            // that an already-running refresh has passed.
-            return enqueue(() => deps.helperInjector.refresh());
-        },
-        reinject(): Promise<ReinjectHelperResult> {
-            if (inFlight) return inFlight.response;
-
-            const controller = new AbortController();
-            const work = enqueue(async (): Promise<ReinjectHelperResult> => {
-                // The five-second caller deadline includes time spent behind an older refresh. A
-                // timed-out queued request reaches its turn only to settle without helper effects.
-                if (controller.signal.aborted) throw new HelperReinjectError();
-                if (
-                    !deps.helperInjector.isAvailable("Messages") &&
-                    !deps.helperInjector.isAvailable("FaceTime")
-                ) {
-                    return {
-                        success: false,
-                        injected: [],
-                        skipped: [],
-                        unavailable_reason: "trusted_helper_unavailable"
-                    };
-                }
-
-                const result = await deps.helperInjector.reinject(controller.signal);
-                if (controller.signal.aborted) throw new HelperReinjectError();
-                return {
-                    success: true,
-                    // The shared operation output schema remains the authority for target
-                    // names, uniqueness, disjointness, and bounds. Do not silently repair
-                    // malformed internal output into a plausible success.
-                    injected: result.injected,
-                    skipped: result.skipped,
-                    unavailable_reason: null
-                };
-            });
-
-            let responseFinished = false;
-            let timer: ReturnType<typeof setTimeout> | null = null;
-            const response = new Promise<ReinjectHelperResult>((resolve, reject) => {
-                const finish = (
-                    settle: () => void
-                ): void => {
-                    if (responseFinished) return;
-                    responseFinished = true;
-                    if (timer !== null) {
-                        clearTimeout(timer);
-                        timer = null;
-                    }
-                    settle();
-                };
-
-                timer = setTimeout(() => {
-                    if (responseFinished) return;
-                    // Close caller-visible settlement before abort listeners can settle work
-                    // re-entrantly. The physical owner below remains until work really settles.
-                    responseFinished = true;
-                    timer = null;
-                    controller.abort();
-                    reject(new HelperReinjectError());
-                }, HELPER_REINJECT_DEADLINE_MS);
-
-                void work.then(
-                    result => finish(() => resolve(result)),
-                    () => finish(() => reject(new HelperReinjectError()))
-                );
-            });
-
-            const owner = { work, response };
-            inFlight = owner;
-            void work.then(
-                () => {
-                    if (inFlight === owner) inFlight = null;
-                },
-                () => {
-                    if (inFlight === owner) inFlight = null;
-                }
-            );
-            return response;
-        }
-    };
+/**
+ * The legacy broad reinject control remains closed. Lifecycle startup alone owns the narrowly
+ * admitted fixed-command helpers; no public/admin command can widen or inject them.
+ */
+function trustedHelperUnavailable(): ReinjectHelperResult {
+    return { success: false, injected: [], skipped: [], unavailable_reason: "trusted_helper_unavailable" };
 }
 
 export const LAN_ADDRESS_UNAVAILABLE_MESSAGE =
@@ -1018,7 +897,6 @@ export interface AdminOperationDeps {
     firebaseSetup?: Pick<FirebaseSetupService, "begin" | "getState">;
     cloudflareDdns?: Pick<CloudflareDdns, "getPublicIp" | "syncOnce">;
     networkTransitions?: NetworkTransitionCoordinator;
-    helperReinjection?: HelperReinjectionCoordinator;
     health: () => Promise<Record<string, HealthStatus>> | Record<string, HealthStatus>;
     logger?: Logger;
     generateVapidKeys?: () => VapidKeys;
@@ -1090,13 +968,6 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
             isAvailable: () => false,
             readinessStatus: () => "unavailable",
             waitForReadiness: async () => ({ status: "unavailable" })
-        }
-    });
-    const helperReinjection = deps.helperReinjection ?? createHelperReinjectCoordinator({
-        helperInjector: {
-            isAvailable: () => false,
-            refresh: async () => undefined,
-            reinject: async () => ({ injected: [], skipped: [] })
         }
     });
     return [
@@ -1451,20 +1322,9 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
             input: AdminDashboardOperations.reinjectHelper.inputSchema,
             outputSchema: AdminDashboardOperations.reinjectHelper.outputSchema,
             errors: [HELPER_REINJECT_ERROR],
-            examples: [
-                {
-                    name: "trusted-helper-unavailable",
-                    input: {},
-                    output: {
-                        success: false,
-                        injected: [],
-                        skipped: [],
-                        unavailable_reason: "trusted_helper_unavailable"
-                    }
-                }
-            ],
+            examples: [{ name: "trusted-helper-unavailable", input: {}, output: trustedHelperUnavailable() }],
             summary: "Report legacy all-purpose Private API reinjection as unavailable",
-            handler: () => helperReinjection.reinject()
+            handler: () => trustedHelperUnavailable()
         }),
         defineContractOperation({
             name: "admin-server-status",

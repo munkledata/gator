@@ -6,12 +6,10 @@ import { ZodError } from "zod";
 import {
     buildAdminOperations as buildAdminOperationsWithRequiredHealth,
     buildTlsIssuanceOperations,
-    createHelperReinjectCoordinator,
     createNetworkTransitionCoordinator,
     createTlsIssuanceCoordinator,
     type AdminOperationDeps
 } from "../src/api/operations/adminOperations";
-import type { HelperReinjectTargetsResult } from "../src/host-platform/HelperInjector";
 import { executeOperation } from "../src/api/execute";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
@@ -290,18 +288,7 @@ test("admin operations expose the five first-class FCM and Firebase setup operat
 });
 
 test("helper reinjection is strict, local-admin-only, and truthful when no helper exists", async () => {
-    let effects = 0;
-    const helperReinjection = createHelperReinjectCoordinator({
-        helperInjector: {
-            isAvailable: () => false,
-            refresh: () => Promise.resolve(),
-            reinject: async () => {
-                effects += 1;
-                return { injected: ["Messages"], skipped: [] };
-            }
-        }
-    });
-    const { byName, ops } = setup(undefined, { helperReinjection });
+    const { byName, ops } = setup();
     const operation = byName("admin-reinject-helper");
 
     assert.equal(ops.length, 16, "the admin builder has every reviewed first-class operation");
@@ -322,7 +309,6 @@ test("helper reinjection is strict, local-admin-only, and truthful when no helpe
         ).status,
         400
     );
-    assert.equal(effects, 0, "authorization and strict input validation run before helper work");
 
     assert.deepEqual(await executeOperation(operation, { input: {}, trusted: true }, ctx, auth), {
         status: 200,
@@ -334,7 +320,6 @@ test("helper reinjection is strict, local-admin-only, and truthful when no helpe
             unavailable_reason: "trusted_helper_unavailable"
         }
     });
-    assert.equal(effects, 0, "an unavailable build never asks the injector to relaunch apps");
 });
 
 test("typed Let's Encrypt issuance is one strict local-admin-only operation outside the broad builder", async () => {
@@ -992,75 +977,6 @@ test("Let's Encrypt uncertainty logs only a closed stage and safe error metadata
         assert.deepEqual(logs, [`TLS issuance failed; stage=${stage}; code=EIO`]);
         assert.doesNotMatch(JSON.stringify(logs), /PRIVATE_TLS_STAGE_FAILURE|Users\/private|le-key\.pem/);
     }
-});
-
-test("helper reinjection single-flights overlap and recovers after a fixed private failure", async () => {
-    const first = deferred<HelperReinjectTargetsResult>();
-    let calls = 0;
-    const helperReinjection = createHelperReinjectCoordinator({
-        helperInjector: {
-            isAvailable: () => true,
-            refresh: () => Promise.resolve(),
-            reinject: (): Promise<HelperReinjectTargetsResult> => {
-                calls += 1;
-                if (calls === 1) return first.promise;
-                if (calls === 2) {
-                    throw new Error("PRIVATE_HELPER_PROCESS_CANARY /Users/alice/helper.dylib");
-                }
-                return Promise.resolve({ injected: ["FaceTime"], skipped: ["Messages"] });
-            }
-        }
-    });
-    const { byName } = setup(undefined, { helperReinjection });
-    const operation = byName("admin-reinject-helper");
-
-    const one = helperReinjection.reinject();
-    const two = helperReinjection.reinject();
-    assert.equal(one, two, "overlapping callers retain the exact same owned work");
-    await Promise.resolve();
-    assert.equal(calls, 1);
-    first.resolve({ injected: ["Messages"], skipped: ["FaceTime"] });
-    assert.deepEqual(await one, {
-        success: true,
-        injected: ["Messages"],
-        skipped: ["FaceTime"],
-        unavailable_reason: null
-    });
-    assert.deepEqual(await two, await one);
-
-    const failed = await executeOperation(operation, { input: {}, trusted: true }, ctx, auth);
-    assert.equal(failed.status, 503);
-    assert.equal(failed.error?.type, "helper_reinject_failed");
-    assert.equal(failed.error?.retryable, true);
-    assert.equal(JSON.stringify(failed).includes("PRIVATE_HELPER_PROCESS_CANARY"), false);
-    assert.equal(JSON.stringify(failed).includes("/Users/alice"), false);
-
-    const recovered = await executeOperation(operation, { input: {}, trusted: true }, ctx, auth);
-    assert.deepEqual(recovered.data, {
-        success: true,
-        injected: ["FaceTime"],
-        skipped: ["Messages"],
-        unavailable_reason: null
-    });
-    assert.equal(calls, 3, "a rejected owner is released so the next request can recover");
-});
-
-test("helper reinjection rejects malformed internal target sets without reflecting them", async () => {
-    const helperReinjection = createHelperReinjectCoordinator({
-        helperInjector: {
-            isAvailable: () => true,
-            reinject: async () => ({
-                injected: ["Messages", "Messages", "PRIVATE_INTERNAL_TARGET_CANARY"],
-                skipped: ["Messages"]
-            })
-        }
-    } as never);
-    const { byName } = setup(undefined, { helperReinjection });
-    const response = await executeOperation(byName("admin-reinject-helper"), { input: {}, trusted: true }, ctx, auth);
-
-    assert.equal(response.status, 500);
-    assert.equal(response.error?.type, "contract_violation");
-    assert.equal(JSON.stringify(response).includes("PRIVATE_INTERNAL_TARGET_CANARY"), false);
 });
 
 test("first-class Cloudflare routes preserve auth, strict input, and every service outcome", async () => {

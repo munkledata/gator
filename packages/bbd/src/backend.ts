@@ -340,7 +340,7 @@ async function composeAndStartBackend(
             logger
         });
         const { attachmentWrites, privateApi } = writePath;
-        const { messagesTransport: transport, faceTimeTransport: transportFt, sender, helperReinjection } = privateApi;
+        const { messagesTransport: transport, faceTimeTransport: transportFt, sender } = privateApi;
         progress.part = "send-history";
         // Compose local shell settings, durable send reservations, and local capabilities in their
         // exact post-Private-API order.
@@ -507,7 +507,6 @@ async function composeAndStartBackend(
             webPushMutations: notifications.webPushMutations,
             fcmFirebaseMutations: notifications.fcmFirebaseMutations,
             cloudflareDdns: ddns.client,
-            helperReinjection,
             version: BBD_VERSION,
             readStartedAt: () => Date.now()
         });

@@ -31,7 +31,6 @@ export interface BackendRemoteAccessOptions {
     webPushMutations: AdminOperationsCompositionOptions["webPushMutations"];
     fcmFirebaseMutations: AdminOperationsCompositionOptions["fcmFirebaseMutations"];
     cloudflareDdns: AdminOperationsCompositionOptions["cloudflareDdns"];
-    helperReinjection: AdminOperationsCompositionOptions["helperReinjection"];
     version: AdminOperationsCompositionOptions["version"];
     readStartedAt: () => number;
 }
@@ -76,7 +75,6 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
         fcmFirebaseMutations: options.fcmFirebaseMutations,
         cloudflareDdns: options.cloudflareDdns,
         networkTransitions: zrok.networkTransitions,
-        helperReinjection: options.helperReinjection,
         version: options.version,
         startedAt: options.readStartedAt()
     });
