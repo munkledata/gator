@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import Fastify from "fastify";
@@ -18,6 +18,7 @@ import { REPAIR_SNAPSHOT_HEADER, withRepairSnapshotPageFence } from "../src/api/
 import type { RepairSnapshotFence } from "../src/recovery/RepairSnapshotFence";
 import { OperationRegistry } from "../src/api/registry";
 import { createConsoleLogger } from "../src/core/logger";
+import { TestBackendHost } from "./support/TestBackendHost";
 
 const info = { title: "Contract Test API", version: "1.0.0" };
 const silent = createConsoleLogger("openapi-test", { level: "fatal" });
@@ -502,6 +503,30 @@ test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
     });
     const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
     assert.equal(digest, "1b3c2e2f628a3d3ba016bdae0eaa33e14b97571791e28db45123c17130b36df0");
+});
+
+test("the complete production OpenAPI document has a reviewed deterministic snapshot", async () => {
+    // Served by a real composed daemon, so it covers every registered operation and manual route.
+    // To review a deliberate contract change, run this test with BBD_OPENAPI_DUMP=<file> before
+    // and after the change, diff the two files, and only then update the digest.
+    const host = await TestBackendHost.create();
+    try {
+        const response = await host.fetch(OPEN_API_DOCUMENT_PATH, {}, "local-admin");
+        assert.equal(response.status, 200);
+        const document = (await response.json()) as { info: { version: string } };
+        // Release builds stamp their version here; the contract itself is what this test pins.
+        document.info.version = "pinned";
+        const dumpPath = process.env.BBD_OPENAPI_DUMP;
+        if (dumpPath) writeFileSync(dumpPath, `${JSON.stringify(document, null, 2)}\n`);
+        const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
+        assert.equal(
+            digest,
+            "977fae24e02f8e48535def006d43e822cb01fccd162ad8bcfc2802a94d1facc6",
+            `the published API document changed (digest ${digest}); review a BBD_OPENAPI_DUMP diff before updating it`
+        );
+    } finally {
+        await host.close();
+    }
 });
 
 test("manual route inventory recognizes generic receivers, object routes, and every registration method", () => {
