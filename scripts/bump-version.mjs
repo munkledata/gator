@@ -6,6 +6,7 @@
 // electron-builder reads packages/server/package.json, while the daemon and workspace packages
 // report their own manifest versions. Keep all six manifests plus their package-lock entries in
 // lockstep so the reviewed version change is complete and a following `npm ci` stays reproducible.
+// Only the version values change; each manifest keeps its own formatting.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -47,6 +48,22 @@ function compareVersions(left, right) {
         if (a[index] > b[index]) return 1;
     }
     return 0;
+}
+
+/**
+ * Change only the top-level version value in a manifest's text, so its indentation and one-line
+ * arrays stay exactly as they were. It edits the first line that starts with a "version" key, then
+ * parses the result: anything other than the original with only its top-level version set to `to`
+ * (for example because that line was a nested version) is refused with an error.
+ */
+function setManifestVersion(source, to, label) {
+    const updated = source.replace(/^(\s*"version"\s*:\s*)"[^"]*"/m, (_match, prefix) => prefix + JSON.stringify(to));
+    // Spreading keeps the original key order, so the two JSON strings below can be compared directly.
+    const expected = { ...JSON.parse(source), version: to };
+    if (JSON.stringify(JSON.parse(updated)) !== JSON.stringify(expected)) {
+        throw new Error(`release:version: could not change only the top-level version in ${label}`);
+    }
+    return updated;
 }
 
 /**
@@ -115,12 +132,13 @@ export function updateReleaseVersion({
         throw new Error(`release:version: refusing to move backwards from ${from} to ${to}`);
     }
 
-    for (const manifest of manifests) manifest.version = to;
     lock.version = to;
     for (const target of targets) lock.packages[target.lockKey].version = to;
 
+    // Render every file before the first write, so a refused manifest leaves nothing half-done.
     const rendered = [
-        ...manifests.map(manifest => `${JSON.stringify(manifest, null, 2)}\n`),
+        ...originalManifests.map((source, index) => setManifestVersion(source, to, String(targets[index].file))),
+        // package-lock.json is npm's own 2-space JSON with a final newline, so re-rendering it keeps that format.
         `${JSON.stringify(lock, null, 2)}\n`
     ];
     const originals = [...originalManifests, originalLock];

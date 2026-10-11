@@ -119,6 +119,87 @@ test("repeating an already-applied explicit version is a no-op", () => {
     assert.deepEqual(writes, []);
 });
 
+// The real manifests are not all formatted alike: packages/ui uses 4-space indentation and
+// packages/admin-contract keeps short arrays on one line. These two fixtures copy those shapes.
+const FOUR_SPACE_UI = `${JSON.stringify(
+    { name: "@bluebubbles/ui", version: "2.0.1", scripts: { test: "vitest run" } },
+    null,
+    4
+)}\n`;
+const COMPACT_ARRAY_SERVER = `{
+  "name": "@bluebubbles/server",
+  "version": "2.0.1",
+  "typesVersions": {
+    "*": {
+      "shell": ["src/shell.ts"]
+    }
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24.19.0"
+    }
+  }
+}
+`;
+
+test("release:version changes only version values and keeps each manifest's formatting", () => {
+    const { store, options } = fixture();
+    store.ui = FOUR_SPACE_UI;
+    store.server = COMPACT_ARRAY_SERVER;
+    const originals = { root: store.root, server: store.server, ui: store.ui };
+
+    updateReleaseVersion(options);
+
+    for (const file of ["root", "server", "ui"]) {
+        assert.equal(store[file], originals[file].replace('"version": "2.0.1"', '"version": "2.0.2"'));
+    }
+    assert.equal(JSON.parse(store.lock).version, "2.0.2");
+});
+
+test("repeating the current version keeps mixed-format manifests untouched", () => {
+    const { store, writes, options } = fixture();
+    store.ui = FOUR_SPACE_UI;
+    store.server = COMPACT_ARRAY_SERVER;
+
+    const result = updateReleaseVersion({ ...options, requestedVersion: "2.0.1" });
+
+    assert.deepEqual(result, { from: "2.0.1", to: "2.0.1", changedFiles: 0 });
+    assert.deepEqual(writes, []);
+});
+
+test("release:version refuses, without writing, a manifest whose first version line is not the top-level key", () => {
+    const { store, writes, options } = fixture();
+    store.server = `{
+  "name": "@bluebubbles/server",
+  "engines": {
+    "version": "2.0.1"
+  },
+  "version": "2.0.1"
+}
+`;
+
+    assert.throws(() => updateReleaseVersion(options), /could not change only the top-level version/);
+    assert.deepEqual(writes, []);
+});
+
+test("a dry run on the real manifests changes only version lines", () => {
+    // Uses the real files read-only: writes are captured in memory, never saved.
+    const rendered = new Map();
+    updateReleaseVersion({ requestedVersion: "999.0.0", write: (file, text) => rendered.set(String(file), text) });
+
+    assert.equal(rendered.size, 7, "expected the six manifests and the lockfile to change");
+    for (const [file, text] of rendered) {
+        const before = readFileSync(new URL(file), "utf8").split("\n");
+        const after = text.split("\n");
+        assert.equal(after.length, before.length, `${file} gained or lost lines`);
+        for (const [index, line] of after.entries()) {
+            if (line === before[index]) continue;
+            assert.ok(line.includes('"version": "999.0.0"'), `${file} line ${index + 1} changed: ${line}`);
+        }
+    }
+});
+
 test("release:version validates every target before writing anything", () => {
     const { store, writes, options } = fixture();
     store.lock = JSON.stringify({ name: "gator", version: "2.0.1", lockfileVersion: 3 });
