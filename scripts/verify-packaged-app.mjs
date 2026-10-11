@@ -1968,8 +1968,8 @@ function verifyPackagedMacNativeAddons(run, app, expectedArchitectures, hostArch
         // Only a missing binary means a setup step was skipped; any other failure is a real probe failure.
         if (error?.cause?.code === "ENOENT") {
             throw new Error(
-                "packaged macOS native-addon runtime probe could not start Electron: node_modules/electron/dist " +
-                    "is missing (npm ci does not download Electron's own binary). Run " +
+                "packaged macOS native-addon runtime probe could not start Electron: its binary is missing from " +
+                    "node_modules/electron/dist (npm ci does not download it). Run " +
                     "`node node_modules/electron/install.js` first; in CI this is the " +
                     "'Download the checksum-verified Electron binary' step.",
                 { cause: error }
