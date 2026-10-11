@@ -393,8 +393,11 @@ These are support decisions, not vulnerability waivers. A newly affected version
 removed immediately under the zero-exception security policy above.
 
 - **`zod-to-json-schema` 3.25.2 (archived upstream):** retained only as the current Zod 3/OpenAPI
-  bridge. Owner: release owner. Expiry: **2026-10-15**. Follow-up: migrate the shared contract model to
-  Zod 4 native JSON Schema and remove the converter. No further dependency may be added to it.
+  bridge. Owner: release owner. Expiry: **2027-01-15**, renewed on 2026-10-11 from 2026-10-15
+  because no advisory affects it, the runtime audit is clean, and bbd uses it only to build its
+  OpenAPI description (`packages/bbd/src/api/openapi.ts`). Follow-up: migrate the shared contract
+  model to Zod 4 native JSON Schema and remove the converter. No further dependency may be added to
+  it.
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
   "Electron 44 upgrade" above). Electron 44 support ends on **2027-03-02**; do not release an
   unsupported Electron line.
