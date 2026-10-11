@@ -7,8 +7,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The scripts that deploy a build to the production Mac (docs/PROD_OPS.md, section 0). These tests
-// never let a script act: bash -n only reads a script, and every other call below stops at the
-// script's first check. HOME is an empty temporary folder, so no deploy folder can be found.
+// never let a script act: bash -n only reads a script, and every other call below stops at a check
+// that comes before anything is stopped, moved or opened. HOME is an empty temporary folder, so no
+// deploy folder can be found, and swap.sh and rollback.sh would still refuse even if an earlier check
+// broke.
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const deployDirectory = path.join(repositoryRoot, "docs/ops/deploy");
 const temporaryHomes = [];
@@ -56,4 +58,12 @@ test("swap.sh and rollback.sh refuse a malformed version or commit before any ot
         // Only the argument check prints the bad value, so a later check cannot pass this test.
         assert.ok(result.stdout.startsWith(`refusing: '${badValue}'`), `${call}: ${result.stdout}`);
     }
+});
+
+test("rollback.sh refuses when the installed app is not the version given", () => {
+    // No real install is 0.0.0, so the script refuses before it stops anything. It only reads the
+    // build metadata of /Applications/Gator.app, if that app exists.
+    const result = runScript("rollback.sh", "0.0.0");
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /^refusing: \/Applications\/Gator\.app is version '[^']*', not 0\.0\.0/);
 });

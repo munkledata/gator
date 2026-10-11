@@ -197,15 +197,17 @@ git tag -a "production/<YYYY-MM-DD>-$VERSION" "$COMMIT" -m "Gator $VERSION as in
 git push gator master "production/<YYYY-MM-DD>-$VERSION"
 ```
 
-**12. Roll back (production Mac), only if the new version must come out.**
+**12. Roll back (production Mac), only if the new version must come out.** In both places, use the
+version being backed out (the one installed now, not the one to go back to):
 
 ```bash
 bash ~/.gator-deploy-<version>/rollback.sh <version>
 ```
 
-It quits the new version, keeps it as `failed-<version>.app`, puts the app kept in `rollback/` back
-and opens it. It leaves the state folder alone. If the older app cannot start because the newer one
-changed its databases, quit it (stop.sh with its PID) and use the runbook's
+It refuses unless `/Applications/Gator.app` is that version. Then it quits Gator, keeps that app as
+`failed-<version>.app`, puts the app kept in `rollback/` back and opens it. It leaves the state
+folder alone. If the older app cannot start because the newer one changed its databases, quit it
+(stop.sh with its PID) and use the runbook's
 [restore block](OPERATOR_RUNBOOK.md#restore-or-rollback-application-state) with the step 7 backup.
 
 **13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so

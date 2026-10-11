@@ -11,6 +11,10 @@ if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 D="$HOME/.gator-deploy-$VERSION"
 APP=/Applications/Gator.app
+# A wrong version would pick another deploy folder and put back an even older app.
+installed="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
+    "$APP/Contents/Resources/gator-build-metadata.json" 2>/dev/null || true)"
+[ "$installed" = "$VERSION" ] || { echo "refusing: $APP is version '$installed', not $VERSION (pass the version being backed out)"; exit 1; }
 [ -d "$D/rollback/Gator.app" ] || { echo "refusing: the kept app is not at $D/rollback/Gator.app"; exit 1; }
 [ ! -e "$D/failed-$VERSION.app" ] || { echo "refusing: $D/failed-$VERSION.app already exists"; exit 1; }
 
