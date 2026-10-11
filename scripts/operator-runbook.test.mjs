@@ -170,6 +170,56 @@ test("the open-handle filter skips only Spotlight's read-only handles", () => {
     }
 });
 
+test("each block's stop check passes when only Spotlight reads the state and stops for anything else", () => {
+    const header = "COMMAND     PID   USER   FD   TYPE DEVICE SIZE/OFF     NODE NAME\n";
+    const spotlightRead = "mdworker_ 501 owner    3r   REG   1,15        2 7 /state/DIPS-shm\n";
+    const gatorWrite = "Gator 502 owner 9u REG 1,15 2 7 /state/config.db\n";
+    // Fake lsof output and exit status that must let the block go on.
+    const passing = [
+        ["", 1], // nothing is open
+        [header + spotlightRead, 1] // lsof also exits 1 when it lists open files: the 2026-10-10 failure
+    ];
+    // Fake lsof output and exit status that must stop the block, with the error it must print.
+    const stopping = [
+        [gatorWrite, 1, "Gator state still has an open handle"],
+        [spotlightRead + gatorWrite, 0, "Gator state still has an open handle"],
+        ["", 2, "The state-handle check itself failed"] // lsof itself failed
+    ];
+    assert.equal(stopCheckBlocks.length, 3);
+    for (const block of stopCheckBlocks) {
+        // Run the block's own assert_gator_stopped. Take every function the block defines (from a
+        // "  name() {" line through the next "  }" line), with a fake pgrep that finds no Gator
+        // process and a fake lsof that prints and exits as each case says.
+        const functions = [...block.matchAll(/^ {2}\w+\(\) \{\n[\s\S]*?^ {2}\}$/gm)]
+            .map(match => match[0])
+            .join("\n")
+            .replaceAll("/usr/bin/pgrep", "fake_pgrep")
+            .replaceAll("/usr/sbin/lsof", "fake_lsof");
+        const script = [
+            "set -euo pipefail",
+            "fake_pgrep() { return 1; }",
+            'fake_lsof() { printf "%s" "$FAKE_LSOF_OUTPUT"; return "$FAKE_LSOF_STATUS"; }',
+            functions,
+            "assert_gator_stopped /nonexistent-gator-state"
+        ].join("\n");
+        const stopCheck = (output, status) =>
+            spawnSync("/bin/bash", ["-c", script], {
+                encoding: "utf8",
+                env: { ...process.env, FAKE_LSOF_OUTPUT: output, FAKE_LSOF_STATUS: String(status) }
+            });
+
+        for (const [output, status] of passing) {
+            const result = stopCheck(output, status);
+            assert.equal(result.status, 0, `must pass (lsof exit ${status}): ${output}${result.stderr}`);
+        }
+        for (const [output, status, error] of stopping) {
+            const result = stopCheck(output, status);
+            assert.equal(result.status, 1, `must stop (lsof exit ${status}): ${output}`);
+            assert.ok(result.stderr.includes(error), `must print "${error}": ${result.stderr}`);
+        }
+    }
+});
+
 test("the historical watchdog is quarantined and cannot be mistaken for an installable template", () => {
     const relative = "docs/ops/gator-watchdog.sh";
     const watchdogPath = path.join(repositoryRoot, relative);
