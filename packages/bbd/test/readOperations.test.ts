@@ -213,7 +213,7 @@ test("message text and identifiers that start with U+FEFF pass every message rea
     const database = seed();
     try {
         const by = ops(database);
-        const bom = "﻿";
+        const bom = "\uFEFF";
         const formatted = {
             ...serializeMessage({ guid: "bom-formatted", text: `${bom}styled` }),
             attributedBody: [
@@ -240,16 +240,53 @@ test("message text and identifiers that start with U+FEFF pass every message rea
             },
             attachments: []
         };
+        const chat = (lastMessage: unknown) => ({ ...serializeChat({ guid: "chat" }), lastMessage });
+        // Every route whose response carries a message checks it with these schemas.
         for (const message of [formatted, edited]) {
-            const chats = { chats: [{ ...serializeChat({ guid: "chat" }), lastMessage: message }] };
-            assert.deepEqual(by("get-chats").outputSchema.parse(chats), chats, `get-chats ${message.guid}`);
-            for (const name of ["get-chat-messages", "query-messages"]) {
-                assert.deepEqual(
-                    by(name).outputSchema.parse({ messages: [message] }),
-                    { messages: [message] },
-                    `${name} ${message.guid}`
-                );
+            const pages: [string, unknown][] = [
+                ["get-chats", { chats: [chat(message)] }],
+                ["get-chat", { chat: chat(message) }],
+                ["get-chat-messages", { messages: [message] }],
+                ["query-messages", { messages: [message] }],
+                ["search-messages", { messages: [message] }],
+                [
+                    "search-messages-bounded",
+                    { messages: [{ ...message, chatGuid: "chat", chats: [serializeChat({ guid: "chat" })], handle: null }] }
+                ],
+                ["get-message-state-message", { message }]
+            ];
+            for (const [name, page] of pages) {
+                assert.deepEqual(by(name).outputSchema.parse(page), page, `${name} ${message.guid}`);
             }
+        }
+
+        // The same checks still reject a lone surrogate, which TextEncoder turns into U+FFFD. Each
+        // case differs from an accepted message above only in its first character.
+        const lone = "\uD800";
+        const rejected = [
+            {
+                ...formatted,
+                attributedBody: [{ ...formatted.attributedBody[0]!, string: `${lone}styled` }]
+            },
+            { ...edited, tempGuid: `${lone}temp-guid` },
+            {
+                ...edited,
+                messageSummaryInfo: {
+                    ...edited.messageSummaryInfo,
+                    editedParts: { 0: [{ date: 1_800_000_000_100, text: `${lone}Hello` }] }
+                }
+            },
+            {
+                ...edited,
+                messagePartTopology: {
+                    ...edited.messagePartTopology,
+                    attachmentOwnership: [{ attachmentGuid: `${lone}attachment-guid`, partIndex: 2 }]
+                }
+            }
+        ];
+        for (const message of rejected) {
+            assert.equal(by("get-chats").outputSchema.safeParse({ chats: [chat(message)] }).success, false);
+            assert.equal(by("get-chat-messages").outputSchema.safeParse({ messages: [message] }).success, false);
         }
     } finally {
         database.close();
