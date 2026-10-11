@@ -3253,8 +3253,13 @@ async function stalledUploadTimesOut(uploadTimeoutMs: number): Promise<boolean> 
         );
 
         const outcome = await within("the upload timeout response", partial.outcome, uploadTimeoutMs + 10_000);
-        // A busy machine used up the deadline before staging began; the caller tries again.
-        if (!stagingStarted) return false;
+        if (!stagingStarted) {
+            // A busy machine used up the deadline before staging began; the caller tries again.
+            // Only that timeout may lead to a retry, so any other reply still fails here.
+            assert.equal(outcome.statusCode, 503, "an unstaged try can only end by timing out");
+            assert.equal(JSON.parse(outcome.body ?? "{}").error.type, "upload_timeout");
+            return false;
+        }
         assert.equal(foldersWhenStaging, 1, "the partial file was staged in one folder before its deadline");
         assert.equal(outcome.error, undefined);
         assert.equal(outcome.statusCode, 503);
