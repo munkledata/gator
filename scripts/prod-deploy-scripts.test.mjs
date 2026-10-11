@@ -67,3 +67,18 @@ test("rollback.sh refuses when the installed app is not the version given", () =
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stdout, /^refusing: \/Applications\/Gator\.app is version '[^']*', not 0\.0\.0/);
 });
+
+test("the deploy routine's command blocks hold no # notes", () => {
+    // zsh, the macOS default shell, does not treat a pasted "# note" as a comment: it passes the
+    // words on to the command, so "rm -rf <folder> # note" would also delete folders named "#" and
+    // "note". Notes belong in the text around a block.
+    const prodOps = fs.readFileSync(path.join(repositoryRoot, "docs/PROD_OPS.md"), "utf8");
+    const start = prodOps.indexOf("\n## 0. ");
+    const end = prodOps.indexOf("\n## 1. ", start);
+    assert.ok(start >= 0 && end > start, "PROD_OPS.md must have sections 0 and 1");
+    const lines = [...prodOps.slice(start, end).matchAll(/^```bash\n([\s\S]*?)^```$/gm)].flatMap(match =>
+        match[1].split("\n")
+    );
+    assert.ok(lines.length > 0, "section 0 must have command blocks");
+    for (const line of lines) assert.doesNotMatch(line, /(^|\s)#/);
+});

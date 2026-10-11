@@ -38,38 +38,51 @@ Four small scripts do the work on the production Mac: [stop.sh](ops/deploy/stop.
 [rollback.sh](ops/deploy/rollback.sh). Run them with `bash`. stop.sh, swap.sh and rollback.sh check
 first and print a `refusing:` line instead of acting when something is wrong; verify.sh only reads.
 
+Run the command blocks below in bash too: type `bash` first in each Terminal window or ssh session,
+on both Macs. In zsh, the macOS default shell, a pasted `# note` is not a comment: its words are
+passed to the command.
+
 **1. Build (build Mac).** Use a checkout of master at the release commit (the commit that sets the
 new version in the `package.json` files, like `2f89cfbe` for 2.0.16), with no local changes and
 its dependencies installed (the install lines of the
 [release checklist](OPERATOR_RUNBOOK.md#release-verification-checklist)). Put Node 24.19.0 and
-npm 11.19.0 first on `PATH`.
+npm 11.19.0 first on `PATH`, then check:
 
 ```bash
 VERSION="$(node -p 'require("./package.json").version')"
 COMMIT="$(git rev-parse HEAD)"
-git status --porcelain                   # must print nothing
-node --version; npm --version            # must print v24.19.0 and 11.19.0
-node node_modules/electron/install.js    # once per checkout: downloads Electron itself
+git status --porcelain
+node --version; npm --version
+```
+
+`git status --porcelain` must print nothing, and the versions must be `v24.19.0` and `11.19.0`.
+Then build. The first line downloads Electron itself (needed once per checkout), and the last step
+of `package:smoke` checks the packaged app.
+
+```bash
+node node_modules/electron/install.js
 export GATOR_SIGNING_PROFILE=local-compatible
 export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$COMMIT")"
-npm run package:smoke                    # its last step checks the packaged app
+npm run package:smoke
 ```
 
 **2. Check the build (build Mac).**
 
 ```bash
 APP=packages/server/releases/mac-arm64/Gator.app
-cat "$APP/Contents/Resources/gator-build-metadata.json"   # want the new version, $COMMIT, "sourceDirty": false
+cat "$APP/Contents/Resources/gator-build-metadata.json"
 codesign --verify --deep --strict "$APP" && echo "signature ok"
 ```
 
-Also make sure the build holds this release's daemon code: pick a quoted string, such as a new log
+The metadata must show the new version, the commit in `$COMMIT` and `"sourceDirty": false`. Also
+make sure the build holds this release's daemon code: pick a quoted string, such as a new log
 message, from `git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src`
-(`git tag -l 'production/*'` lists the deploy tags) and count it in the built daemon. Then zip the
-app outside the repository:
+(`git tag -l 'production/*'` lists the deploy tags). The first line below counts it in the built
+daemon and must not print 0. The other two zip the app outside the repository and print the zip's
+checksum.
 
 ```bash
-grep -c '<the new string>' "$APP/Contents/Resources/bbd/daemon-entry.cjs"   # must not print 0
+grep -c '<the new string>' "$APP/Contents/Resources/bbd/daemon-entry.cjs"
 ditto -c -k --keepParent "$APP" "$HOME/Gator-$VERSION.zip"
 shasum -a 256 "$HOME/Gator-$VERSION.zip"
 ```
@@ -98,14 +111,19 @@ scp "$HOME/Gator-$VERSION.zip" docs/ops/deploy/*.sh "$PROD:.gator-deploy-$VERSIO
 scp "$HOME/Gator-$VERSION-backup.sh" "$PROD:.gator-deploy-$VERSION/backup.sh"
 ```
 
-Then open a shell on the production Mac with `ssh bubbles@192.168.1.11` and run the
-production-Mac commands below in it. Unpack into an owner-only `stage` folder. It is on the same
-disk as `/Applications`, so the swap is a quick rename.
+Then open a shell on the production Mac with `ssh bubbles@192.168.1.11`, type `bash`, and run the
+production-Mac commands below in it. Change `2.0.17` to the new version, as on the build Mac:
 
 ```bash
-VERSION=2.0.17                       # the new version, as on the build Mac
+VERSION=2.0.17
 cd ~/.gator-deploy-$VERSION
-shasum -a 256 Gator-$VERSION.zip     # must match the sum from step 2
+shasum -a 256 Gator-$VERSION.zip
+```
+
+The sum must match the one from step 2. Then unpack into an owner-only `stage` folder. It is on the
+same disk as `/Applications`, so the swap is a quick rename.
+
+```bash
 mkdir -m 700 stage
 ditto -x -k Gator-$VERSION.zip stage
 ```
@@ -113,14 +131,21 @@ ditto -x -k Gator-$VERSION.zip stage
 **5. Look before stopping (production Mac).**
 
 ```bash
-cat /Applications/Gator.app/Contents/Resources/gator-build-metadata.json   # the version now installed
-launchctl print gui/$(id -u)/com.gator.watchdog    # must fail: the watchdog stays unloaded
-stat -f %z ~/Library/Logs/Gator/startup-error.log  # note this size for step 9
+cat /Applications/Gator.app/Contents/Resources/gator-build-metadata.json
+launchctl print gui/$(id -u)/com.gator.watchdog
+stat -f %z ~/Library/Logs/Gator/startup-error.log
 ps -axww -o pid=,comm= | awk '$2 == "/Applications/Gator.app/Contents/MacOS/Gator" {print $1}'
 ```
 
-The last line prints the Gator main PID; expect exactly one. If the watchdog is loaded, boot it out
-first (section 1), because it could reopen Gator during the swap.
+The four lines show, in order:
+
+- the version installed now;
+- the watchdog job: `launchctl` must fail, because the watchdog stays unloaded;
+- the size of `startup-error.log`: note it for step 9;
+- the Gator main PID: expect exactly one.
+
+If the watchdog is loaded, boot it out first (section 1), because it could reopen Gator during the
+swap.
 
 **6. Stop Gator (production Mac).** Gator is offline from here until step 8 opens it again.
 
@@ -133,10 +158,11 @@ It refuses any PID that is not Gator's main executable, sends SIGTERM to that ex
 `/Applications/Gator.app` is left. Want: `all Gator processes exited` and 0 listeners on ports
 1235 and 8099.
 
-**7. Back up the state (production Mac).**
+**7. Back up the state (production Mac).** The first line makes the backups folder, and is harmless
+if it already exists.
 
 ```bash
-install -d -m 700 "$HOME/Library/Application Support/gator-state-backups"   # harmless if it exists
+install -d -m 700 "$HOME/Library/Application Support/gator-state-backups"
 bash backup.sh
 ```
 
@@ -159,14 +185,16 @@ stops before that line, Gator is still stopped: if `/Applications/Gator.app` is 
 version, start it with `open /Applications/Gator.app`; if it is already the new one, roll back
 (step 12).
 
-**9. Verify (production Mac, then build Mac).**
+**9. Verify (production Mac, then build Mac).** On the production Mac:
 
 ```bash
 bash verify.sh <UTC time from the "opening at" line>
 ```
 
+Then on the build Mac, the public ping must print `200`:
+
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' https://gator.munkledata.com/api/v1/ping   # want 200
+curl -s -o /dev/null -w '%{http_code}\n' https://gator.munkledata.com/api/v1/ping
 ```
 
 Good looks like: one Gator main process, `gator-rcs`, `caffeinate -i -m -s -w <daemon PID>` when
@@ -211,11 +239,16 @@ folder alone. If the older app cannot start because the newer one changed its da
 [restore block](OPERATOR_RUNBOOK.md#restore-or-rollback-application-state) with the step 7 backup.
 
 **13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so
-there is no quick way back afterwards.
+there is no quick way back afterwards. On the production Mac:
 
 ```bash
-rm -rf ~/.gator-deploy-<version> "$HOME/Library/Application Support/gator-state-backups/pre-<version>-<time>"  # production Mac
-rm "$HOME/Gator-<version>.zip" "$HOME/Gator-<version>-backup.sh"   # build Mac
+rm -rf ~/.gator-deploy-<version> "$HOME/Library/Application Support/gator-state-backups/pre-<version>-<time>"
+```
+
+On the build Mac:
+
+```bash
+rm "$HOME/Gator-<version>.zip" "$HOME/Gator-<version>-backup.sh"
 ```
 
 ---
