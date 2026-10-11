@@ -93,6 +93,8 @@ deferred recovery/hard-delete cases are recorded under `FEATURE-08` in
 - **Apple Silicon Mac running macOS 15 or later** (Intel development/runtime is unsupported; the
   daemon reads the local Messages database and uses ARM64 macOS-only native modules)
 - **Git** and **Git LFS** (`brew install git-lfs` on macOS)
+- **Go 1.25.14 or newer** and **Python 3**: `npm test` also runs the RCS sidecar's Go tests
+  (`packages/rcs-sidecar/go.mod` sets the Go version) and one Python test file
 
 > Use **npm**, not Yarn — Yarn can hit native-build errors on this project.
 
@@ -110,6 +112,8 @@ corepack install                       # install the pinned npm 11.19.0
 npm ci --ignore-scripts                # install the exact locked workspaces
 npm run hooks:install                  # explicitly activate this repo's checked-in Git hooks
 npm rebuild better-sqlite3 --ignore-scripts=false  # build the Node ABI used by daemon tests
+node node_modules/electron/install.js  # download Electron's own app, checked against the locked
+                                       # checksums (npm ci never does)
 
 # One-time: build the two things the Electron shell expects to exist —
 npm run build-ui                       # build the UI and copy it where the daemon serves it

@@ -55,6 +55,8 @@ allowed timestamp difference.
 From a clean checkout using the reviewed Node version and locked dependencies, run:
 
 ```bash
+node node_modules/electron/install.js  # once after npm ci: the package verifier runs Electron's
+                                       # own app, which npm ci never downloads
 npm run build:equivalence
 ```
 

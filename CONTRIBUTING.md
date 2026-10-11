@@ -15,6 +15,8 @@ npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow t
   Yarn — Yarn can hit native-build errors on this project.
 - **Apple Silicon Mac running macOS 15 or later** — Intel development and runtime are unsupported;
   the daemon reads the local Messages database and uses ARM64 macOS-only native modules.
+- **Go 1.25.14 or newer** and **Python 3** — `npm test` also runs the RCS sidecar's Go tests
+  (`packages/rcs-sidecar/go.mod` sets the Go version) and one Python test file.
 - A code editor with TypeScript, ESLint, and Prettier support (e.g. VS Code).
 
 ## Cloning & remotes
@@ -47,6 +49,8 @@ corepack install                       # install the pinned npm 11.19.0
 npm ci --ignore-scripts                # install the exact locked workspaces
 npm run hooks:install                  # explicitly activate the checked-in Git hooks
 npm rebuild better-sqlite3 --ignore-scripts=false  # build the Node ABI used by daemon tests
+node node_modules/electron/install.js  # download Electron's own app, checked against the locked
+                                       # checksums (npm ci never does)
 
 # One-time: build the two things the Electron shell expects to exist
 npm run build-ui                       # build the UI and copy it where the daemon serves it
@@ -84,10 +88,12 @@ npm run check # npm test plus every typecheck, lint, build, and the UI bundle bu
 ```
 
 The separate `npm run package:smoke` command assembles and verifies an unpacked macOS app without
-publishing or using a signing identity. CI additionally runs the Playwright browser smoke test,
-dependency/security checks, Go vulnerability scans, and that packaging smoke on every pull request
-and push to `master`. Production publishing is intentionally disabled: both release workflows and
-the local `npm run release` entry points fail closed until the release-signing plan is complete.
+publishing or using a signing identity. Its last step runs Electron's own app, which the
+`node node_modules/electron/install.js` setup step above downloads. When GitHub Actions is turned
+on for this repository, CI also runs the Playwright browser smoke test, dependency/security checks,
+Go vulnerability scans, and that packaging smoke on every pull request and push to `master`.
+Production publishing is intentionally disabled: both release workflows and the local
+`npm run release` entry points fail closed until the release-signing plan is complete.
 
 ## Secrets: the pre-commit guard
 
