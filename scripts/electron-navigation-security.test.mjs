@@ -288,7 +288,7 @@ const browserWindowSkipReason =
   process.platform !== "darwin"
     ? "the production Electron shell is macOS-only"
     : !fs.existsSync(electronExecutable)
-    ? "the Electron binary is absent (dependency install scripts are intentionally disabled)"
+    ? "the Electron binary has not been downloaded (run node node_modules/electron/install.js)"
     : process.env.GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST !== "1"
     ? "set GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST=1 on a graphical macOS runner"
     : false;

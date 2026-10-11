@@ -1,5 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -2016,6 +2017,29 @@ test("packaging smoke rejects a macOS native addon without an LC_UUID load comma
         () => verifyPackagedApp(root, { run }),
         /node-mac-permissions\/build\/Release\/permissions\.node has no LC_UUID load command/
     );
+});
+
+test("the native-addon probe names the Electron download when the binary is missing", () => {
+    const { root, app } = fakePackage();
+    const base = successfulRun(app);
+    // A real spawn of a path that does not exist, like a fresh npm ci without Electron's binary.
+    const missing = path.join(root, "no-electron", "Electron");
+    const run = (command, args, options) =>
+        command === TRUSTED_ELECTRON_BINARY ? execFileSync(missing, args, options) : base(command, args, options);
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /node node_modules\/electron\/install\.js/);
+    assert.throws(() => verifyPackagedApp(root, { run }), /Download the checksum-verified Electron binary/);
+});
+
+test("the native-addon probe keeps its plain failure when Electron starts but fails", () => {
+    const { root, app } = fakePackage();
+    const base = successfulRun(app);
+    const run = (command, args, options) =>
+        command === TRUSTED_ELECTRON_BINARY
+            ? execFileSync("/usr/bin/false", [], options)
+            : base(command, args, options);
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /^Error: packaged macOS native-addon runtime probe failed$/);
 });
 
 test("packaging smoke verification rejects an invalid code signature", () => {

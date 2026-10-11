@@ -1946,22 +1946,37 @@ function verifyPackagedMacNativeAddons(run, app, expectedArchitectures, hostArch
     for (const name of ["PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"]) {
         if (typeof process.env[name] === "string") environment[name] = process.env[name];
     }
-    const output = runChecked(
-        run,
-        "packaged macOS native-addon runtime probe failed",
-        TRUSTED_ELECTRON_BINARY,
-        [
-            "-e",
-            MAC_NATIVE_ADDON_PROBE_SOURCE,
-            ...PACKAGED_MAC_NATIVE_ADDON_MODULES.map(relative => path.join(app, relative))
-        ],
-        {
-            env: environment,
-            timeout: MAC_NATIVE_ADDON_PROBE_TIMEOUT_MS,
-            maxBuffer: MAC_NATIVE_ADDON_PROBE_MAX_OUTPUT_BYTES,
-            killSignal: "SIGKILL"
+    let output;
+    try {
+        output = runChecked(
+            run,
+            "packaged macOS native-addon runtime probe failed",
+            TRUSTED_ELECTRON_BINARY,
+            [
+                "-e",
+                MAC_NATIVE_ADDON_PROBE_SOURCE,
+                ...PACKAGED_MAC_NATIVE_ADDON_MODULES.map(relative => path.join(app, relative))
+            ],
+            {
+                env: environment,
+                timeout: MAC_NATIVE_ADDON_PROBE_TIMEOUT_MS,
+                maxBuffer: MAC_NATIVE_ADDON_PROBE_MAX_OUTPUT_BYTES,
+                killSignal: "SIGKILL"
+            }
+        );
+    } catch (error) {
+        // Only a missing binary means a setup step was skipped; any other failure is a real probe failure.
+        if (error?.cause?.code === "ENOENT") {
+            throw new Error(
+                "packaged macOS native-addon runtime probe could not start Electron: node_modules/electron/dist " +
+                    "is missing (npm ci does not download Electron's own binary). Run " +
+                    "`node node_modules/electron/install.js` first; in CI this is the " +
+                    "'Download the checksum-verified Electron binary' step.",
+                { cause: error }
+            );
         }
-    );
+        throw error;
+    }
     let result;
     try {
         result = JSON.parse(String(output));
