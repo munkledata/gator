@@ -138,6 +138,9 @@ const WEBPUSH_SUBJECT_VALIDATION_ERROR = {
     fallbackMessage: WEBPUSH_SUBJECT_VALIDATION_MESSAGE
 } as const satisfies OperationErrorContract;
 
+// Nothing produces this error any more (the route below always answers "unavailable"). It stays
+// declared only so the published API contract is unchanged; removing it is a deliberate contract
+// change that also updates the complete-document digest in test/openapi.test.ts.
 export const HELPER_REINJECT_FAILED_MESSAGE = "Failed to re-inject the helper. Try again.";
 export const HELPER_REINJECT_ERROR = {
     status: 503,

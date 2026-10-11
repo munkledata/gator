@@ -466,8 +466,8 @@ test("injects an enabled target with DYLD_INSERT and relaunches when it exits", 
 
 test("skips a disabled target and starts it after it is enabled and refreshed", async () => {
     const runner = new MockRunner();
-    const msg = tmpDylib("HELPER_REINJECT_MESSAGE_DYLIB_CANARY_f73e");
-    const ft = tmpDylib("HELPER_REINJECT_FACETIME_DYLIB_CANARY_15d0");
+    const msg = tmpDylib("HELPER_ENABLE_REFRESH_MESSAGE_DYLIB_CANARY_f73e");
+    const ft = tmpDylib("HELPER_ENABLE_REFRESH_FACETIME_DYLIB_CANARY_15d0");
     const logger = new CapturingLogger();
     let ftEnabled = false;
     const injector = new HelperInjector({

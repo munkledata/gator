@@ -507,8 +507,11 @@ test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
 
 test("the complete production OpenAPI document has a reviewed deterministic snapshot", async () => {
     // Served by a real composed daemon, so it covers every registered operation and manual route.
-    // To review a deliberate contract change, run this test with BBD_OPENAPI_DUMP=<file> before
-    // and after the change, diff the two files, and only then update the digest.
+    // To review a deliberate contract change, dump the document before and after the change, diff
+    // the two files, and only then update the digest. From packages/bbd:
+    //   BBD_OPENAPI_DUMP=/tmp/openapi-before.json npx tsx --test \
+    //     --test-name-pattern="complete production OpenAPI" test/openapi.test.ts
+    // (use an absolute path: the file is written relative to the test's working directory).
     const host = await TestBackendHost.create();
     try {
         const response = await host.fetch(OPEN_API_DOCUMENT_PATH, {}, "local-admin");

@@ -2039,7 +2039,8 @@ test("config results reject strict-shape drift and hostile graphs with fixed pri
                 }
             }
         },
-        // No shipped daemon returns a retired field, so even a well-typed one is now drift.
+        // The daemon that serves this dashboard never returns a retired field (some pre-remediation
+        // builds labelled 2.0.15 did), so even a well-typed one is now drift.
         ...retiredConfigKeys.map(key => ({
             ...SANITIZED_CONFIG_FIXTURE,
             [key]: retiredConfigValues[key]
