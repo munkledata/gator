@@ -256,10 +256,13 @@ rm "$HOME/Gator-<version>.zip" "$HOME/Gator-<version>-backup.sh"
 ## 1. Gator auto-relaunch watchdog
 
 > **Status on this host (2026-10-10):** the watchdog was disabled and not loaded at the 2026-10-04
-> install, and was still off for the 2026-10-10 deploy. Keep it off during a deploy: it could
-> reopen Gator in the middle of the swap (section 0). Its ping still says `localhost`; Gator listens
-> on IPv4 only and `localhost` can mean the IPv6 address `::1`, so change the ping to `127.0.0.1`
-> before turning the watchdog back on.
+> install, and was still off for the 2026-10-10 deploy. Keep any watchdog off during a deploy: it
+> could reopen Gator in the middle of the swap (section 0). Do not turn this watchdog back on as it
+> is. Its restart also kills whatever still listens on port 1235, which the runbook's watchdog rules
+> forbid. Its ping says `localhost`, which can mean the IPv6 address `::1`, but Gator listens on
+> IPv4 only. If automatic restart is wanted again, write a new one that follows
+> [Liveness and optional watchdog health](OPERATOR_RUNBOOK.md#liveness-and-optional-watchdog-health)
+> and pings `http://127.0.0.1:1235/api/v1/ping`.
 
 **Why it exists:** Gator has no built-in auto-start. If it quits, the user logs out, or it
 crashes, it stays down until someone reopens it (this caused a multi-hour outage on 2026-07-08).
@@ -307,7 +310,8 @@ rm ~/Library/LaunchAgents/com.gator.watchdog.plist
 # optional: rm ~/bin/gator-watchdog.sh
 ```
 
-**Re-enable it:**
+**Re-enable it** only after replacing the old script, as the status note at the top of this section
+says:
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.watchdog.plist
