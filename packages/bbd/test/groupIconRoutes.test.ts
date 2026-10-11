@@ -393,7 +393,8 @@ function stagedIconDirs(stagingDir: string): string[] {
     }
 }
 
-async function waitUntil(message: string, predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+// Both helpers return as soon as the condition holds, so a generous limit costs passing runs nothing.
+async function waitUntil(message: string, predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!predicate()) {
         if (Date.now() >= deadline) throw new Error(`timed out waiting for ${message}`);
@@ -401,7 +402,7 @@ async function waitUntil(message: string, predicate: () => boolean, timeoutMs = 
     }
 }
 
-async function within<T>(message: string, promise: Promise<T>, timeoutMs = 2_000): Promise<T> {
+async function within<T>(message: string, promise: Promise<T>, timeoutMs = 10_000): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     try {
         return await Promise.race([
@@ -1536,19 +1537,32 @@ test("SET group icon shares a bounded upload slot and releases it after success"
     }
 });
 
-test("SET group icon: a stalled body times out, cleans up, and releases its slot", async () => {
+/**
+ * One stalled group-icon upload with the given deadline. Returns false when the deadline ran out
+ * before the route started staging the file; otherwise checks the timeout cleanup and returns true.
+ */
+async function stalledIconUploadTimesOut(uploadTimeoutMs: number): Promise<boolean> {
     const stagingDir = tmpDir();
     const uploadGate = new UploadConcurrencyGate(1);
     const capture = makeGroupIconLogCapture();
+    let stagingStarted = false;
+    let foldersWhenStaging = 0;
     const { app, transport } = await buildApp({
         stagingDir,
         uploadGate,
-        uploadTimeoutMs: 100,
-        routeLogger: capture.logger
+        uploadTimeoutMs,
+        routeLogger: capture.logger,
+        // The route calls this right after it creates the staging folder.
+        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
+            stagingStarted = true;
+            foldersWhenStaging = stagedIconDirs(stagingDir).length;
+            return await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
+        }
     });
+    let partial: ReturnType<typeof startPartialUpload> | undefined;
     try {
         await app.listen({ port: 0, host: "127.0.0.1" });
-        const partial = startPartialUpload(
+        partial = startPartialUpload(
             app,
             partialMultipartBody(
                 {},
@@ -1559,9 +1573,11 @@ test("SET group icon: a stalled body times out, cleans up, and releases its slot
                 }
             )
         );
-        await waitUntil("the partial group icon to be staged", () => stagedIconDirs(stagingDir).length === 1);
 
-        const outcome = await within("the group-icon timeout response", partial.outcome);
+        const outcome = await within("the group-icon timeout response", partial.outcome, uploadTimeoutMs + 10_000);
+        // A busy machine used up the deadline before staging began; the caller tries again.
+        if (!stagingStarted) return false;
+        assert.equal(foldersWhenStaging, 1, "the partial icon was staged in one folder before its deadline");
         assert.equal(outcome.error, undefined);
         assert.equal(outcome.statusCode, 503);
         assert.equal(JSON.parse(outcome.body ?? "{}").error.type, "upload_timeout");
@@ -1569,8 +1585,8 @@ test("SET group icon: a stalled body times out, cleans up, and releases its slot
         assert.equal(uploadGate.reservedBytes, 0);
         assert.equal(transport.sends, 0);
 
-        // Probe the shared gate directly. A second upload would inherit this test's 100 ms
-        // deadline, so its own timeout would not establish whether the first slot was released.
+        // Probe the shared gate directly. A second upload would inherit this try's deadline,
+        // so its own timeout would not establish whether the first slot was released.
         const releaseRetrySlot = await uploadGate.tryAcquire(stagingDir);
         assert.ok(releaseRetrySlot, "the timeout path releases its upload slot before replying");
         await releaseRetrySlot();
@@ -1580,10 +1596,19 @@ test("SET group icon: a stalled body times out, cleans up, and releases its slot
                 message: "group-icon: upload ended; operation=receive; outcome=timed-out"
             }
         ]);
+        return true;
     } finally {
+        partial?.request.destroy();
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
+}
+
+test("SET group icon: a stalled body times out, cleans up, and releases its slot", async () => {
+    // Normally the fast 100 ms try is enough. A try that staged nothing is repeated once
+    // with a 5 s deadline so the cleanup checks still run.
+    const checked = (await stalledIconUploadTimesOut(100)) || (await stalledIconUploadTimesOut(5_000));
+    assert.ok(checked, "the partial group icon was never staged before the upload deadline");
 });
 
 test("SET group icon: a client abort removes the partial file and does not leak its slot", async () => {

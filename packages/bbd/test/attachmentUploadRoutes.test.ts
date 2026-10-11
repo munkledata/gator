@@ -611,7 +611,8 @@ function onlyReservationManifest(stagingDir: string): string {
     return path.join(ledger, manifests[0]!);
 }
 
-async function waitUntil(message: string, predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+// Both helpers return as soon as the condition holds, so a generous limit costs passing runs nothing.
+async function waitUntil(message: string, predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!predicate()) {
         if (Date.now() >= deadline) throw new Error(`timed out waiting for ${message}`);
@@ -619,7 +620,7 @@ async function waitUntil(message: string, predicate: () => boolean, timeoutMs = 
     }
 }
 
-async function within<T>(message: string, promise: Promise<T>, timeoutMs = 2_000): Promise<T> {
+async function within<T>(message: string, promise: Promise<T>, timeoutMs = 10_000): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     try {
         return await Promise.race([
@@ -3208,21 +3209,34 @@ test("idempotency outcome-unknown subclasses cannot mutate the public 500 contra
     }
 });
 
-test("a stalled multipart body times out, removes its partial file, and releases its slot", async () => {
+/**
+ * One stalled multipart upload with the given deadline. Returns false when the deadline ran out
+ * before the route started staging the file; otherwise checks the timeout cleanup and returns true.
+ */
+async function stalledUploadTimesOut(uploadTimeoutMs: number): Promise<boolean> {
     const stagingDir = tmpDir();
     const transport = new FakeTransport();
     const uploadGate = new UploadConcurrencyGate(1);
     const routeLogger = new CapturingLogger();
+    let stagingStarted = false;
+    let foldersWhenStaging = 0;
     const app = await buildApp({
         transport,
         stagingDir,
         uploadGate,
         routeLogger,
-        uploadTimeoutMs: 100
+        uploadTimeoutMs,
+        // The route calls this right after it creates the staging folder.
+        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
+            stagingStarted = true;
+            foldersWhenStaging = stagedUploadDirs(stagingDir).length;
+            return await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
+        }
     });
+    let partial: ReturnType<typeof startPartialUpload> | undefined;
     try {
         await app.listen({ port: 0, host: "127.0.0.1" });
-        const partial = startPartialUpload(
+        partial = startPartialUpload(
             app,
             partialMultipartBody(
                 {
@@ -3237,9 +3251,11 @@ test("a stalled multipart body times out, removes its partial file, and releases
                 }
             )
         );
-        await waitUntil("the partial file to be staged", () => stagedUploadDirs(stagingDir).length === 1);
 
-        const outcome = await within("the upload timeout response", partial.outcome);
+        const outcome = await within("the upload timeout response", partial.outcome, uploadTimeoutMs + 10_000);
+        // A busy machine used up the deadline before staging began; the caller tries again.
+        if (!stagingStarted) return false;
+        assert.equal(foldersWhenStaging, 1, "the partial file was staged in one folder before its deadline");
         assert.equal(outcome.error, undefined);
         assert.equal(outcome.statusCode, 503);
         assert.equal(JSON.parse(outcome.body ?? "{}").error.type, "upload_timeout");
@@ -3252,17 +3268,26 @@ test("a stalled multipart body times out, removes its partial file, and releases
         assert.equal(uploadGate.reservedBytes, 0);
         assert.equal(assertUploadLogsSafe(routeLogger, [stagingDir]), "warn:attachment upload timed out");
 
-        // Do not reuse the deliberately tiny 100 ms body deadline for a second full request:
+        // Do not reuse this try's deliberately short body deadline for a second full request:
         // under parallel suite load, that valid retry can time out on its own and falsely look like
         // a leaked slot. Acquiring the shared gate directly proves the timeout response was not
         // observable until the route returned its cross-process slot.
         const release = await uploadGate.tryAcquire(stagingDir);
         assert.ok(release, "the timeout path returns its gate slot");
         await release();
+        return true;
     } finally {
+        partial?.request.destroy();
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
+}
+
+test("a stalled multipart body times out, removes its partial file, and releases its slot", async () => {
+    // Normally the fast 100 ms try is enough. A try that staged nothing is repeated once
+    // with a 5 s deadline so the cleanup checks still run.
+    const checked = (await stalledUploadTimesOut(100)) || (await stalledUploadTimesOut(5_000));
+    assert.ok(checked, "the partial file was never staged before the upload deadline");
 });
 
 test("a client-aborted upload removes its partial file and does not leak the upload slot", async () => {
