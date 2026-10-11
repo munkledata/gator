@@ -1,0 +1,61 @@
+#!/bin/bash
+# Usage: bash swap.sh <version> <release commit>
+# Runs ON the production Mac after stop.sh, as described in docs/PROD_OPS.md section 0. Checks the
+# staged app, moves the old app aside (kept for rollback), moves the staged app into place,
+# verifies it, and opens it. Both moves are renames on one volume.
+set -eu
+VERSION="${1:?pass the version, e.g. 2.0.17}"
+COMMIT="${2:?pass the release commit}"
+if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "refusing: '$VERSION' is not a version like 2.0.17"
+    exit 1
+fi
+if ! [[ $COMMIT =~ ^[0-9a-f]{8,40}$ ]]; then
+    echo "refusing: '$COMMIT' is not a commit hash (8 to 40 lowercase hex characters)"
+    exit 1
+fi
+D="$HOME/.gator-deploy-$VERSION"
+APP=/Applications/Gator.app
+
+if ps -axww -o comm= | grep -qF '/Applications/Gator.app/'; then
+    echo "refusing: Gator is still running"
+    exit 1
+fi
+if lsof -nP -iTCP:1235 -iTCP:8099 -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "refusing: something still listens on 1235 or 8099"
+    exit 1
+fi
+[ -d "$D/stage/Gator.app" ] || { echo "refusing: nothing staged"; exit 1; }
+[ ! -e "$D/rollback" ] || { echo "refusing: $D/rollback already exists"; exit 1; }
+
+# Check the staged app before anything moves, so a broken or wrong build never replaces the old app.
+codesign --verify --deep --strict "$D/stage/Gator.app"
+/usr/bin/python3 - "$D/stage/Gator.app" "$VERSION" "$COMMIT" <<'EOF'
+import json, sys
+app, version, commit = sys.argv[1:]
+d = json.load(open(app + "/Contents/Resources/gator-build-metadata.json"))
+assert d["version"] == version and d["commit"].startswith(commit) and d["sourceDirty"] is False, d
+print("staged:", d["version"], d["commit"][:12])
+EOF
+
+mkdir -m 700 "$D/rollback"
+mv "$APP" "$D/rollback/Gator.app"
+if ! mv "$D/stage/Gator.app" "$APP"; then
+    mv "$D/rollback/Gator.app" "$APP"
+    echo "swap failed; the old app is back in place (not opened)"
+    exit 1
+fi
+
+codesign --verify --deep --strict "$APP"
+/usr/bin/python3 - "$APP" "$VERSION" "$COMMIT" <<'EOF'
+import json, sys
+app, version, commit = sys.argv[1:]
+d = json.load(open(app + "/Contents/Resources/gator-build-metadata.json"))
+assert d["version"] == version and d["commit"].startswith(commit) and d["sourceDirty"] is False, d
+print("installed:", d["version"], d["commit"][:12])
+EOF
+old="$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["version"], d["commit"][:12])' "$D/rollback/Gator.app/Contents/Resources/gator-build-metadata.json")"
+echo "kept for rollback: $old at ~/.gator-deploy-$VERSION/rollback/Gator.app"
+
+echo "opening at $(date -u +%FT%TZ)"
+open "$APP"

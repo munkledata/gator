@@ -6,9 +6,10 @@
 > [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md) for the repository-controlled install, recovery,
 > containment, log-handling, and release boundaries.
 
-Operational notes for the production Gator host — the auto-relaunch watchdog, Caddy access
-logging, and the public landing page. These live **on the prod Mac**, not in the app build,
-so they survive DMG reinstalls and are managed here.
+Operational notes for the production Gator host. Section 0 is this host's current deploy routine
+for local builds. The other notes cover the auto-relaunch watchdog, Caddy access logging, and the
+public landing page. These live **on the prod Mac**, not in the app build, so they survive app
+reinstalls and are managed here.
 
 **Prod host:** `bubbles@192.168.1.11` (home LAN) or `bubbles@100.88.163.43` (Tailscale —
 tailnet name `bubbless-macbook-pro`, reachable from anywhere). Use the Tailscale address when
@@ -22,7 +23,208 @@ you're off the home network. First connect to a new address may need
 
 ---
 
+## 0. Deploy a new build
+
+**Why it exists:** production runs local ad-hoc builds (signed without a certificate) by the
+owner's choice. The trusted installer in
+[OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md#install-upgrade-and-rollback-boundary) is only for
+notarized Developer ID releases and must never be given a local build, so it does not apply here.
+This routine installed 2.0.16 on 2026-10-10 with about 1 min 50 s offline. The scripts are the ones
+used then, except that the version is now an argument and a few added checks have so far run only
+in tests. Deploy only with the owner's go-ahead.
+
+Four small scripts do the work on the production Mac: [stop.sh](ops/deploy/stop.sh),
+[swap.sh](ops/deploy/swap.sh), [verify.sh](ops/deploy/verify.sh) and
+[rollback.sh](ops/deploy/rollback.sh). Run them with `bash`. stop.sh, swap.sh and rollback.sh check
+first and print a `refusing:` line instead of acting when something is wrong; verify.sh only reads.
+
+**1. Build (build Mac).** Use a checkout of master at the release commit (the commit that sets the
+new version in the `package.json` files, like `2f89cfbe` for 2.0.16), with no local changes and
+its dependencies installed (the install lines of the
+[release checklist](OPERATOR_RUNBOOK.md#release-verification-checklist)). Put Node 24.19.0 and
+npm 11.19.0 first on `PATH`.
+
+```bash
+VERSION="$(node -p 'require("./package.json").version')"
+COMMIT="$(git rev-parse HEAD)"
+git status --porcelain                   # must print nothing
+node --version; npm --version            # must print v24.19.0 and 11.19.0
+node node_modules/electron/install.js    # once per checkout: downloads Electron itself
+export GATOR_SIGNING_PROFILE=local-compatible
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$COMMIT")"
+npm run package:smoke                    # its last step checks the packaged app
+```
+
+**2. Check the build (build Mac).**
+
+```bash
+APP=packages/server/releases/mac-arm64/Gator.app
+cat "$APP/Contents/Resources/gator-build-metadata.json"   # want the new version, $COMMIT, "sourceDirty": false
+codesign --verify --deep --strict "$APP" && echo "signature ok"
+```
+
+Also make sure the build holds this release's daemon code: pick a quoted string, such as a new log
+message, from `git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src`
+(`git tag -l 'production/*'` lists the deploy tags) and count it in the built daemon. Then zip the
+app outside the repository:
+
+```bash
+grep -c '<the new string>' "$APP/Contents/Resources/bbd/daemon-entry.cjs"   # must not print 0
+ditto -c -k --keepParent "$APP" "$HOME/Gator-$VERSION.zip"
+shasum -a 256 "$HOME/Gator-$VERSION.zip"
+```
+
+**3. Prepare the backup script (build Mac).** Copy the first bash block under
+[Offline application-state backup](OPERATOR_RUNBOOK.md#offline-application-state-backup), from its
+opening `(` to its closing `)`, into `$HOME/Gator-$VERSION-backup.sh` and change only these two
+lines (with the real version):
+
+```bash
+  GATOR_BACKUP_DIR="$HOME/Library/Application Support/gator-state-backups/pre-<version>-$(/bin/date +%Y%m%d-%H%M%S)"
+  GATOR_WATCHDOG_DISABLED_CONFIRMED="yes"
+```
+
+`yes` is true on this host only because step 5 shows the watchdog is not loaded. Check the copy:
+`bash -n "$HOME/Gator-$VERSION-backup.sh"` must print nothing, and
+`grep -n 'gator-state-backups\|="yes"' "$HOME/Gator-$VERSION-backup.sh"` must print exactly your
+two changed lines.
+
+**4. Copy and stage (build Mac, then production Mac).**
+
+```bash
+PROD=bubbles@192.168.1.11
+ssh "$PROD" "mkdir -m 700 ~/.gator-deploy-$VERSION"
+scp "$HOME/Gator-$VERSION.zip" docs/ops/deploy/*.sh "$PROD:.gator-deploy-$VERSION/"
+scp "$HOME/Gator-$VERSION-backup.sh" "$PROD:.gator-deploy-$VERSION/backup.sh"
+```
+
+Then open a shell on the production Mac with `ssh bubbles@192.168.1.11` and run the
+production-Mac commands below in it. Unpack into an owner-only `stage` folder. It is on the same
+disk as `/Applications`, so the swap is a quick rename.
+
+```bash
+VERSION=2.0.17                       # the new version, as on the build Mac
+cd ~/.gator-deploy-$VERSION
+shasum -a 256 Gator-$VERSION.zip     # must match the sum from step 2
+mkdir -m 700 stage
+ditto -x -k Gator-$VERSION.zip stage
+```
+
+**5. Look before stopping (production Mac).**
+
+```bash
+cat /Applications/Gator.app/Contents/Resources/gator-build-metadata.json   # the version now installed
+launchctl print gui/$(id -u)/com.gator.watchdog    # must fail: the watchdog stays unloaded
+stat -f %z ~/Library/Logs/Gator/startup-error.log  # note this size for step 9
+ps -axww -o pid=,comm= | awk '$2 == "/Applications/Gator.app/Contents/MacOS/Gator" {print $1}'
+```
+
+The last line prints the Gator main PID; expect exactly one. If the watchdog is loaded, boot it out
+first (section 1), because it could reopen Gator during the swap.
+
+**6. Stop Gator (production Mac).** Gator is offline from here until step 8 opens it again.
+
+```bash
+bash stop.sh <PID from step 5>
+```
+
+It refuses any PID that is not Gator's main executable, sends SIGTERM to that exact process (Gator
+2.0.15 and later treat it as a normal quit), and waits up to 90 s until no process from
+`/Applications/Gator.app` is left. Want: `all Gator processes exited` and 0 listeners on ports
+1235 and 8099.
+
+**7. Back up the state (production Mac).**
+
+```bash
+install -d -m 700 "$HOME/Library/Application Support/gator-state-backups"   # harmless if it exists
+bash backup.sh
+```
+
+Wait for `Stopped-state backup verified and published`. If it prints anything else, do not swap:
+start the old app again with `open /Applications/Gator.app` and look into the error first. The copy
+holds the Google Messages sign-in session and Gator's saved credentials, so keep it on this Mac
+and delete it in step 13.
+
+**8. Swap (production Mac).**
+
+```bash
+bash swap.sh "$VERSION" <release commit, at least its first 8 characters>
+```
+
+Before anything moves, it checks again that no Gator process runs and nothing listens on ports
+1235 and 8099, and that the staged app's signature and build metadata (version, commit, clean
+source) are right. Then it moves the old app to `rollback/`, moves the new app into
+`/Applications`, checks it again and opens it. Note the UTC time on its `opening at` line. If it
+stops before that line, Gator is still stopped: if `/Applications/Gator.app` is still the old
+version, start it with `open /Applications/Gator.app`; if it is already the new one, roll back
+(step 12).
+
+**9. Verify (production Mac, then build Mac).**
+
+```bash
+bash verify.sh <UTC time from the "opening at" line>
+```
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://gator.munkledata.com/api/v1/ping   # want 200
+```
+
+Good looks like: one Gator main process, `gator-rcs`, `caffeinate -i -m -s -w <daemon PID>` when
+**Keep macOS Awake** is on, local ping `HTTP 200`, at least one `chat.db` handle,
+`startup-error.log` no bigger than in step 5, and no new `[error]` or `[fatal]` lines in bbd.log.
+
+**10. Re-grant Contacts (at the Mac's screen).** An ad-hoc signature identifies the app by a hash
+of its exact code, so to macOS every new build is a different app, and privacy grants tied to the
+old one may stop applying. Contacts has failed here since the 2026-10-04 install (each phone
+contacts request logs `contacts load failed`). **This re-grant has not yet been tried on this
+host.** At the Mac's screen or over Screen Sharing, run:
+
+```bash
+tccutil reset AddressBook com.gator.server
+```
+
+Then in Gator choose **Contacts → Permissions → Request Permission** and approve the prompt (see
+[Grant macOS Contacts permission](OPERATOR_RUNBOOK.md#grant-macos-contacts-permission)).
+Afterwards `grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log` must not grow when the
+phone loads contacts. Full Disk Access kept working after the 2026-10-10 install, but still check
+that **Home → Service Status** does not show `chat-database` as Unhealthy (see
+[Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
+
+**11. Record it (build Mac).**
+
+```bash
+git tag -a "production/<YYYY-MM-DD>-$VERSION" "$COMMIT" -m "Gator $VERSION as installed on the production Mac on <YYYY-MM-DD>"
+git push gator master "production/<YYYY-MM-DD>-$VERSION"
+```
+
+**12. Roll back (production Mac), only if the new version must come out.**
+
+```bash
+bash ~/.gator-deploy-<version>/rollback.sh <version>
+```
+
+It quits the new version, keeps it as `failed-<version>.app`, puts the app kept in `rollback/` back
+and opens it. It leaves the state folder alone. If the older app cannot start because the newer one
+changed its databases, quit it (stop.sh with its PID) and use the runbook's
+[restore block](OPERATOR_RUNBOOK.md#restore-or-rollback-application-state) with the step 7 backup.
+
+**13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so
+there is no quick way back afterwards.
+
+```bash
+rm -rf ~/.gator-deploy-<version> "$HOME/Library/Application Support/gator-state-backups/pre-<version>-<time>"  # production Mac
+rm "$HOME/Gator-<version>.zip" "$HOME/Gator-<version>-backup.sh"   # build Mac
+```
+
+---
+
 ## 1. Gator auto-relaunch watchdog
+
+> **Status on this host (2026-10-10):** the watchdog was disabled and not loaded at the 2026-10-04
+> install, and was still off for the 2026-10-10 deploy. Keep it off during a deploy: it could
+> reopen Gator in the middle of the swap (section 0). Its ping still says `localhost`; Gator listens
+> on IPv4 only and `localhost` can mean the IPv6 address `::1`, so change the ping to `127.0.0.1`
+> before turning the watchdog back on.
 
 **Why it exists:** Gator has no built-in auto-start. If it quits, the user logs out, or it
 crashes, it stays down until someone reopens it (this caused a multi-hour outage on 2026-07-08).

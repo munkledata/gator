@@ -22,7 +22,7 @@
 Environment legend:
 - **[dev]** — doable on this dev machine right now.
 - **[prod-mac]** — needs the packaged build on the production MacBook (`bubbless-macbook-pro`,
-  deploy routine: clean build + Taildrop; see memory/deploy notes).
+  deploy routine: docs/PROD_OPS.md, section 0).
 - **[trusted-registry]** — needs a machine with direct (unproxied) `registry.npmjs.org` access.
 
 ---
