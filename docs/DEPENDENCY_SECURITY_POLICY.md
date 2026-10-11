@@ -202,6 +202,7 @@ Independent decoder checks cover ASCII, UTF-8, the 2,953-byte limit and rejectio
 Electron 42 support ends **2026-10-20** on the [official schedule](https://releases.electronjs.org/schedule).
 The patch does not replace the required supported-major migration before that deadline. Native
 module rebuild, packaged runtime checks and the existing release pause remain separate gates.
+(The migration to Electron 44.7.0 was made on 2026-10-11; see "Electron 44 upgrade" below.)
 The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
 no dated historical clean scan is evidence that a present dependency is unaffected.
 
@@ -262,9 +263,25 @@ when its stdin closed, exactly like the previous binary.
 (expected February 2027). Move both modules to a supported release before then, and run `govulncheck`
 on both retained Go modules at every weekly review.
 
+### Electron 44 upgrade (2026-10-11)
+
+Electron 42 reaches end of support on 2026-10-20. Gator moved from 42.11.10 straight to **Electron
+44.7.0** (Node 24.21.0, Chromium 152, native-module ABI 149), which is supported until **2027-03-02**;
+Electron 43 would have ended on 2027-01-05. The server package, the packager's `electronVersion`, the
+shell's Babel target (`electron: "44"`) and the packaged-app verifier pin the same exact version, and a
+root test checks that the package, the packager and the verifier agree. Electron 44 links ANGLE into
+the framework, so `libEGL.dylib` and `libGLESv2.dylib` are no longer in the bundle and the verifier
+no longer expects them. Its other breaking changes (the renderer clipboard API, login-item fields,
+Unity, and a macOS 13 floor below Gator's own 15.0) touch nothing Gator uses; Electron 43's new
+default folder for file dialogs affects only the Find My key-import picker. `better-sqlite3` loads
+one Node-API prebuild under both Node and Electron, and `package:smoke` rebuilds the two Mac addons
+(`node-mac-contacts`, `node-mac-permissions`) for ABI 149. Electron's installer still uses
+`@electron/get` 5, so the global-agent override above does not apply to it. **Next forced upgrade:**
+before 2027-03-02; Electron 46 changes `utilityProcess.kill()`, which Gator's stop paths use.
+
 The repository maintainer reviews npm/Go registry versions, primary maintainer advisories and runtime
 support dates weekly and before selecting any candidate. Record the date and result here, assign
-follow-up deadlines, and keep Electron's 2026-10-20 support deadline visible. This responsibility does
+follow-up deadlines, and keep Electron 44's 2027-03-02 support deadline visible. This responsibility does
 not create a scheduled task or authorize production updates.
 
 ## Direct dependency review — 2026-08-30
@@ -330,7 +347,7 @@ by navigation. Exact source families and license attribution are retained in
 | ESLint / TypeScript-ESLint / Prettier   | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6                                   | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint.                                                 |
 | TypeScript                              | 5.6.3 exact in every compiling workspace                                                  | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only.                                                                                                                                                           |
 | SQLite/DOM type-test adapters           | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1                          | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests.               |
-| Babel / Webpack shell compiler          | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3, fork checker 9.1.0 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron 42 target. |
+| Babel / Webpack shell compiler          | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3, fork checker 9.1.0 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron target (44 since 2026-10-11). |
 | Electron packaging                      | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0           | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification.                                                                  |
 | Vite/Vitest/browser tools               | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1                         | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence.     |
 | jsdom                                   | 29.1.1                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
@@ -375,9 +392,9 @@ removed immediately under the zero-exception security policy above.
 - **`zod-to-json-schema` 3.25.2 (archived upstream):** retained only as the current Zod 3/OpenAPI
   bridge. Owner: release owner. Expiry: **2026-10-15**. Follow-up: migrate the shared contract model to
   Zod 4 native JSON Schema and remove the converter. No further dependency may be added to it.
-- **Electron 42.10.1:** still within Electron's three-major support window, but scheduled to reach
-  end of support on **2026-10-20**. Complete the Electron 43 then 44 package/native/signing migration
-  before that date; do not release an unsupported Electron line.
+- **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
+  "Electron 44 upgrade" above). Electron 44 support ends on **2027-03-02**; do not release an
+  unsupported Electron line.
 - **Babel 7.29.7:** Babel 7 receives security fixes only through **June 2027**. Owner: release owner.
   Migrate the complete shell compiler to Babel 8 before that deadline, accounting for its ESM-only
   packages and changed target/module/configuration defaults rather than mixing Babel 7 and 8 plugins.

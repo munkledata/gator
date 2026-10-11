@@ -38,7 +38,7 @@ module.exports = merge(baseConfig, {
                             "@babel/preset-env",
                             // Build output must follow the exact Electron runtime declared by the
                             // package and packager, not a time-varying set of "maintained" Node releases.
-                            { targets: { electron: "42" } }
+                            { targets: { electron: "44" } }
                         ],
                         "@babel/preset-typescript"
                     ],

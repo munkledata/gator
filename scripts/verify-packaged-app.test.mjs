@@ -388,7 +388,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
         path.join(app, "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"),
         buildPlist({
             CFBundleIdentifier: "com.github.Electron.framework",
-            CFBundleVersion: "42.11.10"
+            CFBundleVersion: "44.7.0"
         })
     );
     const trustedNodeModules = fileURLToPath(new URL("../node_modules", import.meta.url));
@@ -639,7 +639,7 @@ function addProductionDistributionFixture(root, app) {
                 commit: "a".repeat(40),
                 sourceDirty: false,
                 architecture: "arm64",
-                toolchain: { node: "24.19.0", electron: "42.11.10" },
+                toolchain: { node: "24.19.0", electron: "44.7.0" },
                 buildTime: "2026-09-26T19:00:00.000Z",
                 buildTimeSource: "source-date-epoch"
             },
@@ -1582,7 +1582,7 @@ test("packaging smoke verifies the Electron version and honest macOS floor", () 
     );
     assert.throws(
         () => verifyPackagedApp(versionFixture.root, { run: signatureOnlyRun }),
-        /Electron Framework must be version 42\.11\.10/
+        /Electron Framework must be version 44\.7\.0/
     );
 
     const floorFixture = fakePackage();

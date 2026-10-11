@@ -47,7 +47,7 @@ module.exports = {
     // Access under this id (needed to read chat.db) — expected on a new machine.
     "appId": "com.gator.server",
     // Match the locked development runtime so tests and shipped packages exercise the same patch.
-    "electronVersion": "42.11.10",
+    "electronVersion": "44.7.0",
     // Disable packaged-only command surfaces that Gator does not use, and require the signed
     // embedded ASAR header as the only application-code source. The daemon runs through
     // utilityProcess, and the renderer is served over HTTP rather than file://.
@@ -192,7 +192,7 @@ module.exports = {
             "NSSystemAdministrationUsageDescription": "Gator needs access to manage your system",
         },
         "gatekeeperAssess": false,
-        // Electron 42 itself supports macOS 12, but the reviewed official ARM64 zrok v2.0.4 payload
+        // Electron 44 itself supports macOS 13, but the reviewed official ARM64 zrok v2.0.4 payload
         // declares a macOS 15 deployment target. Advertising 15.0 keeps the complete bundled feature
         // set honest. Do not exclude zrok from signing: Electron Builder must replace the tracked
         // admission seal with the selected Gator package identity and the no-entitlement policy.

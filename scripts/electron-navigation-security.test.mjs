@@ -366,10 +366,13 @@ test(
       line.slice("BROWSERWINDOW_SECURITY_RESULT ".length)
     );
 
-    assert.match(
+    const pinnedElectron = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, "packages/server/package.json"), "utf8")
+    ).devDependencies.electron;
+    assert.equal(
       report.electron,
-      /^42\./,
-      "the proof ran under the installed Electron runtime"
+      pinnedElectron,
+      "the proof ran under the pinned Electron runtime"
     );
     assert.equal(
       report.initialDocumentHits,

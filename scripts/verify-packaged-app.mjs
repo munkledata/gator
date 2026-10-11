@@ -60,7 +60,7 @@ const SQLITE_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
 const MAC_NATIVE_ADDON_PROBE_TIMEOUT_MS = 10_000;
 const MAC_NATIVE_ADDON_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
 const BETTER_SQLITE3_VERSION = "13.0.3";
-const ELECTRON_VERSION = "42.11.10";
+const ELECTRON_VERSION = "44.7.0";
 const MINIMUM_MACOS_VERSION = "15.0";
 const REPOSITORY_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const TRUSTED_BETTER_SQLITE3_MODULE = fileURLToPath(new URL("../node_modules/better-sqlite3", import.meta.url));
@@ -150,8 +150,6 @@ const PACKAGED_RUNTIME_GRAPH_FILES = ["app", "bbd"].flatMap(tree =>
 export const ELECTRON_RUNTIME_FILES = [
     ELECTRON_FRAMEWORK_BINARY,
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler",
-    "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libEGL.dylib",
-    "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libGLESv2.dylib",
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib",
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib",
     "Contents/Frameworks/Gator Helper.app/Contents/MacOS/Gator Helper",
@@ -422,8 +420,6 @@ const EXPECTED_NESTED_ENTITLEMENT_POLICIES = [
         "Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler",
         EXPECTED_NO_ENTITLEMENTS
     ],
-    ["Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libEGL.dylib", EXPECTED_NO_ENTITLEMENTS],
-    ["Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libGLESv2.dylib", EXPECTED_NO_ENTITLEMENTS],
     ["Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib", EXPECTED_NO_ENTITLEMENTS],
     [
         "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib",

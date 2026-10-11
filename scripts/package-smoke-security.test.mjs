@@ -602,9 +602,16 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     }
 
     const serverPackage = JSON.parse(readFileSync(new URL("../packages/server/package.json", import.meta.url), "utf8"));
-    assert.equal(serverPackage.devDependencies.electron, "42.11.10");
+    // One exact Electron version: the package, the packager and the packaged-app verifier must agree.
+    const electronVersion = serverPackage.devDependencies.electron;
+    assert.match(electronVersion, /^[0-9]+\.[0-9]+\.[0-9]+$/);
     assert.equal(serverPackage.dependencies["better-sqlite3"], "13.0.3");
-    assert.match(source, /"electronVersion": "42\.11\.10"/);
+    assert.ok(source.includes(`"electronVersion": "${electronVersion}",`));
+    assert.ok(
+        readFileSync(new URL("./verify-packaged-app.mjs", import.meta.url), "utf8").includes(
+            `const ELECTRON_VERSION = "${electronVersion}";`
+        )
+    );
     assert.match(source, /"minimumSystemVersion": "15\.0"/);
     assert.match(source, /"arch": \[\s*"arm64"\s*\]/);
     assert.doesNotMatch(source, /"arch": \[\s*"(?:x64|universal)"\s*\]/);
