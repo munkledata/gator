@@ -184,7 +184,7 @@ branches and the explicit Electron patch. No forced audit fix or major framework
 | brace-expansion | **1.1.21 / 2.1.7 / 5.0.12** | Patches every retained build-tool branch. |
 | Electron | **42.11.10 exact** | September 30 patch in the existing supported major; package metadata and packaged-runtime verifier must agree. |
 | jsqr | **1.4.0 exact, UI dev-only** | Independent decoder for the QR interoperability regression; it is not shipped in the UI bundle. |
-| lean-qr | **2.7.4 exact, replaces uqr** | Zero-dependency MIT encoder keeps the existing UTF-8 byte payload, fixed level L, standard automatic mask and four-module quiet zone while meeting the unchanged UI size budget. The full encoder is used; the reduced-capability nano entry is excluded. |
+| lean-qr | **2.7.4 exact, replaces uqr** | Zero-dependency MIT encoder keeps the existing UTF-8 byte payload, fixed level L, standard automatic mask and four-module quiet zone while meeting the UI size budget. The full encoder is used; the reduced-capability nano entry is excluded. |
 
 Primary records: [Engine.IO protocol confusion advisory](https://github.com/socketio/socket.io/security/advisories/GHSA-2gc4-cqfq-p2gv),
 [Fastify authentication-hook advisory](https://github.com/fastify/fastify/security/advisories/GHSA-p68q-wchp-6fh7),

@@ -87,6 +87,12 @@ npm test       # all root/workspace/Go/Python tests
 npm run check # npm test plus every typecheck, lint, build, and the UI bundle budget
 ```
 
+Right after it builds the UI, `npm run check` checks it against the size budget in
+`scripts/check-ui-bundle.mjs`. Today the budget allows at most 625 KiB of JavaScript on first load
+and 854 KiB in total. The total started at 850 KiB and was raised twice, by 3 KiB and then by 1 KiB;
+comments in that file say why each time. Raise it only on purpose, in its own commit, and write the
+reason in a comment next to the number.
+
 The separate `npm run package:smoke` command assembles and verifies an unpacked macOS app without
 publishing or using a signing identity. Its last step runs Electron's own app, which the
 `node node_modules/electron/install.js` setup step above downloads. When GitHub Actions is turned

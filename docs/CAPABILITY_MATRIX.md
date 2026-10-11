@@ -72,12 +72,20 @@ stable reason: unsupported platform or architecture, wrong deployment mode, miss
 authority, missing runtime dependency, intentional lack of support, or deferral.
 
 Runtime dependencies are read from their owners. Examples include the live chat-database read path,
-attached RCS sidecar, owner-validated Zrok binary, and desktop app executable. Private API is
-statically `unsupported`: the opaque historical helpers are retired, no helper transport starts, and
-an unavailable runtime dependency cannot promote it. Auto Start is packaged-only: a development
-Electron executable cannot be saved as a working next-login Gator command.
+attached RCS sidecar, owner-validated Zrok binary, and desktop app executable. The legacy
+all-purpose Private API entry (`messaging.imessage.private_api`) is statically `unsupported`: the
+opaque historical helpers are retired, and an unavailable runtime dependency cannot promote it.
+Auto Start is packaged-only: a development Electron executable cannot be saved as a working
+next-login Gator command.
 
 The dashboard must not replace those facts with browser platform detection or hard-coded guesses.
+
+The legacy Private API entry does not describe the reviewed Messages helper. On an Apple Silicon Mac
+with macOS 26 or later and System Integrity Protection fully disabled, Gator checks that one helper
+against the app's native-binary manifest each time it starts, then injects it into Messages
+automatically. There is no setting to turn this off. The helper's narrow commands are switched on in
+[`packages/bbd/src/bootstrap/composeBackendWritePath.ts`](../packages/bbd/src/bootstrap/composeBackendWritePath.ts)
+and reported by `GET /api/v1/server/info`, not by this matrix.
 
 The matrix is shared presentation and admission metadata, not a replacement for a subsystem's richer
 live status. RCS, Private API, and Zrok controls continue to use their owner-specific status/result

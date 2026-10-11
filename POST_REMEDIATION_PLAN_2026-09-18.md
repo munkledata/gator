@@ -1809,9 +1809,9 @@ on October 3. Durable delete/restore replay, authenticated checkpoints, rollback
 retention boundaries, and Apple-provider snapshot repair are implemented. Local deletion receipts
 remain protected, and RCS recovery remains additive. This supersedes the October 2 design-only status.
 The [implemented contract and operating limits](docs/SYNCHRONIZATION.md) are the technical reference;
-this section remains the plan home. Production release and physical-phone acceptance for this new
-candidate remain pending and coordinated separately; older migration-52 phone evidence does not
-verify the new migration-53 client.
+this section remains the plan home. As of 2026-10-10, the server side has shipped: it is in Gator
+2.0.15, in production since the 2026-10-04 install. Physical-phone acceptance of the matching client
+is still pending; older migration-52 phone evidence does not verify the new migration-53 client.
 
 ### Verified source candidate
 

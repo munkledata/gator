@@ -1,9 +1,12 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Remediation complete; all 66 remediation work items are closed. The active ledger was
-> reconciled against the current tree and verification evidence through 2026-09-18. The four separate
-> release gates remain open in `RELEASE_PLAN_2026-09-12.md` and are not claimed complete here.
+> **Status:** All 66 remediation work items were closed after the ledger was reconciled against the
+> tree and verification evidence through 2026-09-18. A review of the production build `c220041d`
+> (Gator 2.0.15) on 2026-10-09 then found that `SEC-13` fails two of its own "Done when" checks (it
+> is reopened below) and that other findings of that review conflict with `SEC-11`, `SEC-15`,
+> `ARCH-05` and `ARCH-06` (see the 2026-10-09 re-check note below). The four separate release gates
+> remain open in `RELEASE_PLAN_2026-09-12.md` and are not claimed complete here.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
 > documentation, visual design, accessibility, and live-host validation
 > **Current source of truth:** This document supersedes the *priority ordering and open/closed
@@ -25,6 +28,25 @@
 > that the package or manifest contains no helper are preserved remediation evidence and are
 > superseded only for current package inventory by this note and
 > [`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md).
+
+> **Re-check of the production build (2026-10-09, recorded 2026-10-10):** A review of `c220041d`
+> checked only 21 of the 66 items one by one. What it found, and what Gator 2.0.16 (`2f89cfbe`) has
+> fixed since:
+>
+> - `SEC-13` is reopened (see its entry).
+> - `SEC-11`: the logger still removes the named canary forms, such as labeled passwords, Bearer
+>   tokens, URL queries and home-folder paths. But daemon logs can still hold unlabeled private keys,
+>   tokens and email addresses (finding A05b-7).
+> - `SEC-15` conflicts with the review's config-vault findings (A05a). A05a-1 and A05a-0 are fixed in
+>   2.0.16; A05a-3 is fixed only partly.
+> - `ARCH-05`: one stray file in an upload staging folder blocked every attachment upload while
+>   health stayed green (A02-0). Since 2.0.16 this shows in health.
+> - `ARCH-06`: an error while handling one RCS event could make Gator abandon the event stream
+>   without cancelling it (A08b-3, fixed in 2.0.16).
+> - `FEATURE-08`'s phone evidence predates later deletion-sync changes; phone acceptance is pending
+>   under `POST-02`.
+>
+> The review's findings and fix plan are kept outside this repository.
 
 ## Objective
 
@@ -5044,7 +5066,7 @@ When GitHub responds, record its disposition and repeat header-only checks for b
 SEC-12 for owner disposition if either remains reachable. Enable push protection when the repository
 becomes eligible.
 
-### [x] SEC-13 — Treat Private API as an explicitly high-risk optional feature — P1, M, [dev/prod-mac]
+### [ ] SEC-13 — Treat Private API as an explicitly high-risk optional feature — P1, M, [dev/prod-mac]
 
 - Keep Private API off by default and explain the SIP/AMFI, injection, Full Disk Access, Automation,
   and library-validation consequences before enabling it.
@@ -5112,6 +5134,22 @@ proof of no helper or injection effect—as a mandatory `REL-02` release gate in
 [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). That evidence is transferred, not waived;
 it no longer pulls release signing back into the remediation ledger. All earlier dated statements
 that `SEC-13` remains open are historical and superseded by this closure.
+
+**Reopened (2026-10-10):** The first two "Done when" checks fail in the production build `c220041d`
+(Gator 2.0.15) and still fail in 2.0.16 (`2f89cfbe`):
+
+- There is no disabled mode. On Apple Silicon Macs with macOS 26 or later and SIP fully disabled,
+  Gator injects the reviewed Messages helper automatically at every start
+  (`MESSAGES_HELPER_RUNTIME_ENABLED` in `packages/server/src/main.ts`); no setting turns it off.
+  All 26 narrow Messages features in `packages/bbd/src/bootstrap/composeBackendWritePath.ts` (the
+  `enableIMessage*` options) are switched on.
+- Replacing the helper and its manifest entry together is not refused. At run time the helper is
+  checked only against the app's own manifest, which ships beside it. A synthetic check against the
+  2.0.16 code accepted a fake helper once its manifest entry was rewritten to match.
+
+These are review findings G2-0, A07a-2 and A14-1. The closure and notes above are out of date on
+these points. Closing `SEC-13` again needs an off switch, or an owner decision recorded under
+`POST-01`, plus a helper check that does not trust a file shipped beside the helper.
 
 ### [x] SEC-14 — Bound error reports and make privacy reset complete — P1, L, [dev]
 
@@ -6071,7 +6109,8 @@ This index exists so no finding disappears between the audit and implementation.
 
 Completed items are omitted here and retained in the ledger above.
 
-1. **Remediation complete:** all 66 items are closed. Next, separately exercise all four gates in
+1. **Remediation status:** all 66 items were closed by 2026-09-18; `SEC-13` has since been reopened
+   (see the status note at the top). Next, separately exercise all four gates in
    [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md); no draft may be published before that
    external release evidence is recorded.
 
