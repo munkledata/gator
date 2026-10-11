@@ -19,8 +19,9 @@ of **low severity or higher fails CI**.
 
 Do not lower either threshold merely to make CI pass. A proposed exception must identify the exact
 package and version, explain why the vulnerable code is unreachable here, name an owner, and include
-an expiry date and follow-up issue. The only current npm exception is **NPM-DEV-01**, recorded below;
-the collector preserves its raw failing audit and reports the dated policy acceptance separately.
+an expiry date and follow-up issue. There is no current npm exception, and the dependency collector
+has no exception mechanism, so any audit finding fails the dependency job. NPM-DEV-01 was retired on
+2026-10-11; its record is below.
 
 ## Integrity, inventory, and licenses
 
@@ -204,34 +205,34 @@ module rebuild, packaged runtime checks and the existing release pause remain se
 The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
 no dated historical clean scan is evidence that a present dependency is unaffected.
 
-### Dormant build-tool HTTP cache exception — NPM-DEV-01
+### Retired build-tool exception — NPM-DEV-01 (2026-10-11)
 
-The October 2 registry refresh reports eight high package findings from one advisory,
-[GHSA-ch52-4w7c-c8xp / CVE-2026-93748](https://github.com/advisories/GHSA-ch52-4w7c-c8xp).
-`http-cache-semantics` 4.2.0 can return another user's security-sensitive response from a shared HTTP
-cache when a requester supplies `max-stale`. The upstream advisory lists no patched release. The
-affected graph is development-only: `electron-builder` / `app-builder-lib` / `dmg-builder` /
-`electron-builder-squirrel-windows` 26.15.3 → `@electron/get` 3.1.0 → `got` 11.8.6 →
-`cacheable-request` 7.0.4 → `http-cache-semantics` 4.2.0. The current stable builder still requires
-`@electron/get` ^3; forcing a different major is not a reviewed compatible patch.
+NPM-DEV-01 waived one full-audit finding from 2026-10-02 until 2026-10-16:
+[GHSA-ch52-4w7c-c8xp / CVE-2026-93748](https://github.com/advisories/GHSA-ch52-4w7c-c8xp) in
+`http-cache-semantics` 4.2.0, reached only through electron-builder's download chain
+(`@electron/get` 3.1.0 → `got` 11.8.6 → `cacheable-request` 7.0.4). The registry's audit data changed
+around 2026-10-05, so the pinned waiver no longer matched. On 2026-10-11 it was retired by a
+lockfile update instead of a renewal, and its code, policy file and audit fixture were deleted.
+All of the packages below are development-only; the shipped application contains none of them.
 
-The vulnerable HTTP cache is not enabled by this packaging configuration. Got defaults its `cache`
-option to `undefined` and creates/uses `cacheable-request` only for a truthy `options.cache`.
-Builder supplies timeouts, proxy agents and progress callbacks, and this repository supplies no
-HTTP cache store. Electron's separate filesystem artifact cache (`cacheRoot` / `cacheMode`) does
-not enable that HTTP response cache. The application does not ship this dependency chain; the
-runtime audit remains strict and separate.
+- `http-cache-semantics` 4.2.0 → **4.3.0**, inside `cacheable-request`'s `^4.0.0`. 4.3.0 is outside the
+  advisory's published range (`<= 4.2.0`), but the advisory is disputed upstream and the `max-stale`
+  code is unchanged in 4.3.0. The HTTP cache stays dormant here: Got creates `cacheable-request` only
+  for a truthy `cache` option, which neither electron-builder nor this repository supplies. If the
+  advisory's range is widened, the full audit fails again; review it then.
+- `source-map-js` 1.2.1 → **1.2.2**, inside `^1.2.1`: the patched release for
+  [GHSA-68fv-2mgg-jv7q](https://github.com/advisories/GHSA-68fv-2mgg-jv7q) (high).
+- The root `package.json` `overrides` pins `global-agent` to **4.1.3** (from 3.0.0). This removes
+  `roarr` and `sprintf-js` 1.1.3, which has
+  [GHSA-hp3w-g68c-fv3c](https://github.com/advisories/GHSA-hp3w-g68c-fv3c) (moderate) and no fixed
+  release. Forcing a different major version needs its own review. This one is accepted because
+  builder's `@electron/get` 3.1.0 loads global-agent only in `initializeProxy()`, which runs only when
+  `ELECTRON_GET_USE_PROXY` is set, and neither the repository nor CI sets it. Electron's own
+  installer uses `@electron/get` 5, which does not depend on global-agent. **Owner:** Gator repository
+  maintainer. **Follow-up:** remove the override when electron-builder moves to `@electron/get` 5
+  (on 2026-10-11 only the 27.0 prereleases do).
 
-**Owner:** Gator repository maintainer. **Follow-up:** NPM-DEV-01, adopt the first compatible upstream
-fix or independently review a downloader migration. **Review window:** 2026-10-02T00:00:00Z through
-2026-10-16T00:00:00Z, exclusive of the expiry. `config/dependency-audit-exception.json` pins the exact
-full-audit vulnerability graph and counts, every affected lock node (including version, integrity,
-dependencies and development-only status), and the packaging configuration. The collector accepts
-only this valid full-audit exit 1 during that window, records `policyException` alongside the raw
-exit 1 in `status.json`, and retains the complete unchanged audit. Runtime findings, new advisories,
-changed affected nodes, altered packaging configuration, expiry, malformed output, command errors,
-or evidence-write failures still fail CI. Review is required before enabling any HTTP caching or
-changing the pinned inputs; a policy pass must never be described as a finding-free full audit.
+Result on 2026-10-11 with npm 11.19.0: full audit 0, runtime audit 0, `npm ls --all` clean.
 
 ### Go module reachability decision and maintenance ownership
 
