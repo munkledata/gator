@@ -496,7 +496,7 @@ stays off until you reopen it.
 | `message-sync` | message-sync bookkeeping in `config.db` | Same as `settings` (usually a full disk, or `config.db` held open by another app). |
 | `notifications`, `scheduled-messages`, `runtime-setup` | push, webhooks, the RCS database and media cache, scheduled sends, message backup, remote access, the web server | Run the step 2 checks (for example a linked `cache/rcs-media`). Otherwise keep the logs and report the line. |
 | `services` | starting the background services | `service=http` with `code=EADDRINUSE`: another app is using Gator's port. Run `lsof -nP -iTCP:<port> -sTCP:LISTEN` with your port and quit that app, or wait a minute if an old Gator is still closing. `service=application-database`: see `settings`. Anything else: keep the logs and report the line. |
-| `unknown`, or no part | before the service could name a step | Read `startup-error.log`. Reinstall the same Gator version if it mentions a missing or changed bundled file. |
+| `unknown`, `not-reported`, or no part | before the service could name a step | A `startup-error.log` line that ends with `part=not-reported` means the background service stopped before it could name a part. Read `startup-error.log`. Reinstall the same Gator version if it mentions a missing or changed bundled file. |
 
 ### Gator is running but Service Status shows Degraded or Unhealthy
 
@@ -1822,13 +1822,16 @@ corepack install
 npm --version
 npm ci --ignore-scripts
 npm rebuild better-sqlite3 --ignore-scripts=false
+node node_modules/electron/install.js
 npm run check
 npm run build:equivalence
 node --test scripts/release-workflow.test.mjs scripts/native-binary-manifest.test.mjs scripts/native-binary-runtime.test.mjs scripts/package-smoke-security.test.mjs scripts/verify-packaged-app.test.mjs scripts/operator-runbook.test.mjs
 ```
 
 The next command re-enables only the reviewed `better-sqlite3` rebuild needed by the Node checks.
-`npm run build:equivalence` runs the exact
+`node node_modules/electron/install.js` downloads Electron's own binary and checks it against the
+checksums in the locked `electron` package; `npm ci` never downloads it, and the package check runs
+that binary. `npm run build:equivalence` runs the exact
 nonpublishing `package:smoke` path twice on the same host under one fixed `SOURCE_DATE_EPOCH`, then
 compares the complete unpacked applications. Each underlying build remains ARM64 and uses an
 explicit ad-hoc identity with `--publish never`. This proves only same-host unpacked-app
