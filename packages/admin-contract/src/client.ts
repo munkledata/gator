@@ -185,33 +185,6 @@ function hasExactOwnKeys(
 
 type UnknownGuard = (value: unknown) => boolean;
 
-const RETIRED_CONFIG_KEYS = [
-    "computerId",
-    "computer_id",
-    "detectedImessage",
-    "detected_imessage",
-    "zrokReserveTunnel",
-    "zrok_reserve_tunnel",
-    "zrokReservedName",
-    "zrok_reserved_name",
-    "zrokToken",
-    "zrok_token"
-] as const;
-type RetiredConfigKey = (typeof RETIRED_CONFIG_KEYS)[number];
-
-const RETIRED_CONFIG_RESULT_TYPES: Readonly<Record<RetiredConfigKey, "boolean" | "string">> = {
-    computerId: "string",
-    computer_id: "string",
-    detectedImessage: "string",
-    detected_imessage: "string",
-    zrokReserveTunnel: "boolean",
-    zrok_reserve_tunnel: "boolean",
-    zrokReservedName: "string",
-    zrok_reserved_name: "string",
-    zrokToken: "string",
-    zrok_token: "string"
-};
-
 const OPTIONAL_CANONICAL_CONFIG_KEYS: ReadonlySet<string> = new Set([
     "proxyService",
     "autoLockMac",
@@ -2025,20 +1998,6 @@ function checkedPlainDataValue<T>(operation: string, guard: RuntimeGuard<T>, val
     return checkedValue(operation, guard, value);
 }
 
-/** One-release read compatibility for older daemons that still return retired config fields. */
-function checkedSanitizedConfigResult(operation: string, value: unknown): SanitizedConfigResult {
-    const detached = checkedPlainDataValue(operation, isRecord, value);
-    for (const key of RETIRED_CONFIG_KEYS) {
-        if (!Object.hasOwn(detached, key)) continue;
-        if (typeof detached[key] !== RETIRED_CONFIG_RESULT_TYPES[key]) {
-            throw new AdminContractViolationError(operation);
-        }
-        delete detached[key];
-    }
-    if (!isSanitizedConfigResult(detached)) throw new AdminContractViolationError(operation);
-    return detached;
-}
-
 /** Validate and detach one config snapshot from HTTP or the authenticated dashboard event. */
 export function parseConfigSnapshot(value: unknown): ConfigSnapshotResult | null {
     try {
@@ -2110,22 +2069,17 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         };
 
     return {
-        async getConfig(): Promise<SanitizedConfigResult> {
-            const operation = AdminDashboardRoutes.getConfig;
-            return checkedSanitizedConfigResult(operation.name, await transport(operation.method, operation.path));
-        },
+        getConfig: noBody(AdminDashboardRoutes.getConfig, isSanitizedConfigResult, checkedPlainDataValue),
         async getConfigSnapshot(): Promise<ConfigSnapshotResult> {
             const operation = AdminDashboardRoutes.getConfigSnapshot;
             return checkedConfigSnapshotResult(operation.name, await transport(operation.method, operation.path));
         },
-        async updateConfig(input: ConfigPatch): Promise<SanitizedConfigResult> {
-            const operation = AdminDashboardRoutes.updateConfig;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isConfigPatch, input);
-            return checkedSanitizedConfigResult(
-                operation.name,
-                await transport(operation.method, operation.path, detached)
-            );
-        },
+        updateConfig: strictInput(
+            AdminDashboardRoutes.updateConfig,
+            isConfigPatch,
+            isSanitizedConfigResult,
+            checkedPlainDataValue
+        ),
         getAdminHealth: noBody(AdminDashboardRoutes.getAdminHealth, isAdminHealthResult, checkedPlainDataValue),
         getEnvironment: noBody(AdminDashboardRoutes.getEnvironment, isEnvironmentInfo, checkedPlainDataValue),
         getCapabilityMatrix: noBody(

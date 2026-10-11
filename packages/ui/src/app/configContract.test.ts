@@ -76,20 +76,6 @@ const canonicalConfigFields = [
     ["hideDockIcon", "hide_dock_icon", false]
 ] as const;
 
-const retiredRuntimeIdentityConfig = {
-    computerId: "Studio-Mac",
-    computer_id: "Studio-Mac",
-    detectedImessage: "owner@example.test",
-    detected_imessage: "owner@example.test"
-};
-
-const retiredZrokConfig = {
-    zrokReserveTunnel: true,
-    zrok_reserve_tunnel: false,
-    zrokReservedName: "canonical-reservation",
-    zrok_reserved_name: "alias-reservation"
-};
-
 const canonicalConfigSnapshot = () => ({
     ...Object.fromEntries(canonicalConfigFields.map(field => [field[0], field[2]])),
     notifications: {
@@ -827,76 +813,25 @@ describe("legacy UI config boundary", () => {
         expect("removed_plugin_setting" in parsed.values).toBe(false);
     });
 
-    it("privately discards valid retired runtime identity fields from snapshots and updates", () => {
-        const snapshot = parseLegacyConfigSnapshot({
-            ...validConfigSnapshot(),
-            ...retiredRuntimeIdentityConfig
-        });
-        const update = parseLegacyConfigUpdate(retiredRuntimeIdentityConfig);
+    it("quarantines retired runtime identity and Zrok fields like any other unknown field", () => {
+        // No shipped daemon returns these any more, so they get no special read path.
+        const retired = {
+            computerId: "Studio-Mac",
+            computer_id: "Studio-Mac",
+            detectedImessage: "owner@example.test",
+            detected_imessage: "owner@example.test",
+            zrokReserveTunnel: true,
+            zrok_reserve_tunnel: false,
+            zrokReservedName: "canonical-reservation",
+            zrok_reserved_name: { reflected: "ZROK_RETIRED_CANARY" }
+        };
+        const snapshot = parseLegacyConfigSnapshot({ ...validConfigSnapshot(), ...retired });
+        const update = parseLegacyConfigUpdate(retired);
 
         expect(snapshot.values).toEqual(validConfigSnapshot());
-        expect(snapshot.quarantinedKeys).toEqual([]);
-        expect(configItems(snapshot.values).map(item => item.name)).not.toContain("computer_id");
-        expect(configItems(snapshot.values).map(item => item.name)).not.toContain("detected_imessage");
-        expect(update).toEqual({ values: {}, quarantinedKeys: [] });
-        expect(configItems(update.values)).toEqual([]);
-        expect(isConfigKey("computer_id")).toBe(false);
-        expect(isConfigKey("detected_imessage")).toBe(false);
-    });
-
-    it.each(Object.keys(retiredRuntimeIdentityConfig))(
-        "rejects malformed retired runtime identity field %s with a fixed diagnostic",
-        key => {
-            const invalidValue = { reflected: "must-not-appear" };
-            const fixedDiagnostic =
-                /^The server returned an invalid retired runtime identity configuration value$/;
-
-            expect(() => parseLegacyConfigUpdate({ [key]: invalidValue })).toThrow(fixedDiagnostic);
-            expect(() => parseLegacyConfigSnapshot({
-                ...validConfigSnapshot(),
-                [key]: invalidValue
-            })).toThrow(fixedDiagnostic);
-        }
-    );
-
-    it("privately discards valid retired Zrok fields from snapshots and updates", () => {
-        for (const retiredValues of [
-            retiredZrokConfig,
-            {
-                zrokReserveTunnel: false,
-                zrok_reserve_tunnel: true,
-                zrokReservedName: "",
-                zrok_reserved_name: ""
-            }
-        ]) {
-            const snapshot = parseLegacyConfigSnapshot({
-                ...validConfigSnapshot(),
-                ...retiredValues
-            });
-            const update = parseLegacyConfigUpdate(retiredValues);
-
-            expect(snapshot.values).toEqual(validConfigSnapshot());
-            expect(snapshot.quarantinedKeys).toEqual([]);
-            expect(update).toEqual({ values: {}, quarantinedKeys: [] });
-            expect(configItems(update.values)).toEqual([]);
-        }
-        expect(isConfigKey("zrok_reserve_tunnel")).toBe(false);
-        expect(isConfigKey("zrok_reserved_name")).toBe(false);
-    });
-
-    it.each([
-        ["zrokReserveTunnel", undefined],
-        ["zrok_reserve_tunnel", "true"],
-        ["zrokReservedName", undefined],
-        ["zrok_reserved_name", { reflected: "ZROK_RETIRED_CANARY" }]
-    ])("rejects malformed retired Zrok field %s with a fixed diagnostic", (key, invalidValue) => {
-        const fixedDiagnostic = /^The server returned an invalid retired Zrok configuration value$/;
-
-        expect(() => parseLegacyConfigUpdate({ [key]: invalidValue })).toThrow(fixedDiagnostic);
-        expect(() => parseLegacyConfigSnapshot({
-            ...validConfigSnapshot(),
-            [key]: invalidValue
-        })).toThrow(fixedDiagnostic);
+        expect(snapshot.quarantinedKeys).toEqual(Object.keys(retired).sort());
+        expect(update).toEqual({ values: {}, quarantinedKeys: Object.keys(retired).sort() });
+        for (const key of Object.keys(retired)) expect(isConfigKey(key)).toBe(false);
     });
 
     it.each([

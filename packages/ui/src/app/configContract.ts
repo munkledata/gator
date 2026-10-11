@@ -53,45 +53,7 @@ export type ConfigItem = {
 
 type ValueGuard = (value: unknown) => boolean;
 
-const isBoolean: ValueGuard = value => typeof value === 'boolean';
 const isString: ValueGuard = value => typeof value === 'string';
-const oneOf =
-    <T extends string>(values: readonly T[]): ValueGuard =>
-    (value: unknown): boolean =>
-        typeof value === 'string' && values.includes(value as T);
-
-const hasOnlyKeys = (value: Record<string, unknown>, allowed: readonly string[]): boolean =>
-    Object.keys(value).every(key => allowed.includes(key));
-
-const isOptionalString = (value: unknown): boolean => value === undefined || typeof value === 'string';
-
-const isPublicNotificationConfig: ValueGuard = value => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const notifications = value as Record<string, unknown>;
-    if (
-        !hasOnlyKeys(notifications, ['defaultProvider', 'fcm', 'webpush']) ||
-        !oneOf(['fcm', 'webpush'] as const)(notifications.defaultProvider) ||
-        !notifications.fcm ||
-        typeof notifications.fcm !== 'object' ||
-        Array.isArray(notifications.fcm) ||
-        !notifications.webpush ||
-        typeof notifications.webpush !== 'object' ||
-        Array.isArray(notifications.webpush)
-    )
-        return false;
-
-    const fcm = notifications.fcm as Record<string, unknown>;
-    const webpush = notifications.webpush as Record<string, unknown>;
-    return (
-        hasOnlyKeys(fcm, ['enabled', 'oauthClientId']) &&
-        typeof fcm.enabled === 'boolean' &&
-        isOptionalString(fcm.oauthClientId) &&
-        hasOnlyKeys(webpush, ['enabled', 'vapidPublicKey', 'vapidSubject']) &&
-        typeof webpush.enabled === 'boolean' &&
-        isOptionalString(webpush.vapidPublicKey) &&
-        isOptionalString(webpush.vapidSubject)
-    );
-};
 
 /**
  * Positive reviewed allowlist. Write-only secrets are intentionally present so controls may stage
@@ -101,10 +63,7 @@ export const CONFIG_VALUE_GUARDS: Readonly<Record<ConfigKey, ValueGuard>> = {
     ...CONFIG_DASHBOARD_VALUE_GUARDS,
     password: isString,
     cloudflare_ddns_api_token: isString,
-    message_backup_smb_password: isString,
-    // Legacy responses retain the existing permissive nested-object check; the wire client
-    // checks captured own data properties before a value reaches this adapter.
-    notifications: isPublicNotificationConfig
+    message_backup_smb_password: isString
 };
 
 const CONFIG_KEYS = new Set<string>(Object.keys(CONFIG_VALUE_GUARDS));
@@ -113,31 +72,6 @@ const WRITE_ONLY_CONFIG_KEYS = new Set<ConfigKey>([
     'cloudflare_ddns_api_token',
     'message_backup_smb_password'
 ]);
-
-// One-release read-only adapter for responses from daemons that still project runtime identity
-// through configuration. Valid historical values are deliberately discarded rather than entering
-// Redux or quarantine diagnostics; malformed known fields still invalidate the whole response.
-const RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS = new Set([
-    'computerId',
-    'computer_id',
-    'detectedImessage',
-    'detected_imessage'
-]);
-
-const INVALID_RETIRED_RUNTIME_IDENTITY_RESPONSE =
-    'The server returned an invalid retired runtime identity configuration value';
-
-// One-release read-only adapter for old daemons that still return retired reserved-share settings.
-// Valid historical values are discarded; malformed values fail the whole response without reflecting
-// their key or contents into logs or UI diagnostics.
-const RETIRED_ZROK_CONFIG_GUARDS: Readonly<Record<string, ValueGuard>> = {
-    zrokReserveTunnel: isBoolean,
-    zrok_reserve_tunnel: isBoolean,
-    zrokReservedName: isString,
-    zrok_reserved_name: isString
-};
-
-const INVALID_RETIRED_ZROK_RESPONSE = 'The server returned an invalid retired Zrok configuration value';
 
 /** Canonical spellings are forbidden too, even though the route contract excludes them. */
 const CANONICAL_WRITE_ONLY_CONFIG_KEY_MAP = CONFIG_SECRET_KEY_MAP;
@@ -217,21 +151,6 @@ function parseConfigRecord(input: unknown, requireSnapshot: boolean): ParsedConf
     const legacyValues: ConfigState = {};
     const quarantinedKeys: string[] = [];
     for (const [key, value] of Object.entries(source)) {
-        const retiredZrokGuard = Object.prototype.hasOwnProperty.call(RETIRED_ZROK_CONFIG_GUARDS, key)
-            ? RETIRED_ZROK_CONFIG_GUARDS[key]
-            : undefined;
-        if (retiredZrokGuard) {
-            if (!retiredZrokGuard(value)) {
-                throw new Error(INVALID_RETIRED_ZROK_RESPONSE);
-            }
-            continue;
-        }
-        if (RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS.has(key)) {
-            if (typeof value !== 'string') {
-                throw new Error(INVALID_RETIRED_RUNTIME_IDENTITY_RESPONSE);
-            }
-            continue;
-        }
         const directKey = isConfigKey(key) ? key : undefined;
         const canonicalKey = ownMappedConfigKey(CANONICAL_CONFIG_KEY_MAP, key);
         const forbiddenCanonicalKey = ownMappedConfigKey(CANONICAL_WRITE_ONLY_CONFIG_KEY_MAP, key);

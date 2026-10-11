@@ -1933,25 +1933,6 @@ test("config client preserves reviewed private keys while detaching input and fu
     assert.equal(read.socketPort, SANITIZED_CONFIG_FIXTURE.socketPort);
 });
 
-test("config client privately strips valid retired fields from old read and update responses", async () => {
-    const legacyResponse = {
-        ...SANITIZED_CONFIG_FIXTURE,
-        ...retiredConfigValues
-    };
-    const client = createAdminContractClient(async () => legacyResponse);
-
-    const read = await client.getConfig();
-    const updated = await client.updateConfig({ setup_state: "complete" });
-
-    assertDetachedEqual(read, SANITIZED_CONFIG_FIXTURE);
-    assertDetachedEqual(updated, SANITIZED_CONFIG_FIXTURE);
-    for (const retiredKey of retiredConfigKeys) {
-        assert.equal(Object.hasOwn(read, retiredKey), false, retiredKey);
-        assert.equal(Object.hasOwn(updated, retiredKey), false, retiredKey);
-        assert.equal(Object.hasOwn(legacyResponse, retiredKey), true, retiredKey);
-    }
-});
-
 test("config update rejects hostile and non-JSON input before transport without reflection", async () => {
     let getterReads = 0;
     const accessor = Object.defineProperty({}, "PRIVATE_CONFIG_INPUT_ACCESSOR", {
@@ -2058,6 +2039,11 @@ test("config results reject strict-shape drift and hostile graphs with fixed pri
                 }
             }
         },
+        // No shipped daemon returns a retired field, so even a well-typed one is now drift.
+        ...retiredConfigKeys.map(key => ({
+            ...SANITIZED_CONFIG_FIXTURE,
+            [key]: retiredConfigValues[key]
+        })),
         ...retiredConfigKeys.map(key => ({
             ...SANITIZED_CONFIG_FIXTURE,
             [key]: { privateValue: "PRIVATE_CONFIG_OUTPUT_RETIRED" }
