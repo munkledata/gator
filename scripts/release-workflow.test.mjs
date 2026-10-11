@@ -10,6 +10,9 @@ const releaseWorkflowSource = readFileSync(releaseWorkflowUrl, "utf8");
 const releaseWorkflow = parse(releaseWorkflowSource);
 const rootPackage = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const serverPackage = JSON.parse(readFileSync(new URL("../packages/server/package.json", import.meta.url), "utf8"));
+const sidecarGoVersion = /^go ([0-9]+\.[0-9]+\.[0-9]+)$/m.exec(
+    readFileSync(new URL("../packages/rcs-sidecar/go.mod", import.meta.url), "utf8")
+)?.[1];
 
 test("production release candidate retains the enforced reusable-CI and draft-last graph", () => {
     assert.equal(releaseWorkflow.name, "Production release candidate");
@@ -104,7 +107,11 @@ test("production release binds the exact RCS Corresponding Source asset before s
     });
     assert.match(build.steps[sourceIndex].run, /prepare-rcs-corresponding-source\.mjs/);
     assert.match(build.steps[sourceIndex].run, /--source-date-epoch "\$SOURCE_DATE_EPOCH"/);
-    assert.match(build.steps[sourceIndex].run, /go1\.25\.14/);
+    assert.match(sidecarGoVersion, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+    assert.ok(
+        build.steps[sourceIndex].run.includes(`= "go${sidecarGoVersion}" ]`),
+        "the release checks go.mod's Go version"
+    );
     assert.equal(build.steps[sourceIndex].id, "rcs-source");
     assert.match(build.steps[sourceIndex].run, /shasum -a 256 "\$RCS_SOURCE"/);
 

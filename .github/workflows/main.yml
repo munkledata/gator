@@ -189,7 +189,7 @@ jobs:
                   RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
               run: |
                   set -euo pipefail
-                  [ "$(go version | awk '{print $3}')" = "go1.25.14" ]
+                  [ "$(go version | awk '{print $3}')" = "go1.26.9" ]
                   node scripts/prepare-rcs-corresponding-source.mjs \
                     --output "$RCS_SOURCE" \
                     --tag "$RELEASE_TAG" \

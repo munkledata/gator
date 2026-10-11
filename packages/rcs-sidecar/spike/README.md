@@ -17,7 +17,7 @@ distributed.
 
 ## Prerequisites
 
-- Go ≥ 1.25 (built/tested with go1.26).
+- Go 1.26.9 or newer (`go.mod` pins the version).
 - The **target Android phone** signed into the Google account you'll use, with Google Messages
   installed. If SMS/MMS should ride the bridge too, Google Messages must be the default SMS app.
 

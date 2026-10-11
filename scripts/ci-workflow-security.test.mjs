@@ -6,6 +6,12 @@ import { parse } from "yaml";
 const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
 const localNodeVersion = readFileSync(new URL("../.nvmrc", import.meta.url), "utf8").trim();
 const rootPackage = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const sidecarGoVersion = /^go ([0-9]+\.[0-9]+\.[0-9]+)$/m.exec(
+    readFileSync(new URL("../packages/rcs-sidecar/go.mod", import.meta.url), "utf8")
+)?.[1];
+const nativeManifest = JSON.parse(
+    readFileSync(new URL("../packages/server/appResources/native-binary-manifest.json", import.meta.url), "utf8")
+);
 const pinnedNpmVersion = rootPackage.devEngines.packageManager.version;
 const activatePinnedNpm = {
     name: "Activate pinned npm",
@@ -854,10 +860,10 @@ test("CI rebuilds the packaged RCS sidecar from the canonical vendored source tr
     const go = jobBlock("go");
     const verification = go.indexOf("name: Verify packaged RCS sidecar matches this source tree");
     const spike = go.indexOf("name: Vet and scan retained RCS spike");
-    const vendor =
-        "GOTOOLCHAIN=go1.25.14 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor";
-    const build =
-        "GOTOOLCHAIN=go1.25.14 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false";
+    // The toolchain comes from go.mod, so a Go upgrade cannot leave CI or the native manifest behind.
+    assert.match(sidecarGoVersion, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+    const vendor = `GOTOOLCHAIN=go${sidecarGoVersion} GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor`;
+    const build = `GOTOOLCHAIN=go${sidecarGoVersion} GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false`;
 
     assert.ok(verification > go.indexOf("name: Vet and test RCS sidecar"));
     assert.ok(spike > verification);
@@ -867,4 +873,6 @@ test("CI rebuilds the packaged RCS sidecar from the canonical vendored source tr
         go.slice(verification, spike),
         /cmp "\$RUNNER_TEMP\/gator-rcs-build\/gator-rcs" \.\.\/server\/appResources\/macos\/daemons\/gator-rcs\/arm64\/gator-rcs/
     );
+    const rcs = nativeManifest.files.find(file => file.product === "gator-rcs");
+    assert.equal(rcs.provenance.buildCommand, `${vendor} && ${build} -o <output> .`);
 });

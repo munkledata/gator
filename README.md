@@ -93,7 +93,7 @@ deferred recovery/hard-delete cases are recorded under `FEATURE-08` in
 - **Apple Silicon Mac running macOS 15 or later** (Intel development/runtime is unsupported; the
   daemon reads the local Messages database and uses ARM64 macOS-only native modules)
 - **Git** and **Git LFS** (`brew install git-lfs` on macOS)
-- **Go 1.25.14 or newer** and **Python 3**: `npm test` also runs the RCS sidecar's Go tests
+- **Go 1.26.9 or newer** and **Python 3**: `npm test` also runs the RCS sidecar's Go tests
   (`packages/rcs-sidecar/go.mod` sets the Go version) and one Python test file
 
 > Use **npm**, not Yarn — Yarn can hit native-build errors on this project.

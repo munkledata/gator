@@ -234,22 +234,33 @@ All of the packages below are development-only; the shipped application contains
 
 Result on 2026-10-11 with npm 11.19.0: full audit 0, runtime audit 0, `npm ls --all` clean.
 
-### Go module reachability decision and maintenance ownership
+### Go toolchain migration — GO-MAINT-01 closed (2026-10-11)
 
-On 2026-10-02, the pinned Go 1.25.14 sidecar scan reports **zero affected symbols and zero
-affected imported packages**, with three findings only in unused parts of `golang.org/x/crypto`
-0.55.0: [GO-2026-6354](https://pkg.go.dev/vuln/GO-2026-6354),
-[GO-2026-6355](https://pkg.go.dev/vuln/GO-2026-6355), and
-[GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932). The application does not import the affected
-SSH or OpenPGP packages. The SSH fixes start at 0.56.0; that module and 0.57.0 require Go 1.26,
-as verified from their published `go.mod` files. OpenPGP has no fixed version.
+On 2026-10-02 the Go 1.25.14 sidecar scan found no reachable vulnerabilities, so GO-MAINT-01 kept that
+toolchain until 2026-10-16. On 2026-10-08 Go published 13 standard-library vulnerabilities that affect
+Go 1.25.14 and are fixed only in Go 1.26.9 and 1.27.2; Go 1.25 no longer receives fixes. On 2026-10-11
+`govulncheck` v1.6.0 reported nine of them as called by both RCS modules: [GO-2026-6603](https://pkg.go.dev/vuln/GO-2026-6603), [GO-2026-6605](https://pkg.go.dev/vuln/GO-2026-6605), [GO-2026-6607](https://pkg.go.dev/vuln/GO-2026-6607), [GO-2026-6608](https://pkg.go.dev/vuln/GO-2026-6608), [GO-2026-6610](https://pkg.go.dev/vuln/GO-2026-6610), [GO-2026-6611](https://pkg.go.dev/vuln/GO-2026-6611), [GO-2026-6612](https://pkg.go.dev/vuln/GO-2026-6612), [GO-2026-6613](https://pkg.go.dev/vuln/GO-2026-6613) and [GO-2026-6617](https://pkg.go.dev/vuln/GO-2026-6617). They are in
+`net/http` (HTTP/1 and HTTP/2), `crypto/tls` and `net/textproto`; the five HTTP/2 issues also affect
+`golang.org/x/net` before 0.60.0.
 
-Retain the current pin for this repair rather than silently changing the admitted native build
-toolchain. This is a time-bounded module-level exception, not a finding-free module inventory.
-**Owner:** Gator repository maintainer. **Follow-up:** GO-MAINT-01, migrate the supported Go toolchain
-and coordinated module graph, then rebuild and re-admit the sidecar through source equivalence and
-native-manifest checks. **Review/expiry:** 2026-10-16. Any new import or reachable vulnerable symbol
-invalidates this decision immediately. Repeat reachability checks for both retained Go modules.
+Both modules now declare **Go 1.26.9** and require `golang.org/x/net` **0.60.0**. `go get` raised the
+companions that release needs: `golang.org/x/crypto` 0.55.0 → 0.57.0 (which also contains the SSH
+fixes for GO-2026-6354 and GO-2026-6355), `golang.org/x/sys` 0.47.0 → 0.48.0 and `golang.org/x/text`
+0.41.0 → 0.42.0. `go.mau.fi/mautrix-gmessages` stays at 0.2605.0. After the change `govulncheck`
+reports no called vulnerabilities in either module. The only remaining finding is
+[GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932), the unmaintained `golang.org/x/crypto/openpgp`
+package, which neither module imports and which has no fix.
+
+gator-rcs was rebuilt with the manifest's recipe and `GOTOOLCHAIN=go1.26.9`, after the same recipe with
+Go 1.25.14 had reproduced the previous binary byte for byte. Two independent builds are identical
+(sha256 `4783f129…`, 16,943,874 bytes; the previous binary was 13,938,498 bytes, mostly because Go 1.26
+writes a larger function table). In a throwaway sandbox the new binary reported its port, listened
+only on 127.0.0.1, answered 401 without the bearer and 200 with it, had no `GET /session`, and exited
+when its stdin closed, exactly like the previous binary.
+
+**Owner:** Gator repository maintainer. **Follow-up:** Go 1.26 receives fixes until Go 1.28 is released
+(expected February 2027). Move both modules to a supported release before then, and run `govulncheck`
+on both retained Go modules at every weekly review.
 
 The repository maintainer reviews npm/Go registry versions, primary maintainer advisories and runtime
 support dates weekly and before selecting any candidate. Record the date and result here, assign
