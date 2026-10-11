@@ -363,20 +363,28 @@ if (command === "audit" && args.includes("--omit=dev")) process.exitCode = 1;
 });
 
 test("a reported vulnerability fails even when the audit incorrectly exits zero", () => {
+    // A clean audit needs both an empty vulnerability list and a zero total, so each counts alone.
+    const reported = [
+        { list: { fixture: { name: "fixture", severity: "low" } }, total: 1 },
+        { list: { fixture: { name: "fixture", severity: "low" } }, total: 0 },
+        { list: {}, total: 1 }
+    ];
     for (const flagged of ["runtimeAudit", "fullAudit"]) {
-        const run = (_command, args) => {
-            const payload = validPayload(args);
-            // The collector passes each report's own args array, so this finds the report being run.
-            if (DEPENDENCY_REPORTS.find(report => report.args === args).key === flagged) {
-                payload.vulnerabilities = { fixture: { name: "fixture", severity: "low" } };
-                payload.metadata.vulnerabilities.total = 1;
-            }
-            return { status: 0, stdout: JSON.stringify(payload) };
-        };
-        const outcome = collectDependencyReports(temporaryOutput(), { run });
-        const result = outcome.results.find(candidate => candidate.key === flagged);
-        assert.equal(result.exitCode, 0);
-        assert.equal(result.validJson, true);
-        assert.equal(outcome.ok, false);
+        for (const { list, total } of reported) {
+            const run = (_command, args) => {
+                const payload = validPayload(args);
+                // The collector passes each report's own args array, so this finds the report being run.
+                if (DEPENDENCY_REPORTS.find(report => report.args === args).key === flagged) {
+                    payload.vulnerabilities = list;
+                    payload.metadata.vulnerabilities.total = total;
+                }
+                return { status: 0, stdout: JSON.stringify(payload) };
+            };
+            const outcome = collectDependencyReports(temporaryOutput(), { run });
+            const result = outcome.results.find(candidate => candidate.key === flagged);
+            assert.equal(result.exitCode, 0);
+            assert.equal(result.validJson, true);
+            assert.equal(outcome.ok, false);
+        }
     }
 });

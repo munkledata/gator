@@ -75,14 +75,18 @@ codesign --verify --deep --strict "$APP" && echo "signature ok"
 ```
 
 The metadata must show the new version, the commit in `$COMMIT` and `"sourceDirty": false`. Also
-make sure the build holds this release's daemon code: pick a quoted string, such as a new log
-message, from `git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src`
-(`git tag -l 'production/*'` lists the deploy tags). The first line below counts it in the built
-daemon and must not print 0. The other two zip the app outside the repository and print the zip's
-checksum.
+make sure the build holds this release's daemon: the first line below counts the version stamp that
+every daemon build carries and must not print 0. If
+`git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src` is not empty
+(`git tag -l 'production/*'` lists the deploy tags), also pick a quoted string from it, such as a new
+log message, and count it the same way; an empty diff, as for 2.0.17, means there is no new daemon
+code to look for. For a release that changes gator-rcs, the second line must show the Go version in
+`packages/rcs-sidecar/go.mod`. The last two lines zip the app outside the repository and print the
+zip's checksum.
 
 ```bash
-grep -c '<the new string>' "$APP/Contents/Resources/bbd/daemon-entry.cjs"
+grep -cF "\"$VERSION-bbd\"" "$APP/Contents/Resources/bbd/daemon-entry.cjs"
+go version -m "$APP/Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs" | head -1
 ditto -c -k --keepParent "$APP" "$HOME/Gator-$VERSION.zip"
 shasum -a 256 "$HOME/Gator-$VERSION.zip"
 ```
@@ -144,6 +148,10 @@ The four lines show, in order:
 - the size of `startup-error.log`: note it for step 9;
 - the Gator main PID: expect exactly one.
 
+Also note what the dashboard's Google Messages (RCS) page shows now, Paired and Connected or not, so
+that step 9 can tell a deploy problem from an RCS outage that was already there (such as one of
+Google's 401 bursts).
+
 If the watchdog is loaded, boot it out first (section 1), because it could reopen Gator during the
 swap.
 
@@ -202,6 +210,17 @@ Good looks like: one Gator main process, `gator-rcs`, `caffeinate -i -m -s -w <d
 **Keep macOS Awake** is on, local ping `HTTP 200`, at least one `chat.db` handle,
 `startup-error.log` no bigger than in step 5, and no new `[error]` or `[fatal]` lines in bbd.log.
 
+About a minute after opening, check RCS too, because a sidecar that cannot reach Google passes every
+check above: the dashboard's Google Messages page shows Paired and Connected (unless it was already
+down in step 5), and the command below prints no line from after the opening time. Most of these
+lines are `[warn]` lines, which the rule above does not catch. For a release that rebuilds gator-rcs
+(2.0.17 does, with a new Go), this and the RCS messages in step 10 are the only checks that its
+network code reaches Google.
+
+```bash
+grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed' ~/Library/Logs/Gator/bbd.log | tail -5
+```
+
 **10. Re-grant Contacts (at the Mac's screen).** An ad-hoc signature identifies the app by a hash
 of its exact code, so to macOS every new build is a different app, and privacy grants tied to the
 old one may stop applying. Contacts has failed here since the 2026-10-04 install (each phone
@@ -220,7 +239,8 @@ that **Home → Service Status** does not show `chat-database` as Unhealthy (see
 [Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
 Then send one test message from the phone and check that it arrives. If it does not, or a "Gator
 wants to control Messages" prompt appears, turn on Gator → Messages under System Settings → Privacy
-& Security → Automation at the Mac's screen.
+& Security → Automation at the Mac's screen. If the release rebuilt gator-rcs, also send one RCS
+message from the Gator app and one from Google Messages on the phone, and check that each arrives.
 
 **11. Record it (build Mac).**
 
@@ -241,6 +261,9 @@ It refuses unless `/Applications/Gator.app` is that version. Then it quits Gator
 folder alone. If the older app cannot start because the newer one changed its databases, quit it
 (stop.sh with its PID) and use the runbook's
 [restore block](OPERATOR_RUNBOOK.md#restore-or-rollback-application-state) with the step 7 backup.
+Do the same if the dashboard misbehaves after going back to an older Electron (for example from
+2.0.17's Electron 44 to 2.0.16's Electron 42): an older Chromium may not read the browser data a
+newer one wrote. Gator's own databases are not affected by that.
 
 **13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so
 there is no quick way back afterwards. A failed backup attempt leaves a folder ending in

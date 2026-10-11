@@ -1230,7 +1230,7 @@ function registerRendererBridgeHandlers(): void {
         "open-automation-preferences": () => sysPref("Privacy_Automation"),
         "open-notification-preferences": () =>
             shell.openExternal("x-apple.systempreferences:com.apple.preference.notifications"),
-        // Native folder picker (used by the Find My key-import card). Returns the chosen path or null.
+        // Native folder picker (Find My key import and the Message Backup folder field). Returns the path or null.
         "pick-folder": () => {
             const picked = dialog.showOpenDialogSync({ properties: ["openDirectory"] });
             return { path: picked && picked.length > 0 ? picked[0] : null };

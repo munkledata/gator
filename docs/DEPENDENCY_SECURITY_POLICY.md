@@ -219,12 +219,13 @@ All of the packages below are development-only; the shipped application contains
 - `http-cache-semantics` 4.2.0 → **4.3.0**, inside `cacheable-request`'s `^4.0.0`. 4.3.0 is outside the
   advisory's published range (`<= 4.2.0`), but the advisory is disputed upstream and the `max-stale`
   code is unchanged in 4.3.0. The HTTP cache stays dormant here: Got creates `cacheable-request` only
-  for a truthy `cache` option, which neither electron-builder nor this repository supplies. If the
-  advisory's range is widened, the full audit fails again; review it then.
+  for a truthy `cache` option, which neither electron-builder nor this repository supplies. Turning on
+  an HTTP response cache for builder downloads needs a new review. If the advisory's range is
+  widened, the full audit fails again; review it then.
 - `source-map-js` 1.2.1 → **1.2.2**, inside `^1.2.1`: the patched release for
   [GHSA-68fv-2mgg-jv7q](https://github.com/advisories/GHSA-68fv-2mgg-jv7q) (high).
 - The root `package.json` `overrides` pins `global-agent` to **4.1.3** (from 3.0.0). This removes
-  `roarr` and `sprintf-js` 1.1.3, which has
+  `roarr`, the deprecated `boolean` 3.2.0 and `sprintf-js` 1.1.3, which has
   [GHSA-hp3w-g68c-fv3c](https://github.com/advisories/GHSA-hp3w-g68c-fv3c) (moderate) and no fixed
   release. Forcing a different major version needs its own review. This one is accepted because
   builder's `@electron/get` 3.1.0 loads global-agent only in `initializeProxy()`, which runs only when
@@ -272,8 +273,10 @@ shell's Babel target (`electron: "44"`) and the packaged-app verifier pin the sa
 root test checks that the package, the packager and the verifier agree. Electron 44 links ANGLE into
 the framework, so `libEGL.dylib` and `libGLESv2.dylib` are no longer in the bundle and the verifier
 no longer expects them. Its other breaking changes (the renderer clipboard API, login-item fields,
-Unity, and a macOS 13 floor below Gator's own 15.0) touch nothing Gator uses; Electron 43's new
-default folder for file dialogs affects only the Find My key-import picker. `better-sqlite3` loads
+Unity, and a macOS 13 floor below Gator's own 15.0) touch nothing Gator uses. Electron 43 makes the
+native folder picker open in Downloads when no folder is given, and macOS no longer reopens the last
+folder used; this affects both features that use the shell's one `pick-folder` dialog, the Find My
+key import and the Message Backup "Browse…" button. `better-sqlite3` loads
 one Node-API prebuild under both Node and Electron, and `package:smoke` rebuilds the two Mac addons
 (`node-mac-contacts`, `node-mac-permissions`) for ABI 149. Electron's installer still uses
 `@electron/get` 5, so the global-agent override above does not apply to it. **Next forced upgrade:**
@@ -363,7 +366,7 @@ changes in an unrelated repository-wide whitespace and quote rewrite.
 
 Electron Builder's current graph still carries nested `@electron/asar` 3.4.1 through
 `app-builder-lib`, `@electron/universal`, and `electron-winstaller`; its packaging utilities also
-retain deprecated `glob` 7, `inflight` 1, `rimraf` 2, and `boolean` 3 transitively. These are neither
+retain deprecated `glob` 7, `inflight` 1, and `rimraf` 2 transitively. These are neither
 direct dependencies nor vulnerability exceptions, and overriding CommonJS consumers to the ESM-only
 ASAR 4 release would be unsafe. The direct verifier nevertheless uses ASAR 4.3.0. Revisit the residue
 when Electron Builder adopts ASAR 4, and then update the verifier's archive-range policy if the new

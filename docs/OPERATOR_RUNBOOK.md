@@ -649,7 +649,6 @@ for a permission prompt on the Mac's screen. Then wait until
       scheduled-send-idempotency.db \
       Cookies \
       DIPS \
-      SharedStorage \
       "Trust Tokens"
     do
       database_path="${directory}/${database}"
@@ -672,7 +671,6 @@ for a permission prompt on the Mac's screen. Then wait until
       scheduled-send-idempotency.db \
       Cookies \
       DIPS \
-      SharedStorage \
       "Trust Tokens"
     do
       database_path="${directory}/${database}"
@@ -753,15 +751,21 @@ only read-only handles held by Spotlight's indexer (`mdworker`); any other proce
 handle, or any `lsof` warning still stops the backup. `-wal`/`-shm` files beside the copy's
 databases belong to the copy, so keep them.
 
-The eight names in the example are the Gator 2.0.15 and 2.0.16 layout: 2.0.16 adds no SQLite file
-and keeps Electron 42.11.10, and the stopped copy taken before the 2.0.16 install on 2026-10-10
-passed 8 of 8. Chromium can also keep a cache database, `Shared Dictionary/db`, which is copied with
-the folder but not required or checked. Before using the block with a newer release, especially one
-with a new Electron, list the SQLite files in a finished copy and add any new name to the lists in
-both the backup and the restore block:
+The seven names in the example are the layout Gator requires from 2.0.17 on. 2.0.17 moves to
+Electron 44.7.0 (Chromium 152), which no longer has Chromium's Shared Storage feature, so a new state
+folder never contains `SharedStorage`. A folder used under Electron 42 may still hold an unused
+`SharedStorage` file, because Electron 44 does not delete it. Like `Shared Dictionary/db` and
+Electron 44's `declarative_performance_observer.db`, it is copied with the folder but not required or
+checked. (The stopped copy taken before the 2.0.16 install on 2026-10-10 passed the eight checks of
+that time, which still included `SharedStorage`.) When a release changes Electron, list the SQLite
+files in a finished copy and, in both the backup and the restore block, add any new name and remove
+any name that release no longer creates. If the block refuses because a database is missing, list
+the files in the stopped live folder instead (the second command); `file` reads only the first bytes
+of each file and does not open the databases:
 
 ```bash
 find "/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS" -type f -exec /usr/bin/file {} + | grep 'SQLite 3.x database'
+find "$HOME/Library/Application Support/gator-server" -type f -exec /usr/bin/file {} + | grep 'SQLite 3.x database'
 ```
 
 A successful copy does not prove vaulted credentials can be decrypted: the original login-Keychain
@@ -769,7 +773,7 @@ data key must still be present. Never delete or replace the Gator secrets data-k
 diagnosing a backup.
 
 The `.incomplete` directory prevents an interrupted or failed check from looking like a completed
-backup. Rename it only after all eight checks pass. If any process, open handle (other than
+backup. Rename it only after all seven checks pass. If any process, open handle (other than
 Spotlight's brief read-only reads), transient runtime entry, missing database, or database check
 remains, stop and preserve the incomplete copy for diagnosis; do not upgrade or overwrite the last
 known-good backup.
@@ -897,7 +901,6 @@ database there cannot block the restore.
       scheduled-send-idempotency.db \
       Cookies \
       DIPS \
-      SharedStorage \
       "Trust Tokens"
     do
       database_path="${directory}/${database}"
@@ -920,7 +923,6 @@ database there cannot block the restore.
       scheduled-send-idempotency.db \
       Cookies \
       DIPS \
-      SharedStorage \
       "Trust Tokens"
     do
       database_path="${directory}/${database}"
@@ -1012,7 +1014,7 @@ database there cannot block the restore.
 
 The structural source check and separate staging copy keep the retained backup out of the SQLite and
 publication paths and prevent a partial copy from becoming live state. Rename the current state only
-after the source has all eight safe database files and the staging copy passes all eight integrity
+after the source has all seven safe database files and the staging copy passes all seven integrity
 checks. If the staging rename fails cleanly with its source unchanged and the live path still absent,
 the publication block attempts an exact automatic rollback. If that recovery move fails, it stops
 critical with the preserved state retained. An ambiguous move result stops for manual inspection and
