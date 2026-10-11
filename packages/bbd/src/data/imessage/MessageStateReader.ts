@@ -15,6 +15,11 @@ const validGuid = (value: unknown): value is string =>
 const compareGuid = (left: string, right: string): number => Buffer.compare(Buffer.from(left), Buffer.from(right));
 
 /** Strict authority for the new protocol. Legacy readers keep their existing degraded-read behavior. */
+/** One GUID's standing in the source: active in exactly one chat, absent, or ambiguous. */
+export type MessagePresence =
+    | { guid: string; state: "active"; chatGuid: string }
+    | { guid: string; state: "absent" | "ambiguous" };
+
 export class MessageStateReader {
     readonly #db: Database.Database;
     readonly available: boolean;
@@ -136,6 +141,54 @@ export class MessageStateReader {
                 }
                 return { deleted: [...deleted.values()], restored };
             })();
+        } catch (error) {
+            if (error instanceof MessageStateError) throw error;
+            throw unavailable();
+        }
+    }
+
+    /**
+     * Name each GUID active in exactly one chat, absent (no source row, only Recently Deleted, or
+     * no chat), or ambiguous (several source rows or several active chats), in request order. Call
+     * inside one source snapshot; each statement binds at most 250 GUIDs.
+     */
+    readPresence(guids: readonly string[]): MessagePresence[] {
+        if (!this.available || !this.#db.open) throw unavailable();
+        try {
+            const found = new Map<string, { identities: bigint; recoverable: boolean; chats: Set<string> }>();
+            for (let start = 0; start < guids.length; start += 250) {
+                const batch = guids.slice(start, start + 250);
+                const rows = this.#db
+                    .prepare(
+                        `SELECT m.guid,m.identityCount,c.guid AS chatGuid,
+                            EXISTS(SELECT 1 FROM chat_recoverable_message_join r WHERE r.message_id=m.messageRowId) AS recoverable
+                        FROM (SELECT ROWID AS messageRowId,guid,COUNT(*) OVER(PARTITION BY guid) AS identityCount
+                            FROM message WHERE guid IN (${batch.map(() => "?").join(",")})) m
+                        LEFT JOIN chat_message_join j ON j.message_id=m.messageRowId
+                        LEFT JOIN chat c ON c.ROWID=j.chat_id`
+                    )
+                    .safeIntegers()
+                    .all(...batch) as { guid: unknown; identityCount: bigint; chatGuid: unknown; recoverable: bigint }[];
+                for (const row of rows) {
+                    if (!validGuid(row.guid) || (row.chatGuid !== null && !validGuid(row.chatGuid))) throw unavailable();
+                    const entry = found.get(row.guid) ?? {
+                        identities: row.identityCount,
+                        recoverable: false,
+                        chats: new Set<string>()
+                    };
+                    if (row.recoverable !== 0n) entry.recoverable = true;
+                    if (row.chatGuid !== null) entry.chats.add(row.chatGuid as string);
+                    found.set(row.guid, entry);
+                }
+            }
+            return guids.map((guid): MessagePresence => {
+                const entry = found.get(guid);
+                if (!entry) return { guid, state: "absent" };
+                if (entry.identities !== 1n) return { guid, state: "ambiguous" };
+                if (entry.recoverable || entry.chats.size === 0) return { guid, state: "absent" };
+                if (entry.chats.size !== 1) return { guid, state: "ambiguous" };
+                return { guid, state: "active", chatGuid: [...entry.chats][0]! };
+            });
         } catch (error) {
             if (error instanceof MessageStateError) throw error;
             throw unavailable();

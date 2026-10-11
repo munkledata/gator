@@ -351,3 +351,56 @@ test("HTTP replay remains idempotent until explicit retention requires an older 
         assert.deepEqual(atFloor.json().data.events, []);
     } finally { await f.close(); }
 });
+
+const PRESENCE = "/api/v1/sync/message-state/presence";
+
+test("HTTP batch presence answers each GUID with a typed state bound to the provider and ledger", async () => {
+    const f = fixture();
+    try {
+        const providerEpoch = f.state.providerEpoch();
+        const response = await f.post(PRESENCE, {
+            ...CONTEXT, providerEpoch, guids: ["active-a", "recently-deleted", "inactive", "absent"]
+        });
+        assert.equal(response.statusCode, 200, response.body);
+        const data = response.json().data;
+        const authority = f.state.authority();
+        assert.equal(data.providerEpoch, providerEpoch);
+        assert.equal(data.ledgerEpoch, authority.ledgerEpoch);
+        assert.equal(data.sequence, authority.head);
+        assert.deepEqual(data.results, [
+            { guid: "active-a", state: "active", chatGuid: CHAT_A },
+            { guid: "recently-deleted", state: "absent" },
+            { guid: "inactive", state: "absent" },
+            { guid: "absent", state: "absent" }
+        ]);
+        const wrongEpoch = await f.post(PRESENCE, {
+            ...CONTEXT, providerEpoch: "00000000-0000-4000-8000-000000000001", guids: ["active-a"]
+        });
+        assert.equal(wrongEpoch.statusCode, 409, wrongEpoch.body);
+        assert.equal(wrongEpoch.json().error.type, "repair_required");
+    } finally { await f.close(); }
+});
+
+test("HTTP batch presence names duplicates and multiple owners ambiguous instead of choosing one", async () => {
+    const f = fixture();
+    try {
+        f.writer.exec("INSERT INTO chat_message_join VALUES(2,1)");
+        const response = await f.post(PRESENCE, { ...CONTEXT, providerEpoch: f.state.providerEpoch(), guids: ["active-a"] });
+        assert.equal(response.statusCode, 200, response.body);
+        assert.deepEqual(response.json().data.results, [{ guid: "active-a", state: "ambiguous" }]);
+    } finally { await f.close(); }
+});
+
+test("HTTP batch presence rejects empty, oversized and repeated GUID lists and needs read scope", async () => {
+    const f = fixture();
+    try {
+        const providerEpoch = f.state.providerEpoch();
+        for (const guids of [[], Array.from({ length: 501 }, (_, index) => `g-${index}`), ["active-a", "active-a"]]) {
+            const response = await f.post(PRESENCE, { ...CONTEXT, providerEpoch, guids });
+            assert.equal(response.statusCode, 400, `${guids.length}: ${response.body}`);
+        }
+        const unscoped = await f.post(PRESENCE, { ...CONTEXT, providerEpoch, guids: ["active-a"] },
+            f.bearer(f.reduced.token));
+        assert.equal(unscoped.statusCode, 403, unscoped.body);
+    } finally { await f.close(); }
+});

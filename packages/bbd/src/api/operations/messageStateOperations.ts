@@ -4,10 +4,10 @@ import { defineContractOperation, type Operation, type OperationErrorContract } 
 import { repairSnapshotOwnerKey } from "./recoveryOperations";
 import type { MessageStateStore } from "../../data/config-db/MessageStateStore";
 
-const Sequence = z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n);
-const Identity = z.string().min(1).max(8192).refine(value => Buffer.byteLength(value, "utf8") <= 8192);
+export const MessageStateSequence = z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n);
+export const MessageStateIdentity = z.string().min(1).max(8192).refine(value => Buffer.byteLength(value, "utf8") <= 8192);
 const Context = { version: z.literal(1), provider: z.literal("imessage") };
-const EventIdentity = { sequence: Sequence, guid: Identity, chatGuid: Identity.nullable() };
+const EventIdentity = { sequence: MessageStateSequence, guid: MessageStateIdentity, chatGuid: MessageStateIdentity.nullable() };
 const Event = z.discriminatedUnion("kind", [
     z.object({ ...EventIdentity, kind: z.literal("deleted"), dateDeleted: z.number().finite().nonnegative() }).strict(),
     z.object({ ...EventIdentity, kind: z.literal("restored"), dateDeleted: z.null() }).strict()
@@ -41,7 +41,7 @@ export function buildMessageStateOperations(deps: MessageStateOperationDeps): Op
                 ...Context, providerEpoch: z.string().uuid(), ledgerEpoch: z.string().uuid(),
                 events: z.array(Event).max(MESSAGE_STATE_PAGE_LIMIT),
                 cursor: z.string().min(1).max(MESSAGE_STATE_CURSOR_MAX_LENGTH), hasMore: z.boolean(),
-                sequence: Sequence, boundary: Sequence, prunedThrough: Sequence
+                sequence: MessageStateSequence, boundary: MessageStateSequence, prunedThrough: MessageStateSequence
             }).strict(),
             errors: MESSAGE_STATE_ERRORS,
             summary: "Read ordered provider deletion and restoration transitions",
@@ -55,9 +55,9 @@ export function buildMessageStateOperations(deps: MessageStateOperationDeps): Op
             auth: true, adminOnly: true, restOnly: true, rejectHttpQuery: true,
             input: z.object({
                 ...Context, ledgerEpoch: z.string().uuid(), providerEpoch: z.string().uuid(),
-                expectedHead: Sequence, through: Sequence, maxRows: z.number().int().min(1).max(500).default(500)
+                expectedHead: MessageStateSequence, through: MessageStateSequence, maxRows: z.number().int().min(1).max(500).default(500)
             }).strict(),
-            outputSchema: z.object({ prunedThrough: Sequence, removed: z.number().int().min(0).max(500) }).strict(),
+            outputSchema: z.object({ prunedThrough: MessageStateSequence, removed: z.number().int().min(0).max(500) }).strict(),
             errors: MESSAGE_STATE_ERRORS,
             summary: "Explicitly prune a bounded event prefix; older checkpoints require repair",
             handler: (_context, input) => {

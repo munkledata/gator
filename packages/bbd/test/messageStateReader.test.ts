@@ -250,3 +250,46 @@ test("failed ledger transaction never reaches the publication callback", t => {
     assert.equal(coordinator.observeCurrent().length, 1);
     assert.equal(published.length, 1);
 });
+
+test("presence names each GUID active in its one chat, absent, or ambiguous", t => {
+    const { db, reader } = fixture(t);
+    db.exec(`INSERT INTO message VALUES(1,'active'),(2,'recently-deleted'),(3,'twin'),(4,'twin'),
+            (5,'two-chats'),(6,'no-chat');
+        INSERT INTO chat_message_join VALUES(1,1),(1,2),(1,3),(1,4),(1,5),(2,5);
+        INSERT INTO chat_recoverable_message_join VALUES(1,2,1);`);
+    assert.deepEqual(
+        reader.readPresence(["active", "recently-deleted", "twin", "two-chats", "no-chat", "never-existed"]),
+        [
+            { guid: "active", state: "active", chatGuid: "chat" },
+            { guid: "recently-deleted", state: "absent" },
+            { guid: "twin", state: "ambiguous" },
+            { guid: "two-chats", state: "ambiguous" },
+            { guid: "no-chat", state: "absent" },
+            { guid: "never-existed", state: "absent" }
+        ]
+    );
+});
+
+test("presence answers every GUID across bind-limited statements", t => {
+    const { db, reader } = fixture(t);
+    const guids = Array.from({ length: 300 }, (_, index) => `bulk-${String(index).padStart(3, "0")}`);
+    const insert = db.prepare("INSERT INTO message VALUES(?,?)");
+    const join = db.prepare("INSERT INTO chat_message_join VALUES(1,?)");
+    guids.forEach((guid, index) => {
+        if (index % 2 === 0) {
+            insert.run(index + 1, guid);
+            join.run(index + 1);
+        }
+    });
+    const results = reader.readPresence(guids);
+    assert.equal(results.length, 300);
+    assert.deepEqual(results[0], { guid: "bulk-000", state: "active", chatGuid: "chat" });
+    assert.deepEqual(results[299], { guid: "bulk-299", state: "absent" });
+    assert.equal(results.filter(row => row.state === "active").length, 150);
+});
+
+test("presence fails closed when the source database is unavailable", t => {
+    const { db, reader } = fixture(t);
+    db.close();
+    assert.throws(() => reader.readPresence(["active"]), unavailable);
+});

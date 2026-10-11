@@ -96,6 +96,7 @@ const ServerInfoResultSchema = z
         message_state_sync_version: z.literal(1).optional(),
         imessage_provider_epoch: z.string().uuid().nullable().optional(),
         supports_provider_repair_snapshot: z.boolean().optional(),
+        supports_message_state_presence: z.boolean().optional(),
         supports_rcs_send_attempt_ownership: z.boolean(),
         supports_rcs_epoch_qualified_ids: z.boolean(),
         rcs_provider_epoch: z.string().refine(isRcsProviderEpoch).nullable(),
@@ -965,7 +966,8 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                             supports_message_state_sync: epoch !== null,
                             message_state_sync_version: 1 as const,
                             imessage_provider_epoch: epoch,
-                            supports_provider_repair_snapshot: epoch !== null
+                            supports_provider_repair_snapshot: epoch !== null,
+                            supports_message_state_presence: epoch !== null
                         };
                     })(),
                     // Search is advertised only when the live schema supports message identity,

@@ -51,6 +51,8 @@ export function composeMessageState(options: {
         authority,
         providerEpoch: (): string => authority().providerEpoch,
         available: (): boolean => { try { authority(); return true; } catch { return false; } },
+        /** Positive per-GUID presence; call inside {@link readSnapshot}. */
+        readPresence: (guids: readonly string[]) => reader.readPresence(guids),
         readSnapshot: <T>(read: () => T): T => {
             sourceIdentity();
             return source.database.transaction(() => {

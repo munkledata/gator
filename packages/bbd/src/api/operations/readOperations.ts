@@ -50,7 +50,9 @@ import {
 } from "../../rcs/rcsMapping";
 import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
 import { MessageStateError } from "../../data/config-db/MessageStateStore";
-import { MESSAGE_STATE_ERRORS } from "./messageStateOperations";
+import { MESSAGE_STATE_PRESENCE_LIMIT } from "@bluebubbles/protocol";
+import { MESSAGE_STATE_ERRORS, MessageStateIdentity, MessageStateSequence } from "./messageStateOperations";
+import type { MessagePresence } from "../../data/imessage/MessageStateReader";
 
 const Pagination = {
     limit: z.coerce.number().int().min(1).max(1000).optional(),
@@ -666,6 +668,10 @@ export interface ReadOperationDeps {
     messageState?: {
         providerEpoch(): string;
         readSnapshot<T>(read: () => T): T;
+        /** Records pending source transitions so a reported sequence never precedes its answer. */
+        observe(): void;
+        authority(): { providerEpoch: string; ledgerEpoch: string; head: string };
+        readPresence(guids: readonly string[]): MessagePresence[];
     };
     /**
      * The RCS read cache (Prompt 6). When absent OR {@link ReadOperationDeps.rcsEnabled}
@@ -786,6 +792,45 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
         : undefined);
     const queryChatsContract = AdminDashboardOperations.queryChats;
     return [
+        defineContractOperation({
+            name: "get-message-state-presence", method: "POST", path: "/api/v1/sync/message-state/presence",
+            auth: true, restOnly: true, rejectHttpQuery: true,
+            input: z.object({
+                version: z.literal(1), provider: z.literal("imessage"), providerEpoch: z.string().uuid(),
+                guids: z.array(MessageStateIdentity).min(1).max(MESSAGE_STATE_PRESENCE_LIMIT)
+                    .refine(guids => new Set(guids).size === guids.length, "message GUIDs must be distinct")
+            }).strict(),
+            outputSchema: z.object({
+                version: z.literal(1), provider: z.literal("imessage"),
+                providerEpoch: z.string().uuid(), ledgerEpoch: z.string().uuid(), sequence: MessageStateSequence,
+                results: z.array(z.discriminatedUnion("state", [
+                    z.object({ guid: MessageStateIdentity, state: z.literal("active"), chatGuid: MessageStateIdentity }).strict(),
+                    z.object({ guid: MessageStateIdentity, state: z.literal("absent") }).strict(),
+                    z.object({ guid: MessageStateIdentity, state: z.literal("ambiguous") }).strict()
+                ])).max(MESSAGE_STATE_PRESENCE_LIMIT)
+            }).strict(),
+            errors: MESSAGE_STATE_ERRORS,
+            summary: "Name each message active in exactly one chat, absent, or ambiguous at a ledger position",
+            handler: (_context, input) => {
+                const state = deps.messageState;
+                if (!state) throw new MessageStateError(503, "message_state_unavailable", "message state is unavailable");
+                // Observe first and read the head before the source, so every answer is at least as
+                // new as the reported sequence and any later transition outranks it.
+                state.observe();
+                const authority = state.authority();
+                const repairRequired = () =>
+                    new MessageStateError(409, "repair_required", "message state requires provider-scoped repair");
+                if (authority.providerEpoch !== input.providerEpoch) throw repairRequired();
+                const results = state.readSnapshot(() => {
+                    if (state.providerEpoch() !== input.providerEpoch) throw repairRequired();
+                    return state.readPresence(input.guids);
+                });
+                return {
+                    version: 1 as const, provider: "imessage" as const, providerEpoch: authority.providerEpoch,
+                    ledgerEpoch: authority.ledgerEpoch, sequence: authority.head, results
+                };
+            }
+        }),
         defineContractOperation({
             name: "get-message-state-message", method: "POST", path: "/api/v1/sync/message-state/message",
             auth: true, restOnly: true, rejectHttpQuery: true,

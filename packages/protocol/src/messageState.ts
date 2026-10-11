@@ -1,6 +1,8 @@
 /** Additive negotiated synchronization for the Apple Messages source, including SMS. */
 export const MESSAGE_STATE_SYNC_VERSION = 1 as const;
 export const MESSAGE_STATE_PAGE_LIMIT = 500;
+/** Most message GUIDs one presence request may name. */
+export const MESSAGE_STATE_PRESENCE_LIMIT = 500;
 export const MESSAGE_STATE_CURSOR_MAX_LENGTH = 2048;
 
 interface MessageStateEventIdentity {

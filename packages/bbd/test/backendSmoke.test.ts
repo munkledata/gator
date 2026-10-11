@@ -1630,6 +1630,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             ["/api/v1/sync/repair-snapshot", "post", "repair-snapshot"],
             ["/api/v1/sync/message-state", "post", "sync-message-state"],
             ["/api/v1/sync/message-state/message", "post", "get-message-state-message"],
+            ["/api/v1/sync/message-state/presence", "post", "get-message-state-presence"],
             ["/api/v1/admin/sync/message-state/prune", "post", "prune-message-state"],
             ["/api/v1/admin/device-credentials", "get", "admin-list-device-credentials"],
             ["/api/v1/admin/device-credentials/issue", "post", "admin-issue-device-credential"],
@@ -1637,19 +1638,19 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         ] as const) {
             assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
         }
-        assert.equal(Object.keys(openApi.paths).length, 134, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 135, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 147, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 148, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 10, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            137,
-            "the real OperationRegistry contributes exactly 137 operations"
+            138,
+            "the real OperationRegistry contributes exactly 138 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);
