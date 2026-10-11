@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -113,6 +114,60 @@ test("operator runbook covers the repository-controlled recovery and incident bo
         sourceAt("packages/bbd/src/core/logger.ts"),
         /high-risk call sites should log reviewed metadata[\s\S]*interpolated strings and Error stacks are sanitized/i
     );
+});
+
+// The fenced bash blocks of the runbook that check Gator is stopped: the text between a ```bash
+// line and the next ``` line, when it defines assert_gator_stopped.
+const stopCheckBlocks = [...runbook.matchAll(/^```bash\n([\s\S]*?)^```$/gm)]
+    .map(match => match[1])
+    .filter(block => block.includes("assert_gator_stopped() {"));
+
+test("every runbook block that checks Gator is stopped parses and never opens the live databases", () => {
+    // The backup, restore and undo-restore blocks.
+    assert.equal(stopCheckBlocks.length, 3);
+    for (const block of stopCheckBlocks) {
+        const syntax = spawnSync("/bin/bash", ["-n"], { input: block, encoding: "utf8" });
+        assert.equal(syntax.status, 0, syntax.stderr);
+        // Opening a live database, even read-only, can create -wal/-shm files that Spotlight then
+        // opens, so the next stop check would fail. Database checks run only on copies.
+        assert.ok(!block.includes('verify_gator_databases "$GATOR_STATE_DIR"'), "the block opens the live databases");
+        assert.ok(block.includes("  blocking_state_handles() {\n"), "the block must define blocking_state_handles");
+    }
+});
+
+test("the open-handle filter skips only Spotlight's read-only handles", () => {
+    const header = "COMMAND     PID   USER   FD   TYPE DEVICE SIZE/OFF     NODE NAME";
+    // Fake lsof output that must not stop a backup.
+    const skipped = ["", `${header}\nmdworker_ 501 owner    3r   REG   1,15        2 7 /state/DIPS-shm\n`];
+    // Fake lsof output that must stop it, with the text the printed line must contain.
+    const printed = [
+        ["mdworker_ 501 owner 3u REG 1,15 2 7 /state/DIPS-shm\n", "/state/DIPS-shm"], // Spotlight with write access
+        ["Gator 502 owner 9r REG 1,15 2 7 /state/config.db\n", "/state/config.db"], // any other reader
+        ["mdworker 503 owner cwd DIR 1,15 64 7 /state\n", "/state"], // not a numbered read-only descriptor
+        ["lsof: WARNING: can't stat() smbfs file system /Volumes/x\n", "WARNING"] // an lsof warning
+    ];
+    assert.equal(stopCheckBlocks.length, 3);
+    for (const block of stopCheckBlocks) {
+        // Run the block's own filter function, from its first line through its closing brace.
+        const lines = block.split("\n");
+        const start = lines.indexOf("  blocking_state_handles() {");
+        const end = lines.indexOf("  }", start);
+        assert.ok(start >= 0 && end > start, "the block must define blocking_state_handles");
+        const definition = lines.slice(start, end + 1).join("\n");
+        const filter = input =>
+            spawnSync("/bin/bash", ["-c", `${definition}\nblocking_state_handles`], { input, encoding: "utf8" });
+
+        for (const input of skipped) {
+            const result = filter(input);
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(result.stdout, "", `must skip: ${input}`);
+        }
+        for (const [input, expected] of printed) {
+            const result = filter(input);
+            assert.equal(result.status, 0, result.stderr);
+            assert.ok(result.stdout.includes(expected), `must print: ${input}`);
+        }
+    }
 });
 
 test("the historical watchdog is quarantined and cannot be mistaken for an installable template", () => {

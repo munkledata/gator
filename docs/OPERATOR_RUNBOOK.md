@@ -532,6 +532,12 @@ can relaunch Gator during the copy; only then change the confirmation variable t
 parenthesized block runs in a fail-closed subshell, so a failed gate cannot fall through to the
 publication rename.
 
+The block never opens the live databases; their integrity checks run on the copy. It asks Gator to
+quit only while Gator still runs. Over SSH, stop Gator yourself first with `kill -TERM` and the ID of
+the process that `ps -axo pid=,comm=` lists as `/Applications/Gator.app/Contents/MacOS/Gator`
+(Gator 2.0.15 and later treat that as a normal quit), because AppleScript started over SSH can wait
+for a permission prompt on the Mac's screen.
+
 ```bash
 (
   set -euo pipefail
@@ -589,8 +595,19 @@ publication rename.
     }
   }
 
+  # Print each lsof line that should stop this block. Spotlight's indexer (a process whose name
+  # starts with mdworker) may read a file for a moment. A read-only handle (a numbered descriptor
+  # ending in r, such as 3r) cannot change the state, so only those lines are skipped. Every
+  # other line, including an lsof warning, is printed.
+  blocking_state_handles() {
+    /usr/bin/awk '
+      NF == 0 || ($1 == "COMMAND" && $2 == "PID") { next }
+      $1 ~ /^mdworker/ && $4 ~ /^[0-9]+r$/ { next }
+      { print }'
+  }
+
   assert_gator_stopped() {
-    local state_root="$1" entry lsof_output lsof_status pgrep_status
+    local state_root="$1" entry lsof_output lsof_status=0 open_handles pgrep_status
     if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
       echo "Gator still has an installed-bundle process" >&2
       return 1
@@ -601,14 +618,16 @@ publication rename.
       echo "The Gator process check itself failed" >&2
       return 1
     }
-    if lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)"; then
-      echo "Gator state still has an open handle" >&2
-      return 1
-    else
-      lsof_status=$?
-    fi
-    test "$lsof_status" -eq 1 && test -z "$lsof_output" || {
+    # lsof also exits 1 when it finds open files, so its output decides.
+    lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)" || lsof_status=$?
+    test "$lsof_status" -le 1 || {
       echo "The state-handle check itself failed" >&2
+      return 1
+    }
+    open_handles="$(printf '%s\n' "$lsof_output" | blocking_state_handles)" || return 1
+    test -z "$open_handles" || {
+      echo "Gator state still has an open handle:" >&2
+      printf '%s\n' "$open_handles" | /usr/bin/head -n 5 >&2
       return 1
     }
     for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
@@ -619,8 +638,8 @@ publication rename.
     done
   }
 
-  verify_gator_databases() {
-    local directory="$1" database result database_path
+  assert_gator_database_files() {
+    local directory="$1" database database_path
     for database in \
       config.db \
       rcs.db \
@@ -638,6 +657,23 @@ publication rename.
       }
       test "$(/usr/bin/stat -f '%u' "$database_path")" = "$(/usr/bin/id -u)" || return 1
       test "$(/usr/bin/stat -f '%l' "$database_path")" = "1" || return 1
+    done
+  }
+
+  verify_gator_databases() {
+    local directory="$1" database result database_path
+    assert_gator_database_files "$directory"
+    for database in \
+      config.db \
+      rcs.db \
+      send-idempotency.db \
+      scheduled-send-idempotency.db \
+      Cookies \
+      DIPS \
+      SharedStorage \
+      "Trust Tokens"
+    do
+      database_path="${directory}/${database}"
       result="$(/usr/bin/sqlite3 -nofollow -safe -batch -bail "$database_path" \
         'PRAGMA query_only=ON; PRAGMA quick_check;')" || return 1
       test "$result" = "ok" || {
@@ -673,14 +709,19 @@ publication rename.
     echo "Backup staging path already exists" >&2
     exit 1
   }
-  /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  # Ask Gator to quit only while it still runs. Over SSH, stop it first with
+  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit), because
+  # AppleScript started over SSH can wait for a permission prompt on the Mac's screen.
+  if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
+    /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  fi
   for attempt in {1..20}; do
     assert_gator_stopped "$GATOR_STATE_DIR" >/dev/null 2>&1 && break
     /bin/sleep 1
   done
   assert_gator_stopped "$GATOR_STATE_DIR"
   assert_private_nonsymlink_tree "$GATOR_STATE_DIR"
-  verify_gator_databases "$GATOR_STATE_DIR"
+  assert_gator_database_files "$GATOR_STATE_DIR"
 
   /usr/bin/install -d -m 700 "$GATOR_BACKUP_STAGE"
   /usr/bin/ditto "$GATOR_STATE_DIR" "$GATOR_BACKUP_STAGE"
@@ -689,6 +730,8 @@ publication rename.
   assert_private_nonsymlink_tree "$GATOR_BACKUP_STAGE"
   /bin/chmod -RN "$GATOR_BACKUP_STAGE"
   /bin/chmod -R u+rwX,go-rwx "$GATOR_BACKUP_STAGE"
+  # Check the databases only in the copy. Opening a database, even read-only, can create -wal/-shm
+  # files beside it that Spotlight then opens.
   verify_gator_databases "$GATOR_BACKUP_STAGE"
   assert_gator_stopped "$GATOR_STATE_DIR"
   if move_directory_exact "$GATOR_BACKUP_STAGE" "$GATOR_BACKUP_DIR"; then
@@ -700,19 +743,33 @@ publication rename.
 )
 ```
 
-Every `PRAGMA quick_check` must return exactly `ok`. The eight names in the example are the known Gator
-2.0.15 layout verified by the dated live-host drill. Inventory the SQLite files and update the
-allowlist before using these commands with a newer release; do not silently skip a newly owned
-database. `PRAGMA query_only=ON` prevents logical writes, but opening a stopped WAL-mode database can
-legitimately create or retain empty WAL/SHM coordination files. Keep those sidecars in the whole-
-state copy. A successful copy does not prove vaulted credentials can be decrypted: the original
-login-Keychain data key must still be present. Never delete or replace the Gator secrets data-key
-item while diagnosing a backup.
+Every `PRAGMA quick_check` on the copy must return exactly `ok`. The checks run only on the copy
+because opening a database, even read-only, can create `-wal`/`-shm` files beside it, and Spotlight
+may then open them. The live folder gets file-structure checks only. The open-handle check allows
+only read-only handles held by Spotlight's indexer (`mdworker`); any other process, any writable
+handle, or any `lsof` warning still stops the backup. `-wal`/`-shm` files beside the copy's
+databases belong to the copy, so keep them.
+
+The eight names in the example are the Gator 2.0.15 and 2.0.16 layout: 2.0.16 adds no SQLite file
+and keeps Electron 42.11.10, and the stopped copy taken before the 2.0.16 install on 2026-10-10
+passed 8 of 8. Chromium can also keep a cache database, `Shared Dictionary/db`, which is copied with
+the folder but not required or checked. Before using the block with a newer release, especially one
+with a new Electron, list the SQLite files in a finished copy and add any new name to the lists in
+both the backup and the restore block:
+
+```bash
+find "/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS" -type f -exec /usr/bin/file {} + | grep 'SQLite 3.x database'
+```
+
+A successful copy does not prove vaulted credentials can be decrypted: the original login-Keychain
+data key must still be present. Never delete or replace the Gator secrets data-key item while
+diagnosing a backup.
 
 The `.incomplete` directory prevents an interrupted or failed check from looking like a completed
-backup. Rename it only after all eight checks pass. If any process, open handle, transient runtime
-entry, missing database, or database check remains, stop and preserve the incomplete copy for
-diagnosis; do not upgrade or overwrite the last known-good backup.
+backup. Rename it only after all eight checks pass. If any process, open handle (other than
+Spotlight's brief read-only reads), transient runtime entry, missing database, or database check
+remains, stop and preserve the incomplete copy for diagnosis; do not upgrade or overwrite the last
+known-good backup.
 
 Do not copy only `config.db` while leaving its `-wal`/`-shm` files or neighboring state from another
 point in time. Back up the whole directory while the app is stopped. Back up custom certificate/key
@@ -725,7 +782,8 @@ First move the current state aside so recovery is reversible; never merge a back
 directory. Inventory and boot out every operator-installed watchdog before changing the confirmation
 variable to `yes`. The retained restore source receives file-structure checks only. Database
 integrity checks run on the fresh staging copy so SQLite cannot create or update coordination files
-beside the retained source.
+beside the retained source. The live state that is moved aside is not opened either, so a damaged
+database there cannot block the restore.
 
 ```bash
 (
@@ -784,8 +842,19 @@ beside the retained source.
     }
   }
 
+  # Print each lsof line that should stop this block. Spotlight's indexer (a process whose name
+  # starts with mdworker) may read a file for a moment. A read-only handle (a numbered descriptor
+  # ending in r, such as 3r) cannot change the state, so only those lines are skipped. Every
+  # other line, including an lsof warning, is printed.
+  blocking_state_handles() {
+    /usr/bin/awk '
+      NF == 0 || ($1 == "COMMAND" && $2 == "PID") { next }
+      $1 ~ /^mdworker/ && $4 ~ /^[0-9]+r$/ { next }
+      { print }'
+  }
+
   assert_gator_stopped() {
-    local state_root="$1" entry lsof_output lsof_status pgrep_status
+    local state_root="$1" entry lsof_output lsof_status=0 open_handles pgrep_status
     if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
       echo "Gator still has an installed-bundle process" >&2
       return 1
@@ -796,14 +865,16 @@ beside the retained source.
       echo "The Gator process check itself failed" >&2
       return 1
     }
-    if lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)"; then
-      echo "Gator state still has an open handle" >&2
-      return 1
-    else
-      lsof_status=$?
-    fi
-    test "$lsof_status" -eq 1 && test -z "$lsof_output" || {
+    # lsof also exits 1 when it finds open files, so its output decides.
+    lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)" || lsof_status=$?
+    test "$lsof_status" -le 1 || {
       echo "The state-handle check itself failed" >&2
+      return 1
+    }
+    open_handles="$(printf '%s\n' "$lsof_output" | blocking_state_handles)" || return 1
+    test -z "$open_handles" || {
+      echo "Gator state still has an open handle:" >&2
+      printf '%s\n' "$open_handles" | /usr/bin/head -n 5 >&2
       return 1
     }
     for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
@@ -885,14 +956,18 @@ beside the retained source.
   }
   assert_gator_database_files "$GATOR_RESTORE_SOURCE"
 
-  /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  # Ask Gator to quit only while it still runs. Over SSH, stop it first with
+  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit), because
+  # AppleScript started over SSH can wait for a permission prompt on the Mac's screen.
+  if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
+    /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  fi
   for attempt in {1..20}; do
     assert_gator_stopped "$GATOR_STATE_DIR" >/dev/null 2>&1 && break
     /bin/sleep 1
   done
   assert_gator_stopped "$GATOR_STATE_DIR"
   assert_private_nonsymlink_tree "$GATOR_STATE_DIR"
-  verify_gator_databases "$GATOR_STATE_DIR"
 
   /usr/bin/install -d -m 700 "$GATOR_RESTORE_STAGE"
   /usr/bin/ditto "$GATOR_RESTORE_SOURCE" "$GATOR_RESTORE_STAGE"
@@ -991,24 +1066,46 @@ directory into an existing live-state directory.
     test -z "$first_link"
   }
 
+  # Print each lsof line that should stop this block. Spotlight's indexer (a process whose name
+  # starts with mdworker) may read a file for a moment. A read-only handle (a numbered descriptor
+  # ending in r, such as 3r) cannot change the state, so only those lines are skipped. Every
+  # other line, including an lsof warning, is printed.
+  blocking_state_handles() {
+    /usr/bin/awk '
+      NF == 0 || ($1 == "COMMAND" && $2 == "PID") { next }
+      $1 ~ /^mdworker/ && $4 ~ /^[0-9]+r$/ { next }
+      { print }'
+  }
+
   assert_gator_stopped() {
-    local state_root="$1" entry lsof_output lsof_status pgrep_status
+    local state_root="$1" entry lsof_output lsof_status=0 open_handles pgrep_status
     if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
       echo "Gator still has an installed-bundle process" >&2
       return 1
     else
       pgrep_status=$?
     fi
-    test "$pgrep_status" -eq 1 || return 1
-    if lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)"; then
-      echo "Gator state still has an open handle" >&2
+    test "$pgrep_status" -eq 1 || {
+      echo "The Gator process check itself failed" >&2
       return 1
-    else
-      lsof_status=$?
-    fi
-    test "$lsof_status" -eq 1 && test -z "$lsof_output" || return 1
+    }
+    # lsof also exits 1 when it finds open files, so its output decides.
+    lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)" || lsof_status=$?
+    test "$lsof_status" -le 1 || {
+      echo "The state-handle check itself failed" >&2
+      return 1
+    }
+    open_handles="$(printf '%s\n' "$lsof_output" | blocking_state_handles)" || return 1
+    test -z "$open_handles" || {
+      echo "Gator state still has an open handle:" >&2
+      printf '%s\n' "$open_handles" | /usr/bin/head -n 5 >&2
+      return 1
+    }
     for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
-      test ! -e "${state_root}/${entry}" && test ! -L "${state_root}/${entry}" || return 1
+      if test -e "${state_root}/${entry}" || test -L "${state_root}/${entry}"; then
+        echo "Gator still has a transient runtime entry: ${entry}" >&2
+        return 1
+      fi
     done
   }
 
@@ -1036,7 +1133,12 @@ directory into an existing live-state directory.
     exit 1
   }
 
-  /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  # Ask Gator to quit only while it still runs. Over SSH, stop it first with
+  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit), because
+  # AppleScript started over SSH can wait for a permission prompt on the Mac's screen.
+  if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
+    /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  fi
   for attempt in {1..20}; do
     assert_gator_stopped "$GATOR_STATE_DIR" >/dev/null 2>&1 && break
     /bin/sleep 1
