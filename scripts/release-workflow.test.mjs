@@ -39,6 +39,13 @@ test("production release candidate retains the enforced reusable-CI and draft-la
         step => step.name === "Install locked dependencies and build application source"
     );
     const packageIndex = buildSteps.findIndex(step => step.name === "Package without publishing and notarize both layers");
+    const electronDownloadIndex = buildSteps.findIndex(
+        step => step.name === "Download the checksum-verified Electron binary"
+    );
+    const signingImportIndex = buildSteps.findIndex(step => step.name === "Import one temporary Developer ID identity");
+    const finalVerifyIndex = buildSteps.findIndex(
+        step => step.name === "Verify final package and prepare exact release evidence"
+    );
     assert.deepEqual(setupNode.with, {
         "node-version": "24.19.0"
     });
@@ -59,6 +66,15 @@ test("production release candidate retains the enforced reusable-CI and draft-la
     );
     assert.doesNotMatch(buildSteps[dependencyInstallIndex].run, /npm sbom[^\n]*--omit(?:=|\s)/);
     assert.match(buildSteps[packageIndex].run, /electron-builder build --mac --arm64 --publish never/);
+    // The final verifier runs Electron's own binary, which npm ci never downloads. Fetch it right
+    // after the install, before any signing credential enters the job.
+    assert.deepEqual(buildSteps[electronDownloadIndex], {
+        name: "Download the checksum-verified Electron binary",
+        run: "node node_modules/electron/install.js"
+    });
+    assert.ok(dependencyInstallIndex < electronDownloadIndex);
+    assert.ok(electronDownloadIndex < signingImportIndex);
+    assert.ok(electronDownloadIndex < finalVerifyIndex);
 
     assert.match(releaseWorkflowSource, /gh release create "\$RELEASE_TAG"/);
     assert.match(releaseWorkflowSource, /^\s+--verify-tag \\\s*$/m);

@@ -179,6 +179,9 @@ jobs:
                   npm run -w @bluebubbles/server build
                   npm sbom --sbom-format cyclonedx > "$RELEASE_SBOM"
 
+            - name: Download the checksum-verified Electron binary
+              run: node node_modules/electron/install.js
+
             - name: Prepare and verify RCS Corresponding Source
               id: rcs-source
               env:

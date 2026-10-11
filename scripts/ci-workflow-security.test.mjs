@@ -269,6 +269,7 @@ function assertPackageEquivalenceGate(source) {
                     "fi\n"
             },
             { name: installName, run: "npm ci --ignore-scripts" },
+            { name: "Download the checksum-verified Electron binary", run: "node node_modules/electron/install.js" },
             { name: proofName, run: "npm run build:equivalence" }
         ],
         "the package job must contain only the reviewed steps, fields, and commands in order"
@@ -696,19 +697,24 @@ test("the package equivalence guard rejects skipped, inherited, and decoy proof 
         "      - name: Install locked workspace dependencies",
         "        run: npm ci --ignore-scripts"
     ].join("\n");
+    const exactElectron = [
+        "      - name: Download the checksum-verified Electron binary",
+        "        run: node node_modules/electron/install.js"
+    ].join("\n");
     const exactProof = [
         "      - name: Prove two unpacked app builds are equivalent without publishing",
         "        run: npm run build:equivalence"
     ].join("\n");
     const withoutRealProofSteps = packageJob
         .replace("    name: Non-publishing macOS package smoke\n", "")
-        .replace(`\n${exactInstall}\n\n${exactProof}\n`, "\n");
+        .replace(`\n${exactInstall}\n\n${exactElectron}\n\n${exactProof}\n`, "\n");
     const blockScalarDecoy =
         `${withoutRealProofSteps.trimEnd()}\n\n` +
         [
             "    name: |",
             "      Non-publishing macOS package smoke",
             exactInstall,
+            exactElectron,
             exactProof,
             "      - decoy-boundary",
             "",
@@ -761,6 +767,8 @@ test("the package equivalence guard rejects skipped, inherited, and decoy proof 
             ].join("\n")
         ),
         packageJob.replace("    timeout-minutes: 45", "    if: ${{ false }}\n    timeout-minutes: 45"),
+        packageJob.replace(`${exactElectron}\n\n`, ""),
+        packageJob.replace("        run: node node_modules/electron/install.js", "        run: node --version"),
         packageJob.replace(
             exactProof,
             [
