@@ -13,7 +13,10 @@ export interface ShellSettings {
     hideDockIcon: boolean;
     /** Start with the window minimized instead of shown. */
     startMinimized: boolean;
-    /** Lock the Mac screen once, right after the app launches (e.g. an unattended server). */
+    /**
+     * Kept for compatibility only: the shell ignores it, because macOS no longer ships the lock tool
+     * Gator used, so the dashboard no longer offers the switch.
+     */
     autoLockMac: boolean;
 }
 
