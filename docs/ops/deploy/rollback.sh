@@ -12,7 +12,7 @@ fi
 D="$HOME/.gator-deploy-$VERSION"
 APP=/Applications/Gator.app
 # A wrong version would pick another deploy folder and put back an even older app.
-installed="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
+installed="$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
     "$APP/Contents/Resources/gator-build-metadata.json" 2>/dev/null || true)"
 [ "$installed" = "$VERSION" ] || { echo "refusing: $APP is version '$installed', not $VERSION (pass the version being backed out)"; exit 1; }
 [ -d "$D/rollback/Gator.app" ] || { echo "refusing: the kept app is not at $D/rollback/Gator.app"; exit 1; }
@@ -33,5 +33,5 @@ fi
 mv "$APP" "$D/failed-$VERSION.app"
 mv "$D/rollback/Gator.app" "$APP"
 codesign --verify --deep --strict "$APP"
-echo "restored: $(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["version"], d["commit"][:12])' "$APP/Contents/Resources/gator-build-metadata.json")"
+echo "restored: $(/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["version"], d["commit"][:12])' "$APP/Contents/Resources/gator-build-metadata.json")"
 open "$APP"
