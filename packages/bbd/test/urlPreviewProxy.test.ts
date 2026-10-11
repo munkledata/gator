@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { test } from "node:test";
 import {
@@ -893,12 +896,13 @@ test("non-standard ports, URL credentials, and HTTPS downgrades fail closed", as
     }
 });
 
-test("the test requester seam is not referenced by production modules", async () => {
-    const { execFile } = await import("node:child_process");
-    const { promisify } = await import("node:util");
-    const run = promisify(execFile);
-    const { stdout } = await run("rg", ["-l", "urlPreviewProxyTestAdapter", "src"], {
-        cwd: new URL("..", import.meta.url)
-    });
-    assert.deepEqual(stdout.trim().split("\n"), ["src/networking/urlPreviewProxy.ts"]);
+test("the test requester seam is not referenced by production modules", () => {
+    // Scan src with plain Node: the test suite must not need ripgrep, which a normal Mac does not have.
+    const sourceRoot = fileURLToPath(new URL("../src/", import.meta.url));
+    const filesNamingTheSeam = readdirSync(sourceRoot, { recursive: true, encoding: "utf8" })
+        .filter(name => name.endsWith(".ts"))
+        .filter(name => readFileSync(path.join(sourceRoot, name), "utf8").includes("urlPreviewProxyTestAdapter"))
+        .map(name => `src/${name}`)
+        .sort();
+    assert.deepEqual(filesNamingTheSeam, ["src/networking/urlPreviewProxy.ts"]);
 });
