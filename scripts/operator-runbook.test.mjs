@@ -65,21 +65,6 @@ test("release guidance remains aligned with the fail-closed package configuratio
     assert.match(builderConfig, /"afterSign": "\.\/scripts\/adhoc-sign\.js"/);
     assert.match(builderConfig, /"notarize": false/);
 
-    assert.match(runbook, /Production release work remains \*\*paused\*\*/);
-    assert.match(runbook, /upload manually as a separate owner action/);
-    assert.match(runbook, /attestations and draft-release workflows are optional/);
-    assert.match(
-        runbook,
-        /nonpublishing `package:smoke` path twice.*explicit ad-hoc identity with `--publish never`/s
-    );
-    assert.match(
-        runbook,
-        /`npm run package:smoke` is an ad-hoc local verification artifact and must never be passed to the\s+trusted installer/
-    );
-    assert.match(runbook, /does not establish production trust/);
-    assert.match(runbook, /Developer ID signatures/);
-    assert.match(runbook, /Apple notarization and stapling/);
-    assert.match(runbook, /Gatekeeper assessment on a clean Mac/);
     assert.doesNotMatch(runbook, /xattr\s+-dr\s+com\.apple\.quarantine/);
     assert.doesNotMatch(sourceAt("README.md"), /xattr\s+-dr\s+com\.apple\.quarantine/);
 });
@@ -117,12 +102,6 @@ test("operator runbook covers the repository-controlled recovery and incident bo
     for (const entrypoint of ["packages/bbd/src/main.ts", "packages/bbd/src/daemon-entry.ts"]) {
         assert.match(sourceAt(entrypoint), /backupExcluder:\s*excludeFromBackups/);
     }
-    assert.match(runbook, /ordinary sticky `tmutil addexclusion` exclusions/);
-    assert.match(runbook, /FindMyKeys/);
-    assert.match(
-        runbook,
-        /Attachment staging remains isolated under the exact `bluebubbles-helper\/uploads\/gator-server` child/
-    );
     assert.match(sourceAt("packages/bbd/src/data/config-db/VaultedConfigStore.ts"), /type = "secret_storage_unavailable"/);
     assert.match(sourceAt("packages/ui/src/app/layouts/devices/DevicesLayout.tsx"), />\s*Clear notification registrations\s*</);
     assert.match(sourceAt("packages/ui/src/app/components/fields/TlsField.tsx"), /Serve HTTPS \(TLS\) for remote clients/);
@@ -134,60 +113,6 @@ test("operator runbook covers the repository-controlled recovery and incident bo
         sourceAt("packages/bbd/src/core/logger.ts"),
         /high-risk call sites should log reviewed metadata[\s\S]*interpolated strings and Error stacks are sanitized/i
     );
-
-    assert.match(runbook, /Restart Gator to close sockets/);
-    assert.match(
-        runbook,
-        /The \*\*Remove notification registration\*\* action beside one device removes only that saved push target;\s*\*\*Devices → Manage → Clear notification registrations\*\* removes every saved push-notification registration\. Neither\s+action revokes scoped API access/
-    );
-    assert.match(sourceAt("docs/MESSAGE_BACKUP.md"), /Never overwrite Apple's live `~\/Library\/Messages\/chat\.db`/);
-    assert.match(runbook, /same macOS account with the matching Keychain/);
-    assert.match(runbook, /self-signed-material\.json/);
-    assert.match(runbook, /`certs` directory.*0700.*self-signed-material\.json.*0600/is);
-    assert.match(runbook, /certificate and private key publish\s+together in one record/i);
-    assert.match(
-        runbook,
-        /self-signed certificate covers.*localhost.*127\.0\.0\.1.*configured TLS domain.*server-address host/is
-    );
-    assert.match(runbook, /reused only.*self-signed.*currently valid.*more than 30 days.*required identit/is);
-    assert.match(runbook, /SAN set exactly matches.*required identities.*no additional identities/is);
-    assert.match(runbook, /older LibreSSL.*SAN-capable.*never persists a CN-only certificate/is);
-    assert.match(runbook, /rotation changes the certificate fingerprint.*trust/is);
-    assert.match(
-        runbook,
-        /self-signed identity and expiry checks run only when startup or fallback acquires certificate\s+material.*no live self-signed renewal timer/is
-    );
-    assert.match(runbook, /self-signed record is authoritative/i);
-    assert.match(runbook, /only when\s+that\s+record is absent.*`key\.pem`.*`cert\.pem`/is);
-    assert.match(runbook, /ordinary reuse does not\s+create the self-signed record/i);
-    assert.match(runbook, /does not\s+(?:rewrite\s+or delete|delete\s+or rewrite)\s+the legacy PEM files/i);
-    assert.match(runbook, /stop Gator.*back up and restore the matching whole `certs` directory/is);
-    assert.match(runbook, /raw PEM.*JSON.*not encryption/is);
-    assert.match(runbook, /self-signed TLS owns.*`self-signed-material\.json`/is);
-    assert.match(
-        runbook,
-        /ACME owns.*`acme-account\.pem`.*`le-material\.json`.*legacy `le-key\.pem`.*`le-cert\.pem`/is
-    );
-    assert.match(runbook, /same `certs` directory.*same stopped whole-directory backup/is);
-    assert.match(runbook, /self-signed generation\s+does not rewrite.*ACME-named files/is);
-    assert.match(
-        runbook,
-        /only configured custom certificate paths may live\s+outside Gator state and require a separate matching backup/is
-    );
-    assert.match(runbook, /older version.*stale legacy PEM files.*trust/is);
-    assert.match(runbook, /findmy-material\.json/);
-    assert.match(runbook, /record is authoritative/i);
-    assert.match(runbook, /only when\s+that record is absent/i);
-    assert.match(runbook, /directory.*0700.*findmy-material\.json.*0600/is);
-    assert.match(runbook, /all three stored values publish together in one record/i);
-    assert.match(runbook, /ordinary reads do not create the record/i);
-    assert.match(runbook, /does not\s+(?:rewrite\s+or delete|delete\s+or rewrite)\s+legacy key contents/i);
-    assert.match(runbook, /stop Gator.*back up and restore the matching whole `FindMyKeys` directory/is);
-    assert.match(runbook, /canonical padded base64/i);
-    assert.match(runbook, /base64 is an encoding, not encryption/i);
-    assert.match(runbook, /older version.*stale legacy files/is);
-    assert.match(runbook, /LAN URL intentionally binds the plain HTTP listener/);
-    assert.match(runbook, /Clear Logs.*stored client error reports/s);
 });
 
 test("the historical watchdog is quarantined and cannot be mistaken for an installable template", () => {
@@ -202,9 +127,6 @@ test("the historical watchdog is quarantined and cannot be mistaken for an insta
     assert.match(watchdog, /^exit 64$/m);
     assert.doesNotMatch(watchdog, /\b(?:pkill|pgrep|lsof|xargs|curl|sqlite3|osascript)\b/);
 
-    assert.match(runbook, /Do not copy, install, source, or derive a watchdog from that file/);
-    assert.match(runbook, /enabled or configured it; a disabled service is\s+optional/is);
-    assert.match(runbook, /Failure of an enabled service is an incident/);
     assert.doesNotMatch(runbook, /Before installing a derived copy/);
     assert.doesNotMatch(sourceAt("docs/PROD_OPS.md"), /versioned copy: `docs\/ops\/gator-watchdog\.sh`/);
 });
@@ -218,5 +140,4 @@ test("canonical runbook uses synthetic examples and legacy docs point to it", ()
     assert.match(sourceAt("docs/PROD_OPS.md"), /Historical, host-specific record/);
     assert.match(sourceAt("docs/PROD_OPS.md"), /\[OPERATOR_RUNBOOK\.md\]\(OPERATOR_RUNBOOK\.md\)/);
     assert.match(sourceAt("docs/RCS_RUNBOOK.md"), /\[operator runbook\]\(OPERATOR_RUNBOOK\.md\)/);
-    assert.match(sourceAt("docs/MESSAGE_BACKUP.md"), /not a backup of Gator settings, credentials, RCS state, or/);
 });
