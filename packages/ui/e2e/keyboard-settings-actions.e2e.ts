@@ -936,11 +936,18 @@ test("Keep Awake actions and unavailable Auto Start controls expose truthful hos
 
     const keepAwakeRegion = page.getByRole("region", { name: "Keep-awake runtime status" });
     await expect(keepAwakeRegion.getByText("Observed state: Process not running")).toBeVisible();
+    // The buttons stay disabled while a save or status read runs, and focusing a disabled button
+    // does nothing, so wait until each one is enabled before pressing it.
+    const refreshKeepAwake = keepAwakeRegion.getByRole("button", { name: "Refresh live keep-awake status" });
+    await expect(refreshKeepAwake).toBeEnabled();
     const readsBeforeKeepAwakeRefresh = keepAwakeStatusReads;
-    await activate(page, keepAwakeRegion.getByRole("button", { name: "Refresh live keep-awake status" }), "Enter");
+    await activate(page, refreshKeepAwake, "Enter");
     await expect.poll(() => keepAwakeStatusReads).toBeGreaterThan(readsBeforeKeepAwakeRefresh);
 
-    await activate(page, keepAwakeRegion.getByRole("button", { name: "Apply saved preference" }), "Space");
+    const applyKeepAwake = keepAwakeRegion.getByRole("button", { name: "Apply saved preference" });
+    await expect(keepAwakeRegion).toHaveAttribute("aria-busy", "false");
+    await expect(applyKeepAwake).toBeEnabled();
+    await activate(page, applyKeepAwake, "Space");
     await expect(keepAwakeRegion.getByText("Apply request completed. Review the observed state.")).toBeVisible();
     await expect(keepAwakeRegion.getByText("Observed state: Process running")).toBeVisible();
     expect(keepAwakeReconciles).toBe(1);
@@ -956,8 +963,10 @@ test("Keep Awake actions and unavailable Auto Start controls expose truthful hos
 
     const autoStartRegion = page.getByRole("region", { name: "Auto Start status" });
     await expect(autoStartRegion.getByText("Latest attempt: Startup file absent for the next login")).toBeVisible();
+    const refreshAutoStart = autoStartRegion.getByRole("button", { name: "Refresh Auto Start status" });
+    await expect(refreshAutoStart).toBeEnabled();
     const readsBeforeAutoStartRefresh = autoStartStatusReads;
-    await activate(page, autoStartRegion.getByRole("button", { name: "Refresh Auto Start status" }), "Space");
+    await activate(page, refreshAutoStart, "Space");
     await expect.poll(() => autoStartStatusReads).toBeGreaterThan(readsBeforeAutoStartRefresh);
 
     const applyAutoStart = autoStartRegion.getByRole("button", { name: "Apply saved preference" });
