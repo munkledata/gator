@@ -464,7 +464,7 @@ test("injects an enabled target with DYLD_INSERT and relaunches when it exits", 
     fs.unlinkSync(dylib);
 });
 
-test("skips a disabled target (and reinject reports injected vs skipped)", async () => {
+test("skips a disabled target and starts it after it is enabled and refreshed", async () => {
     const runner = new MockRunner();
     const msg = tmpDylib("HELPER_REINJECT_MESSAGE_DYLIB_CANARY_f73e");
     const ft = tmpDylib("HELPER_REINJECT_FACETIME_DYLIB_CANARY_15d0");
@@ -503,18 +503,15 @@ test("skips a disabled target (and reinject reports injected vs skipped)", async
         "only the enabled target is injected"
     );
 
-    // Enable FaceTime, then reinject: both should be injected; nothing skipped.
+    // Enable FaceTime, then refresh: its loop starts alongside the running Messages loop.
     ftEnabled = true;
-    const result = await injector.reinject();
+    await injector.refresh();
     await flush();
-    assert.deepEqual(result.injected.sort(), ["FaceTime", "Messages"]);
-    assert.deepEqual(result.skipped, []);
     assert.ok(
         runner.spawns.some(s => s.binary === "/Apps/FaceTime"),
-        "FaceTime injected after reinject"
+        "FaceTime injected after refresh"
     );
-    const logs = assertSafeInjectorLogs(logger, [msg, ft]);
-    assert.match(logs, /helper reinject requested; result=scheduled injected_count=2 skipped_count=0/);
+    assertSafeInjectorLogs(logger, [msg, ft]);
 
     await injector.stop();
     assert.ok(
@@ -972,7 +969,7 @@ test("rejects a helper whose bytes do not match the shell-verified digest", asyn
     }
 });
 
-test("a planted FIFO cannot block helper baseline, start, or reinject", { timeout: 2_000 }, async () => {
+test("a planted FIFO cannot block helper baseline, start, or refresh", { timeout: 2_000 }, async () => {
     const fifo = path.join(os.tmpdir(), `HELPER_FIFO_PATH_CANARY_47cb-${process.pid}`);
     try {
         fs.unlinkSync(fifo);
@@ -1005,7 +1002,8 @@ test("a planted FIFO cannot block helper baseline, start, or reinject", { timeou
 
         await injector.start();
         await flush();
-        assert.deepEqual(await injector.reinject(), { injected: [], skipped: ["Messages"] });
+        await injector.refresh();
+        await flush();
         assert.ok(Date.now() - startedAt < 1_000, "FIFO rejection returns promptly");
         assert.deepEqual(runner.resolves, [], "FIFO never reaches binary resolution");
         assert.deepEqual(runner.kills, [], "FIFO never triggers a kill");
@@ -1014,8 +1012,7 @@ test("a planted FIFO cannot block helper baseline, start, or reinject", { timeou
 
         assert.deepEqual(assertSafeInjectorLogs(logger, [fifo]).split("\n"), [
             "helper injection skipped; target=messages result=dylib_integrity_rejected",
-            "helper injection skipped; target=messages result=dylib_integrity_rejected",
-            "helper reinject requested; result=scheduled injected_count=0 skipped_count=1"
+            "helper injection skipped; target=messages result=dylib_integrity_rejected"
         ]);
     } finally {
         fs.unlinkSync(fifo);
@@ -1156,7 +1153,7 @@ test("rejects changed, replaced, linked, and deleted helpers before runner side 
     }
 });
 
-test("revalidates before automatic relaunch and manual reinject", async () => {
+test("revalidates before automatic relaunch", async () => {
     const dylib = tmpDylib("HELPER_REVALIDATION_PATH_CANARY_6d42", "ORIGINAL_HELPER_BYTES");
     const runner = new MockRunner();
     const logger = new CapturingLogger();
@@ -1189,25 +1186,12 @@ test("revalidates before automatic relaunch and manual reinject", async () => {
         assert.equal(runner.spawns.length, 1, "automatic relaunch rejected before another spawn");
         assert.equal(runner.hides.length, 1, "automatic relaunch did not schedule another hide");
 
-        const beforeManual = {
-            kills: runner.kills.length,
-            spawns: runner.spawns.length,
-            hides: runner.hides.length
-        };
-        const result = await injector.reinject();
-        await flush();
-        assert.deepEqual(result, { injected: [], skipped: ["Messages"] });
-        assert.equal(runner.kills.length, beforeManual.kills, "manual reinject rejected before kill");
-        assert.equal(runner.spawns.length, beforeManual.spawns, "manual reinject rejected before spawn");
-        assert.equal(runner.hides.length, beforeManual.hides, "manual reinject rejected before hide");
-
         const logs = assertSafeInjectorLogs(logger, [dylib, "ORIGINAL_HELPER_BYTES", "MUTATED_HELPER_BYTES!"]);
         assert.equal(
             logs.split("\n").filter(line => line.includes("result=dylib_integrity_rejected")).length,
-            2,
-            "automatic and manual paths each retain one fixed rejection"
+            1,
+            "the automatic path retains one fixed rejection"
         );
-        assert.match(logs, /helper reinject requested; result=scheduled injected_count=0 skipped_count=1/);
     } finally {
         await injector.stop();
         fs.unlinkSync(dylib);
@@ -1373,11 +1357,7 @@ test(
 
             await new Promise(resolve => setTimeout(resolve, 35));
             assert.deepEqual(runner.hides, [], "a closed generation cannot fire its stale hide callback");
-            for (const action of [
-                () => injector.start(),
-                () => injector.refresh(),
-                () => injector.reinject().then(() => undefined)
-            ]) {
+            for (const action of [() => injector.start(), () => injector.refresh()]) {
                 const blocked = await rejectedError(action());
                 assert.equal(blocked.message, "helper injection shutdown did not complete");
             }

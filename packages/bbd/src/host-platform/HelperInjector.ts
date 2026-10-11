@@ -41,17 +41,12 @@ export interface HelperLaunchMaterial {
     socketPath: string;
 }
 
-export interface HelperReinjectTargetsResult {
-    injected: HelperTarget[];
-    skipped: HelperTarget[];
-}
-
 /** Side-effecting OS calls, injected so the lifecycle is unit-testable. */
 export interface HelperProcessRunner {
     /** Resolve the app's executable (tries /System/Applications then /Applications). */
     resolveAppBinary(appName: string): string | null;
-    /** Best-effort terminate of the running app; abort kills the exact command child. */
-    killApp(appName: string, signal?: AbortSignal): Promise<void>;
+    /** Best-effort terminate of the running app. */
+    killApp(appName: string): Promise<void>;
     /** Best-effort hide of the app's windows (AppleScript; needs Automation). */
     hideApp(appName: string): Promise<void>;
     /**
@@ -109,35 +104,6 @@ class HelperOperationAbortedError extends Error {
         super(HELPER_OPERATION_ABORTED_MESSAGE);
         this.name = "HelperOperationAbortedError";
     }
-}
-
-function throwIfHelperOperationAborted(signal?: AbortSignal): void {
-    if (signal?.aborted) throw new HelperOperationAbortedError();
-}
-
-function waitWithHelperAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (!signal) return work;
-    try {
-        throwIfHelperOperationAborted(signal);
-    } catch (error) {
-        return Promise.reject(error);
-    }
-
-    return new Promise<T>((resolve, reject) => {
-        let settled = false;
-        const finish = (callback: () => void): void => {
-            if (settled) return;
-            settled = true;
-            signal.removeEventListener("abort", onAbort);
-            callback();
-        };
-        const onAbort = (): void => finish(() => reject(new HelperOperationAbortedError()));
-        signal.addEventListener("abort", onAbort, { once: true });
-        void work.then(
-            value => finish(() => resolve(value)),
-            error => finish(() => reject(error))
-        );
-    });
 }
 
 function sameHelperSnapshot(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
@@ -444,15 +410,9 @@ export class MacHelperProcessRunner implements HelperProcessRunner {
         return null;
     }
 
-    async killApp(appName: string, signal?: AbortSignal): Promise<void> {
+    async killApp(appName: string): Promise<void> {
         // killall exits non-zero with "No matching processes" when it isn't running — fine.
-        try {
-            await this.#run("/usr/bin/killall", [appName], signal);
-        } catch (error) {
-            if (signal?.aborted || error instanceof HelperOperationAbortedError) {
-                throw new HelperOperationAbortedError();
-            }
-        }
+        await this.#run("/usr/bin/killall", [appName]).catch(() => undefined);
     }
 
     async hideApp(appName: string): Promise<void> {
@@ -525,35 +485,20 @@ export class MacHelperProcessRunner implements HelperProcessRunner {
         });
     }
 
-    #run(cmd: string, args: string[], signal?: AbortSignal): Promise<void> {
+    #run(cmd: string, args: string[]): Promise<void> {
         return new Promise<void>((resolve, reject) => {
-            if (signal?.aborted) {
-                reject(new HelperOperationAbortedError());
-                return;
-            }
             const c = spawn(cmd, args, { env: helperChildProcessEnv(), stdio: "ignore" });
             let settled = false;
             const finish = (error: unknown | null): void => {
                 if (settled) return;
                 settled = true;
-                signal?.removeEventListener("abort", onAbort);
                 if (error === null) resolve();
                 else reject(error);
-            };
-            const onAbort = (): void => {
-                try {
-                    c.kill("SIGKILL");
-                } catch {
-                    /* already gone */
-                }
-                finish(new HelperOperationAbortedError());
             };
             c.once("error", error => finish(error));
             c.once("exit", code => {
                 finish(code === 0 ? null : new Error(`${cmd} exited ${code}`));
             });
-            if (signal?.aborted) onAbort();
-            else signal?.addEventListener("abort", onAbort, { once: true });
         });
     }
 }
@@ -640,7 +585,7 @@ export class HelperInjector {
         this.#hideDelayMs = deps.hideDelayMs ?? DEFAULT_HIDE_DELAY_MS;
         this.#stopDrainTimeoutMs = finiteStopDeadline(deps.stopDrainTimeoutMs);
         this.#failureCapRetryDelaysMs = deps.failureCapRetryDelaysMs;
-        // Preserve pre-start refresh/reinject compatibility with one initially open generation.
+        // Preserve pre-start refresh compatibility with one initially open generation.
         // Every later generation is created only by an explicit start().
         this.#owner = this.#createGeneration();
         for (const target of this.#targets) {
@@ -694,7 +639,10 @@ export class HelperInjector {
         for (const t of this.#targets) this.#ensureLoop(owner, t);
     }
 
-    /** React to a config toggle: spin up newly-enabled loops, kill newly-disabled apps. */
+    /**
+     * Start loops for enabled targets and stop disabled ones. A helper listener calls this when a
+     * retry brings it back (composePrivateApiRuntime's OptionalHelperListener).
+     */
     refresh(): Promise<void> {
         const stopping = this.#stopPromise;
         if (stopping) return stopping.then(() => undefined);
@@ -715,50 +663,6 @@ export class HelperInjector {
                     await this.#queueControlKill(owner, t.appName);
                 }
             }
-        });
-    }
-
-    /** UI "re-inject" button: kill + (re)start the loop for each enabled target. */
-    async reinject(signal?: AbortSignal): Promise<HelperReinjectTargetsResult> {
-        const stoppedResult = (): HelperReinjectTargetsResult => ({
-            injected: [],
-            skipped: this.#targets.map(t => t.appName)
-        });
-        throwIfHelperOperationAborted(signal);
-        const stopping = this.#stopPromise;
-        if (stopping) {
-            await waitWithHelperAbort(stopping, signal);
-            throwIfHelperOperationAborted(signal);
-            return stoppedResult();
-        }
-        const owner = this.#owner;
-        if (!owner || !this.#ownsOpenGeneration(owner)) return stoppedResult();
-        return this.#trackOperation(owner, async () => {
-            throwIfHelperOperationAborted(signal);
-            if (!this.#ownsOpenGeneration(owner)) return stoppedResult();
-            const injected: HelperTarget[] = [];
-            const skipped: HelperTarget[] = [];
-            for (const t of this.#targets) {
-                throwIfHelperOperationAborted(signal);
-                if (!this.#ownsOpenGeneration(owner)) return stoppedResult();
-                if (!t.isEnabled() || !this.#hasExpectedHelper(t)) {
-                    skipped.push(t.appName);
-                    continue;
-                }
-                await this.#queueControlKill(owner, t.appName, signal);
-                throwIfHelperOperationAborted(signal);
-                if (!this.#ownsOpenGeneration(owner)) return stoppedResult();
-                this.#ensureLoop(owner, t);
-                injected.push(t.appName);
-            }
-            throwIfHelperOperationAborted(signal);
-            if (!this.#ownsOpenGeneration(owner)) return stoppedResult();
-            this.#logger.info(
-                `helper reinject requested; result=scheduled injected_count=${injected.length} skipped_count=${skipped.length}`
-            );
-            throwIfHelperOperationAborted(signal);
-            if (!this.#ownsOpenGeneration(owner)) return stoppedResult();
-            return { injected, skipped };
         });
     }
 
@@ -822,11 +726,10 @@ export class HelperInjector {
         return operation;
     }
 
-    #queueControlKill(owner: HelperGeneration, appName: string, signal?: AbortSignal): Promise<void> {
+    #queueControlKill(owner: HelperGeneration, appName: string): Promise<void> {
         const work = owner.killTail.then(async () => {
-            throwIfHelperOperationAborted(signal);
             if (!this.#ownsOpenGeneration(owner)) return;
-            await this.#runner.killApp(appName, signal);
+            await this.#runner.killApp(appName);
         });
         // Publish the next tail before physical work can begin. A failed kill rejects its owning
         // operation but cannot poison later admissions. Shutdown deliberately bypasses this queue
