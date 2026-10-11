@@ -156,7 +156,8 @@ bash stop.sh <PID from step 5>
 It refuses any PID that is not Gator's main executable, sends SIGTERM to that exact process (Gator
 2.0.15 and later treat it as a normal quit), and waits up to 90 s until no process from
 `/Applications/Gator.app` is left. Want: `all Gator processes exited` and 0 listeners on ports
-1235 and 8099.
+1235 and 8099. If it prints `STILL RUNNING` instead, do not go on: wait a minute, and continue only
+when `ps -axww -o pid=,comm= | grep -F /Applications/Gator.app/` prints nothing.
 
 **7. Back up the state (production Mac).** The first line makes the backups folder, and is harmless
 if it already exists.
@@ -217,6 +218,9 @@ Afterwards `grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log` must no
 phone loads contacts. Full Disk Access kept working after the 2026-10-10 install, but still check
 that **Home → Service Status** does not show `chat-database` as Unhealthy (see
 [Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
+Then send one test message from the phone and check that it arrives. If it does not, or a "Gator
+wants to control Messages" prompt appears, turn on Gator → Messages under System Settings → Privacy
+& Security → Automation at the Mac's screen.
 
 **11. Record it (build Mac).**
 
@@ -239,7 +243,9 @@ folder alone. If the older app cannot start because the newer one changed its da
 [restore block](OPERATOR_RUNBOOK.md#restore-or-rollback-application-state) with the step 7 backup.
 
 **13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so
-there is no quick way back afterwards. On the production Mac:
+there is no quick way back afterwards. A failed backup attempt leaves a folder ending in
+`.incomplete` next to the state copy; it holds the same secrets, so delete it too. On the production
+Mac:
 
 ```bash
 rm -rf ~/.gator-deploy-<version> "$HOME/Library/Application Support/gator-state-backups/pre-<version>-<time>"

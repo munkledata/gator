@@ -130,7 +130,12 @@ test("every runbook block that checks Gator is stopped parses and never opens th
         assert.equal(syntax.status, 0, syntax.stderr);
         // Opening a live database, even read-only, can create -wal/-shm files that Spotlight then
         // opens, so the next stop check would fail. Database checks run only on copies.
-        assert.ok(!block.includes('verify_gator_databases "$GATOR_STATE_DIR"'), "the block opens the live databases");
+        // Any spelling of the live folder counts: "$GATOR_STATE_DIR", "${GATOR_STATE_DIR}" or unquoted.
+        assert.doesNotMatch(
+            block,
+            /verify_gator_databases\s+"?\$\{?GATOR_STATE_DIR\b/,
+            "the block opens the live databases"
+        );
         assert.ok(block.includes("  blocking_state_handles() {\n"), "the block must define blocking_state_handles");
     }
 });

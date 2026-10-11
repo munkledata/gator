@@ -253,8 +253,9 @@ needs another entitlement must identify the exact executable role and operation,
 existing process boundary cannot own it, and add an exact packaged-artifact assertion. A final
 Developer-ID-signed ARM64 package must prove these assignments, launch the Electron window and
 daemon, load the dashboard, exercise Contacts, and complete a plain-text send before `REL-02` can
-close. That exact-artifact repetition was transferred from the completed `SEC-13` remediation item;
-it remains a mandatory release gate rather than being waived. Those actions exercise the retained
+close. That exact-artifact repetition was transferred from the `SEC-13` remediation item (closed
+2026-09-15, reopened 2026-10-10; see `REMEDIATION_PLAN_2026-08-03.md`); it remains a mandatory
+release gate rather than being waived. Those actions exercise the retained
 JIT, Contacts, and Apple Events requirements; the Plugin helper has no accepted feature requirement
 or entitlement.
 
@@ -536,7 +537,8 @@ The block never opens the live databases; their integrity checks run on the copy
 quit only while Gator still runs. Over SSH, stop Gator yourself first with `kill -TERM` and the ID of
 the process that `ps -axo pid=,comm=` lists as `/Applications/Gator.app/Contents/MacOS/Gator`
 (Gator 2.0.15 and later treat that as a normal quit), because AppleScript started over SSH can wait
-for a permission prompt on the Mac's screen.
+for a permission prompt on the Mac's screen. Then wait until
+`/usr/bin/pgrep -f '^/Applications/Gator\.app/'` prints nothing before you run the block.
 
 ```bash
 (
@@ -710,8 +712,9 @@ for a permission prompt on the Mac's screen.
     exit 1
   }
   # Ask Gator to quit only while it still runs. Over SSH, stop it first with
-  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit), because
-  # AppleScript started over SSH can wait for a permission prompt on the Mac's screen.
+  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit) and wait until
+  # it has exited, because AppleScript started over SSH can wait for a permission prompt on the
+  # Mac's screen.
   if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
     /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
   fi
@@ -957,8 +960,9 @@ database there cannot block the restore.
   assert_gator_database_files "$GATOR_RESTORE_SOURCE"
 
   # Ask Gator to quit only while it still runs. Over SSH, stop it first with
-  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit), because
-  # AppleScript started over SSH can wait for a permission prompt on the Mac's screen.
+  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit) and wait until
+  # it has exited, because AppleScript started over SSH can wait for a permission prompt on the
+  # Mac's screen.
   if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
     /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
   fi
@@ -1134,8 +1138,9 @@ directory into an existing live-state directory.
   }
 
   # Ask Gator to quit only while it still runs. Over SSH, stop it first with
-  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit), because
-  # AppleScript started over SSH can wait for a permission prompt on the Mac's screen.
+  # kill -TERM <Gator main PID> (Gator 2.0.15 and later treat that as a normal quit) and wait until
+  # it has exited, because AppleScript started over SSH can wait for a permission prompt on the
+  # Mac's screen.
   if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
     /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
   fi
