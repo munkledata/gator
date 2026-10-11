@@ -1771,10 +1771,13 @@ const QueryChatsAttachmentSchema = z
     .strict();
 
 const QueryChatsNullableFiniteNumberSchema = z.number().finite().nullable();
+// The UTF-8 round-trip checks below need the decoder to keep a leading U+FEFF (byte order mark).
+// A default TextDecoder drops it, so valid text starting with one would fail its whole page.
+const UTF8_ROUND_TRIP_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 const QueryChatsBoundedUtf8StringSchema = (maxBytes: number) =>
     z.string().refine(value => {
         const encoded = new TextEncoder().encode(value);
-        return encoded.byteLength <= maxBytes && new TextDecoder().decode(encoded) === value;
+        return encoded.byteLength <= maxBytes && UTF8_ROUND_TRIP_DECODER.decode(encoded) === value;
     }, `must be well-formed UTF-8 up to ${maxBytes} bytes`);
 const QueryChatsMessageRevisionSchema = z
     .object({
@@ -1829,7 +1832,7 @@ const QueryChatsAttachmentGuidSchema = z
         const encoded = new TextEncoder().encode(value);
         return (
             encoded.byteLength <= MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES &&
-            new TextDecoder().decode(encoded) === value
+            UTF8_ROUND_TRIP_DECODER.decode(encoded) === value
         );
     }, `attachment GUID must be well-formed UTF-8 up to ${MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES} bytes`);
 const QueryChatsMessagePartTopologySchema = z
@@ -1947,7 +1950,7 @@ export const MessageAttributedBodySchema = z
                         const encoded = new TextEncoder().encode(value);
                         return (
                             encoded.byteLength <= MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES &&
-                            new TextDecoder().decode(encoded) === value &&
+                            UTF8_ROUND_TRIP_DECODER.decode(encoded) === value &&
                             !value.includes("\uFFFC")
                         );
                     }, "formatted text must be bounded valid UTF-8 without attachment placeholders"),
@@ -2008,7 +2011,7 @@ const QueryChatsRcsTempGuidSchema = z
     .max(RCS_TEMP_GUID_MAX_BYTES)
     .refine(value => {
         const encoded = new TextEncoder().encode(value);
-        return encoded.byteLength <= RCS_TEMP_GUID_MAX_BYTES && new TextDecoder().decode(encoded) === value;
+        return encoded.byteLength <= RCS_TEMP_GUID_MAX_BYTES && UTF8_ROUND_TRIP_DECODER.decode(encoded) === value;
     }, `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`);
 const QueryChatsLastMessageSchema = z
     .object({

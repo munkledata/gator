@@ -207,6 +207,55 @@ test("message read schemas preserve bounded formatting and reject retracted or u
     }
 });
 
+test("message text and identifiers that start with U+FEFF pass every message read schema", () => {
+    // Some apps put an invisible byte order mark (U+FEFF) first. Every UTF-8 round-trip check must
+    // keep it, or one such message fails its whole page with a 500 contract_violation.
+    const database = seed();
+    try {
+        const by = ops(database);
+        const bom = "﻿";
+        const formatted = {
+            ...serializeMessage({ guid: "bom-formatted", text: `${bom}styled` }),
+            attributedBody: [
+                { string: `${bom}styled`, runs: [{ range: [0, 7], attributes: { __kIMTextBoldAttributeName: 1 } }] }
+            ]
+        };
+        const edited = {
+            ...serializeMessage({ guid: "bom-edited", text: `${bom}Hello` }),
+            isFromMe: true,
+            tempGuid: `${bom}temp-guid`,
+            attemptGuid: "00000000-0000-4000-8000-000000000002",
+            clientAttemptGeneration: 1,
+            dateEdited: 1_800_000_000_100,
+            partCount: 1,
+            messagePartTopology: {
+                complete: true,
+                originalPartIndexes: [0, 2],
+                currentParts: [{ index: 0, kind: "text" as const }],
+                attachmentOwnership: [{ attachmentGuid: `${bom}attachment-guid`, partIndex: 2 }]
+            },
+            messageSummaryInfo: {
+                editedParts: { 0: [{ date: 1_800_000_000_100, text: `${bom}Hello` }] },
+                retractedParts: [2]
+            },
+            attachments: []
+        };
+        for (const message of [formatted, edited]) {
+            const chats = { chats: [{ ...serializeChat({ guid: "chat" }), lastMessage: message }] };
+            assert.deepEqual(by("get-chats").outputSchema.parse(chats), chats, `get-chats ${message.guid}`);
+            for (const name of ["get-chat-messages", "query-messages"]) {
+                assert.deepEqual(
+                    by(name).outputSchema.parse({ messages: [message] }),
+                    { messages: [message] },
+                    `${name} ${message.guid}`
+                );
+            }
+        }
+    } finally {
+        database.close();
+    }
+});
+
 test("get-chats adopts the exact shared descriptor and preserves legacy input parsing", () => {
     const operation = ops(seed())("get-chats");
     const contract = AdminDashboardOperations.queryChats;
