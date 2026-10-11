@@ -39,6 +39,7 @@ response envelope. Do not put credentials, cursors, message GUIDs, or snapshot t
 | --- | --- | --- |
 | `POST /api/v1/sync/message-state` | `{version:1, provider:"imessage", cursor?}` | identity, `events`, `cursor`, `hasMore`, `sequence`, `boundary`, `prunedThrough` |
 | `POST /api/v1/sync/message-state/message` | `{version:1, provider:"imessage", providerEpoch, guid}` | `{message}` for an exact, currently active identity |
+| `POST /api/v1/sync/message-state/presence` | `{version:1, provider:"imessage", providerEpoch, guids}` (1–500 distinct) | identity epochs, `sequence`, and per-GUID `results`: `active` with its one `chatGuid`, `absent`, or `ambiguous` |
 | `POST /api/v1/sync/repair-snapshot` | `{version:2, provider:"imessage", action:"begin"}` | identity, `token`, `expiresAt`, `checkpoint`, `sequence` |
 | Same snapshot endpoint | `{version:2, provider:"imessage", action:"finish", token}` | same identity and exact begin checkpoint/sequence, `stable:true` |
 | Same snapshot endpoint | `{version:2, provider:"imessage", action:"cancel", token}` | `{version:2, provider:"imessage", action:"cancel", cancelled}` |
@@ -47,6 +48,13 @@ Read operations require `messages:read` for device credentials. All are REST-onl
 operations and reject query parameters. The Socket.IO `message-state-changed` event uses the same
 identity and event fields, delivered only to that device scope. Realtime ordering is per message;
 it never advances the client's contiguous REST checkpoint. Existing push delivery remains in place.
+
+Presence is the positive proof a client needs before hiding a message it already holds: `absent`
+means no source row, only Recently Deleted, or no chat; `ambiguous` (several source rows or several
+active chats) proves nothing. The handler observes pending transitions and reads the ledger head
+before the source snapshot, so every answer is at least as new as the reported `sequence` and any
+later transition outranks a client mark stamped at it. Servers advertise it with
+`supports_message_state_presence`; an untyped 404 from the single-message route is never a deletion.
 
 The maximum event page is 500. Cursors are capped at 2,048 characters and authenticate the caller,
 both epochs, the applied sequence/hash, and a fixed upper sequence/hash. Replaying a page is safe;
