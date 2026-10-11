@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
 const readPackage = relativePath => JSON.parse(readFileSync(new URL(`../${relativePath}`, import.meta.url), "utf8"));
@@ -25,7 +25,7 @@ const reviewedWorkspaceScripts = new Map([
         {
             typecheck: "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.test.json --noEmit",
             lint: "eslint src test",
-            test: "tsx --test test/**/*.test.ts"
+            test: 'tsx --test "test/**/*.test.ts"'
         }
     ],
     [
@@ -33,7 +33,7 @@ const reviewedWorkspaceScripts = new Map([
         {
             typecheck: "tsc --noEmit",
             lint: "eslint src test",
-            test: "tsx --test test/**/*.test.ts"
+            test: 'tsx --test "test/**/*.test.ts"'
         }
     ],
     [
@@ -41,7 +41,7 @@ const reviewedWorkspaceScripts = new Map([
         {
             typecheck: "tsc --noEmit",
             test: "node ../../scripts/ensure-node-sqlite3.mjs && npm run test:unit && npm run test:keychain",
-            "test:unit": "tsx --test test/**/*.test.ts",
+            "test:unit": 'tsx --test "test/**/*.test.ts"',
             "test:keychain": "tsx --test --test-concurrency=1 test/secretStore.keychain.integration.ts",
             lint: "eslint src test",
             build: "node scripts/build.mjs"
@@ -103,6 +103,13 @@ function assertReviewedWorkspaceScripts(packageJson, expectedScripts) {
             `${label} must keep its exact reviewed ${scriptName} command`
         );
     }
+}
+
+/** Names ("package:script") of the scripts with a ** outside quotes, which /bin/sh would expand instead of Node. */
+function unquotedDoubleStarScripts(packageJson) {
+    return Object.entries(packageJson.scripts ?? {})
+        .filter(([, command]) => command.replace(/"[^"]*"|'[^']*'/g, "").includes("**"))
+        .map(([scriptName]) => `${packageJson.name}:${scriptName}`);
 }
 
 function assertArmOnlyRootProduct(packageJson) {
@@ -319,6 +326,25 @@ test("workspace scripts keep every reviewed CI and root command exact", () => {
     for (const [packagePath, expectedScripts] of reviewedWorkspaceScripts) {
         assertReviewedWorkspaceScripts(readPackage(packagePath), expectedScripts);
     }
+});
+
+test("test globs are quoted so Node, not the shell, expands them", () => {
+    // npm runs scripts with /bin/sh, which has no **. Unquoted, the pattern matches only files exactly one
+    // folder down once one exists there, and every other test silently stops running.
+    const manifests = [rootPackage];
+    for (const name of readdirSync(new URL("../packages/", import.meta.url))) {
+        if (existsSync(new URL(`../packages/${name}/package.json`, import.meta.url))) {
+            manifests.push(readPackage(`packages/${name}/package.json`));
+        }
+    }
+    const unquoted = manifests.flatMap(unquotedDoubleStarScripts);
+    assert.deepEqual(unquoted, [], `put the ** pattern in double quotes in: ${unquoted.join(", ")}`);
+
+    // The check itself flags the unquoted form and accepts the quoted one.
+    const unquotedExample = { name: "x", scripts: { test: "tsx --test test/**/*.test.ts" } };
+    const quotedExample = { name: "x", scripts: { test: 'tsx --test "test/**/*.test.ts"' } };
+    assert.deepEqual(unquotedDoubleStarScripts(unquotedExample), ["x:test"]);
+    assert.deepEqual(unquotedDoubleStarScripts(quotedExample), []);
 });
 
 test("workspace script integrity rejects missing, non-string, no-op, masked, and if-present downgrades", () => {

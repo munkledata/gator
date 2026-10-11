@@ -12,7 +12,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node ../../scripts/ensure-node-sqlite3.mjs && npm run test:unit && npm run test:keychain",
-    "test:unit": "tsx --test test/**/*.test.ts",
+    "test:unit": "tsx --test \"test/**/*.test.ts\"",
     "test:keychain": "tsx --test --test-concurrency=1 test/secretStore.keychain.integration.ts",
     "lint": "eslint src test",
     "build": "node scripts/build.mjs"
