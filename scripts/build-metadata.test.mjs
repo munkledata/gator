@@ -75,9 +75,12 @@ test("reviewed manifests, lock entries, .nvmrc, and Electron config resolve one 
         reviewedElectronVersion: ELECTRON_VERSION
     });
 
+    // The real manifests carry whatever release version was last prepared, so this half compares
+    // with the root manifest rather than the fixture's version.
+    const rootVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
     const actual = loadReviewedBuildInputs({ configuredElectronVersion: ELECTRON_VERSION });
     assert.deepEqual(actual, {
-        version: VERSION,
+        version: rootVersion,
         reviewedNodeVersion: NODE_VERSION,
         reviewedElectronVersion: ELECTRON_VERSION
     });
