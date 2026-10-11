@@ -28,6 +28,13 @@
 > that the package or manifest contains no helper are preserved remediation evidence and are
 > superseded only for current package inventory by this note and
 > [`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md).
+>
+> **Out of date (recorded 2026-10-10):** Since `bca336c9` (2026-09-25) this helper is not read-only.
+> Once those gates pass, Gator injects it into Messages automatically, with no setting to turn it
+> off. In Gator 2.0.16, 26 narrow Messages commands go through it, among them sending, editing,
+> unsending and deleting messages and changing groups. All 26 are switched on in
+> `packages/bbd/src/bootstrap/composeBackendWritePath.ts`. See the 2026-10-09 re-check note below
+> and `SEC-13`.
 
 > **Re-check of the production build (2026-10-09, recorded 2026-10-10):** A review of `c220041d`
 > checked only 21 of the 66 items one by one. What it found, and what Gator 2.0.16 (`2f89cfbe`) has
