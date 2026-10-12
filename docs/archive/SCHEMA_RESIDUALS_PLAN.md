@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves dated schema evidence.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 **Audience:** an implementing agent (with an orchestrator) working in this repo and `~/github/bluebubbles-rn`.
 **Origin:** the honest residuals documented while shipping `SCHEMA_GAPS_PLAN.md` end-to-end

@@ -462,7 +462,7 @@ git show bbee62faf019:packages/bbd/test/adminCommand.test.ts
 ```
 
 The historical test comment stated that the app invoked these commands; the FP-010 matrix now supplies
-the missing client evidence. `SECURITY_AUDIT_2026-07-30.md:509` recommended gating or throttling the
+the missing client evidence. `docs/archive/SECURITY_AUDIT_2026-07-30.md:509` recommended gating or throttling the
 destructive restart channels. The owner-approved retirement is the later product decision that removes
 the remote capability rather than silently treating it as still supported.
 

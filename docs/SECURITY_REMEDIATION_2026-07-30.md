@@ -5,7 +5,7 @@
 > [`REMEDIATION_PLAN_2026-08-03.md`](../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 Companion to the findings report at
-[`SECURITY_AUDIT_2026-07-30.md`](../SECURITY_AUDIT_2026-07-30.md). This file covers the three
+[`SECURITY_AUDIT_2026-07-30.md`](archive/SECURITY_AUDIT_2026-07-30.md). This file covers the three
 items acted on, and the two steps that only you can complete (they need a browser).
 
 ---

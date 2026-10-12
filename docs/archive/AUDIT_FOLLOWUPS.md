@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves dated audit evidence.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 The full cross-repo audit lives in the app repo at
 `bluebubbles-rn/SECURITY_FUNCTIONAL_AUDIT_2026-06-21.md`. At that merge checkpoint, the server

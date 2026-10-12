@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves dated planning evidence.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 > **STATUS: Phase 1 COMPLETE (2026-07-17) — 1.1 and 1.2 both shipped and verified. Also done the
 > same day (pulled forward from the backlog / added by owner request): first-class VCF

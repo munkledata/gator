@@ -419,7 +419,7 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 > published as a Socket.IO event under `/socket.io/*`, which Caddy _does_ forward. As of
 > 2026-07-30 the daemon no longer mounts any `/api/v1/admin/` operation as a socket event
 > (`ADMIN_PATH_PREFIX` in `packages/bbd/src/api/socketAdapter.ts`), which is what makes the edge
-> rule meaningful. See `SECURITY_AUDIT_2026-07-30.md` finding #2.
+> rule meaningful. See `docs/archive/SECURITY_AUDIT_2026-07-30.md` finding #2.
 
 | Piece             | Path                                                        |
 | ----------------- | ----------------------------------------------------------- |

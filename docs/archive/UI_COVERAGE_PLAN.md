@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves dated UI-coverage evidence.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 > **STATUS: COMPLETED.** The ≥70% target was met (~85% lines reached across the waves) and the
 > floor is now **enforced** — `packages/ui/vite.config.ts` has `thresholds: { lines: 70,

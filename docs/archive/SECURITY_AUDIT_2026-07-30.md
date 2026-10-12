@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This report preserves evidence verified on
 > 2026-07-30. For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 **Host:** bubbless-macbook-pro (`100.88.163.43` tailnet / `192.168.1.11` LAN) · **Repo:** `bluebubbles-server` @ master, v2.0.12 (deployed) · **Date:** 2026-07-30
 

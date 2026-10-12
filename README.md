@@ -75,7 +75,8 @@ gates above remain authoritative. Config keys are documented on the Zod schema i
 | **Narrow iMessage replies**             | While `supports_imessage_replies` is live, `POST /api/v1/message/text` may send one nonblank plain-text reply of at most 64 KiB to exact part zero of a stored message in a proven one-to-one iMessage chat. It sends once and never automatically or manually replays an uncertain handoff. One live reply passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with no retry; the phone showed the quoted original and Delivered. | `IMessageReplySender.ts`, `actionOperations.ts`                         |
 
 **chat.db schema-gap features (2026-07-16)** — newer-macOS data the read path used to drop is now
-on the wire (all additive; full plan + per-phase record in `SCHEMA_GAPS_PLAN.md`, implemented with
+on the wire (all additive; full plan + per-phase record in
+[`docs/archive/SCHEMA_GAPS_PLAN.md`](docs/archive/SCHEMA_GAPS_PLAN.md), implemented with
 48 new bbd tests and an adversarial review): unsend visibility (`dateRetracted`), per-part **edit
 history** (`messageSummaryInfo`, parsed from the binary plist), **Genmoji** identity + alt text on
 attachments, per-chat **last-read** timestamps, corrected `item_type`/`group_action_type` constants

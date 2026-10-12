@@ -80,7 +80,7 @@ export default defineConfig({
                 "src/index.tsx"
             ],
             reporter: ["text-summary", "json-summary", "html"],
-            // Reached 85% in the UI_COVERAGE_PLAN.md waves (2026-07-15). The floor is set
+            // Reached 85% in the docs/archive/UI_COVERAGE_PLAN.md waves (2026-07-15). The floor is set
             // below the high-water mark so a single legitimate refactor doesn't break the
             // build, but a real coverage regression does.
             thresholds: { lines: 70, statements: 70 }

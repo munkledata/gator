@@ -10,7 +10,8 @@
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
 > documentation, visual design, accessibility, and live-host validation
 > **Current source of truth:** This document supersedes the *priority ordering and open/closed
-> claims* in `OPEN_ITEMS_PLAN.md`, `AUDIT_FOLLOWUPS.md`, `analysis.md`, and the older audit plans.
+> claims* in `docs/archive/OPEN_ITEMS_PLAN.md`, `docs/archive/AUDIT_FOLLOWUPS.md`,
+> `docs/archive/analysis.md`, and the older audit plans.
 > Those files remain useful historical evidence and should not be deleted.
 
 > **Release-plan extraction (2026-09-12; expanded 2026-09-15):** `REL-01`, `REL-02`, and `CI-03`
