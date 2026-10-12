@@ -14,17 +14,13 @@ import {
     assertOwnedPath,
     assertPinnedDirectory,
     assertSingleLinkFile,
-    assertTargetUnchanged,
-    identityAfterWrite,
-    identityForCleanup,
     identityOf,
     isMissing,
     noFollowFlags,
     openPinnedDirectory,
-    removeIfOwned,
-    replaceableTargetIdentity,
-    writeComplete,
-    type FileCheckErrors,
+    writeFileAtomically,
+    WriteOutcomeUnknownError,
+    type AtomicWriteErrors,
     type FileHandle,
     type OpenDirectoryErrors,
     type PathIdentity,
@@ -38,19 +34,19 @@ export interface ExportResult {
 }
 
 const MESSAGE_PAGE = 500;
-const CONVERSATION_FILE_MODE = 0o600;
 const EXPORT_SAVE_ERROR = "Conversation export could not be safely saved.";
 const EXPORT_OUTCOME_UNKNOWN_ERROR = "Conversation export save outcome could not be confirmed.";
 const INVALID_CHAT_STATE_ROW_ERROR = "Conversation export chat state is invalid.";
 const VISIBLE_MESSAGE_ROW_IDS_DIGEST_DOMAIN = Buffer.from("gator-visible-message-rowids-v1\0", "utf8");
 
 /** The conversation files' wording for the shared checks in destinationFs.ts. */
-const CONVERSATION_FILE_ERRORS: FileCheckErrors = {
+const CONVERSATION_FILE_ERRORS: AtomicWriteErrors = {
     notSingleLinkFile: "Conversation file is not a regular single-link file.",
     handleAndPathDiffer: "Conversation stage changed identity.",
     ownedFileChanged: "Conversation file changed identity.",
     targetChanged: "Conversation final changed identity.",
-    writeMadeNoProgress: "Conversation write did not make valid progress."
+    writeMadeNoProgress: "Conversation write did not make valid progress.",
+    stageNotEmpty: "Conversation stage was not empty."
 };
 
 /**
@@ -67,8 +63,6 @@ interface ConversationDestination {
     root: PinnedDirectory;
     conversations: PinnedDirectory;
 }
-
-class ConversationExportOutcomeUnknownError extends Error {}
 
 function admitChatStateRow(value: unknown): { maxMessageDate: number; messageCount: number } {
     try {
@@ -159,7 +153,7 @@ export class ConversationExporter {
                     continue;
                 }
 
-                await commitConversationFile(destination, targetPath, prepared.payload);
+                await commitConversationFile(destination, prepared.fileName, prepared.payload);
                 pendingStates.set(guid, prepared.state);
                 exported++;
             }
@@ -441,107 +435,24 @@ async function hasVerifiedConversationFile(
     return contentMatches;
 }
 
+/**
+ * Save one conversation file in conversations/. The conversation export makes the shared writer's
+ * extra checks (extraChecks: true); the manifest writer does not.
+ */
 async function commitConversationFile(
     destination: ConversationDestination,
-    targetPath: string,
+    fileName: string,
     payload: Buffer
 ): Promise<void> {
-    let temporaryHandle: FileHandle | undefined;
-    let temporaryPath = "";
-    let temporaryIdentity: PathIdentity | undefined;
-    let renamed = false;
-    let primaryError: unknown;
-    let closeError: unknown;
-
-    try {
-        await assertConversationDestination(destination);
-        const existingIdentity = await replaceableTargetIdentity(targetPath, CONVERSATION_FILE_ERRORS);
-        temporaryPath = path.join(
-            destination.conversations.canonicalPath,
-            `.${path.basename(targetPath)}.${process.pid}.${randomUUID()}.partial`
-        );
-        temporaryHandle = await fsp.open(
-            temporaryPath,
-            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
-            CONVERSATION_FILE_MODE
-        );
-        const openedStats = await temporaryHandle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, CONVERSATION_FILE_ERRORS);
-        if (openedStats.size !== 0n) throw new Error("Conversation stage was not empty.");
-        temporaryIdentity = identityOf(openedStats);
-        await assertHandleMatchesPath(temporaryPath, temporaryHandle, temporaryIdentity, 0n, CONVERSATION_FILE_ERRORS);
-
-        await writeComplete(temporaryHandle, payload, CONVERSATION_FILE_ERRORS);
-        temporaryIdentity = await identityAfterWrite(temporaryHandle);
-        await assertHandleMatchesPath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(payload.byteLength),
-            CONVERSATION_FILE_ERRORS
-        );
-        await assertConversationDestination(destination);
-        await temporaryHandle.sync();
-        await assertHandleMatchesPath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(payload.byteLength),
-            CONVERSATION_FILE_ERRORS
-        );
-        await assertConversationDestination(destination);
-
-        const completedHandle = temporaryHandle;
-        temporaryHandle = undefined;
-        await completedHandle.close();
-
-        await assertConversationDestination(destination);
-        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(payload.byteLength), CONVERSATION_FILE_ERRORS);
-        await assertTargetUnchanged(targetPath, existingIdentity, CONVERSATION_FILE_ERRORS);
-        try {
-            await fsp.rename(temporaryPath, targetPath);
-        } catch {
-            throw new ConversationExportOutcomeUnknownError();
-        }
-        renamed = true;
-
-        try {
-            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength), CONVERSATION_FILE_ERRORS);
-            await assertConversationDestination(destination);
-            await destination.conversations.handle.sync();
-            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength), CONVERSATION_FILE_ERRORS);
-            await assertConversationDestination(destination);
-        } catch {
-            throw new ConversationExportOutcomeUnknownError();
-        }
-    } catch (error) {
-        primaryError = error;
-    }
-
-    if (temporaryHandle) {
-        const ownedHandle = temporaryHandle;
-        // The local now owns the sole close; invalidate the outer cleanup slot first.
-        // eslint-disable-next-line no-useless-assignment
-        temporaryHandle = undefined;
-        if (temporaryIdentity) temporaryIdentity = await identityForCleanup(ownedHandle, temporaryIdentity);
-        try {
-            await ownedHandle.close();
-        } catch (error) {
-            closeError ??= error;
-        }
-    }
-    if (!renamed && temporaryIdentity) {
-        try {
-            await removeIfOwned(temporaryPath, temporaryIdentity);
-        } catch (error) {
-            closeError ??= error;
-        }
-    }
-    if (primaryError !== undefined) throw primaryError;
-    if (closeError !== undefined) {
-        if (renamed) throw new ConversationExportOutcomeUnknownError();
-        throw closeError;
-    }
+    await writeFileAtomically({
+        directory: destination.conversations,
+        assertDirectories: () => assertConversationDestination(destination),
+        targetName: fileName,
+        stageName: `.${fileName}.${process.pid}.${randomUUID()}.partial`,
+        bytes: payload,
+        errors: CONVERSATION_FILE_ERRORS,
+        extraChecks: true
+    });
 }
 
 function isAlreadyExists(error: unknown): boolean {
@@ -549,7 +460,7 @@ function isAlreadyExists(error: unknown): boolean {
 }
 
 function publicExportError(error: unknown): Error {
-    return error instanceof ConversationExportOutcomeUnknownError
+    return error instanceof WriteOutcomeUnknownError
         ? withSafeErrorCode(new Error(EXPORT_OUTCOME_UNKNOWN_ERROR), error)
         : withSafeErrorCode(new Error(EXPORT_SAVE_ERROR), error);
 }

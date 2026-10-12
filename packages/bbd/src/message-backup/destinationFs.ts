@@ -7,11 +7,14 @@ import path from "node:path";
  * destination: the manifest writer (manifest.ts), the conversation export
  * (ConversationExporter.ts), the chat.db snapshot (ChatDbSnapshotter.ts) and the attachment
  * copier (AttachmentCopier.ts). The snapshot also uses some of them on its local scratch copy of
- * chat.db, the file it copies from. The writers pass their own wording for these checks'
- * failures: the manifest writer, the conversation export and the snapshot pass FileCheckErrors
- * for the file checks, and all four pass DirectoryCheckErrors (OpenDirectoryErrors for
- * openPinnedDirectory) for the pinned-folder checks; the conversation export also passes a
- * notRealPathError. The only error text this file sets itself is noFollowFlags' default,
+ * chat.db, the file it copies from. The manifest writer saves the manifest and the backup
+ * information, and the conversation export saves each conversation file, with
+ * writeFileAtomically, at the end of this file. The writers pass their own wording for these
+ * checks' failures: the manifest writer and the conversation export pass AtomicWriteErrors
+ * (FileCheckErrors plus one more text) and the snapshot passes FileCheckErrors for the file
+ * checks, and all four pass DirectoryCheckErrors (OpenDirectoryErrors for openPinnedDirectory)
+ * for the pinned-folder checks; the conversation export also passes a notRealPathError. The
+ * only error text this file sets itself is noFollowFlags' default,
  * "No-follow file opens are unavailable.", which the first three writers used before they shared
  * this file; the attachment copier passes its own text instead.
  *
