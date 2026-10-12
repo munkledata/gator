@@ -1,16 +1,19 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import path from "node:path";
 
 /**
  * File-safety checks shared by the message-backup writers that save files on the backup
  * destination: the manifest writer (manifest.ts), the conversation export
  * (ConversationExporter.ts), the chat.db snapshot (ChatDbSnapshotter.ts) and the attachment
  * copier (AttachmentCopier.ts). The snapshot also uses some of them on its local scratch copy of
- * chat.db, the file it copies from. The manifest writer, the conversation export and the
- * snapshot pass their own FileCheckErrors for these checks' failures. The only error text this
- * file sets itself is noFollowFlags' default, "No-follow file opens are unavailable.", which
- * those three writers used before they shared this file; the attachment copier passes its own
- * text instead.
+ * chat.db, the file it copies from. The writers pass their own wording for these checks'
+ * failures: the manifest writer, the conversation export and the snapshot pass FileCheckErrors
+ * for the file checks, and all four pass DirectoryCheckErrors (OpenDirectoryErrors for
+ * openPinnedDirectory) for the pinned-folder checks; the conversation export also passes a
+ * notRealPathError. The only error text this file sets itself is noFollowFlags' default,
+ * "No-follow file opens are unavailable.", which the first three writers used before they shared
+ * this file; the attachment copier passes its own text instead.
  *
  * Keep calling the filesystem through the default `fsp` import and the FileHandle it returns:
  * the backup tests inject failures by replacing properties on those objects (for example
@@ -210,5 +213,157 @@ export async function identityForCleanup(handle: FileHandle, lastKnown: PathIden
         return identityOf(await handle.stat({ bigint: true }));
     } catch {
         return lastKnown;
+    }
+}
+
+// Pinned folders: every writer holds its destination folders open while it works, so that later
+// checks can prove each folder's path still names the same folder.
+
+/** A folder held open, so later checks can prove that its path still names that same folder. */
+export interface PinnedDirectory {
+    /**
+     * The path the writer asked for. Every check resolves it again and requires canonicalPath.
+     * Undefined for folders opened with openPinnedRealPath, whose checks look only at canonicalPath.
+     */
+    requestedPath: string | undefined;
+    /** The folder's real path (no symbolic links or aliases), where it was opened. */
+    canonicalPath: string;
+    identity: PathIdentity;
+    handle: FileHandle;
+}
+
+/** One writer's wording for each failure the pinned-folder checks report. */
+export interface DirectoryCheckErrors {
+    /** The open folder or the folder at canonicalPath is not a real directory. */
+    notDirectory: string;
+    /**
+     * When opening: the open folder and the folder at canonicalPath are different folders. When
+     * checking again: either one is no longer the pinned folder, or requestedPath no longer
+     * resolves to canonicalPath.
+     */
+    changed: string;
+}
+
+/** The wording for openPinnedDirectory, which reports one more failure with its own text. */
+export interface OpenDirectoryErrors extends DirectoryCheckErrors {
+    /** Once the folder is open, requestedPath no longer resolves to canonicalPath. */
+    moved: string;
+}
+
+/**
+ * Today's rules for one folder, stated by the writer that opens it with openPinnedDirectory.
+ * - create: make the folder, and any missing folders above it, first (mkdir -p).
+ * - missingIsNull: return null when the folder does not exist, instead of throwing.
+ * - allowAlias true: the path may pass through symbolic links or aliases (such as
+ *   /var -> /private/var), its last part included.
+ * - allowAlias false: the path must already be the folder's real path and end in a real
+ *   directory, not a symbolic link; notRealPathError is thrown before anything is opened when
+ *   it does not.
+ */
+export type PinnedDirectoryRules =
+    | { create: boolean; missingIsNull: boolean; allowAlias: true }
+    | { create: boolean; missingIsNull: boolean; allowAlias: false; notRealPathError: string };
+
+/**
+ * Open the folder that requestedPath names, at its real path, and pin it. Every later check
+ * (assertPinnedDirectory) resolves requestedPath again and requires the same real path.
+ */
+export async function openPinnedDirectory(
+    requestedPath: string,
+    rules: PinnedDirectoryRules,
+    errors: OpenDirectoryErrors
+): Promise<PinnedDirectory | null> {
+    if (rules.create) await fsp.mkdir(requestedPath, { recursive: true });
+
+    let canonicalPath: string;
+    try {
+        canonicalPath = await fsp.realpath(requestedPath);
+    } catch (error) {
+        if (rules.missingIsNull && isMissing(error)) return null;
+        throw error;
+    }
+    if (!rules.allowAlias) {
+        const requestedStats = await fsp.lstat(requestedPath, { bigint: true });
+        if (
+            !requestedStats.isDirectory() ||
+            requestedStats.isSymbolicLink() ||
+            canonicalPath !== path.resolve(requestedPath)
+        ) {
+            throw new Error(rules.notRealPathError);
+        }
+    }
+    return openAndPin(canonicalPath, requestedPath, errors);
+}
+
+/**
+ * Open the folder at canonicalPath, which is already a real path, and pin it. Later checks look
+ * only at canonicalPath and never resolve a requested path again. noFollowError replaces
+ * noFollowFlags' default error text.
+ */
+export async function openPinnedRealPath(
+    canonicalPath: string,
+    errors: DirectoryCheckErrors,
+    noFollowError?: string
+): Promise<PinnedDirectory> {
+    return openAndPin(canonicalPath, undefined, errors, noFollowError);
+}
+
+/**
+ * Throw unless the pinned folder is still a real directory at canonicalPath with the identity it
+ * was opened with, and requestedPath (when there is one) still resolves to canonicalPath.
+ */
+export async function assertPinnedDirectory(directory: PinnedDirectory, errors: DirectoryCheckErrors): Promise<void> {
+    const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
+        directory.handle.stat({ bigint: true }),
+        fsp.lstat(directory.canonicalPath, { bigint: true }),
+        // Without a requestedPath there is nothing to resolve again.
+        directory.requestedPath === undefined ? directory.canonicalPath : fsp.realpath(directory.requestedPath)
+    ]);
+    if (!descriptorStats.isDirectory() || !pathStats.isDirectory() || pathStats.isSymbolicLink()) {
+        throw new Error(errors.notDirectory);
+    }
+    if (
+        currentCanonicalPath !== directory.canonicalPath ||
+        !sameIdentity(directory.identity, identityOf(descriptorStats)) ||
+        !sameIdentity(directory.identity, identityOf(pathStats))
+    ) {
+        throw new Error(errors.changed);
+    }
+}
+
+/**
+ * Open canonicalPath without following symbolic links, then check that the open folder and the
+ * folder at canonicalPath are the same real directory and, with a requestedPath, that it still
+ * resolves to canonicalPath. The folder is closed again when a check fails.
+ */
+async function openAndPin(
+    canonicalPath: string,
+    requestedPath: string | undefined,
+    errors: DirectoryCheckErrors & { moved?: string },
+    noFollowError?: string
+): Promise<PinnedDirectory> {
+    const handle = await fsp.open(
+        canonicalPath,
+        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY, noFollowError)
+    );
+    try {
+        const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
+            handle.stat({ bigint: true }),
+            fsp.lstat(canonicalPath, { bigint: true }),
+            // Without a requestedPath there is nothing to resolve again.
+            requestedPath === undefined ? canonicalPath : fsp.realpath(requestedPath)
+        ]);
+        if (!descriptorStats.isDirectory() || !pathStats.isDirectory() || pathStats.isSymbolicLink()) {
+            throw new Error(errors.notDirectory);
+        }
+        // Only a folder opened with a requestedPath can fail this check, and only
+        // openPinnedDirectory passes one, always with its `moved` text.
+        if (currentCanonicalPath !== canonicalPath) throw new Error(errors.moved);
+        const identity = identityOf(descriptorStats);
+        if (!sameIdentity(identity, identityOf(pathStats))) throw new Error(errors.changed);
+        return { requestedPath, canonicalPath, identity, handle };
+    } catch (error) {
+        await handle.close().catch(() => undefined);
+        throw error;
     }
 }
