@@ -7,6 +7,16 @@ import {
     AttachmentStreamer,
     type OpenAttachmentLocation
 } from "../data/imessage/AttachmentStreamer";
+import {
+    identityAfterWrite,
+    identityForCleanup,
+    identityOf,
+    noFollowFlags,
+    removeIfOwned,
+    sameIdentity,
+    type FileHandle,
+    type PathIdentity
+} from "./destinationFs";
 import type { BackupManifest } from "./manifest";
 
 export interface CopyProgress {
@@ -207,17 +217,11 @@ export class AttachmentCopier {
 }
 
 const COPY_BUFFER_BYTES = 1024 * 1024;
-const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 const DESTINATION_FILE_MODE = 0o600;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const ATTACHMENT_SOURCE_CHANGED_ERROR = "Attachment changed while it was being backed up.";
-
-interface PathIdentity {
-    dev: string;
-    ino: string;
-}
-
-type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
+/** What noFollowFlags throws for the attachment copier when this platform has no O_NOFOLLOW. */
+const NO_FOLLOW_REQUIRED_ERROR = "O_NOFOLLOW is required for secure attachment backups.";
 
 interface VerifiedDirectory {
     path: string;
@@ -237,21 +241,6 @@ interface PreparedAttachmentCopy {
     destinationHandle: FileHandle;
     rootHandle: FileHandle;
     parentHandle: FileHandle;
-}
-
-function noFollowFlags(flags: number): number {
-    if (typeof fs.constants.O_NOFOLLOW !== "number") {
-        throw new Error("O_NOFOLLOW is required for secure attachment backups.");
-    }
-    return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
-}
-
-function identityOf(stats: { dev: bigint | number; ino: bigint | number }): PathIdentity {
-    return { dev: String(stats.dev), ino: String(stats.ino) };
-}
-
-function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
-    return left.dev === right.dev && left.ino === right.ino;
 }
 
 function verifiedSourceStats(source: OpenAttachmentLocation): fs.BigIntStats {
@@ -333,7 +322,7 @@ async function openVerifiedDestinationDirectory(
 ): Promise<{ handle: FileHandle; identity: PathIdentity }> {
     const handle = await fsp.open(
         parentPath,
-        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
+        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY, NO_FOLLOW_REQUIRED_ERROR)
     );
     try {
         const [descriptorStats, pathStats] = await Promise.all([
@@ -403,7 +392,7 @@ async function archivedAttachmentMatchesSource(
         try {
             destinationHandle = await fsp.open(
                 destinationPath,
-                noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+                noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK, NO_FOLLOW_REQUIRED_ERROR)
             );
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -526,7 +515,7 @@ async function prepareVerifiedAttachment(
         );
         destinationHandle = await fsp.open(
             temporaryPath,
-            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL),
+            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, NO_FOLLOW_REQUIRED_ERROR),
             DESTINATION_FILE_MODE
         );
         const descriptorStats = await destinationHandle.stat({ bigint: true });
@@ -540,10 +529,7 @@ async function prepareVerifiedAttachment(
 
         const copied = await copyVerifiedAttachment(source, destinationHandle);
         if (copied.bytesRead !== source.size) throw new Error(ATTACHMENT_SOURCE_CHANGED_ERROR);
-        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
-        // write. Take the identity again from our own open descriptor now that the file holds its
-        // data; the next check still proves the path names that same file.
-        identity = identityOf(await destinationHandle.stat({ bigint: true }));
+        identity = await identityAfterWrite(destinationHandle);
         await assertVerifiedRegularPath(
             temporaryPath,
             destinationHandle,
@@ -566,17 +552,9 @@ async function prepareVerifiedAttachment(
         };
     } catch (error) {
         // Cleanup must never replace the primary copy/open error or skip descriptor closure.
-        if (identity && destinationHandle) {
-            // A write that failed part-way can change the placeholder inode on exFAT and FAT.
-            // Refresh it from our own descriptor so the cleanup below still finds our file.
-            try {
-                identity = identityOf(await destinationHandle.stat({ bigint: true }));
-            } catch {
-                // Keep the last known identity.
-            }
-        }
+        if (identity && destinationHandle) identity = await identityForCleanup(destinationHandle, identity);
         if (identity && temporaryPath) {
-            await removePathIfIdentityMatches(temporaryPath, identity).catch(() => undefined);
+            await removeIfOwned(temporaryPath, identity).catch(() => undefined);
         }
         if (destinationHandle) await destinationHandle.close().catch(() => undefined);
         if (parent) await parent.handle.close().catch(() => undefined);
@@ -692,10 +670,10 @@ async function commitPreparedAttachment(
 
     await assertVerifiedRoot(prepared);
     await assertVerifiedParent(prepared);
-    // exFAT and FAT also give an empty file a new placeholder inode number when it is renamed.
-    // Take the identity again from our own open descriptor; the next check still proves the
-    // destination path names that same file.
-    const committedIdentity = identityOf(await prepared.destinationHandle.stat({ bigint: true }));
+    // An empty file gets a new inode number when it is renamed on exFAT and FAT (see
+    // destinationFs.ts). Take the identity again from our own open descriptor; the next check
+    // still proves the destination path names that same file.
+    const committedIdentity = await identityAfterWrite(prepared.destinationHandle);
     await assertVerifiedRegularPath(
         prepared.destinationPath,
         prepared.destinationHandle,
@@ -777,22 +755,6 @@ async function assertReplaceableDestination(destinationPath: string): Promise<vo
     }
 }
 
-async function removePathIfIdentityMatches(filePath: string, expected: PathIdentity): Promise<void> {
-    try {
-        const stats = await fsp.lstat(filePath, { bigint: true });
-        if (
-            stats.isFile() &&
-            !stats.isSymbolicLink() &&
-            stats.nlink === 1n &&
-            sameIdentity(expected, identityOf(stats))
-        ) {
-            await fsp.unlink(filePath);
-        }
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-}
-
 async function closePreparedAttachment(prepared: PreparedAttachmentCopy): Promise<void> {
     let firstError: unknown;
     try {
@@ -814,7 +776,7 @@ async function closePreparedAttachment(prepared: PreparedAttachmentCopy): Promis
 }
 
 async function discardPreparedAttachment(prepared: PreparedAttachmentCopy): Promise<void> {
-    await removePathIfIdentityMatches(prepared.temporaryPath, prepared.identity).catch(() => undefined);
+    await removeIfOwned(prepared.temporaryPath, prepared.identity).catch(() => undefined);
     await closePreparedAttachment(prepared).catch(() => undefined);
 }
 

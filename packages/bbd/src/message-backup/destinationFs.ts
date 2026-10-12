@@ -4,12 +4,13 @@ import fsp from "node:fs/promises";
 /**
  * File-safety checks shared by the message-backup writers that save files on the backup
  * destination: the manifest writer (manifest.ts), the conversation export
- * (ConversationExporter.ts) and the chat.db snapshot (ChatDbSnapshotter.ts). The snapshot also
- * uses some of them on its local scratch copy of chat.db, the file it copies from. Each writer
- * passes its own FileCheckErrors for these checks' failures. The only error text this file sets
- * itself is the one noFollowFlags throws, "No-follow file opens are unavailable.", which all
- * three writers used before they shared this file. A writer whose no-follow error says
- * something else cannot use noFollowFlags unchanged.
+ * (ConversationExporter.ts), the chat.db snapshot (ChatDbSnapshotter.ts) and the attachment
+ * copier (AttachmentCopier.ts). The snapshot also uses some of them on its local scratch copy of
+ * chat.db, the file it copies from. The manifest writer, the conversation export and the
+ * snapshot pass their own FileCheckErrors for these checks' failures. The only error text this
+ * file sets itself is noFollowFlags' default, "No-follow file opens are unavailable.", which
+ * those three writers used before they shared this file; the attachment copier passes its own
+ * text instead.
  *
  * Keep calling the filesystem through the default `fsp` import and the FileHandle it returns:
  * the backup tests inject failures by replacing properties on those objects (for example
@@ -42,11 +43,12 @@ const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 
 /**
  * Add the open flag that refuses symbolic links: O_NOFOLLOW_ANY on macOS (a link anywhere in
- * the path) and O_NOFOLLOW elsewhere (a link as the last part of the path).
+ * the path) and O_NOFOLLOW elsewhere (a link as the last part of the path). Throws
+ * `unavailableError` when this platform has no O_NOFOLLOW.
  */
-export function noFollowFlags(flags: number): number {
+export function noFollowFlags(flags: number, unavailableError = "No-follow file opens are unavailable."): number {
     if (typeof fs.constants.O_NOFOLLOW !== "number") {
-        throw new Error("No-follow file opens are unavailable.");
+        throw new Error(unavailableError);
     }
     return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
 }
@@ -186,10 +188,15 @@ export async function writeComplete(handle: FileHandle, bytes: Buffer, errors: F
 
 // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
 // write, and a write that failed part-way can change it too. So the writers take the identity
-// again from their own open descriptor after writing, and again before cleaning up. The path
-// checks that follow still prove the path names that same file.
+// again from their own open descriptor after writing, and again before cleaning up. An empty
+// file's number also changes when it is renamed, so the attachment copier, which keeps its file
+// open through the rename, takes the identity again after the rename too. The path checks that
+// follow still prove the path names that same file.
 
-/** Our open file's identity after a write. An error reading the descriptor is thrown. */
+/**
+ * Our open file's identity after a write (the attachment copier also calls it after its rename).
+ * An error reading the descriptor is thrown.
+ */
 export async function identityAfterWrite(handle: FileHandle): Promise<PathIdentity> {
     return identityOf(await handle.stat({ bigint: true }));
 }
