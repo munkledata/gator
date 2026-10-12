@@ -1,9 +1,7 @@
 import type { ActivateLanResult, ConfigAuthority } from '@bluebubbles/admin-contract';
 import type { ThunkAction, UnknownAction } from '@reduxjs/toolkit';
 import { BOOTSTRAP_RESOURCE_TIMEOUT_MS } from '../bootstrap';
-import type { ConfigItem } from '../configContract';
 import { createAwaitableConfigAuthorityReread } from '../configPersistence';
-import { setConfigBulk } from '../slices/ConfigSlice';
 import type { AppDispatch, RootState } from '../store';
 import {
     activateLan,
@@ -22,44 +20,16 @@ type ProxyConfigExpectation = Readonly<{
     tunnel_provider?: 'zrok' | 'lan' | 'none';
 }>;
 
-type StartingConfigAuthority =
-    | {
-        readonly mode: 'legacy';
-        readonly revision: number;
-    }
-    | {
-        readonly mode: 'versioned';
-        readonly authority: Readonly<ConfigAuthority>;
-    };
-
 type ProxyThunk<Result> = ThunkAction<Promise<Result>, RootState, undefined, UnknownAction>;
 
 const confirmationError = (): Error => new Error(PROXY_SELECTION_CONFIRMATION_ERROR);
 
-const captureStartingAuthority = (state: RootState): StartingConfigAuthority => {
-    const mode = state.bootstrap.configAuthorityMode ?? 'unknown';
+const captureStartingAuthority = (state: RootState): Readonly<ConfigAuthority> => {
     const authority = state.bootstrap.configAuthority;
-    if (mode === 'versioned') {
-        if (!authority || state.bootstrap.configLegacyCompatibilityConfirmed === true) {
-            throw confirmationError();
-        }
-        return {
-            mode: 'versioned',
-            authority: { ...authority }
-        };
+    if (state.bootstrap.configAuthorityMode !== 'versioned' || !authority) {
+        throw confirmationError();
     }
-    if (
-        mode === 'legacy' &&
-        authority === undefined &&
-        state.bootstrap.configLegacyCompatibilityConfirmed === true &&
-        state.bootstrap.configAuthorityRereadInFlight !== true
-    ) {
-        return {
-            mode: 'legacy',
-            revision: state.bootstrap.configRevision ?? 0
-        };
-    }
-    throw confirmationError();
+    return { ...authority };
 };
 
 const hasExpectedProxyConfig = (
@@ -78,19 +48,17 @@ const hasExpectedProxyConfig = (
 
 const hasAdvancedVersionedProxyConfig = (
     state: RootState,
-    starting: StartingConfigAuthority,
+    starting: Readonly<ConfigAuthority>,
     expected: ProxyConfigExpectation
 ): boolean => {
     const current = state.bootstrap.configAuthority;
     if (
         state.bootstrap.configAuthorityMode !== 'versioned' ||
         !current ||
-        state.bootstrap.configLegacyCompatibilityConfirmed === true ||
         !hasExpectedProxyConfig(state, expected)
     ) return false;
-    if (starting.mode === 'legacy') return true;
-    return current.generation !== starting.authority.generation ||
-        current.revision > starting.authority.revision;
+    return current.generation !== starting.generation ||
+        current.revision > starting.revision;
 };
 
 const withProxyAuthorityDeadline = async <Result>(
@@ -110,72 +78,29 @@ const withProxyAuthorityDeadline = async <Result>(
     }
 };
 
-const legacyMirrorItems = (expected: ProxyConfigExpectation): ConfigItem[] => {
-    const items: ConfigItem[] = [
-        { name: 'proxy_service', value: expected.proxy_service, saveToDb: false }
-    ];
-    if (expected.server_address !== undefined) {
-        items.push({ name: 'server_address', value: expected.server_address, saveToDb: false });
-    }
-    if (expected.tunnel_provider !== undefined) {
-        items.push({ name: 'tunnel_provider', value: expected.tunnel_provider, saveToDb: false });
-    }
-    return items;
-};
-
 const confirmProxyConfigAuthority = async (
     dispatch: AppDispatch,
     getState: () => RootState,
-    starting: StartingConfigAuthority,
+    starting: Readonly<ConfigAuthority>,
     expected: ProxyConfigExpectation
 ): Promise<void> => {
     const stateAfterResponse = getState();
-    if (
-        starting.mode === 'versioned' &&
-        stateAfterResponse.bootstrap.configAuthorityMode !== 'versioned'
-    ) throw confirmationError();
+    if (stateAfterResponse.bootstrap.configAuthorityMode !== 'versioned') throw confirmationError();
+    if (hasAdvancedVersionedProxyConfig(stateAfterResponse, starting, expected)) return;
 
-    if (stateAfterResponse.bootstrap.configAuthorityMode === 'versioned') {
-        if (hasAdvancedVersionedProxyConfig(stateAfterResponse, starting, expected)) return;
-
-        const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
-        try {
-            await withProxyAuthorityDeadline(() => {
-                dispatch(reread.action);
-                return reread.completion;
-            });
-        } catch {
-            if (hasAdvancedVersionedProxyConfig(getState(), starting, expected)) return;
-            throw confirmationError();
-        }
-        if (!hasAdvancedVersionedProxyConfig(getState(), starting, expected)) {
-            throw confirmationError();
-        }
-        return;
-    }
-
-    if (
-        starting.mode !== 'legacy' ||
-        stateAfterResponse.bootstrap.configAuthorityMode !== 'legacy' ||
-        stateAfterResponse.bootstrap.configAuthority !== undefined ||
-        stateAfterResponse.bootstrap.configLegacyCompatibilityConfirmed !== true ||
-        stateAfterResponse.bootstrap.configAuthorityRereadInFlight === true
-    ) throw confirmationError();
-
-    const currentRevision = stateAfterResponse.bootstrap.configRevision ?? 0;
-    if (currentRevision !== starting.revision) {
-        if (hasExpectedProxyConfig(stateAfterResponse, expected)) return;
+    const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
+    try {
+        await withProxyAuthorityDeadline(() => {
+            dispatch(reread.action);
+            return reread.completion;
+        });
+    } catch {
+        if (hasAdvancedVersionedProxyConfig(getState(), starting, expected)) return;
         throw confirmationError();
     }
-
-    dispatch(setConfigBulk(legacyMirrorItems(expected)));
-    const mirrored = getState();
-    if (
-        mirrored.bootstrap.configAuthorityMode !== 'legacy' ||
-        mirrored.bootstrap.configAuthority !== undefined ||
-        mirrored.bootstrap.configLegacyCompatibilityConfirmed !== true ||
-        !hasExpectedProxyConfig(mirrored, expected)
-    ) throw confirmationError();
+    if (!hasAdvancedVersionedProxyConfig(getState(), starting, expected)) {
+        throw confirmationError();
+    }
 };
 
 const isConfirmedDynamicDnsSelection = (value: unknown, requestedAddress: string): boolean => {
@@ -224,7 +149,7 @@ export const selectDynamicDnsProxy = (
 };
 
 export const selectZrokProxy = (): ProxyThunk<ZrokStatus> => async (dispatch, getState) => {
-    let starting: StartingConfigAuthority;
+    let starting: Readonly<ConfigAuthority>;
     try {
         starting = captureStartingAuthority(getState());
     } catch {
