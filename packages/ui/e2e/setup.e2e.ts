@@ -6,8 +6,8 @@ import { test, expect } from "./renderer-bridge-fixture.mts";
  *
  * This is the only test that exercises the layers TOGETHER: static serving, the
  * renderer session boundary, typed admin bridge, config persistence in
- * config.db, and the config-update Socket.IO push (Finish flips the screen via the
- * socket event, not a page reload).
+ * config.db, and the config-snapshot Socket.IO push (Finish flips the screen via that
+ * socket event, or one reread if the event is late, not a page reload).
  */
 
 test("first-run setup walkthrough completes and lands on the dashboard", async ({ page }) => {
@@ -60,8 +60,9 @@ test("first-run setup walkthrough completes and lands on the dashboard", async (
     // Step 4 — private API.
     await next.press("Enter");
 
-    // Step 5 — finish. The screen flips when the daemon's config-update event arrives
-    // over the socket (setup_state -> complete), not via any client-side navigation.
+    // Step 5 — finish. The screen flips when the daemon's config-snapshot event arrives
+    // over the socket (setup_state -> complete), or after one reread if that event is late,
+    // not via any client-side navigation.
     await page.getByRole("button", { name: "Finish >" }).press("Enter");
     await expect(page.getByText("Server Information")).toBeVisible({ timeout: 15_000 });
 

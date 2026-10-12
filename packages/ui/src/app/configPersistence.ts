@@ -546,7 +546,7 @@ export function createConfigPersistenceListener() {
                 }
 
                 // Unknown/transitional sessions use the strict path too: only a versioned snapshot
-                // may establish or replace authority without bootstrap's exact legacy-404 proof.
+                // may establish or replace authority.
                 const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
                 try {
                     listenerApi.dispatch(reread.action);
