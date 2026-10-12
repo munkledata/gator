@@ -64,7 +64,6 @@ export interface BootstrapState {
     configAuthorityFenceRevision?: number;
     configAuthorityMode?: ConfigAuthorityMode;
     configAuthority?: ConfigAuthority;
-    configLegacyCompatibilityConfirmed?: boolean;
     configAuthorityRereadRevision?: number;
     configAuthorityRereadInFlight?: boolean;
     configWriteAwaitingSettlement?: boolean;
@@ -92,7 +91,6 @@ export const initialBootstrapState: BootstrapState = {
     configRevision: 0,
     configAuthorityFenceRevision: 0,
     configAuthorityMode: 'unknown',
-    configLegacyCompatibilityConfirmed: false,
     configAuthorityRereadRevision: 0,
     configAuthorityRereadInFlight: false,
     configWriteAwaitingSettlement: false,
@@ -206,26 +204,19 @@ const BootstrapSlice = createSlice({
         builder
             .addCase(serverConfigSnapshotReceived, (state, action) => {
                 const payload = action.payload;
-                if (payload.mode === 'legacy') {
-                    if (state.configAuthorityMode === 'versioned') return;
-                    state.configAuthorityMode = 'legacy';
-                    state.configAuthority = undefined;
-                } else {
-                    const current = state.configAuthority;
-                    if (state.configAuthorityMode === 'versioned' && current) {
-                        if (current.generation === payload.authority.generation) {
-                            if (payload.authority.revision <= current.revision) return;
-                        } else if (!payload.allowGenerationChange) {
-                            return;
-                        }
+                const current = state.configAuthority;
+                if (state.configAuthorityMode === 'versioned' && current) {
+                    if (current.generation === payload.authority.generation) {
+                        if (payload.authority.revision <= current.revision) return;
+                    } else if (!payload.allowGenerationChange) {
+                        return;
                     }
-                    state.configAuthorityMode = 'versioned';
-                    state.configAuthority = {
-                        generation: payload.authority.generation,
-                        revision: payload.authority.revision
-                    };
-                    state.configLegacyCompatibilityConfirmed = false;
                 }
+                state.configAuthorityMode = 'versioned';
+                state.configAuthority = {
+                    generation: payload.authority.generation,
+                    revision: payload.authority.revision
+                };
 
                 if (payload.advanceRevision) {
                     state.configRevision = (state.configRevision ?? 0) + 1;
@@ -387,7 +378,6 @@ export const acceptLiveVersionedConfigSnapshot =
                     : [];
             dispatch(
                 serverConfigSnapshotReceived({
-                    mode: 'versioned',
                     authority: snapshot.authority,
                     items: configItems(parsed.values),
                     advanceRevision: true,
@@ -558,7 +548,6 @@ const LOADERS: Record<BootstrapResource, BootstrapLoader> = {
         }
         dispatch(
             serverConfigSnapshotReceived({
-                mode: 'versioned',
                 authority: snapshot.authority,
                 items: configItems(parsed.values),
                 advanceRevision: false,

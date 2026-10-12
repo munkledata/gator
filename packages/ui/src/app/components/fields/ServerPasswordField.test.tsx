@@ -16,8 +16,7 @@ vi.mock("lib/adminContractClient", async importOriginal => {
         ...actual,
         adminContractClient: {
             ...actual.adminContractClient,
-            getConfigSnapshot: vi.fn().mockRejectedValue(new Error("config authority unavailable")),
-            getConfig: vi.fn().mockRejectedValue(new Error("legacy config authority unavailable"))
+            getConfigSnapshot: vi.fn().mockRejectedValue(new Error("config authority unavailable"))
         }
     };
 });

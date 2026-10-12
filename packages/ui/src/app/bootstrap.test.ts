@@ -1099,26 +1099,6 @@ describe("versioned config authority (the path production uses)", () => {
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
     });
 
-    it("never lets a legacy-mode snapshot replace versioned authority", async () => {
-        const store = await bootstrapVersioned();
-        const startingConfigRevision = store.getState().bootstrap.configRevision;
-
-        // A legacy-mode snapshot sent straight to the reducer and the persistence listener.
-        store.dispatch(
-            serverConfigSnapshotReceived({
-                mode: "legacy",
-                items: [{ name: "socket_port", value: 4321, saveToDb: false }],
-                advanceRevision: true,
-                diagnostics: []
-            })
-        );
-
-        expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
-        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
-        expect(store.getState().bootstrap.configRevision).toBe(startingConfigRevision);
-        expect(store.getState().config.socket_port).toBe(2468);
-    });
-
     it("reports a versioned event whose config is not an object and keeps the current authority", async () => {
         const store = await bootstrapVersioned();
 
@@ -1142,7 +1122,6 @@ describe("versioned config authority (the path production uses)", () => {
 
         store.dispatch(
             serverConfigSnapshotReceived({
-                mode: "versioned",
                 authority: { generation: GEN_A, revision: 4 },
                 items: [{ name: "socket_port", value: 9999, saveToDb: false }],
                 advanceRevision: true,

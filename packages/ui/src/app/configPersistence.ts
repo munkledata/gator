@@ -29,10 +29,8 @@ import {
 interface StateWithConfig {
     config: ConfigState;
     bootstrap?: {
-        configRevision?: number;
         configAuthorityMode?: ConfigAuthorityMode;
         configAuthority?: ConfigAuthority;
-        configLegacyCompatibilityConfirmed?: boolean;
         configAuthorityRereadRevision?: number;
         configAuthorityRereadInFlight?: boolean;
         configAuthorityRereadTargetGeneration?: string | null;
@@ -46,23 +44,15 @@ type PendingConfigWrite = ConfigRestoreItem & {
     authorityAtStart: ConfigRestoreItem;
 };
 
-export type ConfigAuthorityMode = 'unknown' | 'legacy' | 'versioned';
+export type ConfigAuthorityMode = 'unknown' | 'versioned';
 
-export type AcceptedServerConfigSnapshot =
-    | {
-        mode: 'legacy';
-        items: ConfigItem[];
-        advanceRevision: boolean;
-        diagnostics?: string[];
-    }
-    | {
-        mode: 'versioned';
-        authority: ConfigAuthority;
-        items: ConfigItem[];
-        advanceRevision: boolean;
-        allowGenerationChange: boolean;
-        diagnostics?: string[];
-    };
+export interface AcceptedServerConfigSnapshot {
+    authority: ConfigAuthority;
+    items: ConfigItem[];
+    advanceRevision: boolean;
+    allowGenerationChange: boolean;
+    diagnostics?: string[];
+}
 
 export type ConfigAuthorityRereadRequest =
     | { reason: 'commit' }
@@ -130,22 +120,6 @@ const readConfigAuthorityWithDeadline = async (): Promise<ConfigSnapshotResult> 
     }
 };
 
-const readLegacyConfigWithDeadline = async (): Promise<unknown> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new ConfigAuthorityRereadTimeoutError()),
-            CONFIG_AUTHORITY_REREAD_TIMEOUT_MS
-        );
-    });
-
-    try {
-        return await Promise.race([adminContractClient.getConfig(), timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
-
 interface ConfigWriteAttempt {
     readonly observed: Promise<Awaited<ReturnType<typeof updateConfig>>>;
     readonly physical: Promise<Awaited<ReturnType<typeof updateConfig>>>;
@@ -198,7 +172,6 @@ export function createConfigPersistenceListener() {
     const authoritative = new Map<ConfigKey, ConfigRestoreItem>();
     let writeQueue: Promise<void> = Promise.resolve();
     let nextGeneration = 0;
-    let localAuthorityRevision = 0;
     let authorityRereadWork: Promise<void> | null = null;
     const authorityRereadCompletions = new Set<() => void>();
     const resolveAuthorityRereadCompletions = (): void => {
@@ -217,35 +190,27 @@ export function createConfigPersistenceListener() {
             // resulting state so an equal-revision replay rejected by BootstrapSlice cannot still
             // update ConfigSlice merely because its authority matches the retained one.
             const previous = listenerApi.getOriginalState() as StateWithConfig;
-            if (action.payload.mode === 'versioned') {
-                const previousAuthority = previous.bootstrap?.configAuthority;
+            const previousAuthority = previous.bootstrap?.configAuthority;
+            if (
+                previous.bootstrap?.configAuthorityMode === 'versioned' &&
+                previousAuthority
+            ) {
                 if (
-                    previous.bootstrap?.configAuthorityMode === 'versioned' &&
-                    previousAuthority
+                    previousAuthority.generation === action.payload.authority.generation
                 ) {
-                    if (
-                        previousAuthority.generation === action.payload.authority.generation
-                    ) {
-                        if (action.payload.authority.revision <= previousAuthority.revision) return;
-                    } else if (!action.payload.allowGenerationChange) {
-                        return;
-                    }
+                    if (action.payload.authority.revision <= previousAuthority.revision) return;
+                } else if (!action.payload.allowGenerationChange) {
+                    return;
                 }
             }
 
             const state = listenerApi.getState() as StateWithConfig;
+            const accepted = state.bootstrap?.configAuthority;
             if (
-                action.payload.mode === 'legacy' &&
-                state.bootstrap?.configAuthorityMode === 'versioned'
+                state.bootstrap?.configAuthorityMode !== 'versioned' ||
+                accepted?.generation !== action.payload.authority.generation ||
+                accepted.revision !== action.payload.authority.revision
             ) return;
-            if (action.payload.mode === 'versioned') {
-                const accepted = state.bootstrap?.configAuthority;
-                if (
-                    state.bootstrap?.configAuthorityMode !== 'versioned' ||
-                    accepted?.generation !== action.payload.authority.generation ||
-                    accepted.revision !== action.payload.authority.revision
-                ) return;
-            }
 
             const current = state.config;
             const updates: ConfigItem[] = [];
@@ -381,7 +346,6 @@ export function createConfigPersistenceListener() {
                             }
 
                             listenerApi.dispatch(serverConfigSnapshotReceived({
-                                mode: 'versioned',
                                 authority: snapshot.authority,
                                 items,
                                 advanceRevision: true,
@@ -449,9 +413,6 @@ export function createConfigPersistenceListener() {
             const persisted = validItems.filter(item => item.saveToDb ?? true);
             const establishesAuthority = !nonAuthoritativeConfigUpdates.delete(action);
             if (establishesAuthority) {
-                if (validItems.some(
-                    item => item.saveToDb === false && !isWriteOnlyConfigKey(item.name)
-                )) localAuthorityRevision += 1;
                 for (const item of validItems) {
                     if (item.saveToDb === false && !isWriteOnlyConfigKey(item.name)) {
                         authoritative.set(item.name, {
@@ -507,46 +468,7 @@ export function createConfigPersistenceListener() {
             await previousWrite;
 
             const rereadAuthorityAfterAmbiguousWrite = async (): Promise<void> => {
-                const startingState = listenerApi.getState() as StateWithConfig;
-                const startingBootstrap = startingState.bootstrap;
-                if (
-                    startingBootstrap?.configAuthorityMode === 'legacy' &&
-                    startingBootstrap.configAuthority === undefined &&
-                    startingBootstrap.configLegacyCompatibilityConfirmed === true &&
-                    startingBootstrap.configAuthorityRereadInFlight !== true
-                ) {
-                    const startingConfigRevision = startingBootstrap.configRevision ?? 0;
-                    const startingLocalAuthorityRevision = localAuthorityRevision;
-                    try {
-                        const snapshot = await readLegacyConfigWithDeadline();
-                        const parsed = parseLegacyConfigSnapshot(snapshot);
-                        if (parsed.quarantinedKeys.length > 0) return;
-
-                        const currentBootstrap =
-                            (listenerApi.getState() as StateWithConfig).bootstrap;
-                        if (
-                            currentBootstrap?.configAuthorityMode !== 'legacy' ||
-                            currentBootstrap.configAuthority !== undefined ||
-                            currentBootstrap.configLegacyCompatibilityConfirmed !== true ||
-                            currentBootstrap.configAuthorityRereadInFlight === true ||
-                            (currentBootstrap.configRevision ?? 0) !== startingConfigRevision ||
-                            localAuthorityRevision !== startingLocalAuthorityRevision
-                        ) return;
-
-                        listenerApi.dispatch(serverConfigSnapshotReceived({
-                            mode: 'legacy',
-                            items: configItems(parsed.values),
-                            advanceRevision: true,
-                            diagnostics: []
-                        }));
-                    } catch {
-                        // The write still settles through its previous confirmed rollback point.
-                    }
-                    return;
-                }
-
-                // Unknown/transitional sessions use the strict path too: only a versioned snapshot
-                // may establish or replace authority.
+                // Only a versioned snapshot may establish or replace authority.
                 const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
                 try {
                     listenerApi.dispatch(reread.action);

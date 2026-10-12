@@ -1,16 +1,14 @@
 import { configureStore } from "@reduxjs/toolkit";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetConfigSnapshot, mockAdminGetConfig } = vi.hoisted(() => ({
-    mockGetConfigSnapshot: vi.fn(),
-    mockAdminGetConfig: vi.fn()
+const { mockGetConfigSnapshot } = vi.hoisted(() => ({
+    mockGetConfigSnapshot: vi.fn()
 }));
 
 vi.mock("lib/apiClient", () => ({ invoke: vi.fn() }));
 vi.mock("lib/adminContractClient", () => ({
     adminContractClient: {
-        getConfigSnapshot: mockGetConfigSnapshot,
-        getConfig: mockAdminGetConfig
+        getConfigSnapshot: mockGetConfigSnapshot
     }
 }));
 vi.mock("./utils/IpcUtils", () => ({ updateConfig: vi.fn() }));
@@ -88,7 +86,6 @@ function versionedSnapshot(
 // from the startup read, a reread or a live config-snapshot event.
 function acceptedSnapshot(revision: number, items: ConfigItem[]) {
     return serverConfigSnapshotReceived({
-        mode: "versioned",
         authority: { generation: GEN_A, revision },
         items,
         advanceRevision: true,
@@ -100,7 +97,6 @@ function acceptedSnapshot(revision: number, items: ConfigItem[]) {
 beforeEach(() => {
     vi.clearAllMocks();
     mockGetConfigSnapshot.mockRejectedValue(new Error("config authority unavailable"));
-    mockAdminGetConfig.mockRejectedValue(new Error("legacy config authority unavailable"));
 });
 
 describe("config persistence listener", () => {
@@ -443,7 +439,6 @@ describe("versioned authority", () => {
     function versionedStore() {
         const store = testStore();
         store.dispatch(serverConfigSnapshotReceived({
-            mode: "versioned",
             authority: { generation: GEN_A, revision: 1 },
             items: [
                 { name: "server_address", value: "https://rev1.example.test", saveToDb: false },
@@ -581,7 +576,6 @@ describe("versioned authority", () => {
         // The usual order in production: the daemon announces this save (revision 2) before it
         // answers the POST, so the follow-up reread finds that same revision, not a newer one.
         store.dispatch(serverConfigSnapshotReceived({
-            mode: "versioned",
             authority: { generation: GEN_A, revision: 2 },
             items: [
                 { name: "server_address", value: "https://mine.example.test", saveToDb: false },
@@ -617,7 +611,6 @@ describe("versioned authority", () => {
 
         // While the POST is in flight, another save of the same field is announced as revision 2.
         store.dispatch(serverConfigSnapshotReceived({
-            mode: "versioned",
             authority: { generation: GEN_A, revision: 2 },
             items: [
                 { name: "server_address", value: "https://theirs.example.test", saveToDb: false },
