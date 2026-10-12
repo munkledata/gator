@@ -342,24 +342,24 @@ async function composeAndStartBackend(
         const { attachmentWrites, privateApi } = writePath;
         const { sender } = privateApi;
         progress.part = "send-history";
-        // Compose local shell settings, durable send reservations, and local capabilities in their
-        // exact post-Private-API order.
+        // Compose local shell settings, durable send reservations, Contacts, runtime status and Find My
+        // in their exact post-Private-API order.
         const localRuntime = composeBackendLocalRuntime({
             configStore,
             configBus,
             readShellSettingsChanged: () => options.onShellSettingsChanged,
             sendIdempotencyDirectory: userDataPath,
-            readSendIdempotencyTtlMs: () => RCS_MEDIA_SEND_TIMEOUT_MS + 3 * 60_000,
+            sendIdempotencyTtlMs: RCS_MEDIA_SEND_TIMEOUT_MS + 3 * 60_000,
             registerEagerResource: resource => compositionGuard.register(resource),
             privateApi,
             chatReader,
             logger,
             findMyKeysDirectory,
             privateTemporaryDirectory,
-            readContactsSource: () => options.contactsSource,
-            readContactsPermissions: () => options.permissions,
-            readFindMyKeyStatusReader: () => options.findMyKeyStatusReader,
-            readFindMyKeyImporter: () => options.findMyKeyImporter,
+            contactsSource: options.contactsSource,
+            contactsPermissions: options.permissions,
+            findMyKeyStatusReader: options.findMyKeyStatusReader,
+            findMyKeyImporter: options.findMyKeyImporter,
             findMyRunner: options.findMyRunner,
             findMyCachePaths: options.findMyCachePaths
         });

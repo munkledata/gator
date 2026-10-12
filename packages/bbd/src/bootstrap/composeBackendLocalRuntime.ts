@@ -1,3 +1,4 @@
+import os from "node:os";
 import {
     composeShellSettings,
     type ShellSettingsComposition,
@@ -8,31 +9,39 @@ import {
     type SendIdempotencyComposition,
     type SendIdempotencyCompositionOptions
 } from "../messaging/composeSendIdempotency";
-import type { BackendCompositionResource } from "./composeBackendCompositionGuard";
+import { composeRuntimeStatus, type RuntimeStatusComposition } from "../api/composeRuntimeStatus";
+import type { FindMyKeyImporter, FindMyKeyStatusReader } from "../api/operations/findmyOperations";
 import {
-    composeBackendLocalCapabilities,
-    type BackendLocalCapabilitiesComposition,
-    type BackendLocalCapabilitiesOptions
-} from "./composeBackendLocalCapabilities";
+    composeContacts,
+    type ContactsComposition,
+    type ContactsPermissions,
+    type ContactsSource
+} from "../contacts/composeContacts";
+import type { Logger } from "../core/logger";
+import type { ConfigStore } from "../data/config-db/ConfigStore";
+import { composeFindMy, type FindMyComposition, type FindMyCompositionOptions } from "../findmy/composeFindMy";
+import type { PrivateApiRuntimeComposition } from "../private-api/composePrivateApiRuntime";
+import type { BackendCompositionResource } from "./composeBackendCompositionGuard";
+import type { BackendReadModelComposition } from "./composeBackendReadModel";
 
 export interface BackendLocalRuntimeOptions {
-    configStore: ShellSettingsCompositionOptions["configStore"] & BackendLocalCapabilitiesOptions["configStore"];
+    configStore: Pick<ConfigStore, "getConfig">;
     configBus: ShellSettingsCompositionOptions["configBus"];
     readShellSettingsChanged: ShellSettingsCompositionOptions["getOnChanged"];
     sendIdempotencyDirectory: SendIdempotencyCompositionOptions["directory"];
-    readSendIdempotencyTtlMs: () => SendIdempotencyCompositionOptions["ttlMs"];
+    sendIdempotencyTtlMs: SendIdempotencyCompositionOptions["ttlMs"];
     registerEagerResource: (resource: BackendCompositionResource) => void;
-    privateApi: BackendLocalCapabilitiesOptions["privateApi"];
-    chatReader: BackendLocalCapabilitiesOptions["chatReader"];
-    logger: BackendLocalCapabilitiesOptions["logger"];
-    findMyKeysDirectory: BackendLocalCapabilitiesOptions["findMyKeysDirectory"];
-    privateTemporaryDirectory: BackendLocalCapabilitiesOptions["privateTemporaryDirectory"];
-    readContactsSource: BackendLocalCapabilitiesOptions["readContactsSource"];
-    readContactsPermissions: BackendLocalCapabilitiesOptions["readContactsPermissions"];
-    readFindMyKeyStatusReader: BackendLocalCapabilitiesOptions["readFindMyKeyStatusReader"];
-    readFindMyKeyImporter: BackendLocalCapabilitiesOptions["readFindMyKeyImporter"];
-    findMyRunner?: BackendLocalCapabilitiesOptions["findMyRunner"];
-    findMyCachePaths?: BackendLocalCapabilitiesOptions["findMyCachePaths"];
+    privateApi: Pick<PrivateApiRuntimeComposition, "messagesTransport" | "imessageAvailabilityStatus">;
+    chatReader: BackendReadModelComposition["chatReader"];
+    logger: Logger;
+    findMyKeysDirectory: string;
+    privateTemporaryDirectory: string;
+    contactsSource: ContactsSource | undefined;
+    contactsPermissions: ContactsPermissions | undefined;
+    findMyKeyStatusReader: FindMyKeyStatusReader | undefined;
+    findMyKeyImporter: FindMyKeyImporter | undefined;
+    findMyRunner?: FindMyCompositionOptions["runner"];
+    findMyCachePaths?: FindMyCompositionOptions["cachePaths"];
 }
 
 export interface BackendLocalRuntimeComposition {
@@ -40,13 +49,12 @@ export interface BackendLocalRuntimeComposition {
     sendIdempotencyRuntime: SendIdempotencyComposition;
     sendIdempotency: SendIdempotencyComposition["send"];
     scheduledSendIdempotency: SendIdempotencyComposition["scheduled"];
-    localCapabilities: BackendLocalCapabilitiesComposition;
-    contacts: BackendLocalCapabilitiesComposition["contacts"];
-    runtimeStatus: BackendLocalCapabilitiesComposition["runtimeStatus"];
-    findMy: BackendLocalCapabilitiesComposition["findMy"];
+    contacts: ContactsComposition;
+    runtimeStatus: RuntimeStatusComposition;
+    findMy: FindMyComposition;
 }
 
-/** Compose local shell settings, durable send reservations, then local capabilities in order. */
+/** Compose shell settings, durable send reservations, Contacts, live runtime status, then Find My, in order. */
 export function composeBackendLocalRuntime(options: BackendLocalRuntimeOptions): BackendLocalRuntimeComposition {
     const shellSettings = composeShellSettings({
         configStore: options.configStore,
@@ -56,7 +64,7 @@ export function composeBackendLocalRuntime(options: BackendLocalRuntimeOptions):
 
     const sendIdempotencyRuntime = composeSendIdempotency({
         directory: options.sendIdempotencyDirectory,
-        ttlMs: options.readSendIdempotencyTtlMs(),
+        ttlMs: options.sendIdempotencyTtlMs,
         logger: options.logger
     });
     const sendIdempotency = sendIdempotencyRuntime.send;
@@ -66,28 +74,38 @@ export function composeBackendLocalRuntime(options: BackendLocalRuntimeOptions):
         close: sendIdempotencyRuntime.close
     });
 
-    const localCapabilities = composeBackendLocalCapabilities({
-        privateApi: options.privateApi,
+    const contacts = composeContacts({
+        source: options.contactsSource,
+        permissions: options.contactsPermissions,
+        logger: options.logger
+    });
+
+    // Runtime status uses the same permissions object as Contacts, so it is composed after Contacts.
+    const runtimeStatus = composeRuntimeStatus({
+        hostname: () => os.hostname(),
         chatReader: options.chatReader,
         configStore: options.configStore,
-        logger: options.logger,
-        findMyKeysDirectory: options.findMyKeysDirectory,
-        privateTemporaryDirectory: options.privateTemporaryDirectory,
-        readContactsSource: options.readContactsSource,
-        readContactsPermissions: options.readContactsPermissions,
-        readFindMyKeyStatusReader: options.readFindMyKeyStatusReader,
-        readFindMyKeyImporter: options.readFindMyKeyImporter,
-        findMyRunner: options.findMyRunner,
-        findMyCachePaths: options.findMyCachePaths
+        permissions: contacts.permissions,
+        messagesHelperStatus: options.privateApi.imessageAvailabilityStatus
     });
-    const { contacts, runtimeStatus, findMy } = localCapabilities;
+
+    const findMy = composeFindMy({
+        transport: options.privateApi.messagesTransport,
+        configStore: options.configStore,
+        logger: options.logger,
+        keyDirectory: options.findMyKeysDirectory,
+        privateTemporaryDirectory: options.privateTemporaryDirectory,
+        keyStatusReader: options.findMyKeyStatusReader,
+        keyImporter: options.findMyKeyImporter,
+        runner: options.findMyRunner,
+        cachePaths: options.findMyCachePaths
+    });
 
     return {
         shellSettings,
         sendIdempotencyRuntime,
         sendIdempotency,
         scheduledSendIdempotency,
-        localCapabilities,
         contacts,
         runtimeStatus,
         findMy
