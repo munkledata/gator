@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { ACCEPTED_CONFIG_PATCH_KEYS } from "@bluebubbles/admin-contract";
 import {
     ConfigSchema,
     CURRENT_CONFIG_SCHEMA_VERSION,
@@ -7296,4 +7297,27 @@ test("RCS ping cadence admits exactly 1..239 and caps only persisted canonical o
     assert.equal(repaired.rcsPingMinutes, 239, "persisted canonical overflow caps to the nearest valid cadence");
     assert.equal(Object.hasOwn(repaired, "unrelated_passthrough"), false, "unknown is isolated");
     assert.deepEqual(migrateConfigPayload(repaired, "persisted"), repaired, "canonical repair is idempotent");
+});
+
+test("a persisted load drops any malformed optional field, except the two Zrok enablement spellings", () => {
+    // Optional fields are the accepted config keys that the fully defaulted config leaves unset.
+    const optionalKeys = ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !Object.hasOwn(DEFAULT_CONFIG, key));
+    assert.equal(optionalKeys.length, 58, "the schema's optional fields; update this count when adding one");
+
+    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
+    const expected = migrateConfigPayload(base, "persisted");
+    for (const key of optionalKeys) {
+        const input = { ...base, [key]: { malformed: true } };
+        if (key === "enableZrok" || key === "enable_zrok") {
+            // Both spellings still feed composeZrok's on/off decision (enableZrok ?? enable_zrok), so a
+            // bad stored value stops the load instead of being dropped.
+            assert.throws(() => migrateConfigPayload(input, "persisted"), new RegExp(key), `${key}: load fails`);
+        } else {
+            assert.deepEqual(
+                migrateConfigPayload(input, "persisted"),
+                expected,
+                `${key}: only the malformed field is dropped`
+            );
+        }
+    }
 });
