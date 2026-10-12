@@ -142,26 +142,6 @@ const MESSAGE_BACKUP_PASSWORD_KEY = 'message_backup_smb_password' as const satis
 const runIdOf = (value: unknown): string | null =>
     typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 
-let backupFolderPickerTask: Promise<string | null> | null = null;
-
-const pickBackupFolder = (): Promise<string | null> => {
-    if (backupFolderPickerTask) return backupFolderPickerTask;
-
-    // Publish the renderer owner before the native bridge can run. A remounted field joins the
-    // exact dialog already in progress instead of admitting a second, out-of-order selection.
-    const task = Promise.resolve().then(() => invoke('pick-folder'));
-    backupFolderPickerTask = task;
-    void task.then(
-        () => {
-            if (backupFolderPickerTask === task) backupFolderPickerTask = null;
-        },
-        () => {
-            if (backupFolderPickerTask === task) backupFolderPickerTask = null;
-        }
-    );
-    return task;
-};
-
 const activityFromStatus = (result: MessageBackupStatusResult, current: BackupActivity): BackupActivity => {
     if (result.running) {
         const reportedRunId = runIdOf(result.runId);
@@ -475,10 +455,11 @@ export const MessageBackupField = (): React.JSX.Element => {
     };
 
     const pickFolder = async (): Promise<void> => {
+        // One folder picker at a time: extra Browse clicks are ignored until the current one finishes.
         if (folderPickerInFlight.current) return;
         folderPickerInFlight.current = true;
         try {
-            const path = await pickBackupFolder();
+            const path = await invoke('pick-folder');
             if (!mounted.current || path === null) return;
             save('message_backup_folder_path', path);
         } catch {

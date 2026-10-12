@@ -14,6 +14,7 @@ let testConnectionResult: any = { ok: true, root: "/Volumes/backups" };
 let testConnectionRejection: unknown = null;
 let testConnectionPromise: Promise<any> | null = null;
 let pickedFolder: string | null = "/Volumes/Backups";
+let pickFolderPromise: Promise<string | null> | null = null;
 let confirmedBackupConfig: Record<string, unknown> = {};
 
 const backupRun = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
@@ -84,7 +85,7 @@ vi.mock("lib/apiClient", () => ({
                 ? Promise.reject(testConnectionRejection)
                 : Promise.resolve({ ok: true, root: "/Volumes/backups" });
         }
-        if (channel === "pick-folder") return Promise.resolve(pickedFolder);
+        if (channel === "pick-folder") return pickFolderPromise ?? Promise.resolve(pickedFolder);
         return Promise.resolve(undefined);
     }),
     onEvent: vi.fn(),
@@ -200,6 +201,7 @@ beforeEach(() => {
     testConnectionRejection = null;
     testConnectionPromise = null;
     pickedFolder = "/Volumes/Backups";
+    pickFolderPromise = null;
     confirmedBackupConfig = {};
 });
 
@@ -234,6 +236,27 @@ describe("MessageBackupField", () => {
                 message_backup_folder_path: "/Volumes/Backups"
             })
         );
+    });
+
+    test("two quick Browse clicks open one folder picker", async () => {
+        const picker = deferred<string | null>();
+        pickFolderPromise = picker.promise;
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+
+        const browse = screen.getByRole("button", { name: "Browse…" });
+        await userEvent.click(browse);
+        await userEvent.click(browse);
+        expect(invoke).toHaveBeenCalledExactlyOnceWith("pick-folder");
+
+        await act(async () => {
+            picker.resolve("/Volumes/Backups");
+        });
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
+                message_backup_folder_path: "/Volumes/Backups"
+            })
+        );
+        expect(configWritePatches()).toEqual([{ message_backup_folder_path: "/Volumes/Backups" }]);
     });
 
     test("smb mode: address/username save on blur; password saves only when typed", async () => {
