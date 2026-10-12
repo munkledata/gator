@@ -251,7 +251,7 @@ export interface OpenDirectoryErrors extends DirectoryCheckErrors {
 }
 
 /**
- * Today's rules for one folder, stated by the writer that opens it with openPinnedDirectory.
+ * The rules for reaching one folder, which each writer states where it calls openPinnedDirectory.
  * - create: make the folder, and any missing folders above it, first (mkdir -p).
  * - missingIsNull: return null when the folder does not exist, instead of throwing.
  * - allowAlias true: the path may pass through symbolic links or aliases (such as
