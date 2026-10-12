@@ -14,7 +14,8 @@ import { composeBackendDomainWorkflows } from "./bootstrap/composeBackendDomainW
 import { composeBackendFoundation } from "./bootstrap/composeBackendFoundation";
 import { composeBackendLocalRuntime } from "./bootstrap/composeBackendLocalRuntime";
 import { composeBackendOperationRuntime } from "./bootstrap/composeBackendOperationRuntime";
-import { composeBackendRcsRuntime } from "./bootstrap/composeBackendRcsRuntime";
+import { composeRcsMedia } from "./rcs/composeRcsMedia";
+import { composeRcsSidecar } from "./rcs/composeRcsSidecar";
 import { composeBackendReadModel } from "./bootstrap/composeBackendReadModel";
 import { composeBackendRemoteAccess } from "./bootstrap/composeBackendRemoteAccess";
 import { composeBackendWritePath } from "./bootstrap/composeBackendWritePath";
@@ -522,21 +523,27 @@ async function composeAndStartBackend(
         // gated on config `rcsEnabled` (start() is a no-op when disabled) and inserted into the
         // services array below. Later prompts reach the sidecar's HTTP API via `rcsSidecar.port` /
         // `rcsSidecar.secret` / `rcsSidecar.baseUrl()`.
-        const rcsRuntime = composeBackendRcsRuntime({
-            readBinPath: () => process.env.BBD_RCS_BIN || undefined,
-            readPort: () => Number(process.env.BBD_RCS_PORT) || undefined,
-            userDataDirectory: userDataPath,
+        const rcsSidecar = composeRcsSidecar({
+            binPath: process.env.BBD_RCS_BIN || undefined,
+            port: Number(process.env.BBD_RCS_PORT) || undefined,
+            sessionFile: path.join(userDataPath, "rcs-session.json"),
             configStore,
             configBus,
             pushBridgeAlert: notifications.pushBridgeAlert,
-            logger,
-            outbound: rcsOutbound,
-            cache: rcsCache,
-            dataEnabled: rcsDataEnabled,
-            currentProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
-            registry
+            logger
         });
-        const { sidecar: rcsSidecar, media: rcsMedia } = rcsRuntime;
+        // RCS sending was composed above, before the sidecar existed, so it gets the sidecar here.
+        rcsOutbound.attachSidecar(rcsSidecar);
+        // One decrypted-media cache shared by RCS downloads, ingestion, controls and retention.
+        const rcsMedia = composeRcsMedia({
+            cache: rcsCache,
+            sidecar: rcsSidecar,
+            enabled: rcsDataEnabled,
+            currentProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
+            cacheDir: path.join(userDataPath, "cache", "rcs-media"),
+            logger
+        });
+        registry.registerAll(rcsMedia.operations);
 
         // Compose the remaining non-HTTP supervised runtimes after the sidecar and before API routes,
         // retaining System -> RCS control registration -> iMessage read-path order.
