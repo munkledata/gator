@@ -181,6 +181,41 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
         }
     });
 
+    it("resolves when a live event shows the new mode while its reread wait runs out", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
+            // Another reread is already running when the selection asks for one, and no read ever answers.
+            mockGetConfigSnapshot
+                .mockReturnValueOnce(new Promise(() => undefined))
+                .mockReturnValueOnce(new Promise(() => undefined));
+            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+            await vi.advanceTimersByTimeAsync(5_000);
+
+            const outcome = vi.fn();
+            void selectDynamicDns(store).then(
+                () => outcome("resolved"),
+                (error: Error) => outcome("rejected", error.message)
+            );
+            await vi.advanceTimersByTimeAsync(5_000);
+            // The selection's own event arrives while the reread is still stuck.
+            store.dispatch(
+                acceptLiveVersionedConfigSnapshot(
+                    versionedSnapshot(GEN_A, 2, { proxyService: "Dynamic DNS", serverAddress: ADDRESS })
+                )
+            );
+            await vi.advanceTimersByTimeAsync(9_999);
+            expect(outcome).not.toHaveBeenCalled();
+
+            // 15 s after its reread request the selection stops waiting and finds the change shown.
+            await vi.advanceTimersByTimeAsync(1);
+            expect(outcome).toHaveBeenCalledExactlyOnceWith("resolved");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("rejects before saving anything when versioned mode has no authority yet", async () => {
         const store = makeStore({ ...initialBootstrapState, configAuthorityMode: "versioned" });
 

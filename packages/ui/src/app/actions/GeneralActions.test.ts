@@ -182,6 +182,36 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
         }
     });
 
+    it("confirms when a live event shows the save while its reread wait runs out", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            // Another reread is already running when the save asks for one, and no read ever answers.
+            mockGetConfigSnapshot
+                .mockReturnValueOnce(new Promise(() => undefined))
+                .mockReturnValueOnce(new Promise(() => undefined));
+            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+            await vi.advanceTimersByTimeAsync(5_000);
+
+            const outcome = vi.fn();
+            void runVersionedToggle(true, store).then(
+                () => outcome("resolved"),
+                (error: Error) => outcome("rejected", error.message)
+            );
+            await vi.advanceTimersByTimeAsync(5_000);
+            // The save's own event arrives while the reread is still stuck.
+            store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { setupState: "complete" })));
+            await vi.advanceTimersByTimeAsync(9_999);
+            expect(outcome).not.toHaveBeenCalled();
+
+            // 15 s after its reread request the save stops waiting and finds the change shown.
+            await vi.advanceTimersByTimeAsync(1);
+            expect(outcome).toHaveBeenCalledExactlyOnceWith("resolved");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     // Last on purpose: if this test fails before its second queued snapshot is used, no later test
     // in this file can receive that snapshot (clearAllMocks keeps queued answers).
     it("confirms with no stale warning when a newer event overtakes the reread", async () => {
