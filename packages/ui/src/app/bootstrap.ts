@@ -60,7 +60,6 @@ interface LiveAlertMarker {
 }
 
 export interface BootstrapState {
-    configRevision?: number;
     configAuthorityFenceRevision?: number;
     configAuthorityMode?: ConfigAuthorityMode;
     configAuthority?: ConfigAuthority;
@@ -88,7 +87,6 @@ const resourceState = (): BootstrapResourceState => ({
 });
 
 export const initialBootstrapState: BootstrapState = {
-    configRevision: 0,
     configAuthorityFenceRevision: 0,
     configAuthorityMode: 'unknown',
     configAuthorityRereadRevision: 0,
@@ -219,7 +217,6 @@ const BootstrapSlice = createSlice({
                 };
 
                 if (payload.advanceRevision) {
-                    state.configRevision = (state.configRevision ?? 0) + 1;
                     state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
                 }
                 if (payload.diagnostics !== undefined) {
@@ -266,8 +263,7 @@ const BootstrapSlice = createSlice({
                 state.configAuthorityRereadInFlight = true;
                 state.configAuthorityRereadTargetGeneration = targetGeneration;
                 state.configAuthorityRereadTargetRevision = targetRevision;
-                // Fence startup/retry reads. A reread request is not an accepted snapshot, so
-                // configRevision stays as it is.
+                // Fence startup/retry reads.
                 state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
             })
             .addCase(configAuthorityRereadSettled, (state, action) => {

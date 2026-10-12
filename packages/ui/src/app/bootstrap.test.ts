@@ -800,7 +800,6 @@ describe("application bootstrap coordinator", () => {
             } as never)
         );
 
-        expect(store.getState().bootstrap.configRevision).toBe(0);
         expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(0);
         expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
             "startup.config.invalid_versioned_update_ignored"
@@ -1044,7 +1043,7 @@ describe("versioned config authority (the path production uses)", () => {
 
     it("applies a newer same-generation event and ignores equal and older revisions", async () => {
         const store = await bootstrapVersioned();
-        const startingConfigRevision = store.getState().bootstrap.configRevision ?? 0;
+        const startingFenceRevision = store.getState().bootstrap.configAuthorityFenceRevision ?? 0;
 
         store.dispatch(
             acceptLiveVersionedConfigSnapshot(
@@ -1054,7 +1053,7 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().config.server_address).toBe("https://new.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 5 });
-        expect(store.getState().bootstrap.configRevision).toBe(startingConfigRevision + 1);
+        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(startingFenceRevision + 1);
 
         store.dispatch(
             acceptLiveVersionedConfigSnapshot(
@@ -1069,7 +1068,7 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().config.server_address).toBe("https://new.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 5 });
-        expect(store.getState().bootstrap.configRevision).toBe(startingConfigRevision + 1);
+        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(startingFenceRevision + 1);
     });
 
     it("rereads a new daemon generation before showing its values", async () => {
@@ -1132,6 +1131,8 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().config).toEqual(before.config);
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
-        expect(store.getState().bootstrap.configRevision).toBe(before.bootstrap.configRevision);
+        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(
+            before.bootstrap.configAuthorityFenceRevision
+        );
     });
 });
