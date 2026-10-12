@@ -6,6 +6,7 @@ import path from "node:path";
 import { startBbdBackend, type BackendOptions } from "../src/backend";
 import { composeApplicationConfig } from "../src/config/composeApplicationConfig";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
+import { LogBuffer } from "../src/core/logBuffer";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
 import { TestContactsSource, TestPermissions } from "./support/TestBackendHost";
@@ -206,5 +207,39 @@ test("a damaged server installation id no longer stops Gator from starting", asy
         await bootOnce(root, secrets);
     } finally {
         removeRoot(root);
+    }
+});
+
+test("the saved persistLogs setting decides whether bbd.log keeps info lines", async () => {
+    for (const persistLogs of [false, true]) {
+        const root = makeRoot();
+        const secrets = new InMemorySecretStore();
+        try {
+            // Save the setting before Gator starts: the bbd.log level filter is chosen once, at startup.
+            const config = await composeApplicationConfig({ directory: root, secretStore: secrets, logger: silent });
+            try {
+                await config.configStore.setConfig({ persistLogs });
+            } finally {
+                config.close();
+            }
+
+            const logBuffer = new LogBuffer(10);
+            const running = await startBbdBackend({ ...isolatedBackendOptions(root, secrets), logBuffer });
+            try {
+                logBuffer.push("warn", "persist-logs-warn-canary");
+                logBuffer.push("info", "persist-logs-info-canary");
+                const written = fs.readFileSync(path.join(root, "logs", "bbd.log"), "utf8");
+                assert.match(written, /persist-logs-warn-canary/, "warnings always reach bbd.log");
+                assert.equal(
+                    written.includes("persist-logs-info-canary"),
+                    persistLogs,
+                    `with persistLogs=${persistLogs}, info lines reach bbd.log only when the setting is on`
+                );
+            } finally {
+                await running.stop();
+            }
+        } finally {
+            removeRoot(root);
+        }
     }
 });
