@@ -1256,72 +1256,14 @@ export class VaultedConfigStore implements ConfigStore {
             }
         }
         const durable: ConfigPersistenceSnapshot = { ...merged };
-        // The vault persists a full parsed snapshot through another shallow-merging store. Carry
-        // reviewed optional-field deletion markers across that decorator boundary or the inner
-        // store can resurrect a retired alias from its cached row even though the vaulted in-memory
-        // view removed it.
-        for (const key of [
-            "socket_port",
-            "server_address",
-            "config_schema_version",
-            "setup_state",
-            "tutorialIsDone",
-            "tutorial_is_done",
-            "cloudflare_ddns_api_token",
-            "message_backup_smb_password",
-            "enableZrok",
-            "enable_zrok",
-            "proxyService",
-            "proxy_service",
-            "autoLockMac",
-            "auto_lock_mac",
-            "startViaTerminal",
-            "start_via_terminal",
-            "useCustomCertificate",
-            "use_custom_certificate",
-            "hideDockIcon",
-            "hide_dock_icon",
-            "startMinimized",
-            "start_minimized",
-            "facetimeCalling",
-            "facetime_calling",
-            "auto_caffeinate",
-            "auto_start",
-            "auto_start_method",
-            "enable_private_api",
-            "enable_ft_private_api",
-            "encrypt_coms",
-            "tunnel_provider",
-            "tls_enabled",
-            "tls_port",
-            "tls_mode",
-            "tls_cert_path",
-            "tls_key_path",
-            "tls_domain",
-            "acme_email",
-            "acme_staging",
-            "cloudflare_ddns_enabled",
-            "cloudflare_ddns_record",
-            "cloudflare_ddns_zone",
-            "cloudflare_ddns_proxied",
-            "cloudflare_ddns_interval_seconds",
-            "rcs_reconcile_enabled",
-            "rcs_discovery_minutes",
-            "rcs_enabled",
-            "rcs_ping_minutes",
-            "open_findmy_on_startup",
-            "message_backup_enabled",
-            "message_backup_destination_type",
-            "message_backup_folder_path",
-            "message_backup_smb_url",
-            "message_backup_smb_username",
-            "message_backup_interval",
-            "message_backup_retain_snapshots",
-            "persist_logs",
-            "error_log_ingestion_enabled"
-        ] as const) {
-            if (Object.prototype.hasOwnProperty.call(normalizedPatch, key) && normalizedPatch[key] === undefined) {
-                durable[key] = undefined;
+        // The vault persists a full parsed snapshot through another shallow-merging store. When the
+        // patch cleared a field (explicit undefined) and parseConfig dropped it from `merged`, pass
+        // that undefined on as well, or the inner store could keep the old value from its cached
+        // row even though the vaulted in-memory view removed it. A defaulted field cleared this way
+        // stays in `merged` with its default, so the snapshot already carries the right value.
+        for (const [key, value] of Object.entries(normalizedPatch)) {
+            if (value === undefined && !Object.prototype.hasOwnProperty.call(merged, key)) {
+                (durable as Record<string, unknown>)[key] = undefined;
             }
         }
 
