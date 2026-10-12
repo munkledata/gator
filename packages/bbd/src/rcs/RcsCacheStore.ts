@@ -331,17 +331,13 @@ function ownDataValue(record: Record<string, unknown>, key: string): OwnDataValu
     return { present: true, value: descriptor.value };
 }
 
-function classifyRcsConversationIdentity(value: unknown): string | undefined {
+/** The value when it passes isRcsSourceId (a conversation, message or media id), otherwise undefined. */
+function sourceIdOrUndefined(value: unknown): string | undefined {
     if (!isRcsSourceId(value)) return undefined;
     return value;
 }
 
-function classifyRcsMessageId(value: unknown): string | undefined {
-    if (!isRcsSourceId(value)) return undefined;
-    return value;
-}
-
-function classifyRcsConversationType(value: unknown): string | undefined {
+function stringOrUndefined(value: unknown): string | undefined {
     if (typeof value !== "string") return undefined;
     return value;
 }
@@ -351,20 +347,17 @@ function classifyRcsConversationBoolean(value: unknown): boolean | undefined {
     return value;
 }
 
-function projectPersistedRcsConversationFlag(value: unknown): boolean | undefined {
+/** A stored 0/1 flag as a boolean, or undefined for any other stored value. */
+function booleanFromSqliteFlag(value: unknown): boolean | undefined {
     if (value === 0) return false;
     if (value === 1) return true;
     return undefined;
 }
 
-function classifyRcsConversationText(value: unknown): string | undefined {
-    if (typeof value !== "string") return undefined;
-    return value;
-}
-
-function projectPersistedRcsConversationText(value: unknown): string | undefined {
+/** A nullable text column: NULL reads back as "", a string as itself, anything else as undefined. */
+function persistedTextOrUndefined(value: unknown): string | undefined {
     if (value === null) return "";
-    return classifyRcsConversationText(value);
+    return stringOrUndefined(value);
 }
 
 function classifyRcsConversationParticipants(value: unknown): string[] | undefined {
@@ -387,11 +380,7 @@ function projectPersistedRcsConversationParticipants(value: unknown): string[] |
     }
 }
 
-function isAdmittedRcsMessageTimestamp(value: unknown): value is number {
-    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isAdmittedRcsConversationTimestamp(value: unknown): value is number {
+function isNonnegativeSafeInteger(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
@@ -408,17 +397,6 @@ type AdmittedRcsMessageType = "SMS" | "MMS" | "RCS";
 
 function classifyRcsMessageType(value: unknown): AdmittedRcsMessageType | undefined {
     if (value === "SMS" || value === "MMS" || value === "RCS") return value;
-    return undefined;
-}
-
-function projectPersistedRcsMessageText(value: unknown): string | undefined {
-    if (value === null) return "";
-    if (typeof value === "string") return value;
-    return undefined;
-}
-
-function classifyRcsMessageSender(value: unknown): string | undefined {
-    if (typeof value === "string") return value;
     return undefined;
 }
 
@@ -446,12 +424,6 @@ function classifyRcsMessageStatusPair(
     return { status, statusRaw };
 }
 
-function projectRcsMessageDirection(value: unknown): boolean | undefined {
-    if (value === 0) return false;
-    if (value === 1) return true;
-    return undefined;
-}
-
 function classifyConversationForPersistence(value: unknown): ConversationPersistenceRow | undefined {
     try {
         if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
@@ -464,10 +436,10 @@ function classifyConversationForPersistence(value: unknown): ConversationPersist
         const id = ownDataValue(record, "conversationID");
         const type = ownDataValue(record, "type");
         if (!id?.present) return undefined;
-        const conversationID = classifyRcsConversationIdentity(id.value);
+        const conversationID = sourceIdOrUndefined(id.value);
         if (!conversationID) return undefined;
         if (!type?.present) return undefined;
-        const conversationType = classifyRcsConversationType(type.value);
+        const conversationType = stringOrUndefined(type.value);
         if (conversationType === undefined) return undefined;
 
         const name = ownDataValue(record, "name");
@@ -480,7 +452,7 @@ function classifyConversationForPersistence(value: unknown): ConversationPersist
 
         let nameValue = "";
         if (name.present) {
-            const classified = classifyRcsConversationText(name.value);
+            const classified = stringOrUndefined(name.value);
             if (classified === undefined) return undefined;
             nameValue = classified;
         }
@@ -501,14 +473,14 @@ function classifyConversationForPersistence(value: unknown): ConversationPersist
 
         let snippetValue = "";
         if (snippet.present) {
-            const classified = classifyRcsConversationText(snippet.value);
+            const classified = stringOrUndefined(snippet.value);
             if (classified === undefined) return undefined;
             snippetValue = classified;
         }
 
         let timestampValue = 0;
         if (timestamp.present) {
-            if (!isAdmittedRcsConversationTimestamp(timestamp.value)) {
+            if (!isNonnegativeSafeInteger(timestamp.value)) {
                 return undefined;
             }
             timestampValue = timestamp.value;
@@ -553,22 +525,12 @@ function classifyConversationBatchForPersistence(value: unknown): ConversationPe
     }
 }
 
-function classifyRcsAttachmentIdentifier(value: unknown): string | undefined {
-    if (!isRcsSourceId(value)) return undefined;
-    return value;
-}
-
-function classifyRcsBackfillConversationId(value: unknown): string | undefined {
-    if (!isRcsSourceId(value)) return undefined;
-    return value;
-}
-
 function classifyPersistedRcsBackfillCursorRow(
     convId: unknown,
     cursor: unknown,
     backfilledComplete: unknown
 ): AdmittedRcsBackfillCursorRow | undefined {
-    const admittedConvId = classifyRcsBackfillConversationId(convId);
+    const admittedConvId = sourceIdOrUndefined(convId);
     if (!admittedConvId) return undefined;
     if (cursor !== null && (typeof cursor !== "string" || cursor.length === 0)) return undefined;
     if (backfilledComplete !== 0 && backfilledComplete !== 1) return undefined;
@@ -648,17 +610,12 @@ function sweepRow(convId: string, result: RcsSweepResult) {
 function classifyPersistedRcsAttachmentRow(
     row: typeof rcsAttachmentsTable.$inferSelect
 ): AdmittedPersistedRcsAttachmentRow | undefined {
-    const messageId = classifyRcsAttachmentIdentifier(row.messageId);
-    const mediaId = classifyRcsAttachmentIdentifier(row.mediaId);
+    const messageId = sourceIdOrUndefined(row.messageId);
+    const mediaId = sourceIdOrUndefined(row.mediaId);
     if (!messageId || !mediaId) return undefined;
     if (row.mimeType !== null && typeof row.mimeType !== "string") return undefined;
     if (row.fileName !== null && typeof row.fileName !== "string") return undefined;
-    if (
-        row.sizeBytes !== null &&
-        (typeof row.sizeBytes !== "number" || !Number.isSafeInteger(row.sizeBytes) || row.sizeBytes < 0)
-    ) {
-        return undefined;
-    }
+    if (row.sizeBytes !== null && !isNonnegativeSafeInteger(row.sizeBytes)) return undefined;
     if (row.decryptionKey !== null && typeof row.decryptionKey !== "string") return undefined;
     return {
         messageId,
@@ -668,16 +625,6 @@ function classifyPersistedRcsAttachmentRow(
         sizeBytes: row.sizeBytes,
         decryptionKey: row.decryptionKey
     };
-}
-
-function classifyRcsReactionMessageId(value: unknown): string | undefined {
-    if (!isRcsSourceId(value)) return undefined;
-    return value;
-}
-
-function classifyRcsReactionSender(value: unknown): string | undefined {
-    if (typeof value !== "string") return undefined;
-    return value;
 }
 
 function classifyRcsReactionEmoji(value: unknown): string | undefined {
@@ -690,7 +637,7 @@ function classifyReactionSnapshot(
     value: unknown
 ): { messageId: string; reactions: RcsSidecarReaction[] } | undefined {
     try {
-        const classifiedMessageId = classifyRcsReactionMessageId(messageId);
+        const classifiedMessageId = sourceIdOrUndefined(messageId);
         if (!classifiedMessageId) return undefined;
         if (!Array.isArray(value) || utilTypes.isProxy(value)) return undefined;
 
@@ -709,7 +656,7 @@ function classifyReactionSnapshot(
             const sender = ownDataValue(record, "sender");
             if (!emoji?.present || !sender?.present) return undefined;
             const classifiedEmoji = classifyRcsReactionEmoji(emoji.value);
-            const classifiedSender = classifyRcsReactionSender(sender.value);
+            const classifiedSender = stringOrUndefined(sender.value);
             if (!classifiedEmoji || classifiedSender === undefined) return undefined;
             reactions.push({ emoji: classifiedEmoji, sender: classifiedSender });
         }
@@ -941,7 +888,7 @@ type PersistedRcsSyncStateReadRow = RcsSyncState & {
 };
 
 function nonnegativeSafeIntegerOrZero(value: unknown): number {
-    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    return isNonnegativeSafeInteger(value) ? value : 0;
 }
 
 function projectRcsGeneration(value: unknown): string {
@@ -1303,7 +1250,7 @@ export class RcsCacheStore {
     }
 
     getConversation(id: string): RcsSidecarConversation | undefined {
-        const conversationID = classifyRcsConversationIdentity(id);
+        const conversationID = sourceIdOrUndefined(id);
         if (!conversationID) return undefined;
         const row = this.#db
             .select()
@@ -1372,9 +1319,9 @@ export class RcsCacheStore {
 
         const orphans: string[] = [];
         for (const candidate of candidates) {
-            const convId = classifyRcsConversationIdentity(candidate.convId);
+            const convId = sourceIdOrUndefined(candidate.convId);
             if (!convId) continue;
-            const storedConversationId = classifyRcsConversationIdentity(candidate.storedConversationId);
+            const storedConversationId = sourceIdOrUndefined(candidate.storedConversationId);
             if (
                 storedConversationId === convId &&
                 projectPersistedRcsConversationParticipants(candidate.participantsJson) !== undefined
@@ -1402,12 +1349,12 @@ export class RcsCacheStore {
                 )
                 .orderBy(desc(rcsMessagesTable.tsMs))
                 .get();
-            if (!newest || !isAdmittedRcsMessageTimestamp(newest.tsMs)) continue;
+            if (!newest || !isNonnegativeSafeInteger(newest.tsMs)) continue;
             const newestIdentity = classifyRcsMessageIdentity(newest.id, newest.convId);
             if (!newestIdentity || newestIdentity.conversationID !== convId) continue;
             const newestType = classifyRcsMessageType(newest.type);
             if (!newestType) continue;
-            const newestText = projectPersistedRcsMessageText(newest.text);
+            const newestText = persistedTextOrUndefined(newest.text);
             if (newestText === undefined) continue;
             // Prefer a counterparty as the participant: our own address is not a useful title.
             const sender = this.#db
@@ -1426,7 +1373,7 @@ export class RcsCacheStore {
                 )
                 .orderBy(desc(rcsMessagesTable.tsMs))
                 .get();
-            const participant = sender ? classifyRcsMessageSender(sender.sender) : undefined;
+            const participant = sender ? stringOrUndefined(sender.sender) : undefined;
             if (sender && participant === undefined) continue;
             this.upsertConversation({
                 conversationID: newestIdentity.conversationID,
@@ -1592,7 +1539,7 @@ export class RcsCacheStore {
     }
 
     getMessage(id: string): CachedRcsSidecarMessage | undefined {
-        const admittedMessageId = classifyRcsMessageId(id);
+        const admittedMessageId = sourceIdOrUndefined(id);
         if (!admittedMessageId) return undefined;
         const row = this.#db
             .select()
@@ -1616,7 +1563,7 @@ export class RcsCacheStore {
 
     /** Exact outbound correlation retained only inside the matching paired-phone namespace. */
     getOutboundAttempt(id: string, phoneId: string | undefined): RcsAttemptCorrelation | undefined {
-        const admittedMessageId = classifyRcsMessageId(id);
+        const admittedMessageId = sourceIdOrUndefined(id);
         if (!admittedMessageId || !isBoundedRcsPhoneId(phoneId) || phoneId.length === 0) {
             return undefined;
         }
@@ -1638,7 +1585,7 @@ export class RcsCacheStore {
      * pages for `get-chat-messages`.
      */
     listMessages(convId: string, limit?: number): CachedRcsSidecarMessage[] {
-        const admittedConvId = classifyRcsConversationIdentity(convId);
+        const admittedConvId = sourceIdOrUndefined(convId);
         if (!admittedConvId) return [];
         const admittedLimit = limit == null ? undefined : nonnegativeSafeInteger(limit, "limit");
         const q = this.#db
@@ -1667,7 +1614,7 @@ export class RcsCacheStore {
     }
 
     countMessages(convId?: string): number {
-        const admittedConvId = convId === undefined ? undefined : classifyRcsConversationIdentity(convId);
+        const admittedConvId = convId === undefined ? undefined : sourceIdOrUndefined(convId);
         if (convId !== undefined && !admittedConvId) return 0;
         const admittedMessageRow = and(
             ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
@@ -2131,7 +2078,7 @@ export class RcsCacheStore {
     // ---- attachments ----
 
     getAttachments(messageId: string): RcsSidecarAttachment[] {
-        const admittedMessageId = classifyRcsAttachmentIdentifier(messageId);
+        const admittedMessageId = sourceIdOrUndefined(messageId);
         if (!admittedMessageId) return [];
         const rows = this.#db
             .select(RCS_ATTACHMENT_SELECTION)
@@ -2149,8 +2096,8 @@ export class RcsCacheStore {
 
     /** Exact owner-qualified lookup used by epoch-scoped public attachment identifiers. */
     getAttachment(messageId: string, mediaId: string): StoredRcsAttachment | undefined {
-        const admittedMessageId = classifyRcsAttachmentIdentifier(messageId);
-        const admittedMediaId = classifyRcsAttachmentIdentifier(mediaId);
+        const admittedMessageId = sourceIdOrUndefined(messageId);
+        const admittedMediaId = sourceIdOrUndefined(mediaId);
         if (!admittedMessageId || !admittedMediaId) return undefined;
         const rows = this.#db
             .select(RCS_ATTACHMENT_SELECTION)
@@ -2175,7 +2122,7 @@ export class RcsCacheStore {
 
     /** The last-stored reaction snapshot for a message (the diff baseline). Empty when unseen. */
     getReactions(messageId: string): RcsSidecarReaction[] {
-        const admittedMessageId = classifyRcsReactionMessageId(messageId);
+        const admittedMessageId = sourceIdOrUndefined(messageId);
         if (!admittedMessageId) throw new Error(INVALID_REACTION_SNAPSHOT_MESSAGE);
         const rows = this.#db
             .select({
@@ -2191,8 +2138,8 @@ export class RcsCacheStore {
             .all();
         const reactions: RcsSidecarReaction[] = [];
         for (const row of rows) {
-            const rowMessageId = classifyRcsReactionMessageId(row.messageId);
-            const sender = classifyRcsReactionSender(row.sender);
+            const rowMessageId = sourceIdOrUndefined(row.messageId);
+            const sender = stringOrUndefined(row.sender);
             const emoji = classifyRcsReactionEmoji(row.emoji);
             if (
                 row.messageIdStorageClass !== "text" ||
@@ -2234,7 +2181,7 @@ export class RcsCacheStore {
     // ---- cursor ----
 
     getCursor(convId: string): RcsCursorState | undefined {
-        const admittedConvId = classifyRcsBackfillConversationId(convId);
+        const admittedConvId = sourceIdOrUndefined(convId);
         if (!admittedConvId) return undefined;
         const row = this.#db
             .select({
@@ -2309,7 +2256,7 @@ export class RcsCacheStore {
      * carry the same message — does not churn the journal or drag old rows to the head.
      */
     bumpIngestSeq(msgId: string): number {
-        const admittedMsgId = classifyRcsMessageId(msgId);
+        const admittedMsgId = sourceIdOrUndefined(msgId);
         if (!admittedMsgId) throw new Error(INVALID_RCS_INGEST_JOURNAL_MESSAGE);
         return this.#sqlite.transaction(() => {
             const current = this.currentSeq();
@@ -2369,7 +2316,7 @@ export class RcsCacheStore {
     // ---- forward currency: per-conversation watermarks ----
 
     getSyncState(convId: string): RcsSyncState | undefined {
-        const admittedConvId = classifyRcsConversationIdentity(convId);
+        const admittedConvId = sourceIdOrUndefined(convId);
         if (!admittedConvId) return undefined;
         const row = this.#db
             .select(RCS_SYNC_STATE_READ_PROJECTION)
@@ -2425,14 +2372,10 @@ export class RcsCacheStore {
         }
         const numeric = numericMessageId(admittedMessageId);
         if (numeric <= 0) return; // non-numeric ids can't participate in an ordering
-        const admittedConvId = classifyRcsConversationIdentity(convId);
+        const admittedConvId = sourceIdOrUndefined(convId);
         const admittedTimestamp: unknown = tsMs;
         const admittedPhoneId: unknown = phoneId;
-        if (
-            !admittedConvId ||
-            !isAdmittedRcsMessageTimestamp(admittedTimestamp) ||
-            !isBoundedRcsPhoneId(admittedPhoneId)
-        ) {
+        if (!admittedConvId || !isNonnegativeSafeInteger(admittedTimestamp) || !isBoundedRcsPhoneId(admittedPhoneId)) {
             throw new Error(INVALID_RCS_FORWARD_WATERMARK_MESSAGE);
         }
         this.#sqlite
@@ -2462,14 +2405,14 @@ export class RcsCacheStore {
      * which is precisely the failure this design exists to make impossible.
      */
     recordProbe(convId: string, latestMessageId: string, convTsMs: number, phoneId = ""): void {
-        const admittedConvId = classifyRcsConversationIdentity(convId);
+        const admittedConvId = sourceIdOrUndefined(convId);
         const admittedLatestMessageId: unknown = latestMessageId;
         const admittedTimestamp: unknown = convTsMs;
         const admittedPhoneId: unknown = phoneId;
         if (
             !admittedConvId ||
             typeof admittedLatestMessageId !== "string" ||
-            !isAdmittedRcsConversationTimestamp(admittedTimestamp) ||
+            !isNonnegativeSafeInteger(admittedTimestamp) ||
             !isBoundedRcsPhoneId(admittedPhoneId)
         ) {
             throw new Error(INVALID_RCS_DISCOVERY_PROBE_MESSAGE);
@@ -2587,14 +2530,14 @@ export class RcsCacheStore {
             // what the app's tombstone/error handling reads — describes a state we rejected.
             guarded.statusRaw = existingStatusPair.statusRaw;
         }
-        const existingText = projectPersistedRcsMessageText(existing.text);
+        const existingText = persistedTextOrUndefined(existing.text);
         if (!msg.text && existingText) guarded.text = existingText;
-        const existingSender = classifyRcsMessageSender(existing.sender);
+        const existingSender = stringOrUndefined(existing.sender);
         // EVERY field a stale page can degrade, not just the two obvious ones. A sweep page is a
         // re-read of history, and a partial row (missing timestamp, blank sender) would otherwise
         // overwrite good data — a timestamp of 0 in particular re-sorts the message to 1970 and
         // silently moves it in the conversation, which reads as data loss to the user.
-        if (!msg.timestampMs && isAdmittedRcsMessageTimestamp(existing.tsMs) && existing.tsMs > 0)
+        if (!msg.timestampMs && isNonnegativeSafeInteger(existing.tsMs) && existing.tsMs > 0)
             guarded.timestampMs = existing.tsMs;
         if (!msg.sender && existingSender) guarded.sender = existingSender;
         // senderIsMe false is indistinguishable from "absent" on the wire, so only ever let it
@@ -2603,7 +2546,7 @@ export class RcsCacheStore {
         if (
             !msg.senderIsMe &&
             existing.senderIsMeStorageClass === "integer" &&
-            projectRcsMessageDirection(existing.senderIsMe) === true
+            booleanFromSqliteFlag(existing.senderIsMe) === true
         ) {
             guarded.senderIsMe = true;
         }
@@ -2668,19 +2611,19 @@ function nonnegativeSafeInteger(value: number, name: string): number {
 }
 
 function rowToConversation(row: typeof rcsConversationsTable.$inferSelect): RcsSidecarConversation | undefined {
-    const conversationID = classifyRcsConversationIdentity(row.id);
+    const conversationID = sourceIdOrUndefined(row.id);
     if (!conversationID) return undefined;
-    if (!isAdmittedRcsConversationTimestamp(row.lastTsMs)) return undefined;
+    if (!isNonnegativeSafeInteger(row.lastTsMs)) return undefined;
     const lastMessageTimestampMs = row.lastTsMs;
-    const conversationType = classifyRcsConversationType(row.type);
+    const conversationType = stringOrUndefined(row.type);
     if (conversationType === undefined) return undefined;
-    const isGroup = projectPersistedRcsConversationFlag(row.isGroup);
+    const isGroup = booleanFromSqliteFlag(row.isGroup);
     if (isGroup === undefined) return undefined;
-    const unread = projectPersistedRcsConversationFlag(row.unread);
+    const unread = booleanFromSqliteFlag(row.unread);
     if (unread === undefined) return undefined;
-    const name = projectPersistedRcsConversationText(row.name);
+    const name = persistedTextOrUndefined(row.name);
     if (name === undefined) return undefined;
-    const lastMessageSnippet = projectPersistedRcsConversationText(row.snippet);
+    const lastMessageSnippet = persistedTextOrUndefined(row.snippet);
     if (lastMessageSnippet === undefined) return undefined;
     const participants = projectPersistedRcsConversationParticipants(row.participantsJson);
     if (participants === undefined) return undefined;
@@ -2702,16 +2645,16 @@ function rowToMessage(
 ): CachedRcsSidecarMessage | undefined {
     const identity = classifyRcsMessageIdentity(row.id, row.convId);
     if (!identity) return undefined;
-    if (!isAdmittedRcsMessageTimestamp(row.tsMs)) return undefined;
+    if (!isNonnegativeSafeInteger(row.tsMs)) return undefined;
     const messageType = classifyRcsMessageType(row.type);
     if (!messageType) return undefined;
-    const text = projectPersistedRcsMessageText(row.text);
+    const text = persistedTextOrUndefined(row.text);
     if (text === undefined) return undefined;
-    const sender = classifyRcsMessageSender(row.sender);
+    const sender = stringOrUndefined(row.sender);
     if (sender === undefined) return undefined;
     const statusPair = classifyRcsMessageStatusPair(row.status, row.statusRaw === null ? "" : row.statusRaw);
     if (!statusPair) return undefined;
-    const senderIsMe = projectRcsMessageDirection(row.senderIsMe);
+    const senderIsMe = booleanFromSqliteFlag(row.senderIsMe);
     if (senderIsMe === undefined) return undefined;
     const outboundAttempt =
         senderIsMe && isBoundedRcsPhoneId(row.outboundCorrelationPhoneId) && row.outboundCorrelationPhoneId.length > 0
