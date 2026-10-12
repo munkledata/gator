@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
-import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { RcsCacheStore, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
 import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
@@ -2230,6 +2230,102 @@ test("recordSweep stamps deep_swept_at only for a deep sweep", () => {
         // …and a later shallow sweep must not clear it.
         store.recordSweep("c1", { outcome: "clean", newMax: 30, now: 3000 });
         assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "and it survives later shallow sweeps");
+    });
+});
+
+test("recordSweep rejects impossible results", () => {
+    withStore(store => {
+        const asResult = (value: unknown): RcsSweepResult => value as RcsSweepResult;
+        const refused = { name: "Error", message: "invalid RCS sweep result" };
+        store.recordSweep("c1", { outcome: "clean", newMax: 10, newMaxTsMs: 100, deep: true, now: 1000 });
+        const before = store.getSyncState("c1");
+
+        // Each result breaks exactly one rule.
+        const impossible: unknown[] = [
+            // Only a clean sweep may be deep.
+            { outcome: "capped", deep: true, now: 2000 },
+            { outcome: "error", deep: true, attempts: 1, now: 2000 },
+            // A clean sweep leaves nothing to resume and no backoff time.
+            { outcome: "clean", gapCursor: "older", now: 2000 },
+            { outcome: "clean", nextAttemptAt: 5000, now: 2000 },
+            // Clean and capped sweeps carry no failure count and no error.
+            { outcome: "clean", attempts: 1, now: 2000 },
+            { outcome: "clean", error: "boom", now: 2000 },
+            { outcome: "capped", attempts: 1, now: 2000 },
+            { outcome: "capped", error: "boom", now: 2000 },
+            // A gap cursor is never empty.
+            { outcome: "capped", gapCursor: "", now: 2000 },
+            // Times, message ids and counts are whole numbers from 0 to Number.MAX_SAFE_INTEGER.
+            { outcome: "clean", now: -1 },
+            { outcome: "clean", now: 1.5 },
+            { outcome: "clean", newMax: -1, now: 2000 },
+            { outcome: "clean", newMax: 20, newMaxTsMs: Number.MAX_SAFE_INTEGER + 1, now: 2000 },
+            { outcome: "error", attempts: 1, nextAttemptAt: -5, now: 2000 },
+            { outcome: "error", attempts: 0.5, now: 2000 },
+            // Values the TypeScript types already refuse.
+            { outcome: "done", now: 2000 },
+            { outcome: "clean" },
+            { outcome: "clean", deep: "yes", now: 2000 },
+            { outcome: "error", attempts: 1, error: 7, now: 2000 },
+            { outcome: "capped", gapCursor: 7, now: 2000 },
+            null
+        ];
+        for (const result of impossible) {
+            assert.throws(() => store.recordSweep("c1", asResult(result)), refused, JSON.stringify(result));
+        }
+        for (const convId of ["", "bad\nid"]) {
+            assert.throws(() => store.recordSweep(convId, { outcome: "clean", now: 2000 }), refused);
+        }
+
+        assert.deepEqual(store.getSyncState("c1"), before, "a refused result writes nothing");
+        assert.deepEqual(
+            store.listSyncStates().map(state => state.convId),
+            ["c1"],
+            "a refused conversation id gets no row"
+        );
+    });
+});
+
+test("a sweep that may not raise the watermark stores 0 for it on a new row", () => {
+    withStore(store => {
+        // Only a clean sweep with a newMax above 0 may raise it. On a new row there is no stored
+        // watermark to compare with, so the zeros must come from the values recordSweep passes.
+        const results: RcsSweepResult[] = [
+            { outcome: "capped", newMax: 900, newMaxTsMs: 9000, now: 1000 },
+            { outcome: "error", newMax: 900, newMaxTsMs: 9000, attempts: 1, now: 1000 },
+            { outcome: "cooldown", newMax: 900, newMaxTsMs: 9000, attempts: 7, now: 1000 },
+            { outcome: "clean", newMax: 0, newMaxTsMs: 9000, now: 1000 }
+        ];
+        results.forEach((result, index) => {
+            store.recordSweep(`new-${index}`, result);
+            const state = store.getSyncState(`new-${index}`);
+            assert.equal(state?.hwMsgId, 0, `${result.outcome}: watermark id`);
+            assert.equal(state?.hwTsMs, 0, `${result.outcome}: watermark time`);
+        });
+    });
+});
+
+test("setCursor rejects impossible backfill cursor states", () => {
+    withStore(store => {
+        const refused = { name: "Error", message: "invalid RCS backfill cursor state" };
+        store.setCursor("c1", "resume-here", false);
+
+        // A finished backfill has nothing left to resume.
+        assert.throws(() => store.setCursor("c1", "older", true), refused);
+        // A cursor is never empty.
+        assert.throws(() => store.setCursor("c1", "", false), refused);
+        // The id must be one that can name a conversation.
+        assert.throws(() => store.setCursor("", null, true), refused);
+        assert.throws(() => store.setCursor("bad\nid", null, true), refused);
+        // Values the TypeScript types already refuse.
+        assert.throws(() => store.setCursor("c1", 7 as unknown as string, false), refused);
+        assert.throws(() => store.setCursor("c1", null, "yes" as unknown as boolean), refused);
+
+        assert.deepEqual(
+            store.getCursor("c1"),
+            { cursor: "resume-here", backfilledComplete: false },
+            "a refused state writes nothing"
+        );
     });
 });
 
