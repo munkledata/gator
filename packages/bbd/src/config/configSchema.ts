@@ -911,562 +911,9 @@ function withoutMalformedPersistedProxyFields(payload: Record<string, unknown>):
 }
 
 /**
- * Repair each historical start-via-terminal spelling independently. Unlike proxy selection, this
- * UI preference has no security-sensitive runtime consumer, so removing one malformed leaf must not
- * discard a healthy sibling or change the established legacy-wins collision behavior.
- */
-function withoutMalformedPersistedStartViaTerminalFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["startViaTerminal", "start_via_terminal"] as const) {
-        if (hasOwn(migrated, key) && !StartViaTerminalSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair the two historical Auto Lock spellings independently. The Electron shell reads canonical
- * only at boot, while the dashboard projects the alias, so healthy collisions must remain split.
- */
-function withoutMalformedPersistedAutoLockMacFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["autoLockMac", "auto_lock_mac"] as const) {
-        if (hasOwn(migrated, key) && !AutoLockMacSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair the retired HTTPS-toggle spellings independently. The current TLS listener does not read
- * either leaf, so a malformed sibling cannot justify discarding a healthy compatibility value.
- */
-function withoutMalformedPersistedUseCustomCertificateFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["useCustomCertificate", "use_custom_certificate"] as const) {
-        if (hasOwn(migrated, key) && !UseCustomCertificateSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair the two historical Hide Dock spellings independently. The live and boot shell paths read
- * canonical only, while the dashboard projects the alias, so healthy collisions must remain split.
- */
-function withoutMalformedPersistedHideDockIconFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["hideDockIcon", "hide_dock_icon"] as const) {
-        if (hasOwn(migrated, key) && !HideDockIconSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair the two historical start-minimized spellings independently. Healthy collisions keep their
- * existing split projection: the shell reads canonical while legacy config responses read the alias.
- */
-function withoutMalformedPersistedStartMinimizedFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["startMinimized", "start_minimized"] as const) {
-        if (hasOwn(migrated, key) && !StartMinimizedSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair the two historical FaceTime event-mode spellings independently. Healthy collisions keep
- * their established legacy-wins projection; runtime restoration or retirement is FEATURE-10 work.
- */
-function withoutMalformedPersistedFaceTimeCallingFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["facetimeCalling", "facetime_calling"] as const) {
-        if (hasOwn(migrated, key) && !FaceTimeCallingSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Keep Awake alias. The canonical field remains the daemon's boot/live
- * runtime authority, while the dashboard keeps its established alias-first compatibility projection.
- */
-function withoutMalformedPersistedAutoCaffeinateAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "auto_caffeinate") &&
-        !AutoCaffeinateAliasSchema.safeParse(migrated.auto_caffeinate).success
-    ) {
-        delete migrated.auto_caffeinate;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Message Backup SMB username alias. Canonical runtime input stays
- * authoritative; every string remains valid so storage typing does not add trimming or policy.
- */
-function withoutMalformedPersistedMessageBackupSmbUsernameAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_smb_username") &&
-        !MessageBackupSmbUsernameSchema.safeParse(migrated.message_backup_smb_username).success
-    ) {
-        delete migrated.message_backup_smb_username;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Message Backup destination-mode alias. Canonical mounter selection
- * stays authoritative; persisted cleanup must not coerce or promote an alias into runtime state.
- */
-function withoutMalformedPersistedMessageBackupDestinationTypeAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_destination_type") &&
-        !MessageBackupDestinationTypeSchema.safeParse(migrated.message_backup_destination_type).success
-    ) {
-        delete migrated.message_backup_destination_type;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Message Backup enablement alias. Canonical scheduler admission stays
- * authoritative; persisted cleanup must not coerce or promote an alias into live backup state.
- */
-function withoutMalformedPersistedMessageBackupEnabledAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_enabled") &&
-        !MessageBackupEnabledSchema.safeParse(migrated.message_backup_enabled).success
-    ) {
-        delete migrated.message_backup_enabled;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Message Backup folder-path alias. Every string spelling remains exact;
- * persisted cleanup must not trim, normalize, resolve, or promote a path into runtime state.
- */
-function withoutMalformedPersistedMessageBackupFolderPathAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_folder_path") &&
-        !MessageBackupFolderPathSchema.safeParse(migrated.message_backup_folder_path).success
-    ) {
-        delete migrated.message_backup_folder_path;
-    }
-    return migrated;
-}
-
-/**
- * Repair only non-string historical Message Backup SMB-address aliases. Unsafe-but-string rows
- * retain their established storage/recovery behavior; ConfigService blocks new writes, public
- * sanitization hides them, and SmbMounter rejects them before effects.
- */
-function withoutMalformedPersistedMessageBackupSmbUrlAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_smb_url") &&
-        !MessageBackupSmbUrlSchema.safeParse(migrated.message_backup_smb_url).success
-    ) {
-        delete migrated.message_backup_smb_url;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Message Backup interval alias. Canonical cadence stays authoritative;
- * healthy aliases retain the dashboard's established independent compatibility projection.
- */
-function withoutMalformedPersistedMessageBackupIntervalAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_interval") &&
-        !MessageBackupIntervalSchema.safeParse(migrated.message_backup_interval).success
-    ) {
-        delete migrated.message_backup_interval;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Message Backup retention alias. Canonical pruning policy stays
- * authoritative; persisted cleanup must not clamp, coerce, or promote an alias into runtime state.
- */
-function withoutMalformedPersistedMessageBackupRetainSnapshotsAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "message_backup_retain_snapshots") &&
-        !MessageBackupRetainSnapshotsSchema.safeParse(migrated.message_backup_retain_snapshots).success
-    ) {
-        delete migrated.message_backup_retain_snapshots;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical ACME account-email alias. Canonical issuance settings remain
- * authoritative; every string stays valid so storage typing adds no trimming or email policy.
- */
-function withoutMalformedPersistedAcmeEmailAliasField(payload: Record<string, unknown>): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "acme_email") && !AcmeEmailSchema.safeParse(migrated.acme_email).success) {
-        delete migrated.acme_email;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical ACME directory-selection alias. Canonical staging selection remains
- * authoritative; persisted compatibility cleanup must not promote the alias or trigger issuance.
- */
-function withoutMalformedPersistedAcmeStagingAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "acme_staging") && !AcmeStagingSchema.safeParse(migrated.acme_staging).success) {
-        delete migrated.acme_staging;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Cloudflare DDNS enablement alias. Canonical enablement remains
- * authoritative; persisted compatibility cleanup must not promote the alias or wake a DNS sync.
- */
-function withoutMalformedPersistedCloudflareDdnsEnabledAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "cloudflare_ddns_enabled") &&
-        !CloudflareDdnsEnabledSchema.safeParse(migrated.cloudflare_ddns_enabled).success
-    ) {
-        delete migrated.cloudflare_ddns_enabled;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Cloudflare DDNS record-name alias. Canonical record selection remains
- * authoritative; persisted compatibility cleanup must not normalize, promote, or wake a DNS sync.
- */
-function withoutMalformedPersistedCloudflareDdnsRecordAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "cloudflare_ddns_record") &&
-        !CloudflareDdnsRecordSchema.safeParse(migrated.cloudflare_ddns_record).success
-    ) {
-        delete migrated.cloudflare_ddns_record;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Cloudflare DDNS zone-name alias. Canonical DDNS and ACME settings
- * remain authoritative; persisted cleanup must not normalize, promote, or wake either service.
- */
-function withoutMalformedPersistedCloudflareDdnsZoneAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "cloudflare_ddns_zone") &&
-        !CloudflareDdnsZoneSchema.safeParse(migrated.cloudflare_ddns_zone).success
-    ) {
-        delete migrated.cloudflare_ddns_zone;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Cloudflare DDNS proxy-mode alias. Canonical mutation settings remain
- * authoritative; persisted compatibility cleanup must not promote the alias or run a DNS sync.
- */
-function withoutMalformedPersistedCloudflareDdnsProxiedAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "cloudflare_ddns_proxied") &&
-        !CloudflareDdnsProxiedSchema.safeParse(migrated.cloudflare_ddns_proxied).success
-    ) {
-        delete migrated.cloudflare_ddns_proxied;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Cloudflare DDNS interval alias. Canonical cadence remains authoritative;
- * persisted compatibility cleanup must not clamp, coerce, or promote an alias into runtime state.
- */
-function withoutMalformedPersistedCloudflareDdnsIntervalSecondsAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "cloudflare_ddns_interval_seconds") &&
-        !CloudflareDdnsIntervalSecondsSchema.safeParse(migrated.cloudflare_ddns_interval_seconds).success
-    ) {
-        delete migrated.cloudflare_ddns_interval_seconds;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical RCS discovery-cadence alias. Canonical cadence remains authoritative;
- * persisted compatibility cleanup must not clamp, coerce, promote, or wake the reconciler.
- */
-function withoutMalformedPersistedRcsDiscoveryMinutesAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "rcs_discovery_minutes") &&
-        !RcsDiscoveryMinutesSchema.safeParse(migrated.rcs_discovery_minutes).success
-    ) {
-        delete migrated.rcs_discovery_minutes;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical RCS reconciliation gate alias. Canonical admission remains
- * authoritative; persisted cleanup must not promote the alias or start recovered-history writes.
- */
-function withoutMalformedPersistedRcsReconcileEnabledAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "rcs_reconcile_enabled") &&
-        !RcsReconcileEnabledSchema.safeParse(migrated.rcs_reconcile_enabled).success
-    ) {
-        delete migrated.rcs_reconcile_enabled;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical FCM encryption alias. Canonical runtime admission remains authoritative;
- * persisted cleanup must not promote the alias or change whether a payload is encrypted.
- */
-function withoutMalformedPersistedEncryptComsAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "encrypt_coms") && !EncryptComsSchema.safeParse(migrated.encrypt_coms).success) {
-        delete migrated.encrypt_coms;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical auto-start toggle alias. The current method remains the sole host
- * authority; cleanup must not promote the alias or create/remove a login item.
- */
-function withoutMalformedPersistedAutoStartAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "auto_start") && !AutoStartSchema.safeParse(migrated.auto_start).success) {
-        delete migrated.auto_start;
-    }
-    return migrated;
-}
-
-/**
- * Repair only values outside the four auto-start modes shipped by the retired config database.
- * Healthy aliases stay byte-exact and remain projection-only; cleanup never changes host authority.
- */
-function withoutMalformedPersistedAutoStartMethodAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "auto_start_method") &&
-        !LegacyAutoStartMethodAliasSchema.safeParse(migrated.auto_start_method).success
-    ) {
-        delete migrated.auto_start_method;
-    }
-    return migrated;
-}
-
-/**
- * Repair only a malformed historical Messages Private API alias. Neither spelling has runtime
- * authority; healthy alias-only rows and collisions retain their projection behavior.
- */
-function withoutMalformedPersistedEnablePrivateApiAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "enable_private_api") &&
-        !EnablePrivateApiSchema.safeParse(migrated.enable_private_api).success
-    ) {
-        delete migrated.enable_private_api;
-    }
-    return migrated;
-}
-
-/**
- * Repair only a malformed historical FaceTime Private API alias. Neither spelling has runtime
- * authority; healthy alias-only rows and collisions retain their projection behavior.
- */
-function withoutMalformedPersistedEnableFtPrivateApiAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "enable_ft_private_api") &&
-        !EnableFtPrivateApiSchema.safeParse(migrated.enable_ft_private_api).success
-    ) {
-        delete migrated.enable_ft_private_api;
-    }
-    return migrated;
-}
-
-/**
- * Repair only values outside the four labels recognized by the dashboard compatibility boundary. The
- * canonical provider remains the sole runtime authority; cleanup never promotes or normalizes the
- * projection-only alias, including its retired "cloudflare" value.
- */
-function withoutMalformedPersistedTunnelProviderAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "tunnel_provider") &&
-        !LegacyTunnelProviderAliasSchema.safeParse(migrated.tunnel_provider).success
-    ) {
-        delete migrated.tunnel_provider;
-    }
-    return migrated;
-}
-
-/**
- * Repair only a malformed historical HTTPS-enable alias. The canonical field remains the sole
- * all-interfaces listener authority; persisted cleanup must not promote the alias or start TLS.
- */
-function withoutMalformedPersistedTlsEnabledAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "tls_enabled") && !TlsEnabledSchema.safeParse(migrated.tls_enabled).success) {
-        delete migrated.tls_enabled;
-    }
-    return migrated;
-}
-
-/**
- * Repair only a malformed historical HTTPS-port alias. The canonical field remains the sole
- * listener binding authority; persisted cleanup must not coerce, promote, or rebind the port.
- */
-function withoutMalformedPersistedTlsPortAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "tls_port") && !TlsPortSchema.safeParse(migrated.tls_port).success) {
-        delete migrated.tls_port;
-    }
-    return migrated;
-}
-
-/**
- * Repair only a malformed historical HTTPS-mode alias. The canonical field remains the sole
- * certificate-source authority; persisted cleanup must not normalize, promote, or select a mode.
- */
-function withoutMalformedPersistedTlsModeAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "tls_mode") && !TlsModeSchema.safeParse(migrated.tls_mode).success) {
-        delete migrated.tls_mode;
-    }
-    return migrated;
-}
-
-/**
- * Repair only malformed historical HTTPS certificate/key path aliases. Each projection leaf is
- * independent; persisted cleanup must not normalize, pair, promote, or inspect either path.
- */
-function withoutMalformedPersistedTlsCertificatePathAliasFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of ["tls_cert_path", "tls_key_path"] as const) {
-        if (hasOwn(migrated, key) && !TlsCertificateFilePathSchema.safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
- * Repair only malformed persisted product-independent projection leaves. Each alias is evaluated
- * independently and remains display-only; cleanup never normalizes or promotes it into runtime
- * TLS identity or RCS sidecar authority.
- */
-function withoutMalformedPersistedProductIndependentAliasFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    for (const key of Object.keys(ProductIndependentAliasSchemas) as Array<
-        keyof typeof ProductIndependentAliasSchemas
-    >) {
-        if (hasOwn(migrated, key) && !ProductIndependentAliasSchemas[key].safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
-    }
-    return migrated;
-}
-
-/**
  * Cap only a canonical cadence that an older build accepted but the sidecar could not apply.
  * This runs for persisted loads only: fresh/direct writes outside 1..239 still reject atomically.
- * Projection aliases remain independent and are repaired leaf-locally by the function above.
+ * Projection aliases remain independent and are repaired leaf-locally by withoutMalformedPersistedLeafFields.
  */
 function withBoundedPersistedRcsPingMinutes(payload: Record<string, unknown>): Record<string, unknown> {
     const migrated = { ...payload };
@@ -1480,69 +927,79 @@ function withBoundedPersistedRcsPingMinutes(payload: Record<string, unknown>): R
 }
 
 /**
- * Repair only a non-string historical public-address alias. Canonical runtime/TLS authority and
- * healthy historical strings stay untouched; secure-URL policy applies only to new writes.
+ * Optional fields that a persisted load repairs one field at a time, each paired with the same schema
+ * its ConfigSchemaCore field uses. Most are legacy snake_case dashboard aliases; six settings whose
+ * camelCase field is optional too (startViaTerminal, autoLockMac, useCustomCertificate, hideDockIcon,
+ * startMinimized and facetimeCalling) list both spellings.
+ *
+ * Optional fields left out on purpose: config_schema_version, setup_state and the two secret aliases
+ * (withoutPersistedNonAuthorityCompatibilityFields), the tutorial booleans (withoutLegacyTutorialFields),
+ * the proxy pair (withoutMalformedPersistedProxyFields), and enableZrok and enable_zrok, which are never
+ * dropped for a malformed value.
  */
-function withoutMalformedPersistedServerAddressAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (hasOwn(migrated, "server_address") && !ServerAddressSchema.safeParse(migrated.server_address).success) {
-        delete migrated.server_address;
-    }
-    return migrated;
-}
+const PersistedLeafRepairSchemas: Readonly<Record<string, z.ZodTypeAny>> = {
+    tunnel_provider: LegacyTunnelProviderAliasSchema,
+    tls_domain: ProductIndependentAliasSchemas.tls_domain,
+    rcs_enabled: ProductIndependentAliasSchemas.rcs_enabled,
+    rcs_ping_minutes: ProductIndependentAliasSchemas.rcs_ping_minutes,
+    tls_cert_path: TlsCertificateFilePathSchema,
+    tls_key_path: TlsCertificateFilePathSchema,
+    tls_mode: TlsModeSchema,
+    tls_port: TlsPortSchema,
+    tls_enabled: TlsEnabledSchema,
+    auto_start: AutoStartSchema,
+    enable_ft_private_api: EnableFtPrivateApiSchema,
+    enable_private_api: EnablePrivateApiSchema,
+    auto_start_method: LegacyAutoStartMethodAliasSchema,
+    encrypt_coms: EncryptComsSchema,
+    server_address: ServerAddressSchema,
+    rcs_discovery_minutes: RcsDiscoveryMinutesSchema,
+    rcs_reconcile_enabled: RcsReconcileEnabledSchema,
+    message_backup_destination_type: MessageBackupDestinationTypeSchema,
+    message_backup_folder_path: MessageBackupFolderPathSchema,
+    message_backup_enabled: MessageBackupEnabledSchema,
+    startViaTerminal: StartViaTerminalSchema,
+    start_via_terminal: StartViaTerminalSchema,
+    autoLockMac: AutoLockMacSchema,
+    auto_lock_mac: AutoLockMacSchema,
+    useCustomCertificate: UseCustomCertificateSchema,
+    use_custom_certificate: UseCustomCertificateSchema,
+    hideDockIcon: HideDockIconSchema,
+    hide_dock_icon: HideDockIconSchema,
+    startMinimized: StartMinimizedSchema,
+    start_minimized: StartMinimizedSchema,
+    facetimeCalling: FaceTimeCallingSchema,
+    facetime_calling: FaceTimeCallingSchema,
+    persist_logs: PersistLogsAliasSchema,
+    error_log_ingestion_enabled: ErrorLogIngestionEnabledAliasSchema,
+    auto_caffeinate: AutoCaffeinateAliasSchema,
+    message_backup_interval: MessageBackupIntervalSchema,
+    message_backup_retain_snapshots: MessageBackupRetainSnapshotsSchema,
+    message_backup_smb_url: MessageBackupSmbUrlSchema,
+    message_backup_smb_username: MessageBackupSmbUsernameSchema,
+    acme_email: AcmeEmailSchema,
+    acme_staging: AcmeStagingSchema,
+    cloudflare_ddns_interval_seconds: CloudflareDdnsIntervalSecondsSchema,
+    cloudflare_ddns_proxied: CloudflareDdnsProxiedSchema,
+    cloudflare_ddns_enabled: CloudflareDdnsEnabledSchema,
+    cloudflare_ddns_record: CloudflareDdnsRecordSchema,
+    cloudflare_ddns_zone: CloudflareDdnsZoneSchema,
+    open_findmy_on_startup: OpenFindmyOnStartupSchema,
+    socket_port: SocketPortSchema
+};
 
 /**
- * Repair only the historical primary-listener port alias. Canonical boot selection remains
- * authoritative; persisted compatibility cleanup must not coerce, promote, or rebind a listener.
+ * Remove each listed field whose stored value fails its schema. This only deletes, so a healthy value,
+ * a healthy sibling spelling and every unlisted field stay exactly as stored, and no alias value is
+ * ever copied into its canonical field. Each field is checked on its own, so the row order does not
+ * change the result.
  */
-function withoutMalformedPersistedSocketPortAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
+function withoutMalformedPersistedLeafFields(payload: Record<string, unknown>): Record<string, unknown> {
     const migrated = { ...payload };
-    if (hasOwn(migrated, "socket_port") && !SocketPortSchema.safeParse(migrated.socket_port).success) {
-        delete migrated.socket_port;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical Find My startup alias. Canonical startup admission remains
- * authoritative; persisted compatibility cleanup must not promote the alias or launch the app.
- */
-function withoutMalformedPersistedOpenFindmyOnStartupAliasField(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "open_findmy_on_startup") &&
-        !OpenFindmyOnStartupSchema.safeParse(migrated.open_findmy_on_startup).success
-    ) {
-        delete migrated.open_findmy_on_startup;
-    }
-    return migrated;
-}
-
-/**
- * Repair only the historical logging aliases. Their canonical settings already have strict,
- * defaulted schemas and remain the daemon's runtime authority; changing those rules is out of scope.
- */
-function withoutMalformedPersistedLoggingAliasFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
-    const migrated = { ...payload };
-    if (
-        hasOwn(migrated, "persist_logs") &&
-        !PersistLogsAliasSchema.safeParse(migrated.persist_logs).success
-    ) {
-        delete migrated.persist_logs;
-    }
-    if (
-        hasOwn(migrated, "error_log_ingestion_enabled") &&
-        !ErrorLogIngestionEnabledAliasSchema.safeParse(migrated.error_log_ingestion_enabled).success
-    ) {
-        delete migrated.error_log_ingestion_enabled;
+    for (const [key, schema] of Object.entries(PersistedLeafRepairSchemas)) {
+        if (hasOwn(migrated, key) && !schema.safeParse(migrated[key]).success) {
+            delete migrated[key];
+        }
     }
     return migrated;
 }
@@ -1554,99 +1011,19 @@ function migrateConfigPayloadInternal(
 ): Config {
     const payload = copyConfigPayload(input);
     const version = configPayloadVersion(payload);
-    const migrated = withoutLegacyTutorialFields(
-        repairPersistedCompatibilityFields && provenance === "persisted"
-            ? withoutMalformedPersistedSocketPortAliasField(
-                  withoutMalformedPersistedOpenFindmyOnStartupAliasField(
-                      withoutMalformedPersistedCloudflareDdnsZoneAliasField(
-                          withoutMalformedPersistedCloudflareDdnsRecordAliasField(
-                              withoutMalformedPersistedCloudflareDdnsEnabledAliasField(
-                                  withoutMalformedPersistedCloudflareDdnsProxiedAliasField(
-                                      withoutMalformedPersistedCloudflareDdnsIntervalSecondsAliasField(
-                                          withoutMalformedPersistedAcmeStagingAliasField(
-                                              withoutMalformedPersistedAcmeEmailAliasField(
-                                                  withoutMalformedPersistedMessageBackupSmbUsernameAliasField(
-                                                      withoutMalformedPersistedMessageBackupSmbUrlAliasField(
-                                                          withoutMalformedPersistedMessageBackupRetainSnapshotsAliasField(
-                                                              withoutMalformedPersistedMessageBackupIntervalAliasField(
-                                                                  withoutMalformedPersistedAutoCaffeinateAliasField(
-                                                                      withoutMalformedPersistedLoggingAliasFields(
-                                                                          withoutMalformedPersistedFaceTimeCallingFields(
-                                                                              withoutMalformedPersistedStartMinimizedFields(
-                                                                                  withoutMalformedPersistedHideDockIconFields(
-                                                                                      withoutMalformedPersistedUseCustomCertificateFields(
-                                                                                          withoutMalformedPersistedAutoLockMacFields(
-                                                                                              withoutMalformedPersistedStartViaTerminalFields(
-                                                                                                  withoutMalformedPersistedMessageBackupEnabledAliasField(
-                                                                                                      withoutMalformedPersistedMessageBackupFolderPathAliasField(
-                                                                                                          withoutMalformedPersistedMessageBackupDestinationTypeAliasField(
-                                                                                                              withoutMalformedPersistedRcsReconcileEnabledAliasField(
-                                                                                                                  withoutMalformedPersistedRcsDiscoveryMinutesAliasField(
-                                                                                                                      withoutMalformedPersistedServerAddressAliasField(
-                                                                                                                          withoutMalformedPersistedEncryptComsAliasField(
-                                                                                                                              withoutMalformedPersistedAutoStartMethodAliasField(
-                                                                                                                                  withoutMalformedPersistedEnablePrivateApiAliasField(
-                                                                                                                                      withoutMalformedPersistedEnableFtPrivateApiAliasField(
-                                                                                                                                          withoutMalformedPersistedAutoStartAliasField(
-                                                                                                                                              withoutMalformedPersistedTlsEnabledAliasField(
-                                                                                                                                                  withoutMalformedPersistedTlsPortAliasField(
-                                                                                                                                                      withoutMalformedPersistedTlsModeAliasField(
-                                                                                                                                                          withoutMalformedPersistedTlsCertificatePathAliasFields(
-                                                                                                                                                              withoutMalformedPersistedProductIndependentAliasFields(
-                                                                                                                                                                  withoutMalformedPersistedTunnelProviderAliasField(
-                                                                                                                                                                      withoutMalformedPersistedProxyFields(
-                                                                                                                                                                          withBoundedPersistedRcsPingMinutes(
-                                                                                                                                                                              withoutRetiredRuntimeIdentityConfigFields(
-                                                                                                                                                                                  withoutRetiredZrokConfigFields(
-                                                                                                                                                                                      withoutRetiredZrokTokenConfigFields(
-                                                                                                                                                                                          withoutPersistedNonAuthorityCompatibilityFields(
-                                                                                                                                                                                              payload
-                                                                                                                                                                                          )
-                                                                                                                                                                                      )
-                                                                                                                                                                                  )
-                                                                                                                                                                              )
-                                                                                                                                                                          )
-                                                                                                                                                                      )
-                                                                                                                                                                  )
-                                                                                                                                                              )
-                                                                                                                                                          )
-                                                                                                                                                      )
-                                                                                                                                                  )
-                                                                                                                                              )
-                                                                                                                                          )
-                                                                                                                                      )
-                                                                                                                                  )
-                                                                                                                              )
-                                                                                                                          )
-                                                                                                                      )
-                                                                                                                  )
-                                                                                                              )
-                                                                                                          )
-                                                                                                      )
-                                                                                                  )
-                                                                                              )
-                                                                                          )
-                                                                                      )
-                                                                                  )
-                                                                              )
-                                                                          )
-                                                                      )
-                                                                  )
-                                                              )
-                                                          )
-                                                      )
-                                                  )
-                                              )
-                                          )
-                                      )
-                                  )
-                              )
-                          )
-                      )
-                  )
-              )
-            : payload
-    );
+    // The persisted-load repairs, in order. Fresh payloads and direct writes through parseConfig skip
+    // them. Each step returns a new object and leaves its input unchanged.
+    let repaired = payload;
+    if (repairPersistedCompatibilityFields && provenance === "persisted") {
+        repaired = withoutPersistedNonAuthorityCompatibilityFields(repaired);
+        repaired = withoutRetiredZrokTokenConfigFields(repaired);
+        repaired = withoutRetiredZrokConfigFields(repaired);
+        repaired = withoutRetiredRuntimeIdentityConfigFields(repaired);
+        repaired = withBoundedPersistedRcsPingMinutes(repaired);
+        repaired = withoutMalformedPersistedProxyFields(repaired);
+        repaired = withoutMalformedPersistedLeafFields(repaired);
+    }
+    const migrated = withoutLegacyTutorialFields(repaired);
 
     assertNoRetiredConfigFields(migrated);
 
