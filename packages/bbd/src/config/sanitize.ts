@@ -1,4 +1,5 @@
 import { types as utilTypes } from "node:util";
+import { SanitizedConfigResultSchema } from "@bluebubbles/admin-contract";
 import type { Config } from "./configSchema";
 
 // This deny-list intentionally rejects C0/C1 control bytes at the SMB mount boundary.
@@ -68,114 +69,36 @@ export function normalizeCredentialFreeSmbUrl(value: unknown): string | null {
     return `smb://${withoutScheme}`;
 }
 
+type ResponseField = keyof typeof SanitizedConfigResultSchema.shape;
+
 /**
- * Fields that authenticated config readers may receive. Canonical camelCase names come first;
- * reviewed snake_case aliases follow so an old config.db still drives the current dashboard.
- * Keeping the aliases after their canonical names makes an old persisted value win when the
- * config adapter maps both spellings to the same snake_case wire key. The write adapter
- * retires that alias when a setting is updated, so it cannot later override the new value.
+ * Response fields that sanitizeConfig builds itself below instead of copying them from the stored
+ * config. notifications must stay on this list: the stored object also holds the notification
+ * secrets, so it is never copied whole; it is rebuilt below from the nested allowlists.
+ */
+const COMPUTED_RESPONSE_FIELDS = [
+    "passwordConfigured",
+    "tutorialIsDone",
+    "tutorial_is_done",
+    "notifications"
+] as const satisfies readonly ResponseField[];
+type CopiedResponseField = Exclude<ResponseField, (typeof COMPUTED_RESPONSE_FIELDS)[number]>;
+
+/**
+ * Fields that sanitizeConfig copies from the stored config: every field of the shared config
+ * response contract (SanitizedConfigResultSchema in @bluebubbles/admin-contract) except the
+ * computed ones above, in the contract's order. That order puts the canonical camelCase names
+ * first, then the reviewed snake_case aliases, which are sent so an old config.db still drives the
+ * current dashboard. Adding a top-level field to the contract therefore publishes its stored value,
+ * so the contract is the one list of top-level fields to review. `satisfies` stops the build if the
+ * contract gains a copied field that Config does not have.
  *
- * Deliberately absent: every credential, plus transient `permissions` /
+ * Deliberately absent from the contract: every credential, plus transient `permissions` /
  * `privateApiRequirements` data (those come from dedicated live-status operations, not config).
  */
-const PUBLIC_TOP_LEVEL_KEYS = [
-    // Typed config schema (non-secret fields).
-    "configSchemaVersion",
-    "setupState",
-    "socketPort",
-    "serverAddress",
-    "autoCaffeinate",
-    "autoStart",
-    "autoStartMethod",
-    "enablePrivateApi",
-    "enableFtPrivateApi",
-    "encryptComs",
-    "tunnelProvider",
-    "cloudflareDdnsEnabled",
-    "cloudflareDdnsRecord",
-    "cloudflareDdnsZone",
-    "cloudflareDdnsProxied",
-    "cloudflareDdnsIntervalSeconds",
-    "tlsEnabled",
-    "tlsPort",
-    "tlsMode",
-    "tlsCertPath",
-    "tlsKeyPath",
-    "tlsDomain",
-    "acmeEmail",
-    "acmeStaging",
-    "rcsEnabled",
-    "rcsPingMinutes",
-    "rcsReconcileEnabled",
-    "rcsDiscoveryMinutes",
-    "openFindmyOnStartup",
-    "messageBackupEnabled",
-    "messageBackupDestinationType",
-    "messageBackupFolderPath",
-    "messageBackupSmbUrl",
-    "messageBackupSmbUsername",
-    "messageBackupInterval",
-    "messageBackupRetainSnapshots",
-    "persistLogs",
-    "errorLogIngestionEnabled",
-
-    // Reviewed compatibility fields still consumed by the dashboard / shell. Proxy,
-    // start-via-terminal, Hide Dock, start-minimized, and FaceTime calling are typed now, but remain
-    // grouped with their aliases while the explicit compatibility projection is supported. Tutorial
-    // compatibility is derived from setupState below.
-    "proxyService",
-    "autoLockMac",
-    "startMinimized",
-    "startViaTerminal",
-    "useCustomCertificate",
-    "facetimeCalling",
-    "hideDockIcon",
-
-    // Exact legacy aliases that may already be persisted in an older config.db.
-    "socket_port",
-    "server_address",
-    "auto_caffeinate",
-    "auto_start",
-    "auto_start_method",
-    "enable_private_api",
-    "enable_ft_private_api",
-    "encrypt_coms",
-    "tunnel_provider",
-    "cloudflare_ddns_enabled",
-    "cloudflare_ddns_record",
-    "cloudflare_ddns_zone",
-    "cloudflare_ddns_proxied",
-    "cloudflare_ddns_interval_seconds",
-    "tls_enabled",
-    "tls_port",
-    "tls_mode",
-    "tls_cert_path",
-    "tls_key_path",
-    "tls_domain",
-    "acme_email",
-    "acme_staging",
-    "rcs_enabled",
-    "rcs_ping_minutes",
-    "rcs_reconcile_enabled",
-    "rcs_discovery_minutes",
-    "open_findmy_on_startup",
-    "message_backup_enabled",
-    "message_backup_destination_type",
-    "message_backup_folder_path",
-    "message_backup_smb_url",
-    "message_backup_smb_username",
-    "message_backup_interval",
-    "message_backup_retain_snapshots",
-    "persist_logs",
-    "error_log_ingestion_enabled",
-    "proxy_service",
-    "auto_lock_mac",
-    "start_minimized",
-    "start_via_terminal",
-    "use_custom_certificate",
-    "facetime_calling",
-    "hide_dock_icon"
-] as const satisfies readonly (keyof Config)[];
+const PUBLIC_TOP_LEVEL_KEYS = (Object.keys(SanitizedConfigResultSchema.shape) as ResponseField[]).filter(
+    (key): key is CopiedResponseField => !(COMPUTED_RESPONSE_FIELDS as readonly string[]).includes(key)
+) satisfies readonly (keyof Config)[];
 
 const CONFIG_NOTIFICATION_CONTAINER_KEYS = ["notifications"] as const satisfies readonly (keyof Config)[];
 const NOTIFICATION_CONTAINER_KEYS = ["fcm", "webpush"] as const satisfies readonly (keyof Config["notifications"])[];
@@ -219,8 +142,9 @@ function pickOwn(source: unknown, keys: readonly string[]): Record<string, unkno
 
 /**
  * Return the reviewed public projection of config. Unknown top-level and nested fields are
- * excluded regardless of their names; adding a new response field therefore requires an explicit
- * review here. Notification objects are rebuilt from their own nested allowlists.
+ * excluded regardless of their names. A new top-level response field is reviewed in the shared
+ * response contract (see PUBLIC_TOP_LEVEL_KEYS); notification objects are rebuilt from their own
+ * nested allowlists here.
  */
 export function sanitizeConfig(config: Config): Record<string, unknown> {
     const out = pickOwn(config, PUBLIC_TOP_LEVEL_KEYS) ?? {};
