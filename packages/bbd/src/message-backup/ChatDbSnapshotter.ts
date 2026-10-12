@@ -12,6 +12,7 @@ import { withSafeErrorCode } from "../core/safeError";
 import {
     assertHandleMatchesPath,
     assertOwnedPath,
+    assertPinnedDirectory,
     assertSingleLinkFile,
     assertTargetUnchanged,
     identityAfterWrite,
@@ -19,12 +20,16 @@ import {
     identityOf,
     isMissing,
     noFollowFlags,
+    openPinnedDirectory,
     removeIfOwned,
     replaceableTargetIdentity,
     sameIdentity,
+    type DirectoryCheckErrors,
     type FileCheckErrors,
     type FileHandle,
-    type PathIdentity
+    type OpenDirectoryErrors,
+    type PathIdentity,
+    type PinnedDirectory
 } from "./destinationFs";
 
 /**
@@ -147,12 +152,18 @@ const SNAPSHOT_SOURCE_ERRORS: FileCheckErrors = {
     handleAndPathDiffer: "Snapshot source changed while it was copied."
 };
 
-interface PinnedDestinationRoot {
-    requestedPath: string;
-    canonicalPath: string;
-    identity: PathIdentity;
-    handle: FileHandle;
-}
+/** The snapshot's wording when it opens its destination folder (snapshots/). */
+const SNAPSHOT_ROOT_OPEN_ERRORS: OpenDirectoryErrors = {
+    notDirectory: "Snapshot destination root is not stable.",
+    moved: "Snapshot destination root is not stable.",
+    changed: "Snapshot destination root changed identity."
+};
+
+/** Its wording when it checks the open destination folder again. */
+const SNAPSHOT_ROOT_ERRORS: DirectoryCheckErrors = {
+    notDirectory: "Snapshot destination root changed identity.",
+    changed: "Snapshot destination root changed identity."
+};
 
 interface OpenSourceFile {
     handle: FileHandle;
@@ -174,7 +185,7 @@ async function copySnapshotFile(
     dest: string,
     expectedSource: ExpectedSourceFile
 ): Promise<number> {
-    let root: PinnedDestinationRoot | undefined;
+    let root: PinnedDirectory | undefined;
     let sourceHandle: FileHandle | undefined;
     let temporaryHandle: FileHandle | undefined;
     let temporaryPath = "";
@@ -188,7 +199,14 @@ async function copySnapshotFile(
         const destinationName = path.basename(dest);
         assertDirectFileName(destinationName);
         const requestedRoot = path.dirname(dest);
-        root = await openPinnedDestinationRoot(requestedRoot);
+        // The destination folder is created when missing, and it may be reached through a symbolic
+        // link or an alias such as /var -> /private/var. missingIsNull is false, so this never
+        // returns null.
+        root = (await openPinnedDirectory(
+            requestedRoot,
+            { create: true, missingIsNull: false, allowAlias: true },
+            SNAPSHOT_ROOT_OPEN_ERRORS
+        ))!;
         const destinationPath = path.join(root.canonicalPath, destinationName);
         const existingIdentity = await replaceableTargetIdentity(destinationPath, SNAPSHOT_FILE_ERRORS);
 
@@ -235,7 +253,7 @@ async function copySnapshotFile(
             source.size,
             SNAPSHOT_FILE_ERRORS
         );
-        await assertPinnedDestinationRoot(root);
+        await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
 
         const completedSourceHandle = sourceHandle;
         sourceHandle = undefined;
@@ -244,7 +262,7 @@ async function copySnapshotFile(
         temporaryHandle = undefined;
         await completedTemporaryHandle.close();
 
-        await assertPinnedDestinationRoot(root);
+        await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
         await assertOwnedPath(temporaryPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
         await assertTargetUnchanged(destinationPath, existingIdentity, SNAPSHOT_FILE_ERRORS);
 
@@ -260,10 +278,10 @@ async function copySnapshotFile(
 
         try {
             await assertOwnedPath(destinationPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
-            await assertPinnedDestinationRoot(root);
+            await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
             await root.handle.sync();
             await assertOwnedPath(destinationPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
-            await assertPinnedDestinationRoot(root);
+            await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
         } catch {
             throw new SnapshotOutcomeUnknownError();
         }
@@ -315,56 +333,6 @@ async function copySnapshotFile(
         throw closeError;
     }
     return copiedBytes;
-}
-
-async function openPinnedDestinationRoot(requestedPath: string): Promise<PinnedDestinationRoot> {
-    await fsp.mkdir(requestedPath, { recursive: true });
-    const canonicalPath = await fsp.realpath(requestedPath);
-    const handle = await fsp.open(
-        canonicalPath,
-        noFollowFlags(fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0))
-    );
-    try {
-        const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-            handle.stat({ bigint: true }),
-            fsp.lstat(canonicalPath, { bigint: true }),
-            fsp.realpath(requestedPath)
-        ]);
-        if (
-            !descriptorStats.isDirectory() ||
-            !pathStats.isDirectory() ||
-            pathStats.isSymbolicLink() ||
-            currentCanonicalPath !== canonicalPath
-        ) {
-            throw new Error("Snapshot destination root is not stable.");
-        }
-        const identity = identityOf(descriptorStats);
-        if (!sameIdentity(identity, identityOf(pathStats))) {
-            throw new Error("Snapshot destination root changed identity.");
-        }
-        return { requestedPath, canonicalPath, identity, handle };
-    } catch (error) {
-        await handle.close().catch(() => undefined);
-        throw error;
-    }
-}
-
-async function assertPinnedDestinationRoot(root: PinnedDestinationRoot): Promise<void> {
-    const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-        root.handle.stat({ bigint: true }),
-        fsp.lstat(root.canonicalPath, { bigint: true }),
-        fsp.realpath(root.requestedPath)
-    ]);
-    if (
-        !descriptorStats.isDirectory() ||
-        !pathStats.isDirectory() ||
-        pathStats.isSymbolicLink() ||
-        currentCanonicalPath !== root.canonicalPath ||
-        !sameIdentity(root.identity, identityOf(descriptorStats)) ||
-        !sameIdentity(root.identity, identityOf(pathStats))
-    ) {
-        throw new Error("Snapshot destination root changed identity.");
-    }
 }
 
 async function openVerifiedSource(src: string, expected: ExpectedSourceFile): Promise<OpenSourceFile> {
