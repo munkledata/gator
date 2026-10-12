@@ -1,9 +1,10 @@
 /** Browser-safe field names and current value rules shared by config readers and writers.
  * Read/write admission and legacy normalization remain explicit at each boundary. */
 
-// Config value rules and retired field names, written once as plain numbers and arrays. The browser
-// guards below, the zod contract in contracts.ts and the daemon's config code in packages/bbd/src/config
-// all use them. Keep this file free of zod: the dashboard bundles it through client.ts.
+// Config value rules and retired field names, written once as plain numbers and arrays. They are
+// shared by the browser guards (in this file and client.ts), the zod contract in contracts.ts and
+// the daemon's config code in packages/bbd/src/config. Keep this file free of zod: the dashboard
+// bundles it.
 export const CONFIG_PORT_MIN = 1;
 export const CONFIG_PORT_MAX = 65_535;
 /** libgm accepts whole-minute liveness pings below 4 hours, so the setting stops at 239 minutes. */

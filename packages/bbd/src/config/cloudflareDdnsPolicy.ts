@@ -6,9 +6,9 @@ import {
 /**
  * Timer policy shared by persisted configuration and the runtime scheduler.
  *
- * The interval's range is defined once in @bluebubbles/admin-contract (configFields.ts), so the
- * dashboard checks the same numbers. Its maximum keeps the timer inside Node's signed 32-bit
- * millisecond limit.
+ * The interval's range is defined once in @bluebubbles/admin-contract (configFields.ts) and shared
+ * with the config contract and its browser guard. Its maximum keeps the timer inside Node's signed
+ * 32-bit millisecond limit.
  */
 export { CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS, CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS };
 export const CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS = 300;
