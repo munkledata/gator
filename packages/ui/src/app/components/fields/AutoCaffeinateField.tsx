@@ -5,6 +5,7 @@ import { adminContractClient } from 'lib/adminContractClient';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { withTimeout } from '../../utils/TimeoutUtils';
 
 const KEEP_AWAKE_STATUS_POLL_INTERVAL_MS = 5000;
 const KEEP_AWAKE_STATUS_REQUEST_TIMEOUT_MS = 4000;
@@ -56,15 +57,8 @@ const acquireKeepAwakeReconcileTask = (): KeepAwakeReconcileTask => {
     return task;
 };
 
-const withKeepAwakeStatusDeadline = (request: Promise<KeepAwakeRuntimeStatus>): Promise<KeepAwakeRuntimeStatus> => {
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(KEEP_AWAKE_STATUS_TIMEOUT), KEEP_AWAKE_STATUS_REQUEST_TIMEOUT_MS);
-    });
-    return Promise.race([request, timeout]).finally(() => {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-    });
-};
+const withKeepAwakeStatusDeadline = (request: Promise<KeepAwakeRuntimeStatus>): Promise<KeepAwakeRuntimeStatus> =>
+    withTimeout(request, KEEP_AWAKE_STATUS_REQUEST_TIMEOUT_MS, KEEP_AWAKE_STATUS_TIMEOUT);
 
 export interface AutoCaffeinateFieldProps {
     helpText?: string;

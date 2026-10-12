@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
 import { Alert, Box, Stack, Text, Button, Badge, Group, Anchor } from '@mantine/core';
 import { getEnv, getFindMyKeysStatus, importFindMyKeys, FindMyKeysStatus } from '../../utils/IpcUtils';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
+import { withTimeout } from '../../utils/TimeoutUtils';
 import { useCapability } from '../../capabilities';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 
@@ -13,21 +14,11 @@ const STATUS_ERROR = 'Could not check Find My decryption key status. Try again.'
 const FIND_MY_READ_VISIBLE_TIMEOUT_MS = 4_000;
 
 /**
- * Bound only the visible wait. The physical GET remains observed by Promise.race, but its late
+ * Bound only the visible wait. withTimeout keeps observing the physical GET, but its late
  * settlement cannot resettle this logical request or regain UI authority.
  */
-const withFindMyReadVisibleTimeout = async <T,>(read: () => Promise<T>): Promise<T> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const request = Promise.resolve().then(read);
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(new Error()), FIND_MY_READ_VISIBLE_TIMEOUT_MS);
-    });
-    try {
-        return await Promise.race([request, timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const withFindMyReadVisibleTimeout = <T,>(read: () => Promise<T>): Promise<T> =>
+    withTimeout(Promise.resolve().then(read), FIND_MY_READ_VISIBLE_TIMEOUT_MS, new Error());
 
 const KEY_LABELS: Record<KeyType, string> = {
     LocalStorage: 'Friend Locations (LocalStorage.key)',

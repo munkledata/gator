@@ -30,6 +30,7 @@ import {
     FirebaseSetupState
 } from '../../utils/IpcUtils';
 import { showErrorToast } from '../../utils/ToastUtils';
+import { withTimeout } from '../../utils/TimeoutUtils';
 import { onEvent, offEvent } from 'lib/apiClient';
 import { AdminDashboardEvents, parseFirebaseSetupState } from '@bluebubbles/admin-contract';
 
@@ -41,19 +42,8 @@ export const FCM_READ_VISIBLE_TIMEOUT_MS = 4_000;
 const FCM_READ_VISIBLE_TIMEOUT = new Error('FCM read visible timeout');
 
 /** Release read-only UI state without retrying or pretending the physical request was cancelled. */
-const withFcmReadVisibleTimeout = async <T,>(request: Promise<T>): Promise<T> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    try {
-        return await Promise.race([
-            request,
-            new Promise<never>((_resolve, reject) => {
-                timeoutId = setTimeout(() => reject(FCM_READ_VISIBLE_TIMEOUT), FCM_READ_VISIBLE_TIMEOUT_MS);
-            })
-        ]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const withFcmReadVisibleTimeout = <T,>(request: Promise<T>): Promise<T> =>
+    withTimeout(request, FCM_READ_VISIBLE_TIMEOUT_MS, FCM_READ_VISIBLE_TIMEOUT);
 
 type StatusReadState = 'loading' | 'ready' | 'error';
 

@@ -7,6 +7,7 @@ import type { AutoStartMethod } from '../../configContract';
 import { useCapability } from '../../capabilities';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { withTimeout } from '../../utils/TimeoutUtils';
 
 const AUTO_START_STATUS_REQUEST_TIMEOUT_MS = 4000;
 const AUTO_START_RECONCILE_POLL_INTERVAL_MS = 500;
@@ -36,15 +37,8 @@ const autoStartMethodLabel = (method: AutoStartMethod | null): string => {
     return 'Not reconciled yet';
 };
 
-const withAutoStartStatusDeadline = (request: Promise<AutoStartRuntimeStatus>): Promise<AutoStartRuntimeStatus> => {
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(AUTO_START_STATUS_TIMEOUT), AUTO_START_STATUS_REQUEST_TIMEOUT_MS);
-    });
-    return Promise.race([request, timeout]).finally(() => {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-    });
-};
+const withAutoStartStatusDeadline = (request: Promise<AutoStartRuntimeStatus>): Promise<AutoStartRuntimeStatus> =>
+    withTimeout(request, AUTO_START_STATUS_REQUEST_TIMEOUT_MS, AUTO_START_STATUS_TIMEOUT);
 
 export interface AutoStartMethodFieldProps {
     helpText?: string;

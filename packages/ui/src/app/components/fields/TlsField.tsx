@@ -7,6 +7,7 @@ import { ApiError } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
+import { withTimeout } from '../../utils/TimeoutUtils';
 import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
 
 const MODE_OPTIONS = [
@@ -44,20 +45,12 @@ const TLS_CONFIG_KEYS = [
 type TlsStatusRefreshReason = 'initial' | 'manual' | 'issuance-recovery';
 
 /** Release read-only UI state without retrying or pretending the physical request was cancelled. */
-const readTlsStatusWithVisibleTimeout = async (): Promise<TlsRuntimeStatus> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const physicalRequest = Promise.resolve().then(() => adminContractClient.getTlsStatus());
-    try {
-        return await Promise.race([
-            physicalRequest,
-            new Promise<never>((_resolve, reject) => {
-                timeoutId = setTimeout(() => reject(TLS_STATUS_VISIBLE_TIMEOUT), TLS_STATUS_VISIBLE_TIMEOUT_MS);
-            })
-        ]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const readTlsStatusWithVisibleTimeout = (): Promise<TlsRuntimeStatus> =>
+    withTimeout(
+        Promise.resolve().then(() => adminContractClient.getTlsStatus()),
+        TLS_STATUS_VISIBLE_TIMEOUT_MS,
+        TLS_STATUS_VISIBLE_TIMEOUT
+    );
 
 /** Format an ISO expiry as a friendly date + an "in N days" / "expired" hint. */
 function expiryLabel(iso: string | null): { text: string; known: boolean; soon: boolean; expired: boolean } {
