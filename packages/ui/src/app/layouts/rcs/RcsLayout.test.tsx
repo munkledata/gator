@@ -85,6 +85,19 @@ const deferred = <T,>() => {
     return { promise, resolve, reject };
 };
 
+/**
+ * Render RcsLayout without starting its real 3-second status poll and return the poll callback,
+ * so a test can run a poll by hand. Tests that count status calls exactly use this: on a busy
+ * machine a test can take longer than 3 seconds, and the real poll would add calls.
+ */
+function renderWithoutStatusPoll(): () => void {
+    const intervalSpy = vi.spyOn(globalThis, "setInterval").mockReturnValue(123 as unknown as NodeJS.Timeout);
+    renderWithProviders(<RcsLayout />);
+    const pollCallback = intervalSpy.mock.calls.filter(([, delay]) => delay === 3000).at(-1)?.[0];
+    intervalSpy.mockRestore();
+    return pollCallback as () => void;
+}
+
 describe("RcsLayout", () => {
     test("shows a loading state until the first status arrives", () => {
         getRcsStatus.mockReturnValue(new Promise(() => {})); // never resolves
@@ -496,7 +509,6 @@ describe("RcsLayout", () => {
     });
 
     test("ignores a status response that began before a confirmed enable", async () => {
-        const intervalSpy = vi.spyOn(globalThis, "setInterval");
         const staleStatus = deferred<{
             available: boolean;
             enabled: boolean;
@@ -515,10 +527,9 @@ describe("RcsLayout", () => {
                 state: "disabled"
             })
             .mockReturnValueOnce(staleStatus.promise);
-        renderWithProviders(<RcsLayout />);
+        const pollCallback = renderWithoutStatusPoll();
 
         const enable = await screen.findByRole("button", { name: "Enable RCS bridge" });
-        const pollCallback = intervalSpy.mock.calls.find(([, delay]) => delay === 3000)?.[0];
         expect(pollCallback).toBeTypeOf("function");
         act(() => (pollCallback as () => void)());
         await waitFor(() => expect(getRcsStatus).toHaveBeenCalledTimes(2));
@@ -903,7 +914,7 @@ describe("RcsLayout", () => {
             phoneID: "phone-abc"
         });
         reauthRcsCookies.mockResolvedValue({ reauthed: true, ok: true, connected: false });
-        renderWithProviders(<RcsLayout />);
+        renderWithoutStatusPoll();
 
         expect(await screen.findByText(/Session expired — re-authenticate/i)).toBeInTheDocument();
 
@@ -941,7 +952,7 @@ describe("RcsLayout", () => {
             staged: true,
             message: "The RCS sidecar is restarting; cookies were staged for retry."
         });
-        renderWithProviders(<RcsLayout />);
+        renderWithoutStatusPoll();
 
         const textarea = await screen.findByPlaceholderText(/curl 'https:\/\/messages.google.com/);
         await userEvent.type(textarea, "curl 'https://messages.google.com/' -H 'cookie: SID=staged'");
@@ -974,7 +985,7 @@ describe("RcsLayout", () => {
             phoneID: "phone-abc"
         });
         reauthRcsCookies.mockResolvedValue(result);
-        renderWithProviders(<RcsLayout />);
+        renderWithoutStatusPoll();
 
         const textarea = await screen.findByPlaceholderText(/curl 'https:\/\/messages.google.com/);
         const capturedCookies = "curl 'https://messages.google.com/' -H 'cookie: SID=unconfirmed'";
@@ -1003,7 +1014,7 @@ describe("RcsLayout", () => {
             phoneID: "phone-abc"
         });
         reauthRcsCookies.mockRejectedValue(privateCanary);
-        renderWithProviders(<RcsLayout />);
+        renderWithoutStatusPoll();
 
         const textarea = await screen.findByPlaceholderText(/curl 'https:\/\/messages.google.com/);
         await userEvent.type(textarea, "curl 'https://messages.google.com/' -H 'cookie: SID=x'");
@@ -1225,7 +1236,6 @@ describe("RcsLayout", () => {
     });
 
     test("retains the last-known state when a background status poll fails", async () => {
-        const intervalSpy = vi.spyOn(globalThis, "setInterval");
         getRcsStatus
             .mockResolvedValueOnce({
                 available: true,
@@ -1237,10 +1247,9 @@ describe("RcsLayout", () => {
                 phoneID: "phone-abc"
             })
             .mockRejectedValueOnce(new Error("temporary poll failure"));
-        renderWithProviders(<RcsLayout />);
+        const pollCallback = renderWithoutStatusPoll();
 
         expect(await screen.findByRole("status", { name: "RCS bridge is paired and connected" })).toBeInTheDocument();
-        const pollCallback = intervalSpy.mock.calls.find(([, delay]) => delay === 3000)?.[0];
         expect(pollCallback).toBeTypeOf("function");
         (pollCallback as () => void)();
 
