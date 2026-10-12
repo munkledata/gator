@@ -349,6 +349,7 @@ async function composeAndStartBackend(
         const localRuntime = composeBackendLocalRuntime({
             configStore,
             configBus,
+            // A function on purpose: read on every hideDockIcon change, not once here.
             readShellSettingsChanged: () => options.onShellSettingsChanged,
             sendIdempotencyDirectory: userDataPath,
             sendIdempotencyTtlMs: RCS_MEDIA_SEND_TIMEOUT_MS + 3 * 60_000,
@@ -612,6 +613,7 @@ async function composeAndStartBackend(
             chatBackgrounds,
             firebaseSetup: notifications.firebaseSetup,
             version: BBD_VERSION,
+            // A function on purpose: read when the primary listener starts and mounts its routes.
             readStaticUiDirectory: () => options.serveUiFrom,
             tunnelApi,
             port,
