@@ -1246,6 +1246,16 @@ function withIdempotency<T>(
     ) as Promise<T>;
 }
 
+/**
+ * Refuse with 503 idempotency_persistence_unavailable unless the retry ledger is durable, that is,
+ * it survives a restart. `message` names the missing protection for the operation.
+ */
+function requireDurableSendLedger(deps: ActionOperationDeps, message: string): void {
+    if (!deps.idempotency?.hasDurablePersistence()) {
+        throw new IdempotencyCacheError("idempotency_persistence_unavailable", message);
+    }
+}
+
 function validateSendAttemptInput(tempGuid: string | undefined, clientAttemptGeneration: number | undefined): void {
     if (tempGuid && !isBoundedTempGuid(tempGuid)) {
         throw new IdempotencyCacheError(
@@ -1699,14 +1709,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 // and every attempt-aware SHARE RCS creation requires a crash-safe reservation
                 // before either transport can create a conversation or send its initial message.
                 const admitted = requireAdmittedMessagingNewChat(messagingGateway.admitNewChat(input));
-                if (
-                    (!isRcs || input.clientAttemptGeneration !== undefined) &&
-                    !deps.idempotency?.hasDurablePersistence()
-                ) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable new-chat retry protection is unavailable"
-                    );
+                if (!isRcs || input.clientAttemptGeneration !== undefined) {
+                    requireDurableSendLedger(deps, "durable new-chat retry protection is unavailable");
                 }
                 return withIdempotency(deps, input.tempGuid, "new-chat", input, lease => admitted.dispatch(lease));
             }
@@ -2207,12 +2211,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Send bounded mentions to one proven existing iMessage group through the dedicated helper",
             handler: async (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, undefined);
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable iMessage mention retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable iMessage mention retry protection is unavailable");
                 return withIdempotency(deps, input.tempGuid, "send-imessage-mention", input, async lease => {
                     if (!isValidIMessageMentionChatGuid(input.chatGuid)) {
                         throw new IMessageMentionInvalidTargetError();
@@ -2325,12 +2324,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Send bounded formatted text to one proven existing one-to-one iMessage chat",
             handler: async (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, undefined);
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable formatted iMessage retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable formatted iMessage retry protection is unavailable");
                 return withIdempotency(deps, input.tempGuid, "send-imessage-formatted-message", input, async lease => {
                     if (!isValidIMessageFormattedChatGuid(input.chatGuid)) {
                         throw new IMessageFormattedInvalidTargetError();
@@ -2383,12 +2377,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Send plain text to one proven existing one-to-one iMessage chat and acknowledge its native UUID",
             handler: async (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, undefined);
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable plain iMessage retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable plain iMessage retry protection is unavailable");
                 return withIdempotency(deps, input.tempGuid, "send-imessage-text", input, async lease => {
                     if (!isValidIMessageTextChatGuid(input.chatGuid)) throw new IMessageTextInvalidTargetError();
                     const chat = readChatRowOrThrow(
@@ -2752,12 +2741,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Add one reachable non-local participant to an exact existing iMessage group",
             handler: async (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, undefined);
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable iMessage group-participant retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable iMessage group-participant retry protection is unavailable");
 
                 try {
                     await withIdempotency(
@@ -2849,12 +2833,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Remove one existing non-local participant from an exact iMessage group",
             handler: async (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, undefined);
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable iMessage group-participant retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable iMessage group-participant retry protection is unavailable");
 
                 try {
                     await withIdempotency(
@@ -2939,12 +2918,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 validateSendAttemptInput(input.tempGuid, undefined);
                 // Retain the explicit public RCS refusal even when the durable iMessage ledger is absent.
                 if (isRcsChatGuid(input.guid)) throw new UnsupportedRcsActionError("leave-chat");
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable iMessage group-leave retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable iMessage group-leave retry protection is unavailable");
 
                 try {
                     await withIdempotency(deps, input.tempGuid, "leave-chat", input, async lease => {
@@ -3000,12 +2974,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             handler: async (_ctx, input) => {
                 if (isRcsChatGuid(input.guid)) throw new UnsupportedRcsActionError("remove-group-icon");
                 validateSendAttemptInput(input.tempGuid, undefined);
-                if (!deps.idempotency?.hasDurablePersistence()) {
-                    throw new IdempotencyCacheError(
-                        "idempotency_persistence_unavailable",
-                        "durable iMessage group-photo retry protection is unavailable"
-                    );
-                }
+                requireDurableSendLedger(deps, "durable iMessage group-photo retry protection is unavailable");
                 try {
                     await withIdempotency(deps, input.tempGuid, "remove-group-icon", input, async lease => {
                         assertExistingIMessageGroupPhotoTarget(deps.chatReader, input.guid);
