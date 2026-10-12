@@ -659,34 +659,21 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const newChatEnabled = options.enableIMessageNewChat === true && artifactAvailable;
     const newChatCreator = newChatEnabled ? new HelperIMessageNewChatCreator(availabilityTransport) : undefined;
     const stagingDirectory = options.attachmentStagingDirectory;
+    // Attachment, voice, contact and location sends all need the staging folder as an exact
+    // absolute path: one that path.resolve leaves unchanged.
+    const stagingDirectoryIsExact =
+        typeof stagingDirectory === "string" &&
+        path.isAbsolute(stagingDirectory) &&
+        path.resolve(stagingDirectory) === stagingDirectory;
     const attachmentEnabled =
-        options.enableIMessageAttachmentUpload === true &&
-        artifactAvailable &&
-        typeof stagingDirectory === "string" &&
-        path.isAbsolute(stagingDirectory) &&
-        path.resolve(stagingDirectory) === stagingDirectory;
+        options.enableIMessageAttachmentUpload === true && artifactAvailable && stagingDirectoryIsExact;
     const pdfAttachmentEnabled = attachmentEnabled && options.enableIMessagePdfAttachmentUpload === true;
-    const voiceEnabled =
-        options.enableIMessageVoiceUpload === true &&
-        artifactAvailable &&
-        typeof stagingDirectory === "string" &&
-        path.isAbsolute(stagingDirectory) &&
-        path.resolve(stagingDirectory) === stagingDirectory;
+    const voiceEnabled = options.enableIMessageVoiceUpload === true && artifactAvailable && stagingDirectoryIsExact;
     const captionAttachmentEnabled = attachmentEnabled && options.enableIMessageAttachmentCaptionUpload === true;
     const reactionEnabled = options.enableIMessageReactions === true && artifactAvailable;
     const replyEnabled = options.enableIMessageReplies === true && artifactAvailable;
-    const contactEnabled =
-        options.enableIMessageContact === true &&
-        artifactAvailable &&
-        typeof stagingDirectory === "string" &&
-        path.isAbsolute(stagingDirectory) &&
-        path.resolve(stagingDirectory) === stagingDirectory;
-    const locationEnabled =
-        options.enableIMessageLocation === true &&
-        artifactAvailable &&
-        typeof stagingDirectory === "string" &&
-        path.isAbsolute(stagingDirectory) &&
-        path.resolve(stagingDirectory) === stagingDirectory;
+    const contactEnabled = options.enableIMessageContact === true && artifactAvailable && stagingDirectoryIsExact;
+    const locationEnabled = options.enableIMessageLocation === true && artifactAvailable && stagingDirectoryIsExact;
     const narrowAttachmentUploader =
         attachmentEnabled && stagingDirectory
             ? new HelperIMessageAttachmentUploader(availabilityTransport, stagingDirectory, captionAttachmentEnabled)
