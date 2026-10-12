@@ -1342,10 +1342,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         if (!typing?.isConnected()) throw new IMessageTypingUnavailableError();
         // The read-only chat.db preflight avoids dispatching to unknown, SMS, or group chats.
         // The native helper must repeat exact-existing-chat validation at dispatch time.
+        // Unlike the other exact-chat checks in this file, a failed read is not caught here, so it
+        // still answers a generic 500. Answering 503 would change a public answer, so that is left
+        // for its own change.
         const chat = deps.chatReader.getChatByGuid(chatGuid);
-        if (chat?.["guid"] !== chatGuid || chat["service_name"] !== "iMessage" || Number(chat["style"]) !== 45) {
-            throw new IMessageTypingInvalidTargetError();
-        }
+        if (!isExactIMessageChat(chat, chatGuid, "direct")) throw new IMessageTypingInvalidTargetError();
         await typing.setTyping(chatGuid, active);
     };
     const setIMessageReadState = async (chatGuid: string, read: boolean): Promise<void> => {
@@ -1354,16 +1355,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         if (!readState?.isConnected()) throw new IMessageReadStateUnavailableError();
         // The read-only chat.db preflight avoids dispatching to unknown, SMS, or group chats.
         // The native helper repeats exact-existing-chat validation before changing Messages.
-        let chat: Record<string, unknown> | undefined;
-        try {
-            chat = deps.chatReader.getChatByGuid(chatGuid);
-        } catch {
-            // A failed read cannot prove the exact target, so nothing is dispatched.
-            throw new IMessageReadStateUnavailableError();
-        }
-        if (chat?.["guid"] !== chatGuid || chat["service_name"] !== "iMessage" || Number(chat["style"]) !== 45) {
-            throw new IMessageReadStateInvalidTargetError();
-        }
+        const chat = readChatRowOrThrow(deps.chatReader, chatGuid, () => new IMessageReadStateUnavailableError());
+        if (!isExactIMessageChat(chat, chatGuid, "direct")) throw new IMessageReadStateInvalidTargetError();
         await readState.setReadState(chatGuid, read);
     };
     const requirePerformedMessagingMutation = (result: MessagingMutationResult): void => {
@@ -1601,9 +1594,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                             ) ||
                             Buffer.byteLength(input.chatGuid, "utf8") > 1024 ||
                             Buffer.from(input.chatGuid, "utf8").toString("utf8") !== input.chatGuid ||
-                            row?.["guid"] !== input.chatGuid ||
-                            row?.["service_name"] !== "iMessage" ||
-                            Number(row["style"]) !== 45 ||
+                            !isExactIMessageChat(row, input.chatGuid, "direct") ||
                             !targetBelongsToChat
                         ) {
                             throw new IMessageReplyInvalidTargetError();
@@ -1950,21 +1941,18 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 if (!deps.idempotency || !deps.sender.canSendNarrowContact()) {
                     throw new IMessageContactUnavailableError();
                 }
-                let row: Record<string, unknown> | undefined;
-                try {
-                    row = deps.chatReader.getChatByGuid(input.chatGuid);
-                } catch {
-                    throw new IMessageContactUnavailableError();
-                }
+                const row = readChatRowOrThrow(
+                    deps.chatReader,
+                    input.chatGuid,
+                    () => new IMessageContactUnavailableError()
+                );
                 if (
                     !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid) ||
                     input.chatGuid.includes("\0") ||
                     input.chatGuid.includes("\r") ||
                     input.chatGuid.includes("\n") ||
                     Buffer.byteLength(input.chatGuid, "utf8") > 1024 ||
-                    row?.["guid"] !== input.chatGuid ||
-                    row?.["service_name"] !== "iMessage" ||
-                    Number(row["style"]) !== 45
+                    !isExactIMessageChat(row, input.chatGuid, "direct")
                 ) {
                     throw new IMessageContactInvalidTargetError();
                 }
@@ -2029,21 +2017,18 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 return withIdempotency(deps, input.tempGuid, "send-location", input, async lease => {
                     if (!deps.sender.canSendNarrowLocation()) throw new IMessageLocationUnavailableError();
 
-                    let row: Record<string, unknown> | undefined;
-                    try {
-                        row = deps.chatReader.getChatByGuid(input.chatGuid);
-                    } catch {
-                        throw new IMessageLocationUnavailableError();
-                    }
+                    const row = readChatRowOrThrow(
+                        deps.chatReader,
+                        input.chatGuid,
+                        () => new IMessageLocationUnavailableError()
+                    );
                     if (
                         !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid) ||
                         input.chatGuid.includes("\0") ||
                         input.chatGuid.includes("\r") ||
                         input.chatGuid.includes("\n") ||
                         Buffer.byteLength(input.chatGuid, "utf8") > 1024 ||
-                        row?.["guid"] !== input.chatGuid ||
-                        row?.["service_name"] !== "iMessage" ||
-                        Number(row["style"]) !== 45
+                        !isExactIMessageChat(row, input.chatGuid, "direct")
                     ) {
                         throw new IMessageLocationInvalidTargetError();
                     }

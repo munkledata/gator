@@ -45,8 +45,9 @@ test("isExactIMessageChat refuses a style the kind does not allow", () => {
 test("isExactIMessageChat refuses a style that is not the number itself", () => {
     // Number() turns each of these into 45 or 43, so a check that converted the style with Number()
     // would accept them. SQLite stores "45" or 45n written into Apple's INTEGER style column as the
-    // integer 45, but keeps text it cannot read as a number, such as "0x2d", as text.
-    for (const style of ["45", 45n, "0x2d"]) {
+    // integer 45, but keeps text it cannot read as a number (such as "0x2d") as text, and a blob
+    // (such as the bytes "45") as a blob, which better-sqlite3 returns as a Buffer.
+    for (const style of ["45", 45n, "0x2d", Buffer.from("45")]) {
         assert.equal(isExactIMessageChat(directChat({ style }), DIRECT_GUID, "direct"), false, String(style));
         assert.equal(isExactIMessageChat(directChat({ style }), DIRECT_GUID, "direct-or-group"), false, String(style));
     }

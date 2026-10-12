@@ -24,7 +24,7 @@ export function isExactIMessageChat(
 /**
  * Read one chat row from chat.db. If the read fails, throw the error `unavailable` makes (the
  * action's own "temporarily unavailable" error): a failed read cannot prove the exact target, so
- * nothing may be sent. Returns undefined when chat.db has no such chat.
+ * the action must not go ahead. Returns undefined when chat.db has no such chat.
  */
 export function readChatRowOrThrow(
     reader: { getChatByGuid(guid: string): Record<string, unknown> | undefined },

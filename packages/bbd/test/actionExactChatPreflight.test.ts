@@ -14,10 +14,10 @@ import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 
 // Each operation below reads its chat from chat.db before it calls its helper. It goes on only
 // when the row is exactly the chat the request names: the same guid (letter case included),
-// service "iMessage", and the right style. actionOperations.ts has 13 near-copies of that check.
-// This table pins what the 15 operations answer today when that check fails or chat.db cannot be
-// read (typing's chat.db case is left out; see TYPING), so a change that merges the copies can
-// show that no answer changed.
+// service "iMessage", and the right style as a number. actionOperations.ts makes that check with
+// isExactIMessageChat (src/data/imessage/exactIMessageChat.ts), at 13 places that each keep their
+// own errors and order of checks. This table pins what the 15 operations answer when that check
+// fails or chat.db cannot be read (typing's chat.db case is left out; see TYPING).
 
 const logger = createConsoleLogger("exact-chat-preflight-test", { level: "fatal" });
 
@@ -67,9 +67,10 @@ interface ExactChatRow {
     chatDbFailure?: Answer;
 }
 
-// Typing reads chat.db without the try/catch the other actions have, so today a failed read
-// becomes a generic 500 internal_error that is logged as an error. That is a known gap with its
-// own planned fix, so the typing rows leave the chat.db case out instead of locking the 500 in.
+// Typing reads chat.db without catching a failed read, unlike the other operations here (which use
+// readChatRowOrThrow or their own try/catch), so today a failed read becomes a generic 500
+// internal_error that is logged as an error. That is a known gap with its own planned fix, so the
+// typing rows leave the chat.db case out instead of locking the 500 in.
 const TYPING = {
     input: () => ({ guid: ONE_TO_ONE_CHAT }),
     chatGuid: ONE_TO_ONE_CHAT,
@@ -285,7 +286,7 @@ const ROWS: ExactChatRow[] = [
     }
 ];
 
-/** The chat.db row that matches a row's request exactly. Three failure kinds below change one field. */
+/** The chat.db row that matches a row's request exactly. Five failure kinds below change one field. */
 function exactChat(row: ExactChatRow, changes: Record<string, unknown> = {}): Record<string, unknown> {
     return { ROWID: CHAT_ROWID, guid: row.chatGuid, service_name: "iMessage", style: row.rightStyles[0], ...changes };
 }
@@ -323,6 +324,18 @@ const FAILURE_KINDS: FailureKind[] = [
     {
         name: "the chat guid differs only in letter case",
         readChat: row => exactChat(row, { guid: row.chatGuid.toUpperCase() }),
+        expected: row => row.invalidTarget
+    },
+    // The style must be the number itself. Number() turns these two into the right number, so a
+    // check that converted the style with Number() would accept them.
+    {
+        name: "the chat style is the right number written as text",
+        readChat: row => exactChat(row, { style: String(row.rightStyles[0]) }),
+        expected: row => row.invalidTarget
+    },
+    {
+        name: "the chat style is the right number as a bigint",
+        readChat: row => exactChat(row, { style: BigInt(row.rightStyles[0]!) }),
         expected: row => row.invalidTarget
     }
 ];
