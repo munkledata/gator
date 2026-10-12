@@ -1342,6 +1342,53 @@ test("SET group icon closes an open request with an invalid filename and a stabl
     }
 });
 
+test("SET group icon: a second field or a second file returns a stable 413 multipart_limit", async () => {
+    const stagingDir = tmpDir();
+    const { app, transport } = await buildApp({ stagingDir });
+    try {
+        const tooManyFields = await app.inject({
+            method: "POST",
+            url: url("c"),
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ extra: "x" }, { name: "icon.png", mime: "image/png", data: "ICON" })
+        });
+        assert.equal(tooManyFields.statusCode, 413);
+        assert.equal(tooManyFields.headers.connection, "close");
+        assert.deepEqual(tooManyFields.json(), {
+            status: 413,
+            message: "Payload Too Large",
+            error: { type: "multipart_limit", retryable: false, message: "multipart upload exceeds the fields limit" }
+        });
+
+        const iconPart = (filename: string): string =>
+            `--${BOUNDARY}\r\nContent-Disposition: form-data; name="icon"; filename="${filename}"\r\n` +
+            "Content-Type: image/png\r\n\r\nICON\r\n";
+        const tooManyFiles = await app.inject({
+            method: "POST",
+            url: url("c"),
+            headers: MULTIPART_HEADERS,
+            payload:
+                `--${BOUNDARY}\r\nContent-Disposition: form-data; name="tempGuid"\r\n\r\ntwo-icons\r\n` +
+                iconPart("one.png") +
+                iconPart("two.png") +
+                `--${BOUNDARY}--\r\n`
+        });
+        assert.equal(tooManyFiles.statusCode, 413);
+        assert.equal(tooManyFiles.headers.connection, "close");
+        assert.deepEqual(tooManyFiles.json(), {
+            status: 413,
+            message: "Payload Too Large",
+            error: { type: "multipart_limit", retryable: false, message: "multipart upload exceeds the files limit" }
+        });
+
+        assert.equal(transport.sends, 0);
+        assert.deepEqual(stagedIconDirs(stagingDir), []);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
 test("SET group icon: low staging free space fails before writing and recovers cleanly", async () => {
     const stagingDir = tmpDir();
     let availableBytes = 50;
