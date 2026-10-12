@@ -65,10 +65,11 @@ const makeStore = (bootstrap: BootstrapState = initialBootstrapState) => {
     });
 };
 
-// Versioned mode like a shipped dashboard: revision 1 of generation A is the accepted config.
-const versionedStore = () => {
+// Versioned mode like a shipped dashboard: revision 1 of generation A is the accepted config,
+// with `overrides` applied to it.
+const versionedStore = (overrides: Partial<ConfigSnapshotResult["config"]> = {}) => {
     const store = makeStore();
-    store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 1)));
+    store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 1, overrides)));
     return store;
 };
 
@@ -116,6 +117,20 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
 
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
         expect(store.getState().config).toMatchObject({ proxy_service: "Dynamic DNS", server_address: ADDRESS });
+    });
+
+    it("rereads when the mode was already shown before the save: only a newer revision confirms", async () => {
+        // Revision 1 already shows this mode and address, but it is from before this save.
+        const store = versionedStore({ proxyService: "Dynamic DNS", serverAddress: ADDRESS });
+        mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 2, { proxyService: "Dynamic DNS", serverAddress: ADDRESS })
+        );
+
+        await expect(selectDynamicDns(store)).resolves.toBeUndefined();
+
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
     });
 
     it("rejects when the commit reread shows a different mode", async () => {

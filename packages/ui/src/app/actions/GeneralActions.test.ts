@@ -49,8 +49,9 @@ const deferred = <T>() => {
 };
 
 // A real store with the slices this action reads. It has accepted revision 1 of generation A,
-// where setup is still "required", so it is in versioned mode like a shipped dashboard.
-const versionedStore = () => {
+// where setup is still "required" unless `overrides` says otherwise, so it is in versioned mode
+// like a shipped dashboard.
+const versionedStore = (overrides: Partial<ConfigSnapshotResult["config"]> = {}) => {
     const configPersistence = createConfigPersistenceListener();
     const store = configureStore({
         reducer: {
@@ -60,7 +61,7 @@ const versionedStore = () => {
         },
         middleware: getDefaultMiddleware => getDefaultMiddleware().prepend(configPersistence.middleware)
     });
-    store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 1)));
+    store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 1, overrides)));
     return store;
 };
 
@@ -137,6 +138,17 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
         expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setup_state: "complete" });
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
         expect(store.getState().config.setup_state).toBe("complete");
+    });
+
+    it("rereads when setup already showed the requested state: only a newer revision confirms", async () => {
+        // Revision 1 already says "complete", but it is from before this save.
+        const store = versionedStore({ setupState: "complete" });
+        mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { setupState: "complete" }));
+
+        await expect(runVersionedToggle(true, store)).resolves.toBeUndefined();
+
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
     });
 
     it("rejects when the reread still shows setup as required", async () => {
