@@ -8,6 +8,7 @@ import {
 import { useDisclosure, useReducedMotion } from '@mantine/hooks';
 import { BiRefresh } from 'app/components/UiIcon';
 import { getPrivateApiStatus } from '../utils/IpcUtils';
+import { withTimeout } from '../utils/TimeoutUtils';
 import { CardValue, RuntimeCardFrame } from './RequirementsCard';
 import './PrivateApiStatus.css';
 
@@ -34,19 +35,8 @@ const confirmedStatusSnapshot = (value: PrivateApiStatusResult): PrivateApiStatu
     ft_enabled: value.ft_enabled
 });
 
-const getStatusWithTimeout = async (): Promise<PrivateApiStatusResult> => {
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    try {
-        return await Promise.race([
-            getPrivateApiStatus(),
-            new Promise<never>((_resolve, reject) => {
-                timeoutId = setTimeout(() => reject(), STATUS_REQUEST_TIMEOUT_MS);
-            })
-        ]);
-    } finally {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-    }
-};
+const getStatusWithTimeout = (): Promise<PrivateApiStatusResult> =>
+    withTimeout(getPrivateApiStatus(), STATUS_REQUEST_TIMEOUT_MS, undefined);
 
 export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): React.JSX.Element => {
     const [showProgress, { open: openProgress, close: closeProgress }] = useDisclosure();

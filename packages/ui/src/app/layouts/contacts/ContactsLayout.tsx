@@ -28,6 +28,7 @@ import {
     requestContactPermission,
     type ContactPermissionStatus
 } from 'app/utils/IpcUtils';
+import { withTimeout } from 'app/utils/TimeoutUtils';
 import { PageTitle, SectionTitle } from 'app/components/PageHeading';
 import { PagePagination } from 'app/components/PagePagination';
 
@@ -36,21 +37,12 @@ const CONTACTS_VISIBLE_TIMEOUT_MS = 4_000;
 const CONTACTS_VISIBLE_TIMEOUT = Symbol('contacts-visible-timeout');
 
 /**
- * Bound visible loading without claiming that the uncancellable physical read stopped. Promise.race
+ * Bound visible loading without claiming that the uncancellable physical read stopped. withTimeout
  * keeps observing that read after the timeout, but its late settlement cannot regain caller authority.
  * The caller's existing generation fence still orders overlapping logical loads.
  */
-const withContactsVisibleTimeout = async <T,>(request: Promise<T>): Promise<T> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(CONTACTS_VISIBLE_TIMEOUT), CONTACTS_VISIBLE_TIMEOUT_MS);
-    });
-    try {
-        return await Promise.race([request, timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const withContactsVisibleTimeout = <T,>(request: Promise<T>): Promise<T> =>
+    withTimeout(request, CONTACTS_VISIBLE_TIMEOUT_MS, CONTACTS_VISIBLE_TIMEOUT);
 
 const buildIdentifier = (contact: ContactItem) => {
     const addresses = [...contact.phoneNumbers, ...contact.emails];

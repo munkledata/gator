@@ -7,6 +7,7 @@ import type {
     UpdateScheduledMessageInput as SharedUpdateScheduledMessageInput
 } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
+import { withTimeout } from './TimeoutUtils';
 
 export type { DeleteAllScheduledMessagesResult, DeleteScheduledMessageResult };
 
@@ -22,23 +23,16 @@ export const SCHEDULED_MESSAGE_TIMEOUT_MESSAGE =
     'The scheduled-message request timed out; its outcome could not be confirmed.';
 
 /**
- * Release visible UI ownership without abandoning the already-admitted physical request. The race
+ * Release visible UI ownership without abandoning the already-admitted physical request. withTimeout
  * keeps that promise observed after timeout; create callers reconcile server truth and block a
  * duplicate attempt because cancellation cannot prove whether persistence already completed.
  */
-async function withScheduledMessageVisibleTimeout<T>(start: () => Promise<T>): Promise<T> {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new Error(SCHEDULED_MESSAGE_TIMEOUT_MESSAGE)),
-            SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS
-        );
-    });
-    try {
-        return await Promise.race([Promise.resolve().then(start), timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
+function withScheduledMessageVisibleTimeout<T>(start: () => Promise<T>): Promise<T> {
+    return withTimeout(
+        Promise.resolve().then(start),
+        SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS,
+        new Error(SCHEDULED_MESSAGE_TIMEOUT_MESSAGE)
+    );
 }
 
 /**

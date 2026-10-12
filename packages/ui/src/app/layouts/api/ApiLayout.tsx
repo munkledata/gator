@@ -10,6 +10,7 @@ import { useAppDispatch, useAppSelector } from '../../hooks';
 import { useFocusReturn } from '../../hooks/UseFocusReturn';
 import { remove, replaceAll, upsert } from '../../slices/WebhooksSlice';
 import { showSuccessToast } from '../../utils/ToastUtils';
+import { withTimeout } from '../../utils/TimeoutUtils';
 import { apiClient, isAdminRouteBridgeAvailable } from '../../../lib/apiClient';
 import { DARK_SEMANTIC_COLORS } from '../../../theme';
 import {
@@ -31,19 +32,8 @@ export const API_READ_VISIBLE_TIMEOUT_MS = 4_000;
 const API_READ_VISIBLE_TIMEOUT = new Error('API read visible timeout');
 
 /** Release read-only UI state without retrying or pretending the physical request was cancelled. */
-const withApiReadVisibleTimeout = async <T,>(request: Promise<T>): Promise<T> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    try {
-        return await Promise.race([
-            request,
-            new Promise<never>((_resolve, reject) => {
-                timeoutId = setTimeout(() => reject(API_READ_VISIBLE_TIMEOUT), API_READ_VISIBLE_TIMEOUT_MS);
-            })
-        ]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const withApiReadVisibleTimeout = <T,>(request: Promise<T>): Promise<T> =>
+    withTimeout(request, API_READ_VISIBLE_TIMEOUT_MS, API_READ_VISIBLE_TIMEOUT);
 
 /** Inspect one plain object without invoking any of its properties or reflecting rejected values. */
 const ownDataRecord = (value: unknown): OwnDataRecord | null => {

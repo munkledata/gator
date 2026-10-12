@@ -7,26 +7,19 @@ import {
 import { useReducedMotion } from '@mantine/hooks';
 import { BiRefresh, BiTrash } from 'app/components/UiIcon';
 import { clearAttachmentCache, getAttachmentCacheInfo, type AttachmentCacheInfo } from '../utils/IpcUtils';
+import { withTimeout } from '../utils/TimeoutUtils';
 import { showSuccessToast } from 'app/utils/ToastUtils';
 import { CardValue, RuntimeCardFrame } from './RequirementsCard';
 
 const ATTACHMENT_CACHE_INFO_VISIBLE_TIMEOUT_MS = 4_000;
 
 /** Release the visible wait without claiming that the underlying read was cancelled. */
-const readAttachmentCacheInfoWithVisibleTimeout = async (): Promise<AttachmentCacheInfo | null> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const physicalRequest = Promise.resolve().then(() => getAttachmentCacheInfo());
-    try {
-        return await Promise.race([
-            physicalRequest,
-            new Promise<never>((_resolve, reject) => {
-                timeoutId = setTimeout(() => reject(new Error()), ATTACHMENT_CACHE_INFO_VISIBLE_TIMEOUT_MS);
-            })
-        ]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const readAttachmentCacheInfoWithVisibleTimeout = (): Promise<AttachmentCacheInfo | null> =>
+    withTimeout(
+        Promise.resolve().then(() => getAttachmentCacheInfo()),
+        ATTACHMENT_CACHE_INFO_VISIBLE_TIMEOUT_MS,
+        new Error()
+    );
 
 export const AttachmentCacheBox = (): React.JSX.Element => {
     const [refreshing, setRefreshing] = useState(true);

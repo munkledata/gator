@@ -1,6 +1,7 @@
 import React from 'react';
 import { useAppDispatch, useAppSelector } from '../hooks';
 import { getPrivateApiRequirements } from '../utils/IpcUtils';
+import { withTimeout } from '../utils/TimeoutUtils';
 import {
     replacePrivateApiRequirements,
     type PrivateApiRequirementStatus
@@ -12,22 +13,13 @@ const PRIVATE_API_REQUIREMENTS_VISIBLE_TIMEOUT_MS = 4_000;
 type PrivateApiRequirementsResult = Awaited<ReturnType<typeof getPrivateApiRequirements>>;
 
 /**
- * Release the visible wait without claiming that the underlying read was cancelled. Promise.race
+ * Release the visible wait without claiming that the underlying read was cancelled. withTimeout
  * keeps observing the physical request, and a late settlement cannot resettle the returned promise.
  */
-const withPrivateApiRequirementsVisibleTimeout = async (
+const withPrivateApiRequirementsVisibleTimeout = (
     request: Promise<PrivateApiRequirementsResult>
-): Promise<PrivateApiRequirementsResult> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(new Error()), PRIVATE_API_REQUIREMENTS_VISIBLE_TIMEOUT_MS);
-    });
-    try {
-        return await Promise.race([request, timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+): Promise<PrivateApiRequirementsResult> =>
+    withTimeout(request, PRIVATE_API_REQUIREMENTS_VISIBLE_TIMEOUT_MS, new Error());
 
 export const PrivateApiRequirements = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
