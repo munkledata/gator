@@ -4,7 +4,8 @@ import type { RcsSidecarAttachment, RcsSidecarMessage, RcsSidecarReaction } from
 import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 
 const RCS_MESSAGE_TYPES: ReadonlySet<string> = new Set(["SMS", "MMS", "RCS"]);
-const RCS_MESSAGE_STATUSES: ReadonlySet<string> = new Set([
+/** The collapsed statuses an RCS message may carry. RcsCacheStore uses the same set when it reads a stored status. */
+export const RCS_MESSAGE_STATUSES: ReadonlySet<string> = new Set([
     "sending",
     "sent",
     "delivered",

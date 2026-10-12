@@ -22,7 +22,7 @@ import type {
     RcsSidecarMessage,
     RcsSidecarReaction
 } from "./rcsTypes";
-import { classifyRcsSidecarMessageCore } from "./rcsMessageClassification";
+import { classifyRcsSidecarMessageCore, RCS_MESSAGE_STATUSES } from "./rcsMessageClassification";
 import { statusRank } from "./rcsGap";
 import {
     exactRcsAttemptCorrelation,
@@ -119,7 +119,6 @@ const INVALID_RCS_SEED_MARKER_MESSAGE = "invalid RCS seed marker";
 const INVALID_RCS_INDEX_DEFINITION_MESSAGE = "invalid RCS database index definition";
 // Empty means "identity unknown" and would suppress the reconciler's fail-closed epoch reset.
 const INVALID_PERSISTED_RCS_PHONE_ID = "\u0000";
-const RCS_MESSAGE_STATUSES = new Set(["sending", "sent", "delivered", "read", "failed", "received"]);
 const ADMITTED_RCS_CONVERSATION_IDENTITY_SQL = sql<boolean>`
     typeof(${rcsConversationsTable.id}) = 'text'
     AND ${rcsConversationsTable.id} <> ''
@@ -664,10 +663,6 @@ function classifyReactionSnapshot(
     } catch {
         return undefined;
     }
-}
-
-function classifyMessageForPersistence(value: unknown): RcsSidecarMessage | undefined {
-    return classifyRcsSidecarMessageCore(value);
 }
 
 function isRetryableSqliteBusy(error: unknown): error is Database.SqliteError {
@@ -1426,7 +1421,7 @@ export class RcsCacheStore {
      * on message frames and are relayed separately — pushing them would wake the device for nothing).
      */
     upsertMessage(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
-        const classified = classifyMessageForPersistence(msg);
+        const classified = classifyRcsSidecarMessageCore(msg);
         if (!classified) throw new Error(INVALID_MESSAGE_SNAPSHOT_MESSAGE);
         return this.#upsertClassifiedMessage(classified);
     }
@@ -2495,7 +2490,7 @@ export class RcsCacheStore {
      * retention clock.
      */
     upsertMessageFromSweep(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean; expired?: boolean } {
-        const classified = classifyMessageForPersistence(msg);
+        const classified = classifyRcsSidecarMessageCore(msg);
         if (!classified) throw new Error(INVALID_MESSAGE_SNAPSHOT_MESSAGE);
         msg = classified;
         const existing = this.#db
