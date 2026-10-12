@@ -367,3 +367,124 @@ async function openAndPin(
         throw error;
     }
 }
+
+// Saving one small file.
+
+/** One writer's wording for writeFileAtomically's failures. */
+export interface AtomicWriteErrors extends FileCheckErrors {
+    /** The newly created stage file was not empty. */
+    stageNotEmpty: string;
+}
+
+/**
+ * Thrown by writeFileAtomically when the rename fails, or when a check or the folder's fsync after
+ * the rename fails: the new file may or may not be at its final name. It has no text of its own.
+ */
+export class WriteOutcomeUnknownError extends Error {}
+
+/** What writeFileAtomically saves, where, and the caller's rules for it. */
+export interface AtomicWrite {
+    /** The pinned folder the file is saved in. The caller opens it and closes it. */
+    directory: PinnedDirectory;
+    /** The caller's check that its pinned folders, `directory` included, are unchanged. */
+    assertDirectories: () => Promise<void>;
+    /** The final file name, directly inside `directory`. */
+    targetName: string;
+    /** The stage file's name, directly inside `directory`. The caller makes it random. */
+    stageName: string;
+    bytes: Buffer;
+    errors: AtomicWriteErrors;
+    /**
+     * true adds the checks that the conversation export makes and the manifest writer does not:
+     * assertDirectories before anything else, assertDirectories again just before the stage's
+     * fsync, and, after the folder's fsync, the check that the final name still holds our file
+     * followed by assertDirectories once more.
+     */
+    extraChecks: boolean;
+    /** Called after the stage is closed, before the checks that come just before the rename. */
+    beforeRename?: (stagePath: string, targetPath: string) => void | Promise<void>;
+}
+
+const STAGE_FILE_MODE = 0o600;
+
+/**
+ * Save `bytes` under targetName: write them to a new stage file, force them to disk (fsync), and
+ * rename the stage over the final name, checking at each step that the files and folders are
+ * still the expected ones. When something fails before the rename, the final name is not touched,
+ * the stage is closed and, once its identity is known, removed if it is still our file
+ * (removeIfOwned), and the error is thrown as it is. When the rename, or a check or the folder's
+ * fsync after it, fails, WriteOutcomeUnknownError is thrown.
+ */
+export async function writeFileAtomically(write: AtomicWrite): Promise<void> {
+    const { directory, assertDirectories, bytes, errors } = write;
+    const targetPath = path.join(directory.canonicalPath, write.targetName);
+    const stagePath = path.join(directory.canonicalPath, write.stageName);
+    const size = BigInt(bytes.byteLength);
+    let stageHandle: FileHandle | undefined;
+    let stageIdentity: PathIdentity | undefined;
+    let renamed = false;
+    try {
+        if (write.extraChecks) await assertDirectories();
+        const existingIdentity = await replaceableTargetIdentity(targetPath, errors);
+        stageHandle = await fsp.open(
+            stagePath,
+            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
+            STAGE_FILE_MODE
+        );
+        const openedStats = await stageHandle.stat({ bigint: true });
+        assertSingleLinkFile(openedStats, errors);
+        if (openedStats.size !== 0n) throw new Error(errors.stageNotEmpty);
+        stageIdentity = identityOf(openedStats);
+        await assertHandleMatchesPath(stagePath, stageHandle, stageIdentity, 0n, errors);
+
+        await writeComplete(stageHandle, bytes, errors);
+        stageIdentity = await identityAfterWrite(stageHandle);
+        await assertHandleMatchesPath(stagePath, stageHandle, stageIdentity, size, errors);
+        if (write.extraChecks) await assertDirectories();
+        await stageHandle.sync();
+        await assertHandleMatchesPath(stagePath, stageHandle, stageIdentity, size, errors);
+        await assertDirectories();
+
+        const completedHandle = stageHandle;
+        stageHandle = undefined;
+        await completedHandle.close();
+
+        await write.beforeRename?.(stagePath, targetPath);
+        await assertDirectories();
+        await assertOwnedPath(stagePath, stageIdentity, size, errors);
+        await assertTargetUnchanged(targetPath, existingIdentity, errors);
+
+        // Node does not expose descriptor-relative renameat(2), so the final pathname checks
+        // and rename are necessarily sequential. Random exclusive direct-child temps and
+        // post-rename identity verification keep that remaining interval narrow and detectable.
+        try {
+            await fsp.rename(stagePath, targetPath);
+        } catch {
+            throw new WriteOutcomeUnknownError();
+        }
+        renamed = true;
+
+        try {
+            await assertOwnedPath(targetPath, stageIdentity, size, errors);
+            await assertDirectories();
+            await directory.handle.sync();
+            if (write.extraChecks) {
+                await assertOwnedPath(targetPath, stageIdentity, size, errors);
+                await assertDirectories();
+            }
+        } catch {
+            throw new WriteOutcomeUnknownError();
+        }
+    } finally {
+        // A write that succeeded has closed and renamed its stage, so only a failed write has
+        // anything to clean up here. Its failure is the error the caller gets, so errors while
+        // cleaning up are ignored.
+        if (stageHandle) {
+            if (stageIdentity) stageIdentity = await identityForCleanup(stageHandle, stageIdentity);
+            await stageHandle.close().catch(() => undefined);
+        }
+        if (!renamed && stageIdentity) {
+            await removeIfOwned(stagePath, stageIdentity).catch(() => undefined);
+        }
+    }
+}

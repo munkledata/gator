@@ -29,6 +29,9 @@ import {
     openPinnedRealPath,
     removeIfOwned,
     replaceableTargetIdentity,
+    writeFileAtomically,
+    WriteOutcomeUnknownError,
+    type AtomicWriteErrors,
     type DirectoryCheckErrors,
     type FileCheckErrors,
     type FileHandle,
@@ -56,6 +59,8 @@ const CHECK_ERRORS: DirectoryCheckErrors = {
     changed: "test pinned folder changed"
 };
 const NOT_REAL_PATH = "test folder path is not its real path";
+// writeFileAtomically's texts: the file-check texts above plus one more.
+const WRITE_ERRORS: AtomicWriteErrors = { ...ERRORS, stageNotEmpty: "test stage was not empty" };
 
 /** An identity that no file in these tests has. */
 const STALE_IDENTITY: PathIdentity = { dev: "0", ino: "0" };
@@ -517,6 +522,202 @@ test("each check made while opening uses its own text, in a fixed order, and clo
                 assert.equal(counts.opens, 1);
                 assert.equal(counts.closes, 1, "the folder is closed again");
             });
+        }
+    });
+});
+
+// writeFileAtomically's steps, as recordWrite names them. "check folders" is the caller's
+// assertDirectories, and each "stat stage" and "lstat stage" pair is one assertHandleMatchesPath.
+const STEPS_WITHOUT_EXTRA_CHECKS = [
+    "lstat final", // what the final name holds now
+    "open stage",
+    "stat stage", // the new stage: a single-link file, and empty
+    "stat stage",
+    "lstat stage",
+    "write stage",
+    "stat stage", // the stage's identity again, after the write
+    "stat stage",
+    "lstat stage",
+    "sync stage",
+    "stat stage",
+    "lstat stage",
+    "check folders",
+    "close stage",
+    "before rename .target.json.stage target.json",
+    "check folders",
+    "lstat stage", // the stage is still our file
+    "lstat final", // the final name still holds what it held at the start
+    "rename",
+    "lstat final", // the final name now holds our file
+    "check folders",
+    "sync folder"
+];
+const STEPS_WITH_EXTRA_CHECKS = [
+    "check folders", // extra
+    "lstat final",
+    "open stage",
+    "stat stage",
+    "stat stage",
+    "lstat stage",
+    "write stage",
+    "stat stage",
+    "stat stage",
+    "lstat stage",
+    "check folders", // extra
+    "sync stage",
+    "stat stage",
+    "lstat stage",
+    "check folders",
+    "close stage",
+    "before rename .target.json.stage target.json",
+    "check folders",
+    "lstat stage",
+    "lstat final",
+    "rename",
+    "lstat final",
+    "check folders",
+    "sync folder",
+    "lstat final", // extra
+    "check folders" // extra
+];
+
+/**
+ * Save "new data" as target.json in the pinned folder `dir` with writeFileAtomically, and return
+ * the steps it took, in order. fsp.open, fsp.lstat and fsp.rename are wrapped while it runs.
+ */
+async function recordWrite(dir: string, extraChecks: boolean): Promise<string[]> {
+    const steps: string[] = [];
+    const target = path.join(dir, "target.json");
+    const stage = path.join(dir, ".target.json.stage");
+    const directory = await openPinnedRealPath(dir, CHECK_ERRORS);
+    const directorySync = directory.handle.sync.bind(directory.handle);
+    Object.defineProperty(directory.handle, "sync", {
+        configurable: true,
+        value: async () => {
+            steps.push("sync folder");
+            await directorySync();
+        }
+    });
+    const mutableFsp = fsp as { open: typeof fsp.open; lstat: typeof fsp.lstat; rename: typeof fsp.rename };
+    const original = { open: fsp.open, lstat: fsp.lstat, rename: fsp.rename };
+    mutableFsp.open = (async (...args: unknown[]) => {
+        const handle = (await Reflect.apply(original.open, fsp, args)) as FileHandle;
+        steps.push(args[0] === stage ? "open stage" : `open ${String(args[0])}`);
+        for (const method of ["stat", "write", "sync", "close"] as const) {
+            const call = (handle[method] as (...callArgs: unknown[]) => Promise<unknown>).bind(handle);
+            Object.defineProperty(handle, method, {
+                configurable: true,
+                value: (...callArgs: unknown[]) => {
+                    steps.push(`${method} stage`);
+                    return call(...callArgs);
+                }
+            });
+        }
+        return handle;
+    }) as typeof fsp.open;
+    mutableFsp.lstat = ((filePath: unknown, ...rest: unknown[]) => {
+        steps.push(filePath === stage ? "lstat stage" : filePath === target ? "lstat final" : `lstat ${String(filePath)}`);
+        return Reflect.apply(original.lstat, fsp, [filePath, ...rest]);
+    }) as typeof fsp.lstat;
+    mutableFsp.rename = (async (...args: unknown[]) => {
+        steps.push("rename");
+        return Reflect.apply(original.rename, fsp, args);
+    }) as typeof fsp.rename;
+    try {
+        await writeFileAtomically({
+            directory,
+            assertDirectories: async () => {
+                steps.push("check folders");
+            },
+            targetName: "target.json",
+            stageName: ".target.json.stage",
+            bytes: Buffer.from("new data"),
+            errors: WRITE_ERRORS,
+            extraChecks,
+            beforeRename: (stagePath, targetPath) => {
+                steps.push(`before rename ${path.relative(dir, stagePath)} ${path.relative(dir, targetPath)}`);
+            }
+        });
+    } finally {
+        mutableFsp.open = original.open;
+        mutableFsp.lstat = original.lstat;
+        mutableFsp.rename = original.rename;
+        await directory.handle.close();
+    }
+    return steps;
+}
+
+test("writeFileAtomically takes its steps in a fixed order, and extraChecks adds four checks", async () => {
+    for (const extraChecks of [false, true]) {
+        await withFolder(async dir => {
+            const target = path.join(dir, "target.json");
+            writeFileSync(target, "old data");
+
+            const steps = await recordWrite(dir, extraChecks);
+
+            assert.deepEqual(steps, extraChecks ? STEPS_WITH_EXTRA_CHECKS : STEPS_WITHOUT_EXTRA_CHECKS);
+            assert.equal(readFileSync(target, "utf8"), "new data");
+            assert.equal(lstatSync(target).mode & 0o777, 0o600);
+            assert.equal(existsSync(path.join(dir, ".target.json.stage")), false);
+        });
+    }
+});
+
+test("writeFileAtomically fails with the caller's text before the rename, and with WriteOutcomeUnknownError after it", async () => {
+    await withFolder(async dir => {
+        const target = path.join(dir, "target.json");
+        writeFileSync(target, "old data");
+        const directory = await openPinnedRealPath(dir, CHECK_ERRORS);
+        const write = {
+            directory,
+            assertDirectories: () => assertPinnedDirectory(directory, CHECK_ERRORS),
+            targetName: "target.json",
+            bytes: Buffer.from("new data"),
+            errors: WRITE_ERRORS,
+            extraChecks: false
+        };
+        const mutableFsp = fsp as { open: typeof fsp.open };
+        const originalOpen = fsp.open;
+        try {
+            // The new stage file says it is not empty: its first stat reports one byte.
+            mutableFsp.open = (async (...args: unknown[]) => {
+                const handle = (await Reflect.apply(originalOpen, fsp, args)) as FileHandle;
+                const stat = handle.stat.bind(handle);
+                let stats = 0;
+                Object.defineProperty(handle, "stat", {
+                    configurable: true,
+                    value: async (options: { bigint: true }) => {
+                        const result = await stat(options);
+                        stats += 1;
+                        if (stats === 1) result.size = 1n;
+                        return result;
+                    }
+                });
+                return handle;
+            }) as typeof fsp.open;
+            await assert.rejects(
+                () => writeFileAtomically({ ...write, stageName: ".target.json.not-empty" }),
+                rejectsWith(WRITE_ERRORS.stageNotEmpty)
+            );
+            mutableFsp.open = originalOpen;
+            assert.equal(readFileSync(target, "utf8"), "old data");
+
+            // The folder's fsync fails after the rename, so the new file may or may not be in place.
+            Object.defineProperty(directory.handle, "sync", {
+                configurable: true,
+                value: async () => {
+                    throw new Error("test folder fsync failed");
+                }
+            });
+            await assert.rejects(
+                () => writeFileAtomically({ ...write, stageName: ".target.json.renamed" }),
+                error => error instanceof WriteOutcomeUnknownError
+            );
+            assert.equal(readFileSync(target, "utf8"), "new data");
+            assert.equal(existsSync(path.join(dir, ".target.json.renamed")), false);
+        } finally {
+            mutableFsp.open = originalOpen;
+            await directory.handle.close();
         }
     });
 });
