@@ -20,7 +20,7 @@ export interface PathIdentity {
     ino: string;
 }
 
-/** One writer's wording for each failure below. */
+/** One writer's wording for each failure these checks report. */
 export interface FileCheckErrors {
     /** assertSingleLinkFile: not a regular file with exactly one link. */
     notSingleLinkFile: string;
@@ -110,7 +110,8 @@ export async function assertOwnedPath(
 
 /**
  * The identity of the file at the final name before a writer replaces it, or null when nothing
- * is there. Throws when the name holds anything that fails assertSingleLinkFile.
+ * is there. Throws when the name holds anything that fails assertSingleLinkFile, or when it
+ * cannot be checked.
  */
 export async function replaceableTargetIdentity(
     targetPath: string,
