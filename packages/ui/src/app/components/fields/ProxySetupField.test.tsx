@@ -26,8 +26,10 @@ vi.mock("lib/adminContractClient", () => ({
 }));
 vi.mock("app/utils/IpcUtils", async (importOriginal) => ({
     ...(await importOriginal<typeof import("app/utils/IpcUtils")>()),
-    activateZrokProfile: vi.fn().mockImplementation(async (onSelectionSaved?: () => void) => {
-        onSelectionSaved?.();
+    // The real activateZrokProfile waits for the saved selection to be confirmed before it
+    // starts Zrok, so these mocks wait for that confirmation too.
+    activateZrokProfile: vi.fn().mockImplementation(async (onSelectionSaved?: () => void | Promise<void>) => {
+        await onSelectionSaved?.();
         return {
             running: true,
             url: "https://share.example.test",
@@ -93,8 +95,8 @@ afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
     answerConfigRereadWith(SAVED_LAN_URL);
-    vi.mocked(activateZrokProfile).mockImplementation(async (onSelectionSaved?: () => void) => {
-        onSelectionSaved?.();
+    vi.mocked(activateZrokProfile).mockImplementation(async (onSelectionSaved?: () => void | Promise<void>) => {
+        await onSelectionSaved?.();
         return {
             running: true,
             url: "https://share.example.test",
@@ -513,8 +515,8 @@ describe("ProxySetupField", () => {
 
     test("a post-save timeout keeps the truthful Zrok selection and open guidance", async () => {
         answerConfigRereadWith(SAVED_ZROK);
-        vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void) => {
-            onSelectionSaved?.();
+        vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void | Promise<void>) => {
+            await onSelectionSaved?.();
             throw new ZrokActivationError("readiness_timeout");
         });
         renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
@@ -532,8 +534,8 @@ describe("ProxySetupField", () => {
 
     test("an unconfirmed post-save stop stays selected and warns that the tunnel may remain public", async () => {
         answerConfigRereadWith(SAVED_ZROK);
-        vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void) => {
-            onSelectionSaved?.();
+        vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void | Promise<void>) => {
+            await onSelectionSaved?.();
             throw new ZrokActivationError("shutdown_unconfirmed");
         });
         renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
@@ -548,8 +550,8 @@ describe("ProxySetupField", () => {
 
     test("a post-save start or native-confirmation failure keeps the saved selection visible", async () => {
         answerConfigRereadWith(SAVED_ZROK);
-        vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void) => {
-            onSelectionSaved?.();
+        vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void | Promise<void>) => {
+            await onSelectionSaved?.();
             throw new ZrokActivationError("start_failed");
         });
         renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
