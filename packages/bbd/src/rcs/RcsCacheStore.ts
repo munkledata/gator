@@ -150,6 +150,17 @@ const ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL = sql<boolean>`
 const ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL = sql<boolean>`
     typeof(${rcsConversationsTable.participantsJson}) = 'text'
 `;
+// The six conversation checks above, which a stored conversation row must pass to be read. A query
+// spreads the list into and(...) after any conditions of its own, as in
+// and(eq(...), ...ADMITTED_RCS_CONVERSATION_ROW_CHECKS).
+const ADMITTED_RCS_CONVERSATION_ROW_CHECKS = [
+    ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
+    ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
+    ADMITTED_RCS_CONVERSATION_TYPE_SQL,
+    ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
+    ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
+    ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
+] as const;
 const ADMITTED_RCS_MESSAGE_IDENTITY_SQL = sql<boolean>`
     typeof(${rcsMessagesTable.id}) = 'text'
     AND ${rcsMessagesTable.id} <> ''
@@ -186,6 +197,18 @@ const ADMITTED_RCS_MESSAGE_DIRECTION_SQL = sql<boolean>`
     typeof(${rcsMessagesTable.senderIsMe}) = 'integer'
     AND ${rcsMessagesTable.senderIsMe} IN (0, 1)
 `;
+// The seven message checks above, which a stored message row must pass to be read; used like
+// ADMITTED_RCS_CONVERSATION_ROW_CHECKS. repairOrphanedConversations writes out its own shorter
+// lists instead; adding the missing checks there would change which messages it reads.
+const ADMITTED_RCS_MESSAGE_ROW_CHECKS = [
+    ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
+    ADMITTED_RCS_MESSAGE_TYPE_SQL,
+    ADMITTED_RCS_MESSAGE_TEXT_SQL,
+    ADMITTED_RCS_MESSAGE_SENDER_SQL,
+    ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
+    ADMITTED_RCS_MESSAGE_STATUS_SQL,
+    ADMITTED_RCS_MESSAGE_DIRECTION_SQL
+] as const;
 const ADMITTED_RCS_ATTACHMENT_SQL = sql<boolean>`
     typeof(${rcsAttachmentsTable.messageId}) = 'text'
     AND ${rcsAttachmentsTable.messageId} <> ''
@@ -214,13 +237,7 @@ const ADMITTED_RCS_ATTACHMENT_SQL = sql<boolean>`
 `;
 const ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL = and(
     eq(rcsMessagesTable.id, rcsAttachmentsTable.messageId),
-    ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
-    ADMITTED_RCS_MESSAGE_TYPE_SQL,
-    ADMITTED_RCS_MESSAGE_TEXT_SQL,
-    ADMITTED_RCS_MESSAGE_SENDER_SQL,
-    ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
-    ADMITTED_RCS_MESSAGE_STATUS_SQL,
-    ADMITTED_RCS_MESSAGE_DIRECTION_SQL
+    ...ADMITTED_RCS_MESSAGE_ROW_CHECKS
 );
 const RCS_ATTACHMENT_SELECTION = {
     messageId: rcsAttachmentsTable.messageId,
@@ -1250,17 +1267,7 @@ export class RcsCacheStore {
         const row = this.#db
             .select()
             .from(rcsConversationsTable)
-            .where(
-                and(
-                    eq(rcsConversationsTable.id, conversationID),
-                    ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
-                    ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
-                    ADMITTED_RCS_CONVERSATION_TYPE_SQL,
-                    ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
-                    ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
-                    ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
-                )
-            )
+            .where(and(eq(rcsConversationsTable.id, conversationID), ...ADMITTED_RCS_CONVERSATION_ROW_CHECKS))
             .get();
         return row ? rowToConversation(row) : undefined;
     }
@@ -1289,15 +1296,7 @@ export class RcsCacheStore {
             .from(rcsMessagesTable)
             .leftJoin(
                 rcsConversationsTable,
-                and(
-                    eq(rcsConversationsTable.id, rcsMessagesTable.convId),
-                    ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
-                    ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
-                    ADMITTED_RCS_CONVERSATION_TYPE_SQL,
-                    ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
-                    ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
-                    ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
-                )
+                and(eq(rcsConversationsTable.id, rcsMessagesTable.convId), ...ADMITTED_RCS_CONVERSATION_ROW_CHECKS)
             )
             .where(
                 and(
@@ -1390,16 +1389,7 @@ export class RcsCacheStore {
         const rows = this.#db
             .select()
             .from(rcsConversationsTable)
-            .where(
-                and(
-                    ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
-                    ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
-                    ADMITTED_RCS_CONVERSATION_TYPE_SQL,
-                    ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
-                    ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
-                    ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
-                )
-            )
+            .where(and(...ADMITTED_RCS_CONVERSATION_ROW_CHECKS))
             .orderBy(desc(rcsConversationsTable.lastTsMs))
             .all();
         const conversations: RcsSidecarConversation[] = [];
@@ -1539,18 +1529,7 @@ export class RcsCacheStore {
         const row = this.#db
             .select()
             .from(rcsMessagesTable)
-            .where(
-                and(
-                    eq(rcsMessagesTable.id, admittedMessageId),
-                    ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
-                    ADMITTED_RCS_MESSAGE_TYPE_SQL,
-                    ADMITTED_RCS_MESSAGE_TEXT_SQL,
-                    ADMITTED_RCS_MESSAGE_SENDER_SQL,
-                    ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
-                    ADMITTED_RCS_MESSAGE_STATUS_SQL,
-                    ADMITTED_RCS_MESSAGE_DIRECTION_SQL
-                )
-            )
+            .where(and(eq(rcsMessagesTable.id, admittedMessageId), ...ADMITTED_RCS_MESSAGE_ROW_CHECKS))
             .get();
         if (!row) return undefined;
         return rowToMessage(row, () => this.getAttachments(row.id));
@@ -1586,18 +1565,7 @@ export class RcsCacheStore {
         const q = this.#db
             .select()
             .from(rcsMessagesTable)
-            .where(
-                and(
-                    eq(rcsMessagesTable.convId, admittedConvId),
-                    ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
-                    ADMITTED_RCS_MESSAGE_TYPE_SQL,
-                    ADMITTED_RCS_MESSAGE_TEXT_SQL,
-                    ADMITTED_RCS_MESSAGE_SENDER_SQL,
-                    ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
-                    ADMITTED_RCS_MESSAGE_STATUS_SQL,
-                    ADMITTED_RCS_MESSAGE_DIRECTION_SQL
-                )
-            )
+            .where(and(eq(rcsMessagesTable.convId, admittedConvId), ...ADMITTED_RCS_MESSAGE_ROW_CHECKS))
             .orderBy(desc(rcsMessagesTable.tsMs));
         const rows = (admittedLimit === undefined ? q.all() : q.limit(admittedLimit).all()).reverse();
         const messages: CachedRcsSidecarMessage[] = [];
@@ -1611,15 +1579,7 @@ export class RcsCacheStore {
     countMessages(convId?: string): number {
         const admittedConvId = convId === undefined ? undefined : sourceIdOrUndefined(convId);
         if (convId !== undefined && !admittedConvId) return 0;
-        const admittedMessageRow = and(
-            ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
-            ADMITTED_RCS_MESSAGE_TYPE_SQL,
-            ADMITTED_RCS_MESSAGE_TEXT_SQL,
-            ADMITTED_RCS_MESSAGE_SENDER_SQL,
-            ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
-            ADMITTED_RCS_MESSAGE_STATUS_SQL,
-            ADMITTED_RCS_MESSAGE_DIRECTION_SQL
-        );
+        const admittedMessageRow = and(...ADMITTED_RCS_MESSAGE_ROW_CHECKS);
         if (admittedConvId === undefined) {
             return this.#db.select({ id: rcsMessagesTable.id }).from(rcsMessagesTable).where(admittedMessageRow).all()
                 .length;
