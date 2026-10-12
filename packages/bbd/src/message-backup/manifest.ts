@@ -351,11 +351,8 @@ async function writeDestinationSnapshot(
         } catch (error) {
             if (primaryError === undefined) primaryError = error;
         }
-        if (primaryError !== undefined && !(primaryError instanceof SaveOutcomeUnknownError)) {
-            // The active throw already carries a primary error. This branch only makes a close
-            // failure observable on an otherwise successful path.
-        }
     }
+    // Only reached when the try block succeeded: this makes a close failure observable.
     if (primaryError !== undefined) throw primaryError;
 }
 
