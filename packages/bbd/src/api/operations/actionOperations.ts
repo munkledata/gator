@@ -238,39 +238,8 @@ const IMessageTextResultSchema = z
         viaPrivateApi: z.literal(true)
     })
     .strict();
-const IMessageEffectResultSchema = z
-    .object({
-        guid: z
-            .string()
-            .min(1)
-            .refine(
-                value =>
-                    value.trim() === value &&
-                    !/\p{Cc}/u.test(value) &&
-                    Buffer.byteLength(value, "utf8") <= 1024 &&
-                    Buffer.from(value, "utf8").toString("utf8") === value,
-                { message: "guid must be a bounded exact identifier" }
-            ),
-        viaPrivateApi: z.literal(true)
-    })
-    .strict();
-const IMessageMentionResultSchema = z
-    .object({
-        guid: z
-            .string()
-            .min(1)
-            .refine(
-                value =>
-                    value.trim() === value &&
-                    !/\p{Cc}/u.test(value) &&
-                    Buffer.byteLength(value, "utf8") <= 1024 &&
-                    Buffer.from(value, "utf8").toString("utf8") === value,
-                { message: "guid must be a bounded exact identifier" }
-            ),
-        viaPrivateApi: z.literal(true)
-    })
-    .strict();
-const IMessageFormattedResultSchema = z
+/** The result of send-imessage-effect, send-imessage-mention and send-imessage-formatted-message. */
+const NarrowSendResultSchema = z
     .object({
         guid: z
             .string()
@@ -2146,7 +2115,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
-            outputSchema: IMessageEffectResultSchema,
+            outputSchema: NarrowSendResultSchema,
             errors: actionOperationErrors("send-imessage-effect", IMESSAGE_EFFECT_ERRORS),
             summary: "Send plain text with one allowlisted effect through the dedicated existing-chat iMessage helper",
             handler: async (_ctx, input) => {
@@ -2233,7 +2202,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         });
                     }
                 }),
-            outputSchema: IMessageMentionResultSchema,
+            outputSchema: NarrowSendResultSchema,
             errors: actionOperationErrors("send-imessage-mention", IMESSAGE_MENTION_ERRORS),
             summary: "Send bounded mentions to one proven existing iMessage group through the dedicated helper",
             handler: async (_ctx, input) => {
@@ -2351,7 +2320,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         });
                     }
                 }),
-            outputSchema: IMessageFormattedResultSchema,
+            outputSchema: NarrowSendResultSchema,
             errors: actionOperationErrors("send-imessage-formatted-message", IMESSAGE_FORMATTED_MESSAGE_ERRORS),
             summary: "Send bounded formatted text to one proven existing one-to-one iMessage chat",
             handler: async (_ctx, input) => {
