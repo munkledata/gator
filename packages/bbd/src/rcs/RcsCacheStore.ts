@@ -197,9 +197,13 @@ const ADMITTED_RCS_MESSAGE_DIRECTION_SQL = sql<boolean>`
     typeof(${rcsMessagesTable.senderIsMe}) = 'integer'
     AND ${rcsMessagesTable.senderIsMe} IN (0, 1)
 `;
-// The seven message checks above, which a stored message row must pass to be read; used like
-// ADMITTED_RCS_CONVERSATION_ROW_CHECKS. repairOrphanedConversations writes out its own shorter
-// lists instead; adding the missing checks there would change which messages it reads.
+// The seven message checks above. getMessage, listMessages, countMessages and the attachment
+// parent-message join (used by getAttachments and getAttachment) apply all seven by spreading the
+// list into and(...). Other message reads apply fewer of these checks or none, for example
+// repairOrphanedConversations' three shorter lists, the existing-row reads in
+// #upsertClassifiedMessage and upsertMessageFromSweep, getOutboundAttempt, listIngestedSince and
+// the startup seeding SQL in #seedForwardState. Adding the missing checks there would change
+// which rows those reads accept.
 const ADMITTED_RCS_MESSAGE_ROW_CHECKS = [
     ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
     ADMITTED_RCS_MESSAGE_TYPE_SQL,
