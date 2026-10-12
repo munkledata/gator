@@ -1,5 +1,6 @@
 /**
- * Wait for a request that has already started, but stop waiting after `ms` milliseconds.
+ * Wait for a request the caller has already started or queued (for example with
+ * Promise.resolve().then(...)), but stop waiting after `ms` milliseconds.
  *
  * - If the request settles first, its own result or rejection is passed through unchanged.
  * - Otherwise the returned promise rejects with exactly `timeoutValue`.
