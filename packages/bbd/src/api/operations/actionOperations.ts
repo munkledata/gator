@@ -210,6 +210,13 @@ const ContactVCardRequiredValueSchema = z
 const TempGuidInputSchema = z
     .string()
     .describe(`Logical send identity; well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes.`);
+/**
+ * A required tempGuid, shared by nine narrow iMessage commands. send-location keeps its own copy
+ * without the description above, because sharing this one would change the published API document.
+ */
+const RequiredTempGuidSchema = TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
+    message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+});
 const RcsTempGuidResultSchema = z
     .string()
     .min(1)
@@ -2136,9 +2143,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                             }
                         ),
                     effectId: z.enum(IMESSAGE_EFFECT_IDS),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageEffectResultSchema,
@@ -2215,9 +2220,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         )
                         .min(1)
                         .max(IMESSAGE_MENTION_MAX_RANGES),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict()
                 .superRefine((input, context) => {
@@ -2335,9 +2338,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         )
                         .min(1)
                         .max(IMESSAGE_FORMATTED_MAX_RANGES),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict()
                 .superRefine((input, context) => {
@@ -2405,9 +2406,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     message: z.string().refine(isValidIMessageTextMessage, {
                         message: `message must be nonblank plain UTF-8 up to ${IMESSAGE_PLAIN_TEXT_MAX_UTF8_BYTES} bytes`
                     }),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageTextResultSchema,
@@ -2704,9 +2703,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                                 message: `displayName must be valid UTF-8 up to ${IMESSAGE_GROUP_NAME_MAX_UTF8_BYTES} bytes`
                             }
                         ),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageGroupRenameResultSchema,
@@ -2778,9 +2775,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 .object({
                     guid: z.string().min(1),
                     address: IMessageGroupParticipantAddressSchema,
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageGroupParticipantAddResultSchema,
@@ -2874,9 +2869,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 .object({
                     guid: z.string().min(1),
                     address: IMessageGroupParticipantAddressSchema,
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageGroupParticipantRemoveResultSchema,
@@ -2964,9 +2957,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z
                 .object({
                     guid: z.string().min(1),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageGroupLeaveResultSchema,
@@ -3028,9 +3019,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z
                 .object({
                     guid: z.string().min(1),
-                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
-                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
-                    })
+                    tempGuid: RequiredTempGuidSchema
                 })
                 .strict(),
             outputSchema: IMessageGroupPhotoRemoveResultSchema,
