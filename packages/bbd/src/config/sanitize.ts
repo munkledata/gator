@@ -90,8 +90,10 @@ type CopiedResponseField = Exclude<ResponseField, (typeof COMPUTED_RESPONSE_FIEL
  * computed ones above, in the contract's order. That order puts the canonical camelCase names
  * first, then the reviewed snake_case aliases, which are sent so an old config.db still drives the
  * current dashboard. Adding a top-level field to the contract therefore publishes its stored value,
- * so the contract is the one list of top-level fields to review. `satisfies` stops the build if the
- * contract gains a copied field that Config does not have.
+ * so the contract is the one list of top-level fields to review. `satisfies` makes bbd's typecheck
+ * (`tsc --noEmit`, run by CI and `npm run check`) fail if the contract gains a copied field that
+ * Config does not have. bbd's build (esbuild) does not check types, so the build alone would not
+ * catch it.
  *
  * Deliberately absent from the contract: every credential, plus transient `permissions` /
  * `privateApiRequirements` data (those come from dedicated live-status operations, not config).
