@@ -1345,50 +1345,41 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         if (!isExactIMessageChat(chat, chatGuid, "direct")) throw new IMessageReadStateInvalidTargetError();
         await readState.setReadState(chatGuid, read);
     };
+    // A refused RCS route maps "rcs-bridge-unavailable" to bridge_unavailable, and any other
+    // reason ("rcs-disabled-or-unwired") to rcs_unavailable.
+    const rcsRefusalError = (reason: Extract<MessagingMutationResult, { kind: "unavailable" }>["reason"]): Error => {
+        if (reason === "rcs-bridge-unavailable") return new BridgeUnavailableError();
+        return new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+    };
     const requirePerformedMessagingMutation = (result: MessagingMutationResult): void => {
         if (result.kind === "performed") return;
         if (result.kind === "unsupported") {
             throw new UnsupportedRcsActionError(result.action);
         }
-        if (result.reason === "rcs-bridge-unavailable") {
-            throw new BridgeUnavailableError();
-        }
-        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+        throw rcsRefusalError(result.reason);
     };
     const requirePerformedMessagingReaction = (result: MessagingReactionResult): SendResult => {
         if (result.kind === "performed") return result.result;
         if (result.kind === "unsupported") throw new UnsupportedRcsReactionError();
-        if (result.reason === "rcs-bridge-unavailable") {
-            throw new BridgeUnavailableError();
-        }
-        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+        throw rcsRefusalError(result.reason);
     };
     const requireAdmittedMessagingTextSend = (
         result: MessagingTextSendAdmission
     ): Extract<MessagingTextSendAdmission, { kind: "ready" }> => {
         if (result.kind === "ready") return result;
-        if (result.reason === "rcs-bridge-unavailable") {
-            throw new BridgeUnavailableError();
-        }
-        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+        throw rcsRefusalError(result.reason);
     };
     const requireAdmittedMessagingNewChat = (
         result: MessagingNewChatAdmission
     ): Extract<MessagingNewChatAdmission, { kind: "ready" }> => {
         if (result.kind === "ready") return result;
-        if (result.reason === "rcs-bridge-unavailable") {
-            throw new BridgeUnavailableError();
-        }
-        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+        throw rcsRefusalError(result.reason);
     };
     const requireAdmittedMessagingAttachment = (
         result: MessagingAttachmentAdmission
     ): Extract<MessagingAttachmentAdmission, { kind: "ready" }> => {
         if (result.kind === "ready") return result;
-        if (result.reason === "rcs-bridge-unavailable") {
-            throw new BridgeUnavailableError();
-        }
-        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+        throw rcsRefusalError(result.reason);
     };
     const requirePerformedIMessageOnlyMutation = (result: MessagingIMessageOnlyResult): void => {
         if (result.kind === "performed") return;
