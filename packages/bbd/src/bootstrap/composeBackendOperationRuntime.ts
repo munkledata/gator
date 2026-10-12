@@ -1,29 +1,42 @@
+import path from "node:path";
 import { composeOperationRegistry, type OperationRegistryCompositionOptions } from "../api/composeOperationRegistry";
 import type { OperationRegistry } from "../api/registry";
-import {
-    composeBackendDeliveryRuntime,
-    type BackendDeliveryRuntimeComposition,
-    type BackendDeliveryRuntimeOptions
-} from "./composeBackendDeliveryRuntime";
+import { composeAuthenticatedSocketHub, type AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHub";
+import { isPublicHttpsUrl } from "../networking/webhook";
+import { composeNotifications, type NotificationsComposition } from "../notifications/composeNotifications";
+import { composeWebhooks, type WebhookComposition } from "../webhooks/composeWebhooks";
+import { composeFaceTime } from "../facetime/composeFaceTime";
+import { composeCloudflareDdns, type CloudflareDdnsComposition } from "../networking/composeCloudflareDdns";
+import { composeRcsCache, type RcsCacheComposition } from "../rcs/composeRcsCache";
+import { composeRcsOutbound, type RcsOutboundComposition } from "../rcs/composeRcsOutbound";
+import { RcsPhoneEpochGate } from "../rcs/RcsPhoneEpochGate";
+import { composeAlerts } from "../api/composeAlerts";
+import { composeErrorReports, type ErrorReportsComposition } from "../errors/composeErrorReports";
 import type { BackendAccessComposition } from "./composeBackendAccess";
 import type { BackendCompositionResource } from "./composeBackendCompositionGuard";
 import type { BackendLocalRuntimeComposition } from "./composeBackendLocalRuntime";
-import {
-    composeBackendOperationCapabilities,
-    type BackendOperationCapabilitiesComposition,
-    type BackendOperationCapabilitiesOptions
-} from "./composeBackendOperationCapabilities";
 import type { BackendReadModelComposition } from "./composeBackendReadModel";
 import type { BackendWritePathComposition } from "./composeBackendWritePath";
 import type { BackendLoggingComposition } from "./composeBackendLogging";
 import type { CoreOperationDeps } from "../api/operations/coreOperations";
 import { buildDeviceCredentialOperations } from "../api/operations/deviceCredentialOperations";
+import type { NotificationsConfig } from "../config/configSchema";
+import type { FileLogSink } from "../core/fileLogSink";
+import type { LogBuffer } from "../core/logBuffer";
+import type { Logger } from "../core/logger";
+import type { ApplicationDatabaseConnection } from "../data/config-db/ApplicationDatabase";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
 import type { DeletionObservationStore } from "../data/config-db/DeletionObservationStore";
 import type { DeletionObservationCoordinator } from "../data/imessage/DeletionObservationCoordinator";
+import type { DdnsFetch } from "../networking/CloudflareDdns";
+import type { OutboundResolver } from "../networking/outboundRequest";
+import type { FcmFetch } from "../notifications/FcmProvider";
+import type { OAuthFetch } from "../notifications/fcm/googleOAuth";
+import type { JwtSigner } from "../notifications/fcm/sign";
+import type { TestOnlyWebPushFetch } from "../notifications/webpush/WebPushSender";
 import { readRepairSnapshotSource, RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
 import type { EventBus } from "../core/bus";
-import type { ConfigEvents } from "../config/ConfigService";
+import type { ConfigEvents, ConfigService } from "../config/ConfigService";
 import { buildUrlPreviewOperations } from "../api/operations/urlPreviewOperations";
 import type { MessageStateComposition } from "./composeMessageState";
 import { createUrlPreviewProxy, type UrlPreviewProxy } from "../networking/urlPreviewProxy";
@@ -37,27 +50,28 @@ export interface BackendOperationRuntimeOptions {
     backendLogging: Pick<BackendLoggingComposition, "activateRuntime">;
     readPersistAllLogs: () => boolean;
     configStore: ConfigStore;
-    configService: BackendDeliveryRuntimeOptions["configService"];
+    configService: ConfigService;
     configBus: Pick<EventBus<ConfigEvents>, "on">;
+    /** Stored password changes revoke sockets only when no fixed runtime password overrides them. */
     revokeSharedPasswordSocketsOnPasswordChange: boolean;
-    readNotificationsConfig: BackendDeliveryRuntimeOptions["readNotificationsConfig"];
-    port: BackendDeliveryRuntimeOptions["port"];
-    logger: BackendDeliveryRuntimeOptions["logger"];
-    readFirebaseSetupFetch: BackendDeliveryRuntimeOptions["readFirebaseSetupFetch"];
-    readFcmFetch: BackendDeliveryRuntimeOptions["readFcmFetch"];
-    readFcmSign: BackendDeliveryRuntimeOptions["readFcmSign"];
-    webPushTestFetch: BackendDeliveryRuntimeOptions["webPushTestFetch"];
-    webPushTestResolver: BackendDeliveryRuntimeOptions["webPushTestResolver"];
+    readNotificationsConfig: () => NotificationsConfig;
+    port: number;
+    logger: Logger;
+    readFirebaseSetupFetch: () => OAuthFetch | undefined;
+    readFcmFetch: () => FcmFetch | undefined;
+    readFcmSign: () => JwtSigner | undefined;
+    webPushTestFetch: TestOnlyWebPushFetch | undefined;
+    webPushTestResolver: OutboundResolver | undefined;
     urlPreviewProxy?: UrlPreviewProxy;
-    applicationDatabaseConnection: BackendDeliveryRuntimeOptions["applicationDatabaseConnection"];
+    applicationDatabaseConnection: ApplicationDatabaseConnection;
     deletionObservationStore: DeletionObservationStore;
     deletionObservationCoordinator: DeletionObservationCoordinator;
     messageState: MessageStateComposition;
-    userDataDirectory: BackendOperationCapabilitiesOptions["userDataDirectory"];
+    userDataDirectory: string;
     registerEagerResource: (resource: BackendCompositionResource) => void;
-    logBuffer: BackendOperationCapabilitiesOptions["logBuffer"];
-    fileLogSink: BackendOperationCapabilitiesOptions["fileLogSink"];
-    readCloudflareDdnsFetch: BackendOperationCapabilitiesOptions["readCloudflareDdnsFetch"];
+    logBuffer: LogBuffer;
+    fileLogSink: FileLogSink;
+    readCloudflareDdnsFetch: () => DdnsFetch | undefined;
     access: Pick<BackendAccessComposition, "auth" | "downloadGrants" | "deviceCredentials">;
     readModel: BackendReadModelComposition;
     writePath: BackendWritePathComposition;
@@ -69,86 +83,122 @@ export interface BackendOperationRuntimeOptions {
 }
 
 export interface BackendOperationRuntimeComposition {
-    deliveryRuntime: BackendDeliveryRuntimeComposition;
-    operationCapabilities: BackendOperationCapabilitiesComposition;
     registry: OperationRegistry;
-    authenticatedSockets: BackendDeliveryRuntimeComposition["authenticatedSockets"];
-    emitToAuthed: BackendDeliveryRuntimeComposition["emitToAuthed"];
-    emitToDeviceScopes: BackendDeliveryRuntimeComposition["emitToDeviceScopes"];
-    notifications: BackendDeliveryRuntimeComposition["notifications"];
-    webhooks: BackendDeliveryRuntimeComposition["webhooks"];
-    rcsCacheRuntime: BackendOperationCapabilitiesComposition["rcsCacheRuntime"];
-    rcsCache: BackendOperationCapabilitiesComposition["rcsCache"];
-    errorReports: BackendOperationCapabilitiesComposition["errorReports"];
-    rcsEnabled: BackendOperationCapabilitiesComposition["rcsEnabled"];
-    rcsDataEnabled: BackendOperationCapabilitiesComposition["rcsDataEnabled"];
-    rcsPhoneEpochGate: BackendOperationCapabilitiesComposition["rcsPhoneEpochGate"];
-    rcsOutbound: BackendOperationCapabilitiesComposition["rcsOutbound"];
-    rcsSender: BackendOperationCapabilitiesComposition["rcsSender"];
-    emitRcsSendError: BackendOperationCapabilitiesComposition["emitRcsSendError"];
-    ddns: BackendOperationCapabilitiesComposition["ddns"];
+    authenticatedSockets: AuthenticatedSocketHub;
+    emitToAuthed: AuthenticatedSocketHub["emitToAuthed"];
+    emitToDeviceScopes: AuthenticatedSocketHub["emitToDeviceScopes"];
+    notifications: NotificationsComposition;
+    webhooks: WebhookComposition;
+    rcsCacheRuntime: RcsCacheComposition;
+    rcsCache: RcsCacheComposition["cache"];
+    errorReports: ErrorReportsComposition;
+    rcsEnabled: () => boolean;
+    rcsDataEnabled: () => boolean;
+    rcsPhoneEpochGate: RcsPhoneEpochGate;
+    rcsOutbound: RcsOutboundComposition;
+    rcsSender: RcsOutboundComposition["sender"];
+    emitRcsSendError: RcsOutboundComposition["emitSendError"];
+    ddns: CloudflareDdnsComposition;
     urlPreview: UrlPreviewProxy;
     /** Attach the one process owner after its listener and admin surface are composed. */
     attachZrokAvailability(readAvailable: () => boolean): void;
 }
 
-/** Compose delivery, its dependent capabilities, then the initial operation registry. */
+/**
+ * Compose, in this order: the authenticated socket hub and its password-change listener, runtime
+ * logging, Notifications, Webhooks, the rcs.db cache, error reports and alerts, RCS sending, DDNS,
+ * FaceTime, the device-credential operations, the repair fence, the URL preview proxy, and finally
+ * the initial operation registry.
+ */
 export function composeBackendOperationRuntime(
     options: BackendOperationRuntimeOptions
 ): BackendOperationRuntimeComposition {
-    const deliveryRuntime = composeBackendDeliveryRuntime({
-        activateRuntimeLogging: () => options.backendLogging.activateRuntime(options.readPersistAllLogs()),
-        configBus: options.configBus,
-        revokeSharedPasswordSocketsOnPasswordChange: options.revokeSharedPasswordSocketsOnPasswordChange,
+    const authenticatedSockets = composeAuthenticatedSocketHub();
+    const emitToAuthed = authenticatedSockets.emitToAuthed;
+    const emitToDeviceScopes = authenticatedSockets.emitToDeviceScopes;
+    options.configBus.on("config-changed", changes => {
+        if (options.revokeSharedPasswordSocketsOnPasswordChange && changes.some(change => change.key === "password")) {
+            authenticatedSockets.disconnectSharedPasswordSockets();
+        }
+    });
+
+    // Switch logging to its runtime mode. From now on, lines below warning level also go to bbd.log
+    // when the persistLogs setting is on, and every line also goes to the onRendererLog callback, if set.
+    options.backendLogging.activateRuntime(options.readPersistAllLogs());
+
+    const notifications = composeNotifications({
         configStore: options.configStore,
         configService: options.configService,
-        readNotificationsConfig: options.readNotificationsConfig,
-        port: options.port,
+        initialConfig: options.readNotificationsConfig(),
+        redirectUri: `http://127.0.0.1:${options.port}/oauth/callback`,
+        emitToAuthed,
+        emitConfig: emitToAuthed,
         logger: options.logger,
-        readFirebaseSetupFetch: options.readFirebaseSetupFetch,
-        readFcmFetch: options.readFcmFetch,
-        readFcmSign: options.readFcmSign,
+        firebaseSetupFetch: options.readFirebaseSetupFetch(),
+        fcmFetch: options.readFcmFetch(),
+        fcmSign: options.readFcmSign(),
+        readServerInstallationId: () => options.access.deviceCredentials.serverInstallationId(),
         webPushTestFetch: options.webPushTestFetch,
         webPushTestResolver: options.webPushTestResolver,
-        applicationDatabaseConnection: options.applicationDatabaseConnection,
-        deviceCredentials: options.access.deviceCredentials
+        readPushDeviceAuthority: scopes => options.access.deviceCredentials.pushDeviceAuthority(scopes)
     });
-    const { authenticatedSockets, emitToAuthed, emitToDeviceScopes, notifications, webhooks } = deliveryRuntime;
 
-    const operationCapabilities = composeBackendOperationCapabilities({
-        userDataDirectory: options.userDataDirectory,
-        registerEagerResource: options.registerEagerResource,
+    const webhooks = composeWebhooks({
+        connection: options.applicationDatabaseConnection,
+        secretEnvelopeVault: options.configStore.secretEnvelopeVault,
+        logger: options.logger,
+        allow: isPublicHttpsUrl
+    });
+
+    // The RCS read path owns a dedicated rcs.db beside config.db. Register emergency cleanup
+    // immediately after its eager open, before constructing any later capability.
+    const rcsCacheRuntime = composeRcsCache({ directory: options.userDataDirectory });
+    const rcsCache = rcsCacheRuntime.cache;
+    const rcsPhoneEpochGate = new RcsPhoneEpochGate();
+    options.registerEagerResource({
+        name: rcsCacheRuntime.service.name,
+        close: rcsCacheRuntime.close
+    });
+
+    // Categorized error-report diagnostics, then the intentionally process-local alerts.
+    const errorReports = composeErrorReports({
+        directory: path.join(options.userDataDirectory, "error-reports"),
         logBuffer: options.logBuffer,
         fileLogSink: options.fileLogSink,
-        configStore: options.configStore,
+        isIngestionEnabled: () => Boolean(options.configStore.getConfig().errorLogIngestionEnabled)
+    });
+    const alerts = composeAlerts();
+
+    // Keep this as a live gate: stored opt-in is re-read for every read/send/runtime decision.
+    const rcsEnabled = (): boolean => Boolean(options.configStore.getConfig().rcsEnabled);
+    const rcsDataEnabled = (): boolean => rcsEnabled() && rcsPhoneEpochGate.isReady();
+    const rcsOutbound = composeRcsOutbound({
+        enabled: rcsEnabled,
+        identityReady: () => rcsPhoneEpochGate.isReady(),
         emitToAuthed: (event, data) => emitToDeviceScopes(["messages:write"], event, data),
         webhook: webhooks.subscriber,
         notify: notifications.pushMessage,
-        logger: options.logger,
-        readCloudflareDdnsFetch: options.readCloudflareDdnsFetch,
-        faceTimeLinkCreator: options.writePath.privateApi.faceTimeLinkCreator,
-        faceTimeCallStarter: options.writePath.privateApi.faceTimeCallStarter,
-        faceTimeCallAnswerer: options.writePath.privateApi.faceTimeCallAnswerer,
-        faceTimeCallLeaver: options.writePath.privateApi.faceTimeCallLeaver,
-        faceTimeIdempotency: options.localRuntime.sendIdempotency
+        logger: options.logger
     });
-    const {
-        rcsCacheRuntime,
-        rcsCache,
-        errorReports,
-        alerts,
-        rcsEnabled,
-        rcsDataEnabled,
-        rcsPhoneEpochGate,
-        rcsOutbound,
-        rcsSender,
-        emitRcsSendError,
-        ddns,
-        faceTime
-    } = operationCapabilities;
+    const rcsSender = rcsOutbound.sender;
+    const emitRcsSendError = rcsOutbound.emitSendError;
+
+    // Read the optional process-owned fetch seam only at DDNS's established construction point.
+    const ddns = composeCloudflareDdns({
+        configStore: options.configStore,
+        logger: options.logger,
+        fetch: options.readCloudflareDdnsFetch()
+    });
     const { privateApi, attachmentWrites } = options.writePath;
     const { sender } = privateApi;
     const { contacts, runtimeStatus, findMy, sendIdempotency } = options.localRuntime;
+    const faceTime = composeFaceTime({
+        linkCreator: privateApi.faceTimeLinkCreator,
+        callStarter: privateApi.faceTimeCallStarter,
+        callAnswerer: privateApi.faceTimeCallAnswerer,
+        callLeaver: privateApi.faceTimeCallLeaver,
+        idempotency: sendIdempotency
+    });
     const readModel = options.readModel;
     let readZrokAvailable: (() => boolean) | null = null;
     const attachZrokAvailability = (candidate: () => boolean): void => {
@@ -308,8 +358,6 @@ export function composeBackendOperationRuntime(
     });
 
     return {
-        deliveryRuntime,
-        operationCapabilities,
         registry,
         authenticatedSockets,
         emitToAuthed,
