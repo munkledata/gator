@@ -253,7 +253,10 @@ function countRawRows(sqlite: Database.Database): number {
     return (sqlite.prepare("SELECT COUNT(*) AS n FROM message_backup_runs").get() as { n: number }).n;
 }
 
-/** Rows the store itself never writes. Newest first, all but the last sort ahead of the valid runs below. */
+/**
+ * Malformed rows, as a hand edit could leave them (older builds could also leave the long error).
+ * Newest first, all but the last sort ahead of the valid runs below.
+ */
 const MALFORMED_ROWS: readonly RawRunRow[] = [
     // A status the store does not know.
     { id: "bad-status", trigger: "manual", status: "paused", started_at: 9_000 },
