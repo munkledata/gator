@@ -27,8 +27,8 @@ export interface BackendBackgroundRuntimeOptions {
     configStore: SystemRuntimeCompositionOptions["configStore"];
     configBus: SystemRuntimeCompositionOptions["configBus"];
     logger: SystemRuntimeCompositionOptions["logger"];
-    readProgramPath: SystemRuntimeCompositionOptions["readProgramPath"];
-    readAutoStartReconciler: SystemRuntimeCompositionOptions["readAutoStartReconciler"];
+    programPath: SystemRuntimeCompositionOptions["programPath"];
+    autoStartReconciler: SystemRuntimeCompositionOptions["autoStartReconciler"];
     rcsSidecar: RcsControlRuntimeOptions["sidecar"];
     rcsEnabled: RcsControlRuntimeOptions["enabled"];
     rcsPhoneEpochGate: RcsControlRuntimeOptions["phoneEpochGate"];
@@ -94,8 +94,8 @@ export function composeBackendBackgroundRuntime(
         configStore: options.configStore,
         configBus: options.configBus,
         logger: options.logger,
-        readProgramPath: options.readProgramPath,
-        readAutoStartReconciler: options.readAutoStartReconciler
+        programPath: options.programPath,
+        autoStartReconciler: options.autoStartReconciler
     });
 
     const rcsControlRuntime = composeRcsControlRuntime({

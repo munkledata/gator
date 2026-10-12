@@ -15,10 +15,8 @@ export interface SystemRuntimeCompositionOptions {
     configStore: KeepAwakeCompositionOptions["configStore"];
     configBus: KeepAwakeCompositionOptions["configBus"];
     logger: KeepAwakeCompositionOptions["logger"];
-    /** Read only after Keep Awake has been composed and registered. */
-    readProgramPath: () => AutoStartCompositionOptions["programPath"];
-    /** Read only after the program path, matching the root's existing option evaluation order. */
-    readAutoStartReconciler: () => AutoStartCompositionOptions["reconciler"];
+    programPath: AutoStartCompositionOptions["programPath"];
+    autoStartReconciler: AutoStartCompositionOptions["reconciler"];
 }
 
 export interface SystemRuntimeComposition {
@@ -54,8 +52,8 @@ export function composeSystemRuntime(options: SystemRuntimeCompositionOptions): 
         configStore: options.configStore,
         configBus: options.configBus,
         logger: options.logger,
-        programPath: options.readProgramPath(),
-        reconciler: options.readAutoStartReconciler()
+        programPath: options.programPath,
+        reconciler: options.autoStartReconciler
     });
     options.registry.registerAll(autoStart.operations);
     autoStart.activate();
