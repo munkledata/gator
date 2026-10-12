@@ -76,7 +76,9 @@ export default defineConfig({
                 "src/test/**",
                 "src/**/*.test.*",
                 "src/vite-env.d.ts",
-                // Bootstrap-only entry point (ReactDOM.render + socket wiring): no unit seam.
+                // Entry point: importing it subscribes to daemon events and renders the app.
+                // Kept out of the coverage count: its unit test (src/index.test.tsx) checks only
+                // the config-event subscriptions, with the render mocked out.
                 "src/index.tsx"
             ],
             reporter: ["text-summary", "json-summary", "html"],
