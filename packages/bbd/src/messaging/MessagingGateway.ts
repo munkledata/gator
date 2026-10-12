@@ -7,7 +7,7 @@ import {
     type SendTextInput
 } from "./MessageSender";
 import { isRcsChatGuid, rcsChatGuid, rcsConversationIdFromGuid } from "../rcs/rcsMapping";
-import { isRcsProviderEpoch, parseRcsMessageGuid, RCS_MESSAGE_GUID_PREFIX } from "../rcs/rcsProviderIdentity";
+import { isRcsMessageTargetGuid, isRcsProviderEpoch, parseRcsMessageGuid } from "../rcs/rcsProviderIdentity";
 import { resolveOutboundReaction } from "../rcs/rcsReactions";
 import {
     isRetryableRcsSendError,
@@ -48,10 +48,6 @@ function mimeFromName(name: string): string {
     const dot = name.lastIndexOf(".");
     const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
     return MIME_BY_EXT[ext] ?? "application/octet-stream";
-}
-
-function isRcsMessageTargetGuid(guid: string): boolean {
-    return guid.slice(0, RCS_MESSAGE_GUID_PREFIX.length).toLowerCase() === RCS_MESSAGE_GUID_PREFIX;
 }
 
 export interface MessagingReactionInput {

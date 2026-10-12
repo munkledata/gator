@@ -34,7 +34,7 @@ import {
     RCS_TEMP_GUID_MAX_BYTES
 } from "../../rcs/rcsAttemptCorrelation";
 import { isRcsChatGuid, rcsChatGuid } from "../../rcs/rcsMapping";
-import { isRcsProviderEpoch, RCS_MESSAGE_GUID_PREFIX } from "../../rcs/rcsProviderIdentity";
+import { isRcsMessageTargetGuid, isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../../rcs/rcsMediaDispatchGate";
 import { RcsUnavailableError } from "./rcsOperations";
@@ -2505,10 +2505,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary:
                 "Edit one recent part-zero plain-text message through the dedicated iMessage helper; RCS is unsupported",
             handler: async (_ctx, input) => {
-                if (
-                    isRcsChatGuid(input.chatGuid) ||
-                    input.guid.slice(0, RCS_MESSAGE_GUID_PREFIX.length).toLowerCase() === RCS_MESSAGE_GUID_PREFIX
-                ) {
+                if (isRcsChatGuid(input.chatGuid) || isRcsMessageTargetGuid(input.guid)) {
                     throw new UnsupportedRcsActionError("edit-message");
                 }
                 const edit = deps.imessageEdit;
@@ -2552,10 +2549,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary:
                 "Unsend one recent part-zero plain-text message through the dedicated iMessage helper; RCS is unsupported",
             handler: async (_ctx, input) => {
-                if (
-                    isRcsChatGuid(input.chatGuid) ||
-                    input.guid.slice(0, RCS_MESSAGE_GUID_PREFIX.length).toLowerCase() === RCS_MESSAGE_GUID_PREFIX
-                ) {
+                if (isRcsChatGuid(input.chatGuid) || isRcsMessageTargetGuid(input.guid)) {
                     throw new UnsupportedRcsActionError("unsend-message");
                 }
                 const unsend = deps.imessageUnsend;
@@ -2604,7 +2598,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     !isValidIMessageRemoteDeleteChatGuid(input.chatGuid) ||
                     !isValidIMessageRemoteDeleteMessageGuid(input.guid) ||
                     isRcsChatGuid(input.chatGuid) ||
-                    input.guid.slice(0, RCS_MESSAGE_GUID_PREFIX.length).toLowerCase() === RCS_MESSAGE_GUID_PREFIX
+                    isRcsMessageTargetGuid(input.guid)
                 ) {
                     throw new IMessageRemoteDeleteInvalidTargetError();
                 }

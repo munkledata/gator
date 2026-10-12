@@ -105,6 +105,11 @@ export function isRcsChatGuid(guid: string): boolean {
     return true;
 }
 
+/** Prefix-only message classification: true when the guid starts with "rcs-" in any letter case. */
+export function isRcsMessageTargetGuid(guid: string): boolean {
+    return guid.slice(0, RCS_MESSAGE_GUID_PREFIX.length).toLowerCase() === RCS_MESSAGE_GUID_PREFIX;
+}
+
 export function rcsChatGuid(conversationId: string, providerEpoch: string): string {
     return `${RCS_CHAT_GUID_PREFIX}${scopedSourceToken(providerEpoch, conversationId)}`;
 }

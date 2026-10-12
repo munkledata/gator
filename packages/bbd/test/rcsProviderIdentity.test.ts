@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
     isRcsChatGuid,
+    isRcsMessageTargetGuid,
     isRcsProviderEpoch,
     parseRcsAttachmentGuid,
     parseRcsChatGuid,
@@ -64,6 +65,15 @@ test("legacy, malformed, non-canonical, and empty scoped ids fail closed", () =>
         undefined,
         "wire parsing requires canonical message case"
     );
+});
+
+test("message targets are classified by the rcs- prefix in any letter case", () => {
+    for (const guid of [rcsMessageGuid("message", EPOCH_A), "rcs-legacy", "RCS-legacy", "Rcs-", "rcs-"]) {
+        assert.equal(isRcsMessageTargetGuid(guid), true, guid);
+    }
+    for (const guid of ["", "rcs", "rcs_legacy", " rcs-legacy", "xrcs-legacy", "RCS;-;chat", "iMessage-guid"]) {
+        assert.equal(isRcsMessageTargetGuid(guid), false, guid);
+    }
 });
 
 test("minting rejects an invalid epoch and an empty source id", () => {
