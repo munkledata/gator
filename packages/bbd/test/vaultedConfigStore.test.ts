@@ -493,7 +493,8 @@ interface ClearedFieldCase {
 /**
  * Each row clears one optional config field, or both spellings of one setting. A new optional
  * setting needs a row here. Rows that also set a canonical value check that it commits in the same
- * write.
+ * write. The other optional fields have their own tests in this file: the SMB URL alias, the
+ * metadata, tutorial and Zrok-enable fields, and the two credential aliases.
  */
 const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
     {
@@ -749,6 +750,43 @@ const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
         seed: { rcsReconcileEnabled: false, rcs_reconcile_enabled: true },
         patch: { rcs_reconcile_enabled: undefined },
         expected: { rcsReconcileEnabled: false }
+    },
+    {
+        // A defined proxyService makes the schema drop proxy_service, so each spelling gets its own row.
+        name: "proxyService",
+        seed: { proxyService: "lan-url" },
+        patch: { proxyService: undefined },
+        expected: {}
+    },
+    {
+        name: "proxy_service",
+        seed: { proxy_service: "lan-url" },
+        patch: { proxy_service: undefined },
+        expected: {}
+    },
+    {
+        name: "startViaTerminal and start_via_terminal",
+        seed: { startViaTerminal: true, start_via_terminal: false },
+        patch: { startViaTerminal: undefined, start_via_terminal: undefined },
+        expected: {}
+    },
+    {
+        name: "hideDockIcon and hide_dock_icon",
+        seed: { hideDockIcon: true, hide_dock_icon: false },
+        patch: { hideDockIcon: undefined, hide_dock_icon: undefined },
+        expected: {}
+    },
+    {
+        name: "startMinimized and start_minimized",
+        seed: { startMinimized: true, start_minimized: false },
+        patch: { startMinimized: undefined, start_minimized: undefined },
+        expected: {}
+    },
+    {
+        name: "facetimeCalling and facetime_calling",
+        seed: { facetimeCalling: true, facetime_calling: false },
+        patch: { facetimeCalling: undefined, facetime_calling: undefined },
+        expected: {}
     }
 ];
 
