@@ -116,9 +116,9 @@ The same package retains the versioned internal
 compatibility coverage. Production may start only the reviewed Messages helper after Electron and
 daemon identity gates pass. Its narrow consumers are separately gated and may send only the commands
 listed in `HELPER_ACTIONS_BY_ROLE` in [`PrivateApiTransport.ts`](src/private-api/PrivateApiTransport.ts);
-generic mutation consumers never receive its live transport. The reply consumer passed local
-packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no
-retry.
+generic mutation consumers never receive its live transport. The exact-part-zero plain-text reply
+consumer passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25
+with one send and no retry.
 FaceTime and historical helper artifacts are not admitted.
 New dashboard operations instead define evolving Zod input/output/error schemas next
 to their handlers under [`api/operations/`](src/api/operations). The HTTP and socket
