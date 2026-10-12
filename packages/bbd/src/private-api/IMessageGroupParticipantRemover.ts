@@ -1,3 +1,4 @@
+import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
 import {
     IMESSAGE_GROUP_PARTICIPANT_MAX_ROSTER_SIZE,
@@ -74,13 +75,8 @@ export function proveExistingIMessageGroupParticipantRemovalRoster(
         throw new IMessageGroupParticipantRemoveInvalidTargetError();
     }
 
-    let chat: Record<string, unknown> | undefined;
-    try {
-        chat = reader.getChatByGuid(chatGuid);
-    } catch {
-        throw new IMessageGroupParticipantRemoveUnavailableError();
-    }
-    if (chat?.["guid"] !== chatGuid || chat["service_name"] !== "iMessage" || chat["style"] !== 43) {
+    const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupParticipantRemoveUnavailableError());
+    if (!isExactIMessageChat(chat, chatGuid, "group")) {
         throw new IMessageGroupParticipantRemoveInvalidTargetError();
     }
 

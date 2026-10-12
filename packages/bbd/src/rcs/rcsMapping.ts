@@ -9,6 +9,7 @@
  * strings map onto the boolean/date `MessageV1` fields the app reads.
  */
 import type { AttachmentV1, ChatV1, HandleV1, MessageV1 } from "@bluebubbles/protocol";
+import { CHAT_STYLE } from "../data/imessage/appleConstants";
 import type { CachedRcsSidecarMessage, RcsSidecarAttachment, RcsSidecarConversation } from "./rcsTypes";
 import { parseRcsChatGuid, rcsAttachmentGuid, rcsChatGuid, rcsMessageGuid } from "./rcsProviderIdentity";
 
@@ -22,10 +23,6 @@ export function rcsConversationIdFromGuid(guid: string, providerEpoch: string): 
     const identity = parseRcsChatGuid(guid);
     return identity?.providerEpoch === providerEpoch ? identity.sourceId : undefined;
 }
-
-/** iMessage chat-style convention reused for RCS: 43 = group, 45 = single/DM. */
-const CHAT_STYLE_GROUP = 43;
-const CHAT_STYLE_SINGLE = 45;
 
 /** A `HandleV1` for an RCS address (a formatted number or resolved display name). */
 export function rcsHandle(address: string): HandleV1 {
@@ -50,7 +47,8 @@ export function mapRcsConversationToChat(
         providerEpoch,
         chatIdentifier: isGroup ? conv.conversationID : (conv.participants[0] ?? conv.conversationID),
         displayName: conv.name ? conv.name : null,
-        style: isGroup ? CHAT_STYLE_GROUP : CHAT_STYLE_SINGLE,
+        // RCS chats reuse the iMessage chat-style convention: 43 = group, 45 = single/DM.
+        style: isGroup ? CHAT_STYLE.GROUP : CHAT_STYLE.DIRECT,
         isArchived: false,
         groupId: isGroup ? conv.conversationID : null
     };

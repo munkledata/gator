@@ -1,3 +1,4 @@
+import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
 import {
     IMESSAGE_GROUP_PARTICIPANT_MAX_ROSTER_SIZE,
@@ -72,13 +73,8 @@ export function proveExistingIMessageGroupLeaveRoster(
 ): string[] {
     if (!isValidIMessageGroupParticipantGuid(chatGuid)) throw new IMessageGroupLeaveInvalidTargetError();
 
-    let chat: Record<string, unknown> | undefined;
-    try {
-        chat = reader.getChatByGuid(chatGuid);
-    } catch {
-        throw new IMessageGroupLeaveUnavailableError();
-    }
-    if (chat?.["guid"] !== chatGuid || chat["service_name"] !== "iMessage" || chat["style"] !== 43) {
+    const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupLeaveUnavailableError());
+    if (!isExactIMessageChat(chat, chatGuid, "group")) {
         throw new IMessageGroupLeaveInvalidTargetError();
     }
 

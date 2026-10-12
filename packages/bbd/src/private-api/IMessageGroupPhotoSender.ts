@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
 
 export const IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -29,13 +30,8 @@ export interface IMessageGroupPhotoTargetReader {
 export function assertExistingIMessageGroupPhotoTarget(reader: IMessageGroupPhotoTargetReader, chatGuid: string): void {
     if (!isValidIMessageGroupPhotoGuid(chatGuid)) throw new IMessageGroupPhotoInvalidTargetError();
 
-    let chat: Record<string, unknown> | undefined;
-    try {
-        chat = reader.getChatByGuid(chatGuid);
-    } catch {
-        throw new IMessageGroupPhotoUnavailableError();
-    }
-    if (chat?.guid !== chatGuid || chat.service_name !== "iMessage" || chat.style !== 43) {
+    const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupPhotoUnavailableError());
+    if (!isExactIMessageChat(chat, chatGuid, "group")) {
         throw new IMessageGroupPhotoInvalidTargetError();
     }
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
 
 export const IMESSAGE_GROUP_PARTICIPANT_ADD_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -91,13 +92,8 @@ export function proveExistingIMessageGroupParticipantRoster(
 ): string[] {
     if (!isValidIMessageGroupParticipantGuid(chatGuid)) throw new IMessageGroupParticipantAddInvalidTargetError();
 
-    let chat: Record<string, unknown> | undefined;
-    try {
-        chat = reader.getChatByGuid(chatGuid);
-    } catch {
-        throw new IMessageGroupParticipantAddUnavailableError();
-    }
-    if (chat?.["guid"] !== chatGuid || chat["service_name"] !== "iMessage" || chat["style"] !== 43) {
+    const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupParticipantAddUnavailableError());
+    if (!isExactIMessageChat(chat, chatGuid, "group")) {
         throw new IMessageGroupParticipantAddInvalidTargetError();
     }
 
