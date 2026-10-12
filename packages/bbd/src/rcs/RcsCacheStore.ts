@@ -319,21 +319,6 @@ interface AdmittedRcsBackfillCursorRow {
     backfilledComplete: number;
 }
 
-interface AdmittedRcsSweepWriteRow {
-    conv: string;
-    newMax: number;
-    newTs: number;
-    advance: number;
-    gapCursor: string | null;
-    now: number;
-    deep: number;
-    deepAt: number;
-    attempts: number;
-    nextAt: number;
-    outcome: "clean" | "capped" | "error" | "cooldown";
-    error: string | null;
-}
-
 interface OwnDataValue {
     present: boolean;
     value?: unknown;
@@ -573,23 +558,6 @@ function classifyRcsAttachmentIdentifier(value: unknown): string | undefined {
     return value;
 }
 
-function classifyRcsBackfillCursorRow(
-    convId: unknown,
-    cursor: unknown,
-    backfilledComplete: unknown
-): AdmittedRcsBackfillCursorRow | undefined {
-    const admittedConvId = classifyRcsBackfillConversationId(convId);
-    if (!admittedConvId) return undefined;
-    if (cursor !== null && (typeof cursor !== "string" || cursor.length === 0)) return undefined;
-    if (typeof backfilledComplete !== "boolean") return undefined;
-    if (backfilledComplete && cursor !== null) return undefined;
-    return {
-        convId: admittedConvId,
-        cursor,
-        backfilledComplete: backfilledComplete ? 1 : 0
-    };
-}
-
 function classifyRcsBackfillConversationId(value: unknown): string | undefined {
     if (!isRcsSourceId(value)) return undefined;
     return value;
@@ -608,116 +576,73 @@ function classifyPersistedRcsBackfillCursorRow(
     return { convId: admittedConvId, cursor, backfilledComplete };
 }
 
-function classifyOptionalRcsSweepInteger(field: OwnDataValue): number | undefined {
-    if (!field.present || field.value === undefined || field.value === null) return 0;
-    if (typeof field.value !== "number" || !Number.isSafeInteger(field.value) || field.value < 0) {
+/** What one conversation's sweep reports to {@link RcsCacheStore.recordSweep}. */
+export interface RcsSweepResult {
+    outcome: "clean" | "capped" | "error" | "cooldown";
+    newMax?: number;
+    newMaxTsMs?: number;
+    deep?: boolean;
+    now: number;
+    nextAttemptAt?: number;
+    attempts?: number;
+    error?: string | null;
+    /** Where a capped walk stopped, so the next sweep resumes. Null clears it. */
+    gapCursor?: string | null;
+}
+
+/**
+ * The parameters {@link RcsCacheStore.recordSweep}'s SQL uses for one sweep result, or undefined
+ * when the result breaks one of the rules below. An optional field that is missing or null counts
+ * as 0 (the numbers), false (deep) or null (error and gapCursor). The reconciler builds each result
+ * as an object literal, so the fields are read directly.
+ */
+function sweepRow(convId: string, result: RcsSweepResult) {
+    if (!isRcsSourceId(convId)) return undefined;
+    // A result that is not an object gets the same error as any other bad result.
+    if (typeof result !== "object" || result === null) return undefined;
+    const { outcome, now } = result;
+    const newMax = result.newMax ?? 0;
+    const newTs = result.newMaxTsMs ?? 0;
+    const nextAt = result.nextAttemptAt ?? 0;
+    const attempts = result.attempts ?? 0;
+    const deep = result.deep ?? false;
+    const error = result.error ?? null;
+    const gapCursor = result.gapCursor ?? null;
+
+    if (outcome !== "clean" && outcome !== "capped" && outcome !== "error" && outcome !== "cooldown") {
         return undefined;
     }
-    return field.value;
-}
-
-function classifyOptionalRcsSweepBoolean(field: OwnDataValue): boolean | undefined {
-    if (!field.present || field.value === undefined || field.value === null) return false;
-    return typeof field.value === "boolean" ? field.value : undefined;
-}
-
-function classifyOptionalRcsSweepText(field: OwnDataValue, requireNonempty: boolean): string | null | undefined {
-    if (!field.present || field.value === undefined || field.value === null) return null;
-    if (typeof field.value !== "string" || (requireNonempty && field.value.length === 0)) return undefined;
-    return field.value;
-}
-
-function classifyRcsSweepOutcome(value: unknown): AdmittedRcsSweepWriteRow["outcome"] | undefined {
-    if (value === "clean" || value === "capped" || value === "error" || value === "cooldown") {
-        return value;
+    // Every time, message id and count is a whole number between 0 and Number.MAX_SAFE_INTEGER.
+    for (const value of [now, newMax, newTs, nextAt, attempts]) {
+        if (!Number.isSafeInteger(value) || value < 0) return undefined;
     }
-    return undefined;
-}
+    if (typeof deep !== "boolean") return undefined;
+    if (error !== null && typeof error !== "string") return undefined;
+    if (gapCursor !== null && (typeof gapCursor !== "string" || gapCursor.length === 0)) return undefined;
+    // Only a clean sweep may stamp the 24h deep-sweep time.
+    if (deep && outcome !== "clean") return undefined;
+    // A clean sweep leaves nothing to resume, so it has no gap cursor and no backoff time.
+    if (outcome === "clean" && (gapCursor !== null || nextAt !== 0)) return undefined;
+    // Clean and capped sweeps did not fail, so they carry no failure count and no error.
+    if ((outcome === "clean" || outcome === "capped") && (attempts !== 0 || error !== null)) return undefined;
 
-function classifyRcsSweepWrite(convId: unknown, value: unknown): AdmittedRcsSweepWriteRow | undefined {
-    try {
-        const admittedConvId = classifyRcsConversationIdentity(convId);
-        if (!admittedConvId) return undefined;
-        if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
-            return undefined;
-        }
-        const prototype = Object.getPrototypeOf(value) as unknown;
-        if (prototype !== Object.prototype && prototype !== null) return undefined;
-        const record = value as Record<string, unknown>;
-        const outcome = ownDataValue(record, "outcome");
-        const newMax = ownDataValue(record, "newMax");
-        const newMaxTsMs = ownDataValue(record, "newMaxTsMs");
-        const deep = ownDataValue(record, "deep");
-        const now = ownDataValue(record, "now");
-        const nextAttemptAt = ownDataValue(record, "nextAttemptAt");
-        const attempts = ownDataValue(record, "attempts");
-        const error = ownDataValue(record, "error");
-        const gapCursor = ownDataValue(record, "gapCursor");
-        if (
-            !outcome ||
-            !newMax ||
-            !newMaxTsMs ||
-            !deep ||
-            !now ||
-            !nextAttemptAt ||
-            !attempts ||
-            !error ||
-            !gapCursor ||
-            !outcome.present ||
-            !now.present
-        ) {
-            return undefined;
-        }
-
-        const admittedOutcome = classifyRcsSweepOutcome(outcome.value);
-        const admittedNow = now.value;
-        if (!admittedOutcome || !isAdmittedRcsConversationTimestamp(admittedNow)) return undefined;
-        const admittedNewMax = classifyOptionalRcsSweepInteger(newMax);
-        const admittedNewTs = classifyOptionalRcsSweepInteger(newMaxTsMs);
-        const admittedDeep = classifyOptionalRcsSweepBoolean(deep);
-        const admittedNextAt = classifyOptionalRcsSweepInteger(nextAttemptAt);
-        const admittedAttempts = classifyOptionalRcsSweepInteger(attempts);
-        const admittedError = classifyOptionalRcsSweepText(error, false);
-        const admittedGapCursor = classifyOptionalRcsSweepText(gapCursor, true);
-        if (
-            admittedNewMax === undefined ||
-            admittedNewTs === undefined ||
-            admittedDeep === undefined ||
-            admittedNextAt === undefined ||
-            admittedAttempts === undefined ||
-            admittedError === undefined ||
-            admittedGapCursor === undefined
-        ) {
-            return undefined;
-        }
-        if (admittedDeep && admittedOutcome !== "clean") return undefined;
-        if (admittedOutcome === "clean" && admittedGapCursor !== null) return undefined;
-        if (
-            (admittedOutcome === "clean" || admittedOutcome === "capped") &&
-            (admittedAttempts !== 0 || admittedError !== null)
-        ) {
-            return undefined;
-        }
-        if (admittedOutcome === "clean" && admittedNextAt !== 0) return undefined;
-
-        const advance = admittedOutcome === "clean" && admittedNewMax > 0;
-        return {
-            conv: admittedConvId,
-            newMax: advance ? admittedNewMax : 0,
-            newTs: advance ? admittedNewTs : 0,
-            advance: advance ? 1 : 0,
-            gapCursor: admittedGapCursor,
-            now: admittedNow,
-            deep: admittedDeep ? 1 : 0,
-            deepAt: admittedDeep ? admittedNow : 0,
-            attempts: admittedAttempts,
-            nextAt: admittedNextAt,
-            outcome: admittedOutcome,
-            error: admittedError
-        };
-    } catch {
-        return undefined;
-    }
+    // Only a clean sweep with a newMax above 0 may raise the watermark (recordSweep's SQL also
+    // requires it to be above the stored one). Every other result passes 0 for newMax and newTs.
+    const advance = outcome === "clean" && newMax > 0;
+    return {
+        conv: convId,
+        newMax: advance ? newMax : 0,
+        newTs: advance ? newTs : 0,
+        advance: advance ? 1 : 0,
+        gapCursor,
+        now,
+        deep: deep ? 1 : 0,
+        deepAt: deep ? now : 0,
+        attempts,
+        nextAt,
+        outcome,
+        error
+    };
 }
 
 function classifyPersistedRcsAttachmentRow(
@@ -2327,8 +2252,16 @@ export class RcsCacheStore {
     }
 
     setCursor(convId: string, cursor: string | null, backfilledComplete: boolean): void {
-        const row = classifyRcsBackfillCursorRow(convId, cursor, backfilledComplete);
-        if (!row) throw new Error(INVALID_BACKFILL_CURSOR_STATE_MESSAGE);
+        // A cursor is null or a non-empty resume point, and a finished backfill has none.
+        if (
+            !isRcsSourceId(convId) ||
+            (cursor !== null && (typeof cursor !== "string" || cursor.length === 0)) ||
+            typeof backfilledComplete !== "boolean" ||
+            (backfilledComplete && cursor !== null)
+        ) {
+            throw new Error(INVALID_BACKFILL_CURSOR_STATE_MESSAGE);
+        }
+        const row = { convId, cursor, backfilledComplete: backfilledComplete ? 1 : 0 };
         this.#db
             .insert(rcsCursorTable)
             .values(row)
@@ -2570,22 +2503,8 @@ export class RcsCacheStore {
      *
      * `outcome` is never terminal. Even `cooldown` is just a long backoff — see `backoffMs`.
      */
-    recordSweep(
-        convId: string,
-        result: {
-            outcome: "clean" | "capped" | "error" | "cooldown";
-            newMax?: number;
-            newMaxTsMs?: number;
-            deep?: boolean;
-            now: number;
-            nextAttemptAt?: number;
-            attempts?: number;
-            error?: string | null;
-            /** Where a capped walk stopped, so the next sweep resumes. Null clears it. */
-            gapCursor?: string | null;
-        }
-    ): void {
-        const row = classifyRcsSweepWrite(convId, result);
+    recordSweep(convId: string, result: RcsSweepResult): void {
+        const row = sweepRow(convId, result);
         if (!row) throw new Error(INVALID_RCS_SWEEP_RESULT_MESSAGE);
         this.#sqlite
             .prepare(
