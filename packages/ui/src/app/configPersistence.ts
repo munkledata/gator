@@ -121,17 +121,7 @@ const beginConfigWriteWithDeadline = (
     patch: Parameters<typeof updateConfig>[0]
 ): ConfigWriteAttempt => {
     const physical = updateConfig(patch);
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new ConfigWriteTimeoutError()),
-            CONFIG_WRITE_TIMEOUT_MS
-        );
-    });
-
-    const observed = Promise.race([physical, timeout]).finally(() => {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    });
+    const observed = withTimeout(physical, CONFIG_WRITE_TIMEOUT_MS, new ConfigWriteTimeoutError());
     return { observed, physical };
 };
 
