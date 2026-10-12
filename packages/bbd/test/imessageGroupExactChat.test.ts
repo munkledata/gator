@@ -21,11 +21,11 @@ import {
     IMessageGroupPhotoUnavailableError
 } from "../src/private-api/IMessageGroupPhotoSender";
 
-// Adding a participant, removing one, leaving a group and changing the group photo each start with
-// a check in src/private-api that reads the group's chat row from chat.db. The check goes on to
-// read the group's participants only when the row is exactly the group the request names: the
-// same guid (letter case included), service "iMessage", and style 43 as a number. This table pins
-// what each of the four checks does when the row is not exactly right or chat.db cannot be read.
+// Before Gator adds a group participant, removes one, leaves a group, or sets or removes a group
+// photo, one of four checks in src/private-api reads the group's chat row from chat.db. Each check
+// goes on to read the group's participants only when the row is exactly the group the request
+// names: the same guid (letter case included), service "iMessage", and style 43 as a number. This
+// table pins what each check does when the row is not exactly right or chat.db cannot be read.
 
 // chat.style values in Apple's chat.db. Written out here, so this test does not share a constant
 // with the code it checks.
@@ -75,14 +75,14 @@ const CHECKS: GroupCheck[] = [
         unavailable: IMessageGroupLeaveUnavailableError
     },
     {
-        name: "assertExistingIMessageGroupPhotoTarget (change the group photo)",
+        name: "assertExistingIMessageGroupPhotoTarget (set or remove the group photo)",
         check: assertExistingIMessageGroupPhotoTarget,
         invalidTarget: IMessageGroupPhotoInvalidTargetError,
         unavailable: IMessageGroupPhotoUnavailableError
     }
 ];
 
-/** The chat.db row that is exactly the requested group. Each failure kind below changes one field. */
+/** The chat.db row that is exactly the requested group. Five failure kinds below change one field. */
 function exactGroup(changes: Record<string, unknown> = {}): Record<string, unknown> {
     return { ROWID: CHAT_ROWID, guid: GROUP_CHAT, service_name: "iMessage", style: GROUP, ...changes };
 }
