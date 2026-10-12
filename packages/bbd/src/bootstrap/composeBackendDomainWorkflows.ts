@@ -143,7 +143,7 @@ export function composeBackendDomainWorkflows(
 
     // Relay the Messages helper's typing-indicator events to "messages:read" sockets and to webhooks.
     const helperEvents = composeHelperEventRelay({
-        transports: [options.imessageTypingEvents],
+        imessageTypingEvents: options.imessageTypingEvents,
         emitToAuthed: emitMessagesRead,
         webhook: options.webhooks.subscriber,
         logger

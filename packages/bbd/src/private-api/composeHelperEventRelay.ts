@@ -10,7 +10,7 @@ export type HelperEventRelay = (
 ) => void | Promise<void>;
 
 export interface HelperEventRelayCompositionOptions {
-    transports: readonly Pick<PrivateApiTransport, "onEvent">[];
+    imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
     emitToAuthed: (event: string, data: unknown) => void;
     webhook: Pick<WebhookSubscriber, "onEvent">;
     logger: Logger;
@@ -40,6 +40,6 @@ export function composeHelperEventRelay(
             );
     };
 
-    for (const transport of options.transports) transport.onEvent(relayEvent);
+    options.imessageTypingEvents.onEvent(relayEvent);
     return { relayEvent };
 }

@@ -48,7 +48,7 @@ export function composeBackendWritePath(options: BackendWritePathOptions): Backe
         // PDF remains a distinct capability and is admitted only with the newly pinned helper.
         enableIMessagePdfAttachmentUpload: true,
         // Plain captions are admitted only with the exact caption-capable helper now pinned above.
-        // The broad text-with-attachment and generic mutation transports stay disabled.
+        // The broad text-with-attachment send and the generic Messages mutation transport stay disabled.
         enableIMessageAttachmentCaptionUpload: true,
         // Classic part-zero tapbacks use only the manifest-pinned v2 narrow reaction command.
         // The generic Messages mutation transport stays permanently disconnected.
