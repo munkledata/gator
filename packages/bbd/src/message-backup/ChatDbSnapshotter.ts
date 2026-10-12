@@ -138,8 +138,9 @@ const SNAPSHOT_FILE_ERRORS: FileCheckErrors = {
 };
 
 /**
- * The same texts for the checks on the local copy of chat.db, except that a mismatch between its
- * open file and its path says the source changed while it was copied.
+ * The same texts for the checks on the local copy of chat.db, except that when its open file or
+ * its path is no longer the expected file with the expected size (handleAndPathDiffer), the error
+ * says the source changed while it was copied.
  */
 const SNAPSHOT_SOURCE_ERRORS: FileCheckErrors = {
     ...SNAPSHOT_FILE_ERRORS,
