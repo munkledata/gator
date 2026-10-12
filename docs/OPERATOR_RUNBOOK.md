@@ -1509,6 +1509,34 @@ Permission**, and approve the macOS prompt. If the status is already **Denied**,
 Refresh Permission Status**. The supported Gator phone app's Contacts permission is separate: it
 controls reading the phone's address book and never grants or prompts for Contacts access on the Mac.
 
+**No prompt on a Mac with AMFI turned off.** If the Mac starts with `amfi_get_out_of_my_way=1` in
+its boot arguments (check with `nvram boot-args`; the production Mac does, for the Messages
+helper), macOS refuses every privacy prompt for Gator without showing anything, and Gator cannot
+change that. Request Permission then simply leaves the status unchanged or **Denied**. The macOS
+privacy log shows why:
+
+```bash
+/usr/bin/log show --info --last 10m --style compact --predicate 'process == "tccd"' | grep -E 'prompt policy|Policy disallows'
+```
+
+(Type the full `/usr/bin/log` path: zsh has an unrelated built-in `log` command.) Lines such as
+`CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny.` and `Policy disallows prompt
+for Sub:{com.gator.server} … kTCCServiceAddressBook denied` confirm it. To grant the permission,
+turn AMFI back on for a few minutes, at the Mac's screen:
+
+1. Run `nvram boot-args` and write the value down.
+2. Set the same value without `amfi_get_out_of_my_way=1` (for example
+   `sudo nvram boot-args="-arm64e_preview_abi"`), then restart.
+3. Open Gator, choose **Contacts → Permissions → Request Permission**, and approve the prompt. If
+   a "Gator wants to control Messages" prompt appears, approve it too.
+4. Put the original value back with `sudo nvram boot-args="<the value from step 1>"`, restart, and
+   open Gator. Check that contact names load.
+
+While AMFI is on, the Messages helper may not connect, so Private API features can be unavailable
+for those minutes. macOS ties the grant to the app's signature. With ad-hoc signing every new build
+counts as a new app, so the grant is lost at each install; a build signed with a stable certificate
+keeps it.
+
 ## macOS Keychain failure
 
 Typical signals are a `bbd.log` line that starts with `config vault` (for example

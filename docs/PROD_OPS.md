@@ -221,25 +221,27 @@ network code reaches Google.
 grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed' ~/Library/Logs/Gator/bbd.log | tail -5
 ```
 
-**10. Re-grant Contacts (at the Mac's screen).** An ad-hoc signature identifies the app by a hash
-of its exact code, so to macOS every new build is a different app, and privacy grants tied to the
-old one may stop applying. Contacts has failed here since the 2026-10-04 install (each phone
-contacts request logs `contacts load failed`). **This re-grant has not yet been tried on this
-host.** At the Mac's screen or over Screen Sharing, run:
+**10. Contacts and a test message (at the Mac's screen).** An ad-hoc signature identifies the app
+by a hash of its exact code, so to macOS every new build is a different app, and privacy grants
+tied to the old one stop applying. Contacts has failed here since the 2026-10-04 install (each
+phone contacts request logs `contacts load failed`). Messages still send and arrive without it;
+only the Mac's contact details, such as names, are missing. This Mac boots with AMFI off
+(`amfi_get_out_of_my_way=1`), and then macOS never shows a privacy prompt for Gator. On 2026-10-11
+**Contacts → Permissions → Request Permission** reached macOS and was refused without a prompt
+(`CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny.`), so `tccutil reset` plus
+Request Permission cannot work here. A grant needs the short AMFI-on window in
+[Grant macOS Contacts permission](OPERATOR_RUNBOOK.md#grant-macos-contacts-permission). Every
+ad-hoc install loses the grant again, so it is best done once a build with a stable signature is
+installed. After a grant, `grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log` must not
+grow when the phone loads contacts.
 
-```bash
-tccutil reset AddressBook com.gator.server
-```
-
-Then in Gator choose **Contacts → Permissions → Request Permission** and approve the prompt (see
-[Grant macOS Contacts permission](OPERATOR_RUNBOOK.md#grant-macos-contacts-permission)).
-Afterwards `grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log` must not grow when the
-phone loads contacts. Full Disk Access kept working after the 2026-10-10 install, but still check
-that **Home → Service Status** does not show `chat-database` as Unhealthy (see
+Full Disk Access kept working after the 2026-10-10 install, but still check that **Home → Service
+Status** does not show `chat-database` as Unhealthy (see
 [Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
-Then send one test message from the phone and check that it arrives. If it does not, or a "Gator
-wants to control Messages" prompt appears, turn on Gator → Messages under System Settings → Privacy
-& Security → Automation at the Mac's screen. If the release rebuilt gator-rcs, also send one RCS
+Then send one test message from the phone and check that it arrives. If it does not, check that
+Gator → Messages is on under System Settings → Privacy & Security → Automation. On this Mac a new
+"Gator wants to control Messages" prompt is refused the same way as the Contacts prompt, so a
+missing entry needs the same AMFI-on window. If the release rebuilt gator-rcs, also send one RCS
 message from the Gator app and one from Google Messages on the phone, and check that each arrives.
 
 **11. Record it (build Mac).**
