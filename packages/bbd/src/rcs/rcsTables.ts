@@ -11,7 +11,7 @@ import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core"
  * what Prompt 6 serves through the frozen v1 read endpoints.
  *
  * rcs_ingest_log, rcs_meta and rcs_expired_messages are used only through raw SQL, so their
- * CREATE TABLE statements in RcsCacheStore.ts are their only definition.
+ * CREATE TABLE statements in rcsCacheSchema.ts are their only definition.
  */
 
 /** One Google Messages conversation (SMS or RCS — no type filtering). */
