@@ -319,8 +319,8 @@ async function composeAndStartBackend(
         } = readModel;
 
         progress.part = "helper";
-        // Write path (Phase 5): attachment staging, the AppleScript fallback, disconnected broad
-        // mutation transports, and one narrowly admitted Messages helper for read-only availability
+        // Write path (Phase 5): attachment staging, the AppleScript fallback, a disconnected broad
+        // mutation transport, and one narrowly admitted Messages helper for read-only availability
         // plus one-to-one plain iMessage new-chat. Only Electron can hand off the exact manifest-
         // verified artifact; rich sends, broad helper events, Find My, iCloud, FaceTime, and broad
         // reinjection remain disconnected. A separate default-off filter owns typing events.
@@ -340,7 +340,7 @@ async function composeAndStartBackend(
             logger
         });
         const { attachmentWrites, privateApi } = writePath;
-        const { messagesTransport: transport, faceTimeTransport: transportFt, sender } = privateApi;
+        const { sender } = privateApi;
         progress.part = "send-history";
         // Compose local shell settings, durable send reservations, and local capabilities in their
         // exact post-Private-API order.
@@ -479,7 +479,7 @@ async function composeAndStartBackend(
             messagesDirectory: messagesDir,
             userDataDirectory: userDataPath,
             appleScriptRunner: options.appleScriptRunner,
-            readHelperTransports: () => [privateApi.imessageTypingEvents, transport, transportFt]
+            imessageTypingEvents: privateApi.imessageTypingEvents
         });
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
 

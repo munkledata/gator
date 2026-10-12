@@ -110,7 +110,7 @@ export function composeBackendBackgroundRuntime(
             emit: (event, data) => options.emitToAuthed(event, data),
             webhook: (type, dto) => options.webhook.onEvent(type, dto),
             notify: options.notifications.pushMessage,
-            // RCS typing retains the exact validated helper relay used by both private transports.
+            // RCS typing retains the exact validated relay used for the Messages helper's typing events.
             relayEvent: options.helperEvents.relayEvent,
             sendError: composeRcsDeliveryErrorForwarder(options)
         },

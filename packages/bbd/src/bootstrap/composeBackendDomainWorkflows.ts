@@ -9,11 +9,8 @@ import { formatSafeErrorMetadata } from "../core/safeError";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
 import type { ErrorReportsComposition } from "../errors/composeErrorReports";
 import type { NotificationsComposition } from "../notifications/composeNotifications";
-import {
-    composeHelperEventRelay,
-    type HelperEventRelayComposition,
-    type HelperEventRelayCompositionOptions
-} from "../private-api/composeHelperEventRelay";
+import { composeHelperEventRelay, type HelperEventRelayComposition } from "../private-api/composeHelperEventRelay";
+import type { PrivateApiTransport } from "../private-api/PrivateApiTransport";
 import {
     composeScheduledMessages,
     type ScheduledMessagesComposition,
@@ -56,7 +53,7 @@ export interface BackendDomainWorkflowsOptions {
     messagesDirectory: string;
     userDataDirectory: string;
     appleScriptRunner?: AppleScriptRunner;
-    readHelperTransports: () => HelperEventRelayCompositionOptions["transports"];
+    imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
 }
 
 export interface BackendDomainWorkflowsComposition {
@@ -144,9 +141,9 @@ export function composeBackendDomainWorkflows(
     });
     registry.registerAll(withDeviceScopes(backups.operations, ["client-state:read-write"]));
 
-    // Preserve the established attachment order: Messages first, then FaceTime, after backups.
+    // Relay the Messages helper's typing-indicator events to "messages:read" sockets and to webhooks.
     const helperEvents = composeHelperEventRelay({
-        transports: options.readHelperTransports(),
+        transports: [options.imessageTypingEvents],
         emitToAuthed: emitMessagesRead,
         webhook: options.webhooks.subscriber,
         logger

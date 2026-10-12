@@ -105,7 +105,6 @@ test("a verified read-only helper never connects mutation transports", async () 
             connected: false
         });
         assert.equal(runtime.messagesTransport.isConnected(), false);
-        assert.equal(runtime.faceTimeTransport.isConnected(), false);
         assert.equal(runtime.faceTimeLinkCreator.isConnected(), false);
         assert.equal(runtime.faceTimeCallStarter.isConnected(), false);
         assert.equal(runtime.faceTimeCallAnswerer.isConnected(), false);
@@ -180,15 +179,13 @@ test("a verified read-only helper never connects mutation transports", async () 
         assert.equal(runtime.sender.canSendNarrowContact(), false);
         assert.equal(runtime.sender.canSendNarrowReply(), false);
         assert.equal(runtime.sender.canSendNarrowLocation(), false);
-        for (const transport of [runtime.messagesTransport, runtime.faceTimeTransport]) {
-            await assert.rejects(
-                transport.send({ action: "send-message", data: { message: "must not dispatch" } }),
-                error =>
-                    error instanceof PrivateApiTransportError &&
-                    error.dispatchState === "not_dispatched" &&
-                    error.message === "Private API mutations are unavailable"
-            );
-        }
+        await assert.rejects(
+            runtime.messagesTransport.send({ action: "send-message", data: { message: "must not dispatch" } }),
+            error =>
+                error instanceof PrivateApiTransportError &&
+                error.dispatchState === "not_dispatched" &&
+                error.message === "Private API mutations are unavailable"
+        );
         await assert.rejects(
             runtime.faceTimeLinkCreator.createLink({}),
             error => error instanceof FaceTimeLinkUnavailableError
@@ -267,7 +264,6 @@ test("narrow FaceTime source gates cannot advertise without an admitted FaceTime
             logger: silent
         });
 
-        assert.equal(runtime.faceTimeTransport.isConnected(), false);
         assert.equal(runtime.faceTimeLinkCreator.isConnected(), false);
         assert.equal(runtime.supportsFaceTimeLinkCreation(), false);
         assert.equal(runtime.supportsFaceTimeCallStart(), false);
@@ -431,7 +427,7 @@ test("the dedicated narrow FaceTime helper cannot lend authority to the broad tr
     let receivedLinkRequest: Record<string, unknown> | undefined;
 
     try {
-        assert.equal(runtime.faceTimeTransport.isConnected(), false, "the broad FaceTime transport stays closed");
+        assert.equal(runtime.messagesTransport.isConnected(), false, "the broad Messages transport stays closed");
         assert.equal(runtime.supportsFaceTimeLinkCreation(), false, "an artifact alone is not a live capability");
         assert.equal((await runtime.services.faceTimeNarrowTransport.health?.())?.ok, false);
         await runtime.services.faceTimeNarrowTransport.start();
@@ -491,7 +487,7 @@ test("the dedicated narrow FaceTime helper cannot lend authority to the broad tr
         assert.equal(receivedLinkRequest?.["action"], "create-narrow-facetime-link");
         assert.deepEqual(receivedLinkRequest?.["data"], {});
         await assert.rejects(
-            runtime.faceTimeTransport.send({ action: "start-facetime", data: { addresses: ["+15551234567"] } }),
+            runtime.messagesTransport.send({ action: "start-facetime", data: { addresses: ["+15551234567"] } }),
             error =>
                 error instanceof PrivateApiTransportError &&
                 error.dispatchState === "not_dispatched" &&

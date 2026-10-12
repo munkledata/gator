@@ -20,7 +20,7 @@ export interface HelperEventRelayComposition {
     relayEvent: HelperEventRelay;
 }
 
-/** Register one validated socket/webhook relay shared by both helpers and RCS typing. */
+/** Register one validated socket/webhook relay shared by the Messages helper's typing events and RCS typing. */
 export function composeHelperEventRelay(
     options: HelperEventRelayCompositionOptions
 ): HelperEventRelayComposition {

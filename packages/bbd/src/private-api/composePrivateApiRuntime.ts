@@ -162,7 +162,6 @@ export interface PrivateApiRuntimeCompositionOptions {
 
 export interface PrivateApiRuntimeComposition {
     messagesTransport: PrivateApiTransport;
-    faceTimeTransport: PrivateApiTransport;
     sender: MessageSender;
     imessageAvailability: IMessageAvailabilityReader;
     imessageAccountStatus: IMessageAccountStatusReader;
@@ -230,7 +229,7 @@ const privateApiHelperDirectory = (containerDir: string): string =>
 
 const DISABLED_MUTATION_MESSAGE = "Private API mutations are unavailable";
 
-/** A closed transport view retained for mutation/event consumers while the read-only slice is live. */
+/** A closed transport view retained for MessageSender and Find My while the read-only slice is live. */
 class DisabledPrivateApiTransport implements PrivateApiTransport {
     send(_request: TransportRequest, _timeoutMs?: number): Promise<TransportResponse> {
         return Promise.reject(new PrivateApiTransportError("not_dispatched", DISABLED_MUTATION_MESSAGE));
@@ -530,9 +529,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         logger: options.logger
     });
     const messagesTransport = new DisabledPrivateApiTransport();
-    // Retain a permanently disconnected broad transport view for isolation checks and legacy
-    // event consumers. No FaceTime mutation operation receives it.
-    const faceTimeTransport = new DisabledPrivateApiTransport();
     const faceTimeNarrowTransport = new FramedUdsTransport({
         socketPath: faceTimeNarrowSocketPath,
         secret: faceTimeNarrowSecret,
@@ -752,7 +748,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
 
     return {
         messagesTransport,
-        faceTimeTransport,
         sender,
         imessageAvailability,
         imessageAccountStatus,
