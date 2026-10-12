@@ -38,6 +38,7 @@ import type { OAuthFetch } from "./notifications/fcm/googleOAuth";
 import type { JwtSigner } from "./notifications/fcm/sign";
 import type { OutboundResolver } from "./networking/outboundRequest";
 import { buildAdminCapabilityMatrix } from "./api/capabilityMatrix";
+import { composeAuthenticatedSocketHub } from "./api/composeAuthenticatedSocketHub";
 import { stopBackendExternalAdmission } from "./bootstrap/stopBackendExternalAdmission";
 import type { UrlPreviewProxy } from "./networking/urlPreviewProxy";
 import type { AppleScriptRunner } from "./messaging/appleScriptFallback";
@@ -366,11 +367,14 @@ async function composeAndStartBackend(
         const { shellSettings, sendIdempotencyRuntime, sendIdempotency, scheduledSendIdempotency, contacts, findMy } =
             localRuntime;
         progress.part = "message-sync";
-        // Compose delivery, the capability owners that depend on it, and the initial operation surface
-        // in their exact registration order.
         const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
         deletionObservationStore.startRuntimeEpoch();
         const deletionObservationCoordinator = new DeletionObservationCoordinator(deletedMessageReader, deletionObservationStore);
+        // Creating the socket hub only builds an object; listeners attach their Socket.IO servers to it
+        // later. It comes before message state because the onCommitted callback below emits through it.
+        const authenticatedSockets = composeAuthenticatedSocketHub();
+        const emitToAuthed = authenticatedSockets.emitToAuthed;
+        const emitToDeviceScopes = authenticatedSockets.emitToDeviceScopes;
         const messageState = composeMessageState({
             connection: applicationDatabaseConnection,
             chatDatabase: readModel.chatDatabase,
@@ -382,7 +386,10 @@ async function composeAndStartBackend(
             }
         });
         progress.part = "notifications";
+        // Compose the password-change listener, runtime logging, Notifications, Webhooks, the capability
+        // owners that depend on them, and the initial operation surface, in their exact registration order.
         const operationRuntime = composeBackendOperationRuntime({
+            authenticatedSockets,
             backendLogging,
             persistAllLogs: Boolean(config.persistLogs),
             configStore,
@@ -429,9 +436,6 @@ async function composeAndStartBackend(
         });
         const {
             registry,
-            authenticatedSockets,
-            emitToAuthed,
-            emitToDeviceScopes,
             notifications,
             webhooks,
             rcsCacheRuntime,

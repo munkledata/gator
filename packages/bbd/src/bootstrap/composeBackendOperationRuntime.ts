@@ -1,7 +1,7 @@
 import path from "node:path";
 import { composeOperationRegistry, type OperationRegistryCompositionOptions } from "../api/composeOperationRegistry";
 import type { OperationRegistry } from "../api/registry";
-import { composeAuthenticatedSocketHub, type AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHub";
+import type { AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHub";
 import { isPublicHttpsUrl } from "../networking/webhook";
 import { composeNotifications, type NotificationsComposition } from "../notifications/composeNotifications";
 import { composeWebhooks, type WebhookComposition } from "../webhooks/composeWebhooks";
@@ -47,6 +47,8 @@ export interface BackendOperationCapabilityAvailability {
 }
 
 export interface BackendOperationRuntimeOptions {
+    /** Created by backend.ts before message state, whose onCommitted callback emits through it. */
+    authenticatedSockets: AuthenticatedSocketHub;
     backendLogging: Pick<BackendLoggingComposition, "activateRuntime">;
     /** The persistLogs setting at startup: whether bbd.log also keeps lines below warning level. */
     persistAllLogs: boolean;
@@ -85,9 +87,6 @@ export interface BackendOperationRuntimeOptions {
 
 export interface BackendOperationRuntimeComposition {
     registry: OperationRegistry;
-    authenticatedSockets: AuthenticatedSocketHub;
-    emitToAuthed: AuthenticatedSocketHub["emitToAuthed"];
-    emitToDeviceScopes: AuthenticatedSocketHub["emitToDeviceScopes"];
     notifications: NotificationsComposition;
     webhooks: WebhookComposition;
     rcsCacheRuntime: RcsCacheComposition;
@@ -106,7 +105,7 @@ export interface BackendOperationRuntimeComposition {
 }
 
 /**
- * Compose, in this order: the authenticated socket hub and its password-change listener, runtime
+ * Compose, in this order: the password-change listener for the authenticated socket hub, runtime
  * logging, Notifications, Webhooks, the rcs.db cache, error reports and alerts, RCS sending, DDNS,
  * FaceTime, the device-credential operations, the repair fence, the URL preview proxy, and finally
  * the initial operation registry.
@@ -114,7 +113,7 @@ export interface BackendOperationRuntimeComposition {
 export function composeBackendOperationRuntime(
     options: BackendOperationRuntimeOptions
 ): BackendOperationRuntimeComposition {
-    const authenticatedSockets = composeAuthenticatedSocketHub();
+    const authenticatedSockets = options.authenticatedSockets;
     const emitToAuthed = authenticatedSockets.emitToAuthed;
     const emitToDeviceScopes = authenticatedSockets.emitToDeviceScopes;
     options.configBus.on("config-changed", changes => {
@@ -359,9 +358,6 @@ export function composeBackendOperationRuntime(
 
     return {
         registry,
-        authenticatedSockets,
-        emitToAuthed,
-        emitToDeviceScopes,
         notifications,
         webhooks,
         rcsCacheRuntime,
