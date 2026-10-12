@@ -496,78 +496,18 @@ const ConfigSchemaCore = z
     // Persisted-load migration removes arbitrary historical leaves into storage-private quarantine
     // before this parser runs. Every fresh/direct caller must fail visibly on an unknown key.
     .strict()
-    // Shallow config patches use explicit undefined as an in-memory deletion marker. Declaring
-    // these formerly-passthrough fields as optional would otherwise preserve an own undefined key.
-    // Zod has already validated the declared spellings before this transform runs. Proxy alone has
-    // reviewed canonical precedence; the typed compatibility fields keep their established
-    // collision behavior.
+    // Shallow config patches use explicit undefined as an in-memory deletion marker, and zod keeps
+    // an optional field that the input set to explicit undefined as an own undefined key. Drop
+    // every such key here. Only optional fields can be undefined at this point: zod has already
+    // filled every defaulted field and rejected an undefined required one. Proxy alone has reviewed
+    // canonical precedence; the typed compatibility fields keep their established collision behavior.
     .transform(config => {
         const normalized = { ...config };
         const hasDefinedCanonicalProxyService = normalized.proxyService !== undefined;
-        if (normalized.socket_port === undefined) delete normalized.socket_port;
-        if (normalized.server_address === undefined) delete normalized.server_address;
-        if (normalized.encrypt_coms === undefined) delete normalized.encrypt_coms;
-        if (normalized.message_backup_enabled === undefined) delete normalized.message_backup_enabled;
-        if (normalized.message_backup_destination_type === undefined) {
-            delete normalized.message_backup_destination_type;
+        for (const key of Object.keys(normalized) as Array<keyof typeof normalized>) {
+            if (normalized[key] === undefined) delete normalized[key];
         }
-        if (normalized.message_backup_folder_path === undefined) delete normalized.message_backup_folder_path;
-        if (normalized.message_backup_smb_url === undefined) delete normalized.message_backup_smb_url;
-        if (normalized.proxyService === undefined) delete normalized.proxyService;
-        if (normalized.proxy_service === undefined) delete normalized.proxy_service;
         if (hasDefinedCanonicalProxyService) delete normalized.proxy_service;
-        if (normalized.auto_caffeinate === undefined) delete normalized.auto_caffeinate;
-        if (normalized.auto_start === undefined) delete normalized.auto_start;
-        if (normalized.auto_start_method === undefined) delete normalized.auto_start_method;
-        if (normalized.enable_private_api === undefined) delete normalized.enable_private_api;
-        if (normalized.enable_ft_private_api === undefined) delete normalized.enable_ft_private_api;
-        if (normalized.tunnel_provider === undefined) delete normalized.tunnel_provider;
-        if (normalized.tls_enabled === undefined) delete normalized.tls_enabled;
-        if (normalized.tls_port === undefined) delete normalized.tls_port;
-        if (normalized.tls_mode === undefined) delete normalized.tls_mode;
-        if (normalized.tls_cert_path === undefined) delete normalized.tls_cert_path;
-        if (normalized.tls_key_path === undefined) delete normalized.tls_key_path;
-        for (const key of Object.keys(ProductIndependentAliasSchemas) as Array<
-            keyof typeof ProductIndependentAliasSchemas
-        >) {
-            if (normalized[key] === undefined) delete normalized[key];
-        }
-        for (const key of Object.keys(RemainingAcceptedConfigSchemas) as Array<
-            keyof typeof RemainingAcceptedConfigSchemas
-        >) {
-            if (normalized[key] === undefined) delete normalized[key];
-        }
-        if (normalized.message_backup_smb_username === undefined) delete normalized.message_backup_smb_username;
-        if (normalized.message_backup_interval === undefined) delete normalized.message_backup_interval;
-        if (normalized.message_backup_retain_snapshots === undefined) {
-            delete normalized.message_backup_retain_snapshots;
-        }
-        if (normalized.acme_email === undefined) delete normalized.acme_email;
-        if (normalized.acme_staging === undefined) delete normalized.acme_staging;
-        if (normalized.cloudflare_ddns_enabled === undefined) delete normalized.cloudflare_ddns_enabled;
-        if (normalized.cloudflare_ddns_record === undefined) delete normalized.cloudflare_ddns_record;
-        if (normalized.cloudflare_ddns_zone === undefined) delete normalized.cloudflare_ddns_zone;
-        if (normalized.cloudflare_ddns_proxied === undefined) delete normalized.cloudflare_ddns_proxied;
-        if (normalized.cloudflare_ddns_interval_seconds === undefined) {
-            delete normalized.cloudflare_ddns_interval_seconds;
-        }
-        if (normalized.rcs_reconcile_enabled === undefined) delete normalized.rcs_reconcile_enabled;
-        if (normalized.rcs_discovery_minutes === undefined) delete normalized.rcs_discovery_minutes;
-        if (normalized.autoLockMac === undefined) delete normalized.autoLockMac;
-        if (normalized.auto_lock_mac === undefined) delete normalized.auto_lock_mac;
-        if (normalized.startViaTerminal === undefined) delete normalized.startViaTerminal;
-        if (normalized.start_via_terminal === undefined) delete normalized.start_via_terminal;
-        if (normalized.useCustomCertificate === undefined) delete normalized.useCustomCertificate;
-        if (normalized.use_custom_certificate === undefined) delete normalized.use_custom_certificate;
-        if (normalized.hideDockIcon === undefined) delete normalized.hideDockIcon;
-        if (normalized.hide_dock_icon === undefined) delete normalized.hide_dock_icon;
-        if (normalized.startMinimized === undefined) delete normalized.startMinimized;
-        if (normalized.start_minimized === undefined) delete normalized.start_minimized;
-        if (normalized.facetimeCalling === undefined) delete normalized.facetimeCalling;
-        if (normalized.facetime_calling === undefined) delete normalized.facetime_calling;
-        if (normalized.open_findmy_on_startup === undefined) delete normalized.open_findmy_on_startup;
-        if (normalized.persist_logs === undefined) delete normalized.persist_logs;
-        if (normalized.error_log_ingestion_enabled === undefined) delete normalized.error_log_ingestion_enabled;
         return normalized;
     })
     .default({ configSchemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, setupState: "required" });
