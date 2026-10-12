@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import Database from "better-sqlite3";
 import fs, {
+    appendFileSync,
     existsSync,
     linkSync,
     lstatSync,
@@ -14,6 +15,7 @@ import fs, {
     renameSync,
     rmSync,
     symlinkSync,
+    truncateSync,
     writeFileSync
 } from "node:fs";
 import fsp from "node:fs/promises";
@@ -1052,4 +1054,82 @@ test("a same-size local snapshot replacement cannot become the committed source"
         mutableFsp.open = originalOpen;
         d.cleanup();
     }
+});
+
+/**
+ * Take a snapshot while the local snapshot grows by one byte, and expect it to fail closed with
+ * the prior snapshot kept. The local snapshot is checked again right after the copy and again
+ * after the staged-file sync, and each case can be seen by only one of those checks: "copy" grows
+ * it after the first staged write and cuts it back to its old size during the sync; "sync" grows
+ * it during the sync.
+ */
+async function snapshotWhileLocalSnapshotGrows(when: "copy" | "sync"): Promise<void> {
+    const d = makeDirs();
+    const name = `chat-source-grows-${when}.db`;
+    const finalPath = path.join(d.dest, name);
+    const prior = "prior-source-grows-canary";
+    const originalOpen = fsp.open;
+    const mutableFsp = fsp as { open: typeof fsp.open };
+    let localSnapshotPath = "";
+    let localSnapshotSize = 0;
+    let grown = false;
+    try {
+        seedSource(d.src, 4);
+        mkdirSync(d.dest, { recursive: true });
+        writeFileSync(finalPath, prior);
+        mutableFsp.open = (async (...args: unknown[]) => {
+            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
+            const openedPath = typeof args[0] === "string" ? args[0] : "";
+            if (isRandomLocalSnapshotTemp(openedPath)) {
+                localSnapshotPath = openedPath;
+                localSnapshotSize = lstatSync(openedPath).size;
+            }
+            if (isRandomSnapshotTemp(openedPath, name)) {
+                const originalWrite = handle.write.bind(handle);
+                const originalSync = handle.sync.bind(handle);
+                Object.defineProperties(handle, {
+                    write: {
+                        configurable: true,
+                        value: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+                            const written = await originalWrite(buffer, offset, length, position);
+                            if (when === "copy" && !grown) {
+                                grown = true;
+                                appendFileSync(localSnapshotPath, "x");
+                            }
+                            return written;
+                        }
+                    },
+                    sync: {
+                        configurable: true,
+                        value: async () => {
+                            await originalSync();
+                            if (when === "copy") {
+                                truncateSync(localSnapshotPath, localSnapshotSize);
+                            } else if (!grown) {
+                                grown = true;
+                                appendFileSync(localSnapshotPath, "x");
+                            }
+                        }
+                    }
+                });
+            }
+            return handle;
+        }) as typeof fsp.open;
+
+        await assert.rejects(
+            () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
+            error => assertFixedError(error, SNAPSHOT_SAVE_ERROR)
+        );
+        assert.equal(grown, true);
+        assert.equal(readFileSync(finalPath, "utf8"), prior);
+        assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
+    } finally {
+        mutableFsp.open = originalOpen;
+        d.cleanup();
+    }
+}
+
+test("a local snapshot that changes while it is copied fails closed and preserves the prior snapshot", async t => {
+    await t.test("grows during the copy", () => snapshotWhileLocalSnapshotGrows("copy"));
+    await t.test("grows during the sync", () => snapshotWhileLocalSnapshotGrows("sync"));
 });
