@@ -1,7 +1,7 @@
 import { SANITIZED_CONFIG_FIXTURE, type AutoStartRuntimeStatus } from "@bluebubbles/admin-contract";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { cleanup, renderWithProviders, screen, userEvent, waitFor, within } from "../../../test/testUtils";
+import { act, cleanup, renderWithProviders, screen, userEvent, waitFor, within } from "../../../test/testUtils";
 
 const { apiRequest, bridgeAvailable } = vi.hoisted(() => ({
     apiRequest: vi.fn(),
@@ -52,7 +52,10 @@ const STATUS_PATH = "/api/v1/system/auto-start/status";
 const RECONCILE_PATH = "/api/v1/admin/system/auto-start/reconcile";
 const CONFIG_PATH = "/api/v1/admin/config";
 
-afterEach(cleanup);
+afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+});
 beforeEach(() => {
     vi.clearAllMocks();
     bridgeAvailable.mockReturnValue(true);
@@ -197,6 +200,30 @@ describe("AutoStartMethodField", () => {
 
         expect(await screen.findByText("Latest attempt: Startup file created for the next login")).toBeInTheDocument();
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    test("stops waiting for a status read after 4 seconds and ignores its late answer", async () => {
+        vi.useFakeTimers();
+        const read = deferred<AutoStartRuntimeStatus>();
+        apiRequest.mockReturnValue(read.promise);
+        renderWithProviders(<AutoStartMethodField />, {
+            preloadedState: { config: { auto_start_method: "unset" } }
+        });
+        const status = screen.getByRole("region", { name: "Auto Start status" });
+
+        await act(async () => vi.advanceTimersByTimeAsync(3_999));
+        expect(status).toHaveAttribute("aria-busy", "true");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+        await act(async () => vi.advanceTimersByTimeAsync(1));
+        expect(status).toHaveAttribute("aria-busy", "false");
+        expect(screen.getByRole("alert")).toHaveTextContent("Auto Start status is unavailable. Try again.");
+        expect(within(status).getByText("No confirmed Auto Start status is available.")).toBeInTheDocument();
+
+        read.resolve(autoStartStatus("enabled_next_login", "login-item"));
+        await act(async () => vi.advanceTimersByTimeAsync(0));
+        expect(within(status).queryByText(/^Latest attempt:/)).not.toBeInTheDocument();
+        expect(apiRequest).toHaveBeenCalledExactlyOnceWith("GET", STATUS_PATH);
     });
 
     test("polls a transient reconciling result until the daemon reports a terminal state", async () => {
