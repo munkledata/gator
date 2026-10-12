@@ -30,6 +30,24 @@ import {
     type AdminCapabilityId
 } from "./capabilities";
 import {
+    AUTO_START_METHOD_VALUES,
+    CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS,
+    CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS,
+    CONFIG_PORT_MAX,
+    CONFIG_PORT_MIN,
+    LEGACY_AUTO_START_METHOD_VALUES,
+    LEGACY_TUNNEL_PROVIDER_VALUES,
+    MESSAGE_BACKUP_DESTINATION_TYPE_VALUES,
+    MESSAGE_BACKUP_INTERVAL_VALUES,
+    RCS_PING_MINUTES_MAX,
+    RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
+    RETIRED_ZROK_CONFIG_KEYS,
+    RETIRED_ZROK_TOKEN_CONFIG_KEYS,
+    SETUP_STATE_VALUES,
+    TLS_MODE_VALUES,
+    TUNNEL_PROVIDER_VALUES
+} from "./configFields";
+import {
     ACCEPTED_CONFIG_PATCH_KEYS,
     hasOnlyAcceptedConfigPatchKeys,
     type AcceptedConfigPatchKey
@@ -122,16 +140,9 @@ export const GetConfigInputSchema = z.object({}).passthrough();
 export type GetConfigInput = z.infer<typeof GetConfigInputSchema>;
 
 const RETIRED_CONFIG_KEYS = [
-    "computerId",
-    "computer_id",
-    "detectedImessage",
-    "detected_imessage",
-    "zrokReserveTunnel",
-    "zrok_reserve_tunnel",
-    "zrokReservedName",
-    "zrok_reserved_name",
-    "zrokToken",
-    "zrok_token"
+    ...RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
+    ...RETIRED_ZROK_CONFIG_KEYS,
+    ...RETIRED_ZROK_TOKEN_CONFIG_KEYS
 ] as const;
 
 const UpdateConfigOwnPropertyGuardSchema = z.unknown().superRefine((value, context) => {
@@ -201,17 +212,22 @@ export const UpdateConfigInputSchema: z.ZodType<
 > = UpdateConfigOwnPropertyGuardSchema.pipe(FiniteUpdateConfigInputSchema);
 export type UpdateConfigInput = z.infer<typeof UpdateConfigInputSchema>;
 
-const ConfigPortSchema = z.number().int().min(1).max(65_535);
-const CloudflareDdnsIntervalSecondsSchema = z.number().finite().int().min(60).max(2_147_483);
+const ConfigPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
+const CloudflareDdnsIntervalSecondsSchema = z
+    .number()
+    .finite()
+    .int()
+    .min(CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS)
+    .max(CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS);
 const PositiveConfigIntegerSchema = z.number().int().min(1);
-const RcsPingMinutesSchema = z.number().int().min(1).max(239);
-const AutoStartMethodSchema = z.enum(["unset", "login-item"]);
-const LegacyAutoStartMethodAliasSchema = z.enum(["unset", "login-item", "none", "launch-agent"]);
-const TunnelProviderSchema = z.enum(["zrok", "lan", "none"]);
-const LegacyTunnelProviderAliasSchema = z.enum(["cloudflare", "zrok", "lan", "none"]);
-const ConfigTlsModeSchema = z.enum(["self-signed", "letsencrypt", "custom"]);
-const MessageBackupDestinationTypeSchema = z.enum(["folder", "smb"]);
-const MessageBackupIntervalSchema = z.enum(["hourly", "daily", "weekly"]);
+const RcsPingMinutesSchema = z.number().int().min(1).max(RCS_PING_MINUTES_MAX);
+const AutoStartMethodSchema = z.enum(AUTO_START_METHOD_VALUES);
+const LegacyAutoStartMethodAliasSchema = z.enum(LEGACY_AUTO_START_METHOD_VALUES);
+const TunnelProviderSchema = z.enum(TUNNEL_PROVIDER_VALUES);
+const LegacyTunnelProviderAliasSchema = z.enum(LEGACY_TUNNEL_PROVIDER_VALUES);
+const ConfigTlsModeSchema = z.enum(TLS_MODE_VALUES);
+const MessageBackupDestinationTypeSchema = z.enum(MESSAGE_BACKUP_DESTINATION_TYPE_VALUES);
+const MessageBackupIntervalSchema = z.enum(MESSAGE_BACKUP_INTERVAL_VALUES);
 
 const PublicNotificationConfigSchema = z
     .object({
@@ -241,7 +257,7 @@ const PublicNotificationConfigSchema = z
 export const SanitizedConfigResultSchema = z
     .object({
         configSchemaVersion: z.literal(1),
-        setupState: z.enum(["required", "complete"]),
+        setupState: z.enum(SETUP_STATE_VALUES),
         /** Credential-free signal; the reusable password/verifier itself is never projected. */
         passwordConfigured: z.boolean(),
         socketPort: ConfigPortSchema,

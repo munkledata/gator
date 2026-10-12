@@ -1,4 +1,9 @@
-import { CONFIG_READ_FIELDS } from "./configFields";
+import {
+    CONFIG_READ_FIELDS,
+    LEGACY_AUTO_START_METHOD_VALUES,
+    LEGACY_TUNNEL_PROVIDER_VALUES,
+    oneOfConfigStrings
+} from "./configFields";
 import type {
     ActivateLanResult,
     AdminAlert,
@@ -214,8 +219,8 @@ const OPTIONAL_CONFIG_RESULT_GUARDS: Readonly<Record<string, UnknownGuard>> = {
         ])
     ),
     // These historical wire values are normalized only by the dashboard's legacy adapter.
-    auto_start_method: value => isString(value) && ["unset", "login-item", "none", "launch-agent"].includes(value),
-    tunnel_provider: value => isString(value) && ["cloudflare", "zrok", "lan", "none"].includes(value),
+    auto_start_method: oneOfConfigStrings(LEGACY_AUTO_START_METHOD_VALUES),
+    tunnel_provider: oneOfConfigStrings(LEGACY_TUNNEL_PROVIDER_VALUES),
     proxyService: value => value === null || isString(value),
     proxy_service: value => value === null || isString(value)
 };
