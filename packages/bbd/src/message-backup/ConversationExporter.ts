@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { types as utilTypes } from "node:util";
 import type DatabaseType from "better-sqlite3";
 import { withSafeErrorCode } from "../core/safeError";
 import { ChatReader } from "../data/imessage/ChatReader";
@@ -48,31 +47,12 @@ class ConversationExportOutcomeUnknownError extends Error {}
 
 function admitChatStateRow(value: unknown): { maxMessageDate: number; messageCount: number } {
     try {
-        if (value === null || typeof value !== "object" || utilTypes.isProxy(value) || Array.isArray(value)) {
+        if (value === null || typeof value !== "object" || Array.isArray(value)) {
             throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
         }
-        const prototype = Object.getPrototypeOf(value);
-        if (prototype !== Object.prototype && prototype !== null) {
-            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
-        }
-
-        const keys = Reflect.ownKeys(value);
-        if (keys.length !== 2 || !keys.includes("maxDate") || !keys.includes("n")) {
-            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
-        }
-        const maxDateDescriptor = Object.getOwnPropertyDescriptor(value, "maxDate");
-        const countDescriptor = Object.getOwnPropertyDescriptor(value, "n");
-        if (
-            !maxDateDescriptor ||
-            !Object.hasOwn(maxDateDescriptor, "value") ||
-            !countDescriptor ||
-            !Object.hasOwn(countDescriptor, "value")
-        ) {
-            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
-        }
-
-        const maxMessageDate = maxDateDescriptor.value;
-        const messageCount = countDescriptor.value;
+        const row = value as { maxDate: unknown; n: unknown };
+        const maxMessageDate = row.maxDate;
+        const messageCount = row.n;
         if (
             typeof maxMessageDate !== "number" ||
             !Number.isFinite(maxMessageDate) ||
@@ -231,22 +211,15 @@ export class ConversationExporter {
             .safeIntegers()
             .iterate({ guid });
         for (const raw of rows) {
-            if (raw === null || typeof raw !== "object" || utilTypes.isProxy(raw) || Array.isArray(raw)) {
+            if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
                 throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
             }
-            const keys = Reflect.ownKeys(raw);
-            const descriptor = Object.getOwnPropertyDescriptor(raw, "rowId");
-            if (
-                keys.length !== 1 ||
-                keys[0] !== "rowId" ||
-                !descriptor ||
-                !Object.hasOwn(descriptor, "value") ||
-                typeof descriptor.value !== "bigint"
-            ) {
+            const rowId = (raw as { rowId: unknown }).rowId;
+            if (typeof rowId !== "bigint") {
                 throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
             }
             const encoded = Buffer.allocUnsafe(8);
-            encoded.writeBigInt64BE(descriptor.value);
+            encoded.writeBigInt64BE(rowId);
             digest.update(encoded);
         }
         return digest.digest("hex");
