@@ -7,7 +7,6 @@ import { test } from "node:test";
 import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
 import { Supervisor } from "../src/core/lifecycle";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
-import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import type { HelperLaunchMaterial, HelperProcessRunner } from "../src/host-platform/HelperInjector";
 import {
     FaceTimeCallAnswerUnavailableError,
@@ -86,7 +85,6 @@ test("a verified read-only helper never connects mutation transports", async () 
             messagesContainer: path.join(root, "Messages"),
             faceTimeContainer: path.join(root, "FaceTime"),
             privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-            configStore: new InMemoryConfigStore(),
             attachmentStager: new FakeAttachmentStager(),
             verifiedMessagesHelper: { path: helperPath, sha256: helperSha256 },
             helperProcessRunner: runner,
@@ -255,7 +253,6 @@ test("narrow FaceTime source gates cannot advertise without an admitted FaceTime
             messagesContainer: path.join(root, "Messages"),
             faceTimeContainer: path.join(root, "FaceTime"),
             privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-            configStore: new InMemoryConfigStore(),
             attachmentStager: new FakeAttachmentStager(),
             enableFaceTimeLinkCreation: true,
             enableFaceTimeCallStart: true,
@@ -300,7 +297,6 @@ test("a FaceTime helper handoff remains inert while its independent source gate 
             messagesContainer: path.join(root, "Messages"),
             faceTimeContainer: path.join(root, "FaceTime"),
             privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-            configStore: new InMemoryConfigStore(),
             attachmentStager: new FakeAttachmentStager(),
             verifiedFaceTimeNarrowHelper: { path: helperPath, sha256: helperSha256 },
             helperProcessRunner: runner,
@@ -352,7 +348,6 @@ test("call-control gates own the narrow FaceTime lifecycle without enabling link
         messagesContainer: path.join(root, "Messages"),
         faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-        configStore: new InMemoryConfigStore(),
         attachmentStager: new FakeAttachmentStager(),
         verifiedFaceTimeNarrowHelper: { path: helperPath, sha256: helperSha256 },
         enableFaceTimeCallAnswer: true,
@@ -413,7 +408,6 @@ test("the dedicated narrow FaceTime helper cannot lend authority to the broad tr
         messagesContainer: path.join(root, "Messages"),
         faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-        configStore: new InMemoryConfigStore(),
         attachmentStager: new FakeAttachmentStager(),
         verifiedFaceTimeNarrowHelper: { path: helperPath, sha256: helperSha256 },
         enableFaceTimeLinkCreation: true,
@@ -559,7 +553,6 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
                 messagesContainer: path.join(root, "Messages"),
                 faceTimeContainer: path.join(root, "FaceTime"),
                 privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-                configStore: new InMemoryConfigStore(),
                 attachmentStager: new FakeAttachmentStager(),
                 ...(helper === "Messages"
                     ? { verifiedMessagesHelper: verifiedHelper }
@@ -671,7 +664,6 @@ function blockedMessagesListener(retryDelaysMs: readonly number[]) {
         messagesContainer: path.join(root, "Messages"),
         faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-        configStore: new InMemoryConfigStore(),
         attachmentStager: new FakeAttachmentStager(),
         verifiedMessagesHelper: {
             path: helperPath,

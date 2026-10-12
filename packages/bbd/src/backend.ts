@@ -335,7 +335,6 @@ async function composeAndStartBackend(
             privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
             verifiedMessagesHelper: options.verifiedMessagesHelper,
             verifiedFaceTimeNarrowHelper: options.verifiedFaceTimeNarrowHelper,
-            configStore,
             appleScriptRunner: options.appleScriptRunner,
             logger
         });

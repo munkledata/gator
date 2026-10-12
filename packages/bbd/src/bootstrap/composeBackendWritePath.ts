@@ -15,7 +15,6 @@ export interface BackendWritePathOptions {
     privateApiOwnershipReceiptRoot: string;
     verifiedMessagesHelper?: PrivateApiRuntimeCompositionOptions["verifiedMessagesHelper"];
     verifiedFaceTimeNarrowHelper?: PrivateApiRuntimeCompositionOptions["verifiedFaceTimeNarrowHelper"];
-    configStore: PrivateApiRuntimeCompositionOptions["configStore"];
     appleScriptRunner?: PrivateApiRuntimeCompositionOptions["appleScriptRunner"];
     logger: Logger;
 }
@@ -107,7 +106,6 @@ export function composeBackendWritePath(options: BackendWritePathOptions): Backe
         enableFaceTimeCallLeave: false,
         enableIMessageVoiceUpload: true,
         attachmentStagingDirectory: options.attachmentStagingDirectory,
-        configStore: options.configStore,
         attachmentStager: attachmentWrites.stager,
         appleScriptRunner: options.appleScriptRunner,
         logger: options.logger

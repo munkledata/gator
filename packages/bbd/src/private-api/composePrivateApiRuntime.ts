@@ -3,7 +3,6 @@ import { randomBytes } from "node:crypto";
 import type { Logger } from "../core/logger";
 import type { HealthStatus, Service } from "../core/lifecycle";
 import { formatSafeErrorMetadata } from "../core/safeError";
-import type { ConfigStore } from "../data/config-db/ConfigStore";
 import { HelperInjector, MacHelperProcessRunner, type HelperProcessRunner } from "../host-platform/HelperInjector";
 import { AppleScriptFallback, type AppleScriptRunner } from "../messaging/appleScriptFallback";
 import { MessageSender, type AttachmentStager } from "../messaging/MessageSender";
@@ -82,7 +81,6 @@ export interface PrivateApiRuntimeCompositionOptions {
     faceTimeContainer: string;
     /** Gator-private root for fixed-role ownership receipts; never a shared Apple container. */
     privateApiOwnershipReceiptRoot: string;
-    configStore: Pick<ConfigStore, "getConfig">;
     attachmentStager: AttachmentStager;
     attachmentStagingDirectory?: string;
     /** Omitted outside the Electron trust boundary; a path without its verified digest is unusable. */
