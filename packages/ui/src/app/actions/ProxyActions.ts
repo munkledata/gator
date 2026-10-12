@@ -1,7 +1,6 @@
 import type { ActivateLanResult, ConfigAuthority } from '@bluebubbles/admin-contract';
 import type { ThunkAction, UnknownAction } from '@reduxjs/toolkit';
-import { BOOTSTRAP_RESOURCE_TIMEOUT_MS } from '../bootstrap';
-import { createAwaitableConfigAuthorityReread } from '../configPersistence';
+import { confirmConfigCommit } from '../configPersistence';
 import type { AppDispatch, RootState } from '../store';
 import {
     activateLan,
@@ -33,50 +32,18 @@ const captureStartingAuthority = (state: RootState): Readonly<ConfigAuthority> =
 };
 
 const hasExpectedProxyConfig = (
-    state: RootState,
+    config: RootState['config'],
     expected: ProxyConfigExpectation
 ): boolean =>
-    state.config.proxy_service === expected.proxy_service &&
+    config.proxy_service === expected.proxy_service &&
     (
         expected.server_address === undefined ||
-        state.config.server_address === expected.server_address
+        config.server_address === expected.server_address
     ) &&
     (
         expected.tunnel_provider === undefined ||
-        state.config.tunnel_provider === expected.tunnel_provider
+        config.tunnel_provider === expected.tunnel_provider
     );
-
-const hasAdvancedVersionedProxyConfig = (
-    state: RootState,
-    starting: Readonly<ConfigAuthority>,
-    expected: ProxyConfigExpectation
-): boolean => {
-    const current = state.bootstrap.configAuthority;
-    if (
-        state.bootstrap.configAuthorityMode !== 'versioned' ||
-        !current ||
-        !hasExpectedProxyConfig(state, expected)
-    ) return false;
-    return current.generation !== starting.generation ||
-        current.revision > starting.revision;
-};
-
-const withProxyAuthorityDeadline = async <Result>(
-    startWork: () => Promise<Result>
-): Promise<Result> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(confirmationError()),
-            BOOTSTRAP_RESOURCE_TIMEOUT_MS
-        );
-    });
-    try {
-        return await Promise.race([startWork(), timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
 
 const confirmProxyConfigAuthority = async (
     dispatch: AppDispatch,
@@ -84,23 +51,13 @@ const confirmProxyConfigAuthority = async (
     starting: Readonly<ConfigAuthority>,
     expected: ProxyConfigExpectation
 ): Promise<void> => {
-    const stateAfterResponse = getState();
-    if (stateAfterResponse.bootstrap.configAuthorityMode !== 'versioned') throw confirmationError();
-    if (hasAdvancedVersionedProxyConfig(stateAfterResponse, starting, expected)) return;
-
-    const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
-    try {
-        await withProxyAuthorityDeadline(() => {
-            dispatch(reread.action);
-            return reread.completion;
-        });
-    } catch {
-        if (hasAdvancedVersionedProxyConfig(getState(), starting, expected)) return;
-        throw confirmationError();
-    }
-    if (!hasAdvancedVersionedProxyConfig(getState(), starting, expected)) {
-        throw confirmationError();
-    }
+    const landed = await confirmConfigCommit(
+        dispatch,
+        getState,
+        starting,
+        config => hasExpectedProxyConfig(config, expected)
+    );
+    if (!landed) throw confirmationError();
 };
 
 const isConfirmedDynamicDnsSelection = (value: unknown, requestedAddress: string): boolean => {

@@ -1,4 +1,4 @@
-import { createAction, createListenerMiddleware, isAnyOf } from '@reduxjs/toolkit';
+import { createAction, createListenerMiddleware, isAnyOf, type Dispatch } from '@reduxjs/toolkit';
 import type { ConfigAuthority, ConfigSnapshotResult } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { updateConfig } from './utils/IpcUtils';
@@ -87,7 +87,7 @@ interface AwaitableConfigAuthorityReread {
 // one another's work and no callback or configuration value enters action/state serialization.
 const configAuthorityRereadCompletionByAction = new WeakMap<object, () => void>();
 
-export const createAwaitableConfigAuthorityReread = (
+const createAwaitableConfigAuthorityReread = (
     request: ConfigAuthorityRereadRequest
 ): AwaitableConfigAuthorityReread => {
     let complete!: () => void;
@@ -127,6 +127,51 @@ const beginConfigWriteWithDeadline = (
 
 const waitForConfigAuthorityRereadWithDeadline = (completion: Promise<void>): Promise<void> =>
     withTimeout(completion, CONFIG_AUTHORITY_REREAD_TIMEOUT_MS, new ConfigAuthorityRereadTimeoutError());
+
+/**
+ * Did a config save land? The setup-state and connection-mode saves skip the settings queue and
+ * call this once the server has accepted the save. That answer carries no config revision, so it
+ * cannot show which config is current. The save has landed once the accepted config passes
+ * `matches` under a newer authority than `startingAuthority` (captured before saving): another
+ * generation, or a higher revision. A live config event usually shows that already. If not, this
+ * asks for one commit reread and waits for it for at most 15 s.
+ *
+ * Resolves false without a reread when the dashboard is not in versioned mode, and false when the
+ * change is still not shown after the wait. A failed or timed-out reread does not reject.
+ */
+export const confirmConfigCommit = async (
+    dispatch: Dispatch,
+    getState: () => StateWithConfig,
+    startingAuthority: Readonly<ConfigAuthority>,
+    matches: (config: ConfigState) => boolean
+): Promise<boolean> => {
+    const hasLanded = (state: StateWithConfig): boolean => {
+        const current = state.bootstrap?.configAuthority;
+        if (
+            state.bootstrap?.configAuthorityMode !== 'versioned' ||
+            !current ||
+            !matches(state.config)
+        ) return false;
+        return current.generation !== startingAuthority.generation ||
+            current.revision > startingAuthority.revision;
+    };
+
+    const stateAfterResponse = getState();
+    if (stateAfterResponse.bootstrap?.configAuthorityMode !== 'versioned') return false;
+    // A matching event from this request window is already complete boot-scoped authority.
+    if (hasLanded(stateAfterResponse)) return true;
+
+    // One logical coordinator reread closes a lost-event gap without duplicating its generation
+    // and stale-read policy.
+    const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
+    try {
+        dispatch(reread.action);
+        await waitForConfigAuthorityRereadWithDeadline(reread.completion);
+    } catch {
+        // Only this wait ended. A live event may still have shown the change, so check below.
+    }
+    return hasLanded(getState());
+};
 
 /**
  * Keep network work outside Redux reducers while preserving the existing synchronous controls.

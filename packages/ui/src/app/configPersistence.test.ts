@@ -17,6 +17,7 @@ import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubble
 import { updateConfig } from "./utils/IpcUtils";
 import {
     configAuthorityRereadRequested,
+    confirmConfigCommit,
     createConfigPersistenceListener,
     serverConfigSnapshotReceived
 } from "./configPersistence";
@@ -685,5 +686,27 @@ describe("versioned authority", () => {
 
         expect(store.getState().config.server_address).toBe("https://mine.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
+    });
+});
+
+// The setup-state and connection-mode saves go through confirmConfigCommit. Their tests
+// (GeneralActions.test.ts, ProxyActions.test.ts) cover it in versioned mode, which they require.
+describe("confirmConfigCommit", () => {
+    it("answers no, without a reread, while the dashboard has no versioned config", async () => {
+        // A reread would answer with the change, so only the mode check keeps the answer "no".
+        mockGetConfigSnapshot.mockResolvedValue(
+            versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" })
+        );
+        const store = testStore();
+        expect(store.getState().bootstrap.configAuthorityMode).toBe("unknown");
+
+        await expect(confirmConfigCommit(
+            store.dispatch,
+            store.getState,
+            { generation: GEN_A, revision: 1 },
+            config => config.server_address === "https://x.example.test"
+        )).resolves.toBe(false);
+        expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
+        expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
     });
 });

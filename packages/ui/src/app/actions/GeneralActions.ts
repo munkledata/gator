@@ -1,43 +1,10 @@
 import { invoke } from 'lib/apiClient';
-import type { ConfigAuthority } from '@bluebubbles/admin-contract';
 import type { ThunkAction, UnknownAction } from '@reduxjs/toolkit';
-import { BOOTSTRAP_RESOURCE_TIMEOUT_MS } from '../bootstrap';
-import { createAwaitableConfigAuthorityReread } from '../configPersistence';
+import { confirmConfigCommit } from '../configPersistence';
 import type { RootState } from '../store';
 import { updateConfig } from '../utils/IpcUtils';
 
 const SETUP_STATE_CONFIRMATION_ERROR = 'The server did not confirm the requested setup state';
-
-const withSetupStateDeadline = async <T>(startWork: () => Promise<T>): Promise<T> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new Error(SETUP_STATE_CONFIRMATION_ERROR)),
-            BOOTSTRAP_RESOURCE_TIMEOUT_MS
-        );
-    });
-
-    try {
-        return await Promise.race([startWork(), timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
-
-const hasAdvancedVersionedSetupState = (
-    state: RootState,
-    startingAuthority: ConfigAuthority,
-    requestedState: 'complete' | 'required'
-): boolean => {
-    const currentAuthority = state.bootstrap.configAuthority;
-    if (
-        state.bootstrap.configAuthorityMode !== 'versioned' ||
-        !currentAuthority ||
-        state.config.setup_state !== requestedState
-    ) return false;
-    return currentAuthority.generation !== startingAuthority.generation ||
-        currentAuthority.revision > startingAuthority.revision;
-};
 
 /**
  * Persist setup intent, then make an exact server snapshot the navigation authority. A normally
@@ -69,39 +36,14 @@ export const toggleTutorialCompleted = (
             throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
         }
 
-        const stateAfterConfirmation = getState();
-        if (stateAfterConfirmation.bootstrap.configAuthorityMode !== 'versioned') {
-            throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
-        }
-
-        // A matching event from this request window is already complete boot-scoped authority.
-        if (hasAdvancedVersionedSetupState(
-            stateAfterConfirmation,
+        // The POST acknowledges only its requested field, so confirm it from the accepted config.
+        const landed = await confirmConfigCommit(
+            dispatch,
+            getState,
             requestAuthority,
-            requestedState
-        )) return;
-
-        // The POST acknowledges only its requested field. One logical coordinator reread
-        // closes a lost-event gap without duplicating its generation and stale-read policy.
-        const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
-        try {
-            await withSetupStateDeadline(() => {
-                dispatch(reread.action);
-                return reread.completion;
-            });
-        } catch {
-            if (hasAdvancedVersionedSetupState(
-                getState(),
-                requestAuthority,
-                requestedState
-            )) return;
-            throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
-        }
-        if (!hasAdvancedVersionedSetupState(
-            getState(),
-            requestAuthority,
-            requestedState
-        )) throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
+            config => config.setup_state === requestedState
+        );
+        if (!landed) throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
     } catch {
         throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
     }
