@@ -128,6 +128,24 @@ describe("config persistence listener", () => {
         }
     });
 
+    it("marks a save that gets no answer as uncertain after exactly 15 s", async () => {
+        vi.useFakeTimers();
+        try {
+            mockUpdateConfig.mockReturnValueOnce(new Promise(() => undefined));
+            const store = testStore({ server_address: "original" });
+
+            store.dispatch(setConfig({ name: "server_address", value: "optimistic" }));
+            await vi.advanceTimersByTimeAsync(14_999);
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
+            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+
+            await vi.advanceTimersByTimeAsync(1);
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("keeps reducers pure and sends one batched daemon patch", async () => {
         mockUpdateConfig.mockResolvedValue({ socket_port: 4321, server_address: "https://example.test" });
         const store = testStore();
