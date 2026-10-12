@@ -125,8 +125,19 @@ test("sanitizeConfig sends every field of the config response contract and no ot
         sanitizeConfig(parseConfig({ ...DEFAULT_CONFIG, proxy_service: "lan-url" }))
     ];
 
+    // The four fields sanitizeConfig computes itself, in the order it adds them after the copied fields.
+    const computedFields = ["passwordConfigured", "tutorialIsDone", "tutorial_is_done", "notifications"];
     for (const response of responses) {
         assert.equal(SanitizedConfigResultSchema.safeParse(response).success, true, "the response passes the contract");
+        // The config snapshot socket event sends this object as it is, so this field order reaches clients.
+        const copiedFields = Object.keys(SanitizedConfigResultSchema.shape).filter(
+            field => Object.hasOwn(response, field) && !computedFields.includes(field)
+        );
+        assert.deepEqual(
+            Object.keys(response),
+            [...copiedFields, ...computedFields],
+            "the copied fields come in the contract's order, then the computed fields"
+        );
     }
     const sentFields = new Set(responses.flatMap(response => Object.keys(response)));
     assert.deepEqual(

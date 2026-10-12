@@ -234,3 +234,27 @@ test("sanitizeConfig excludes unknown top-level, nested, and misleadingly named 
     assert.equal((notifications.fcm as Record<string, unknown>).oauthClientId, "public-client");
     assert.equal((notifications.webpush as Record<string, unknown>).vapidPublicKey, "PUBLIC");
 });
+
+test("sanitizeConfig leaves out a stored notifications object that it cannot rebuild", () => {
+    // notifications is both a stored field and a response field, but the stored object also holds the
+    // notification secrets, so it must never be copied whole. Forge one without webpush so the rebuild
+    // from the nested allowlists cannot finish.
+    const config = {
+        ...parseConfig({}),
+        notifications: {
+            defaultProvider: "fcm",
+            fcm: {
+                enabled: true,
+                serviceAccount: "UNREBUILT_FCM_SERVICE_ACCOUNT_CANARY",
+                oauthClientSecret: "UNREBUILT_FCM_OAUTH_SECRET_CANARY"
+            }
+        }
+    } as Config;
+
+    const safe = sanitizeConfig(config);
+
+    assert.equal(Object.hasOwn(safe, "notifications"), false, "the notifications object is left out");
+    for (const canary of ["UNREBUILT_FCM_SERVICE_ACCOUNT_CANARY", "UNREBUILT_FCM_OAUTH_SECRET_CANARY"]) {
+        assert.ok(!JSON.stringify(safe).includes(canary), `${canary} must not cross the public config boundary`);
+    }
+});
