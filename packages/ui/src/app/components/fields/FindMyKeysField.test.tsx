@@ -26,6 +26,7 @@ vi.mock("../../utils/ToastUtils", () => ({
 }));
 
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
+import { KEEP_AWAKE_CHECKBOX_ID } from "./FieldIds";
 import { FindMyKeysField } from "./FindMyKeysField";
 
 afterEach(() => {
@@ -166,7 +167,7 @@ describe("FindMyKeysField", () => {
         renderWithProviders(
             <>
                 <FindMyKeysField />
-                <button id="auto_caffeinate" type="button">
+                <button id={KEEP_AWAKE_CHECKBOX_ID} type="button">
                     Keep macOS Awake
                 </button>
             </>

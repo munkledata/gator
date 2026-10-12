@@ -5,6 +5,7 @@ import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { withTimeout } from '../../utils/TimeoutUtils';
 import { useCapability } from '../../capabilities';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
+import { KEEP_AWAKE_CHECKBOX_ID } from './FieldIds';
 
 type KeyType = 'LocalStorage' | 'FMIP' | 'FMF';
 type LoadState = 'loading' | 'ready' | 'error';
@@ -84,7 +85,7 @@ export const FindMyKeysField = (): React.JSX.Element => {
     const focusRecoveredTarget = useCallback((): void => {
         const candidates = [
             importButtonRef.current,
-            document.getElementById('auto_caffeinate'),
+            document.getElementById(KEEP_AWAKE_CHECKBOX_ID),
             document.getElementById('main-content')
         ];
         for (const candidate of candidates) {

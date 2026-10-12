@@ -6,6 +6,7 @@ import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
 import { withTimeout } from '../../utils/TimeoutUtils';
+import { KEEP_AWAKE_CHECKBOX_ID } from './FieldIds';
 
 const KEEP_AWAKE_STATUS_POLL_INTERVAL_MS = 5000;
 const KEEP_AWAKE_STATUS_REQUEST_TIMEOUT_MS = 4000;
@@ -327,7 +328,7 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
         <Box role="group" aria-label="Keep macOS Awake setting" aria-busy={savePending || reconcilePending}>
             <Checkbox
                 ref={checkboxRef}
-                id="auto_caffeinate"
+                id={KEEP_AWAKE_CHECKBOX_ID}
                 checked={keepAwake}
                 disabled={savePending || reconcilePending}
                 onChange={onKeepAwakeChange}

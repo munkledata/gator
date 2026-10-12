@@ -20,6 +20,7 @@ import { ZrokSetupDialog } from '../modals/ZrokSetupDialog';
 import { useFocusReturn } from '../../hooks/UseFocusReturn';
 import { useCapability } from '../../capabilities';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
+import { PROXY_SERVICE_SELECT_ID } from './FieldIds';
 
 
 export interface ProxySetupFieldProps {
@@ -134,7 +135,7 @@ export const ProxySetupField = ({ helpText, showAddress = true }: ProxySetupFiel
         <Box>
             <NativeSelect
                 ref={proxySelectRef}
-                id='proxy_service'
+                id={PROXY_SERVICE_SELECT_ID}
                 label='Connection Mode'
                 description={(
                     <>

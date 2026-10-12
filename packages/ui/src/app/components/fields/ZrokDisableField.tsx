@@ -8,6 +8,7 @@ import { useAppDispatch } from 'app/hooks';
 import { MdDesktopAccessDisabled } from 'app/components/UiIcon';
 import { useCapability } from '../../capabilities';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
+import { PROXY_SERVICE_SELECT_ID } from './FieldIds';
 
 export interface ZrokDisableFieldProps {
     helpText?: string;
@@ -49,7 +50,7 @@ export const ZrokDisableField = ({ helpText }: ZrokDisableFieldProps): React.JSX
         if (!canActivateLan) return;
         const activeElement = document.activeElement;
         const confirmationRoot = alertRef.current?.closest('[role="dialog"]');
-        const candidate = document.getElementById('proxy_service');
+        const candidate = document.getElementById(PROXY_SERVICE_SELECT_ID);
         const focusOwner: LanFocusHandoffOwner = {
             token: Symbol('zrok disable LAN focus handoff'),
             focusOrigin:
@@ -91,7 +92,7 @@ export const ZrokDisableField = ({ helpText }: ZrokDisableFieldProps): React.JSX
                         if (
                             !connectionMode ||
                             !connectionMode.isConnected ||
-                            connectionMode.id !== 'proxy_service' ||
+                            connectionMode.id !== PROXY_SERVICE_SELECT_ID ||
                             connectionMode.value !== 'lan-url'
                         ) {
                             return;
