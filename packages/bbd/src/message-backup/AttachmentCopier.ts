@@ -8,14 +8,18 @@ import {
     type OpenAttachmentLocation
 } from "../data/imessage/AttachmentStreamer";
 import {
+    assertPinnedDirectory,
     identityAfterWrite,
     identityForCleanup,
     identityOf,
     noFollowFlags,
+    openPinnedRealPath,
     removeIfOwned,
     sameIdentity,
+    type DirectoryCheckErrors,
     type FileHandle,
-    type PathIdentity
+    type PathIdentity,
+    type PinnedDirectory
 } from "./destinationFs";
 import type { BackupManifest } from "./manifest";
 
@@ -223,24 +227,39 @@ const ATTACHMENT_SOURCE_CHANGED_ERROR = "Attachment changed while it was being b
 /** What noFollowFlags throws for the attachment copier when this platform has no O_NOFOLLOW. */
 const NO_FOLLOW_REQUIRED_ERROR = "O_NOFOLLOW is required for secure attachment backups.";
 
-interface VerifiedDirectory {
-    path: string;
-    identity: PathIdentity;
-    handle: FileHandle;
-}
+/**
+ * The copier's wording when it opens a destination folder (openPinnedRealPath). Its root folder
+ * (attachments/), each folder on the way to an attachment and the attachment's parent folder all
+ * use these texts.
+ */
+const DESTINATION_FOLDER_OPEN_ERRORS: DirectoryCheckErrors = {
+    notDirectory: "Attachment backup destination parent is not a real directory.",
+    changed: "Attachment backup destination parent changed identity."
+};
+
+// Its wording when it checks an open folder again (assertPinnedDirectory): one text for every
+// failure, naming the folder that failed.
+const ROOT_CHECK_ERRORS: DirectoryCheckErrors = {
+    notDirectory: "Attachment backup root changed identity.",
+    changed: "Attachment backup root changed identity."
+};
+const PARENT_CHECK_ERRORS: DirectoryCheckErrors = {
+    notDirectory: "Attachment backup destination parent changed identity.",
+    changed: "Attachment backup destination parent changed identity."
+};
+const ANCESTOR_CHECK_ERRORS: DirectoryCheckErrors = {
+    notDirectory: "Attachment backup destination ancestor changed identity.",
+    changed: "Attachment backup destination ancestor changed identity."
+};
 
 interface PreparedAttachmentCopy {
     destinationPath: string;
     temporaryPath: string;
-    rootPath: string;
-    parentPath: string;
     identity: PathIdentity;
-    rootIdentity: PathIdentity;
-    parentIdentity: PathIdentity;
     sha256: string;
     destinationHandle: FileHandle;
-    rootHandle: FileHandle;
-    parentHandle: FileHandle;
+    root: PinnedDirectory;
+    parent: PinnedDirectory;
 }
 
 function verifiedSourceStats(source: OpenAttachmentLocation): fs.BigIntStats {
@@ -317,36 +336,6 @@ function assertSourceSnapshot(source: OpenAttachmentLocation, expected: fs.BigIn
     }
 }
 
-async function openVerifiedDestinationDirectory(
-    parentPath: string
-): Promise<{ handle: FileHandle; identity: PathIdentity }> {
-    const handle = await fsp.open(
-        parentPath,
-        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY, NO_FOLLOW_REQUIRED_ERROR)
-    );
-    try {
-        const [descriptorStats, pathStats] = await Promise.all([
-            handle.stat({ bigint: true }),
-            fsp.lstat(parentPath, { bigint: true })
-        ]);
-        if (
-            !descriptorStats.isDirectory() ||
-            !pathStats.isDirectory() ||
-            pathStats.isSymbolicLink()
-        ) {
-            throw new Error("Attachment backup destination parent is not a real directory.");
-        }
-        const identity = identityOf(descriptorStats);
-        if (!sameIdentity(identity, identityOf(pathStats))) {
-            throw new Error("Attachment backup destination parent changed identity.");
-        }
-        return { handle, identity };
-    } catch (error) {
-        await handle.close().catch(() => undefined);
-        throw error;
-    }
-}
-
 const ARCHIVED_ATTACHMENT_VERIFICATION_ERROR =
     "Attachment backup destination could not be safely verified.";
 
@@ -381,13 +370,13 @@ async function archivedAttachmentMatchesSource(
     beforeVerification?: AttachmentCopierOptions["beforeDestinationSkipVerification"]
 ): Promise<boolean> {
     const root = await openVerifiedDestinationRoot(requestedRootPath);
-    let parent: VerifiedDirectory | undefined;
+    let parent: PinnedDirectory | undefined;
     let destinationHandle: FileHandle | undefined;
     let primaryError: unknown;
     try {
         const { components, fileName } = relativeDestinationParts(relativePath);
         parent = await openVerifiedDestinationParent(root, components);
-        const destinationPath = path.join(parent.path, fileName);
+        const destinationPath = path.join(parent.canonicalPath, fileName);
 
         try {
             destinationHandle = await fsp.open(
@@ -396,13 +385,8 @@ async function archivedAttachmentMatchesSource(
             );
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-                await assertVerifiedDirectory(root.handle, root.path, root.identity, "Attachment backup root");
-                await assertVerifiedDirectory(
-                    parent.handle,
-                    parent.path,
-                    parent.identity,
-                    "Attachment backup destination parent"
-                );
+                await assertPinnedDirectory(root, ROOT_CHECK_ERRORS);
+                await assertPinnedDirectory(parent, PARENT_CHECK_ERRORS);
                 return false;
             }
             // eslint-disable-next-line preserve-caught-error -- Keep filesystem details out of the fixed backup boundary error.
@@ -416,13 +400,8 @@ async function archivedAttachmentMatchesSource(
             throw new Error(ARCHIVED_ATTACHMENT_VERIFICATION_ERROR);
         }
         await beforeVerification?.({ destinationPath });
-        await assertVerifiedDirectory(root.handle, root.path, root.identity, "Attachment backup root");
-        await assertVerifiedDirectory(
-            parent.handle,
-            parent.path,
-            parent.identity,
-            "Attachment backup destination parent"
-        );
+        await assertPinnedDirectory(root, ROOT_CHECK_ERRORS);
+        await assertPinnedDirectory(parent, PARENT_CHECK_ERRORS);
         const archivedSize = await verifiedArchivedAttachmentSize(destinationPath, destinationHandle, identity);
         return archivedSize === BigInt(sourceSize);
     } catch (error) {
@@ -496,7 +475,7 @@ async function prepareVerifiedAttachment(
     relativePath: string
 ): Promise<PreparedAttachmentCopy> {
     const root = await openVerifiedDestinationRoot(requestedRootPath);
-    let parent: VerifiedDirectory | undefined;
+    let parent: PinnedDirectory | undefined;
     let canonicalDestinationPath: string;
     let parentPath: string;
     let temporaryPath = "";
@@ -506,7 +485,7 @@ async function prepareVerifiedAttachment(
         const { components, fileName } = relativeDestinationParts(relativePath);
 
         parent = await openVerifiedDestinationParent(root, components);
-        parentPath = parent.path;
+        parentPath = parent.canonicalPath;
 
         canonicalDestinationPath = path.join(parentPath, fileName);
         temporaryPath = path.join(
@@ -540,15 +519,11 @@ async function prepareVerifiedAttachment(
         return {
             destinationPath: canonicalDestinationPath,
             temporaryPath,
-            rootPath: root.path,
-            parentPath,
             identity,
-            rootIdentity: root.identity,
-            parentIdentity: parent.identity,
             sha256: copied.sha256,
             destinationHandle,
-            rootHandle: root.handle,
-            parentHandle: parent.handle
+            root,
+            parent
         };
     } catch (error) {
         // Cleanup must never replace the primary copy/open error or skip descriptor closure.
@@ -563,9 +538,15 @@ async function prepareVerifiedAttachment(
     }
 }
 
+/**
+ * Open and pin the copier's root folder (attachments/ under the backup root), by these rules: it is
+ * created when missing (mkdir -p); its last part must be a real directory, not a symbolic link,
+ * checked before resolving; the folders above it may be aliases; and the folder opened at the real
+ * path must be that same directory. Later checks look only at the real path.
+ */
 async function openVerifiedDestinationRoot(
     requestedRootPath: string
-): Promise<VerifiedDirectory> {
+): Promise<PinnedDirectory> {
     await fsp.mkdir(requestedRootPath, { recursive: true });
     const requestedStats = await fsp.lstat(requestedRootPath, { bigint: true });
     if (!requestedStats.isDirectory() || requestedStats.isSymbolicLink()) {
@@ -574,67 +555,71 @@ async function openVerifiedDestinationRoot(
     // macOS normally exposes /var through the /private/var alias. Resolve accepted intermediate
     // aliases once, then apply O_NOFOLLOW_ANY to the canonical root while pinning its inode.
     const rootPath = await fsp.realpath(requestedRootPath);
-    const root = await openVerifiedDestinationDirectory(rootPath);
+    const root = await openPinnedRealPath(rootPath, DESTINATION_FOLDER_OPEN_ERRORS, NO_FOLLOW_REQUIRED_ERROR);
     if (!sameIdentity(root.identity, identityOf(requestedStats))) {
         await root.handle.close().catch(() => undefined);
         throw new Error("Attachment backup root changed identity.");
     }
-    return { path: rootPath, ...root };
+    return root;
 }
 
+/**
+ * Open and pin the attachment's parent folder, making each missing folder on the way with a plain
+ * mkdir. Each must be a real directory, not a symbolic link, inside the pinned root, and the folder
+ * opened at its real path must be that same directory. With no folders on the way, the root is
+ * opened again as the parent. Later checks look only at real paths.
+ */
 async function openVerifiedDestinationParent(
-    root: VerifiedDirectory,
+    root: PinnedDirectory,
     components: string[]
-): Promise<VerifiedDirectory> {
-    let openedChild: VerifiedDirectory | undefined;
+): Promise<PinnedDirectory> {
+    let openedChild: PinnedDirectory | undefined;
     try {
         for (const component of components) {
             const current = openedChild ?? root;
-            await assertVerifiedDirectory(
-                current.handle,
-                current.path,
-                current.identity,
-                "Attachment backup destination ancestor"
-            );
-            const childPath = path.join(current.path, component);
+            await assertPinnedDirectory(current, ANCESTOR_CHECK_ERRORS);
+            const childPath = path.join(current.canonicalPath, component);
             try {
                 await fsp.mkdir(childPath);
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
             }
-            await assertVerifiedDirectory(
-                current.handle,
-                current.path,
-                current.identity,
-                "Attachment backup destination ancestor"
-            );
+            await assertPinnedDirectory(current, ANCESTOR_CHECK_ERRORS);
 
             const childStats = await fsp.lstat(childPath, { bigint: true });
             if (!childStats.isDirectory() || childStats.isSymbolicLink()) {
                 throw new Error("Attachment backup destination ancestor is not a real directory.");
             }
             const canonicalChildPath = await fsp.realpath(childPath);
-            if (!isPathAtOrWithin(root.path, canonicalChildPath)) {
+            if (!isPathAtOrWithin(root.canonicalPath, canonicalChildPath)) {
                 throw new Error("Attachment backup destination escaped its verified root.");
             }
-            const child = await openVerifiedDestinationDirectory(canonicalChildPath);
+            const child = await openPinnedRealPath(
+                canonicalChildPath,
+                DESTINATION_FOLDER_OPEN_ERRORS,
+                NO_FOLLOW_REQUIRED_ERROR
+            );
             if (!sameIdentity(child.identity, identityOf(childStats))) {
                 await child.handle.close().catch(() => undefined);
                 throw new Error("Attachment backup destination ancestor changed identity.");
             }
 
             const previousChild = openedChild;
-            openedChild = { path: canonicalChildPath, ...child };
+            openedChild = child;
             if (previousChild) await previousChild.handle.close();
         }
 
         if (openedChild) return openedChild;
-        const rootParent = await openVerifiedDestinationDirectory(root.path);
+        const rootParent = await openPinnedRealPath(
+            root.canonicalPath,
+            DESTINATION_FOLDER_OPEN_ERRORS,
+            NO_FOLLOW_REQUIRED_ERROR
+        );
         if (!sameIdentity(root.identity, rootParent.identity)) {
             await rootParent.handle.close().catch(() => undefined);
             throw new Error("Attachment backup root changed identity.");
         }
-        return { path: root.path, ...rootParent };
+        return rootParent;
     } catch (error) {
         if (openedChild) await openedChild.handle.close().catch(() => undefined);
         throw error;
@@ -655,8 +640,8 @@ async function commitPreparedAttachment(
         destinationPath: prepared.destinationPath
     };
     await beforeCommit?.(paths);
-    await assertVerifiedRoot(prepared);
-    await assertVerifiedParent(prepared);
+    await assertPinnedDirectory(prepared.root, ROOT_CHECK_ERRORS);
+    await assertPinnedDirectory(prepared.parent, PARENT_CHECK_ERRORS);
     await assertVerifiedRegularPath(
         prepared.temporaryPath,
         prepared.destinationHandle,
@@ -668,8 +653,8 @@ async function commitPreparedAttachment(
     await fsp.rename(prepared.temporaryPath, prepared.destinationPath);
     await afterCommit?.(paths);
 
-    await assertVerifiedRoot(prepared);
-    await assertVerifiedParent(prepared);
+    await assertPinnedDirectory(prepared.root, ROOT_CHECK_ERRORS);
+    await assertPinnedDirectory(prepared.parent, PARENT_CHECK_ERRORS);
     // An empty file gets a new inode number when it is renamed on exFAT and FAT (see
     // destinationFs.ts). Take the identity again from our own open descriptor; the next check
     // still proves the destination path names that same file.
@@ -680,45 +665,6 @@ async function commitPreparedAttachment(
         committedIdentity,
         "Committed attachment backup file"
     );
-}
-
-async function assertVerifiedRoot(prepared: PreparedAttachmentCopy): Promise<void> {
-    await assertVerifiedDirectory(
-        prepared.rootHandle,
-        prepared.rootPath,
-        prepared.rootIdentity,
-        "Attachment backup root"
-    );
-}
-
-async function assertVerifiedParent(prepared: PreparedAttachmentCopy): Promise<void> {
-    await assertVerifiedDirectory(
-        prepared.parentHandle,
-        prepared.parentPath,
-        prepared.parentIdentity,
-        "Attachment backup destination parent"
-    );
-}
-
-async function assertVerifiedDirectory(
-    handle: FileHandle,
-    directoryPath: string,
-    expected: PathIdentity,
-    description: string
-): Promise<void> {
-    const [descriptorStats, pathStats] = await Promise.all([
-        handle.stat({ bigint: true }),
-        fsp.lstat(directoryPath, { bigint: true })
-    ]);
-    if (
-        !descriptorStats.isDirectory() ||
-        !pathStats.isDirectory() ||
-        pathStats.isSymbolicLink() ||
-        !sameIdentity(expected, identityOf(descriptorStats)) ||
-        !sameIdentity(expected, identityOf(pathStats))
-    ) {
-        throw new Error(`${description} changed identity.`);
-    }
 }
 
 async function assertVerifiedRegularPath(
@@ -763,12 +709,12 @@ async function closePreparedAttachment(prepared: PreparedAttachmentCopy): Promis
         firstError = error;
     }
     try {
-        await prepared.parentHandle.close();
+        await prepared.parent.handle.close();
     } catch (error) {
         firstError ??= error;
     }
     try {
-        await prepared.rootHandle.close();
+        await prepared.root.handle.close();
     } catch (error) {
         firstError ??= error;
     }
