@@ -16,7 +16,6 @@ import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubble
 import { updateConfig } from "../utils/IpcUtils";
 import BootstrapReducer, {
     acceptLiveVersionedConfigSnapshot,
-    BOOTSTRAP_RESOURCE_TIMEOUT_MS,
     initialBootstrapState,
     type BootstrapState
 } from "../bootstrap";
@@ -159,7 +158,7 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
             mockGetConfigSnapshot.mockReturnValueOnce(new Promise(() => undefined));
 
             const outcome = expect(selectDynamicDns(store)).rejects.toThrow(CONFIRMATION_ERROR);
-            await vi.advanceTimersByTimeAsync(BOOTSTRAP_RESOURCE_TIMEOUT_MS);
+            await vi.advanceTimersByTimeAsync(15_000);
             await outcome;
         } finally {
             vi.useRealTimers();
