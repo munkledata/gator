@@ -1,5 +1,8 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
+import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubbles/admin-contract";
 import { act, fireEvent, renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
+
+const { mockGetConfigSnapshot } = vi.hoisted(() => ({ mockGetConfigSnapshot: vi.fn() }));
 
 // ConfigSlice's setConfig reducer fires invoke; the dialogs' save flows go through IpcUtils.
 vi.mock("lib/apiClient", () => ({
@@ -15,6 +18,11 @@ vi.mock("../../capabilities", () => ({
         capability: { availability: "available" },
         available: true
     }))
+}));
+// These tests send no live config event, so a confirmed mode change is shown after the
+// versioned reread of the daemon's config.
+vi.mock("lib/adminContractClient", () => ({
+    adminContractClient: { getConfigSnapshot: mockGetConfigSnapshot }
 }));
 vi.mock("app/utils/IpcUtils", async (importOriginal) => ({
     ...(await importOriginal<typeof import("app/utils/IpcUtils")>()),
@@ -57,9 +65,34 @@ const resolveUncheckedConfigUpdateOnce = (value: unknown): void => {
 // can exceed the default 5s under load (same as the modal tests — see D4 notes).
 vi.setConfig({ testTimeout: 15_000 });
 
+// One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
+const GEN_A = "11111111-1111-4111-8111-111111111111";
+
+// Like a running dashboard: revision 1 of generation A is the accepted config.
+const versionedBootstrap = () => ({
+    ...initialBootstrapState,
+    configAuthorityMode: "versioned" as const,
+    configAuthority: { generation: GEN_A, revision: 1 }
+});
+
+// The reread after a mode change finds the daemon's config with that change saved as revision 2.
+const answerConfigRereadWith = (saved: Partial<ConfigSnapshotResult["config"]>): void => {
+    mockGetConfigSnapshot.mockResolvedValue({
+        authority: { generation: GEN_A, revision: 2 },
+        config: { ...SANITIZED_CONFIG_FIXTURE, ...saved }
+    });
+};
+const SAVED_LAN_URL = {
+    proxyService: "lan-url",
+    serverAddress: "http://192.168.1.2:1234",
+    tunnelProvider: "none"
+} as const;
+const SAVED_ZROK = { proxyService: "Zrok", tunnelProvider: "zrok" } as const;
+
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
+    answerConfigRereadWith(SAVED_LAN_URL);
     vi.mocked(activateZrokProfile).mockImplementation(async (onSelectionSaved?: () => void) => {
         onSelectionSaved?.();
         return {
@@ -79,15 +112,8 @@ beforeEach(() => {
     vi.mocked(updateConfig).mockResolvedValue({ proxy_service: "lan-url" });
 });
 
-const legacyBootstrap = () => ({
-    ...initialBootstrapState,
-    configAuthorityMode: "legacy" as const,
-    configLegacyCompatibilityConfirmed: true,
-    configAuthorityRereadInFlight: false,
-    configRevision: 0
-});
 const withConfig = (config: Record<string, unknown>) => ({
-    preloadedState: { bootstrap: legacyBootstrap(), config }
+    preloadedState: { bootstrap: versionedBootstrap(), config }
 });
 const LAN_SAVE_ERROR = (
     "Could not finish selecting LAN URL. Zrok may already be stopped; review the settings and try again."
@@ -159,7 +185,7 @@ describe("ProxySetupField", () => {
         expect(screen.getByRole("combobox")).toHaveValue("dynamic-dns");
     });
 
-    test("choosing LAN URL makes one transition and mirrors only its confirmed result", async () => {
+    test("choosing LAN URL makes one transition and shows only its confirmed result", async () => {
         renderWithProviders(<ProxySetupField />, withConfig({}));
 
         const select = screen.getByRole("combobox", { name: "Connection Mode" });
@@ -277,6 +303,10 @@ describe("ProxySetupField", () => {
     });
 
     test("saves Dynamic DNS atomically and keeps the dialog guarded until confirmation", async () => {
+        answerConfigRereadWith({
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://confirmed.example.test:1234"
+        });
         let finishSave: (() => void) | undefined;
         vi.mocked(updateConfig).mockReturnValueOnce(
             new Promise<Awaited<ReturnType<typeof updateConfig>>>((resolve) => {
@@ -406,6 +436,10 @@ describe("ProxySetupField", () => {
     });
 
     test("keeps a failed Dynamic DNS edit open with fixed focused guidance and allows retry", async () => {
+        answerConfigRereadWith({
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://retry.example.test:1234"
+        });
         const privateFailure = "/Users/example/private/DYNAMIC_DNS_TOKEN_canary";
         vi.mocked(updateConfig)
             .mockRejectedValueOnce(new Error(privateFailure))
@@ -455,6 +489,7 @@ describe("ProxySetupField", () => {
     });
 
     test("choosing Zrok requires confirmation before activating the enrolled profile", async () => {
+        answerConfigRereadWith(SAVED_ZROK);
         renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
@@ -477,6 +512,7 @@ describe("ProxySetupField", () => {
     });
 
     test("a post-save timeout keeps the truthful Zrok selection and open guidance", async () => {
+        answerConfigRereadWith(SAVED_ZROK);
         vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void) => {
             onSelectionSaved?.();
             throw new ZrokActivationError("readiness_timeout");
@@ -495,6 +531,7 @@ describe("ProxySetupField", () => {
     });
 
     test("an unconfirmed post-save stop stays selected and warns that the tunnel may remain public", async () => {
+        answerConfigRereadWith(SAVED_ZROK);
         vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void) => {
             onSelectionSaved?.();
             throw new ZrokActivationError("shutdown_unconfirmed");
@@ -510,6 +547,7 @@ describe("ProxySetupField", () => {
     });
 
     test("a post-save start or native-confirmation failure keeps the saved selection visible", async () => {
+        answerConfigRereadWith(SAVED_ZROK);
         vi.mocked(activateZrokProfile).mockImplementationOnce(async (onSelectionSaved?: () => void) => {
             onSelectionSaved?.();
             throw new ZrokActivationError("start_failed");

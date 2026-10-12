@@ -1,7 +1,10 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
+import { SANITIZED_CONFIG_FIXTURE } from "@bluebubbles/admin-contract";
 import { fireEvent, renderWithProviders, screen, userEvent, waitFor, cleanup } from "../../../test/testUtils";
 
-// The confirmed local mirror must never trigger the config-persistence listener.
+const { mockGetConfigSnapshot } = vi.hoisted(() => ({ mockGetConfigSnapshot: vi.fn() }));
+
+// Showing the confirmed LAN mode must never send a config write of its own.
 vi.mock("lib/apiClient", () => ({
     invoke: vi.fn().mockResolvedValue({ success: true }),
     isAdminRouteBridgeAvailable: vi.fn(() => true),
@@ -15,6 +18,11 @@ vi.mock("../../capabilities", () => ({
         capability: { availability: "available" },
         available: true
     }))
+}));
+// These tests send no live config event, so the confirmed switch is shown after the
+// versioned reread of the daemon's config.
+vi.mock("lib/adminContractClient", () => ({
+    adminContractClient: { getConfigSnapshot: mockGetConfigSnapshot }
 }));
 vi.mock("app/utils/IpcUtils", () => ({
     activateLan: vi.fn()
@@ -50,12 +58,26 @@ const successResult = {
     tunnelProvider: "none" as const,
     restartRequired: true as const
 };
-const legacyBootstrap = () => ({
+
+// One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
+const GEN_A = "11111111-1111-4111-8111-111111111111";
+
+// Like a running dashboard: revision 1 of generation A is the accepted config.
+const versionedBootstrap = () => ({
     ...initialBootstrapState,
-    configAuthorityMode: "legacy" as const,
-    configLegacyCompatibilityConfirmed: true,
-    configAuthorityRereadInFlight: false,
-    configRevision: 0
+    configAuthorityMode: "versioned" as const,
+    configAuthority: { generation: GEN_A, revision: 1 }
+});
+
+// The reread after the switch finds the daemon's config with LAN URL mode saved as revision 2.
+const savedLanSnapshot = () => ({
+    authority: { generation: GEN_A, revision: 2 },
+    config: {
+        ...SANITIZED_CONFIG_FIXTURE,
+        proxyService: successResult.proxyService,
+        serverAddress: successResult.serverAddress,
+        tunnelProvider: successResult.tunnelProvider
+    }
 });
 
 // Like ConnectionSettings: the Connection Mode select stays on the page, and the Zrok field
@@ -85,6 +107,7 @@ beforeEach(() => {
     vi.clearAllMocks();
     activateLanMock.mockReset().mockResolvedValue(successResult);
     invokeMock.mockReset().mockResolvedValue({ success: true });
+    mockGetConfigSnapshot.mockResolvedValue(savedLanSnapshot());
 });
 
 describe("ZrokDisableField", () => {
@@ -115,7 +138,7 @@ describe("ZrokDisableField", () => {
 
     test("cancels without performing any part of the switch", async () => {
         renderWithProviders(<ZrokDisableField />, {
-            preloadedState: { bootstrap: legacyBootstrap(), config: initialConfig }
+            preloadedState: { bootstrap: versionedBootstrap(), config: initialConfig }
         });
 
         const opener = screen.getByRole("button", { name: "Disable Zrok" });
@@ -134,7 +157,7 @@ describe("ZrokDisableField", () => {
         const transition = deferred<typeof successResult>();
         activateLanMock.mockReturnValueOnce(transition.promise);
         const { store } = renderWithProviders(<ZrokDisableField />, {
-            preloadedState: { bootstrap: legacyBootstrap(), config: initialConfig }
+            preloadedState: { bootstrap: versionedBootstrap(), config: initialConfig }
         });
 
         const opener = screen.getByRole("button", { name: "Disable Zrok" });
@@ -187,7 +210,7 @@ describe("ZrokDisableField", () => {
         const rawFailure = "ZROK_DISABLE_CANARY token=private /Users/private/zrok";
         activateLanMock.mockRejectedValueOnce(new Error(rawFailure));
         const { store } = renderWithProviders(<ZrokDisableField />, {
-            preloadedState: { bootstrap: legacyBootstrap(), config: initialConfig }
+            preloadedState: { bootstrap: versionedBootstrap(), config: initialConfig }
         });
 
         await userEvent.click(screen.getByRole("button", { name: "Disable Zrok" }));
@@ -219,7 +242,7 @@ describe("ZrokDisableField", () => {
 
     test("after Zrok is disabled and the field unmounts, keyboard focus moves to the Connection Mode select", async () => {
         renderWithProviders(<ConnectionModeWithZrokField />, {
-            preloadedState: { bootstrap: legacyBootstrap(), config: initialConfig }
+            preloadedState: { bootstrap: versionedBootstrap(), config: initialConfig }
         });
         const connectionMode = screen.getByRole("combobox", { name: "Connection Mode" });
         expect(connectionMode).toHaveValue("zrok");

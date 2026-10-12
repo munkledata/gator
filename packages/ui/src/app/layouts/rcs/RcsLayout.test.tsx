@@ -43,12 +43,20 @@ import { ApiError, apiClient } from "lib/apiClient";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 import { initialBootstrapState } from "../../bootstrap";
 
-const legacyBootstrap = () => ({
+// One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
+const GEN_A = "11111111-1111-4111-8111-111111111111";
+
+// Like a running dashboard: revision 1 of generation A is the accepted config.
+const versionedBootstrap = () => ({
     ...initialBootstrapState,
-    configAuthorityMode: "legacy" as const,
-    configLegacyCompatibilityConfirmed: true,
-    configAuthorityRereadInFlight: false,
-    configRevision: 0
+    configAuthorityMode: "versioned" as const,
+    configAuthority: { generation: GEN_A, revision: 1 }
+});
+
+// What GET /api/v1/config/snapshot returns for a given saved revision and RCS preference.
+const rcsSnapshot = (revision: number, rcsEnabled: boolean) => ({
+    authority: { generation: GEN_A, revision },
+    config: { ...SANITIZED_CONFIG_FIXTURE, rcsEnabled }
 });
 
 afterEach(() => {
@@ -359,14 +367,18 @@ describe("RcsLayout", () => {
         const failedWrite = deferred<unknown>();
         const successfulWrite = deferred<unknown>();
         let writeCount = 0;
+        // The daemon's saved config stays at revision 1 until the second save succeeds.
+        let savedSnapshot = rcsSnapshot(1, false);
         request.mockImplementation(async (method: string) => {
             if (method === "GET") {
-                return { ...SANITIZED_CONFIG_FIXTURE, rcsEnabled: false };
+                return savedSnapshot;
             }
             if (method === "POST") {
                 const write = writeCount === 0 ? failedWrite.promise : successfulWrite.promise;
                 writeCount += 1;
-                return await write;
+                const answer = await write;
+                savedSnapshot = rcsSnapshot(2, true);
+                return answer;
             }
             throw new Error(`Unexpected method: ${method}`);
         });
@@ -385,7 +397,7 @@ describe("RcsLayout", () => {
             </>,
             {
                 preloadedState: {
-                    bootstrap: legacyBootstrap(),
+                    bootstrap: versionedBootstrap(),
                     config: { rcs_enabled: false }
                 }
             }
@@ -436,7 +448,12 @@ describe("RcsLayout", () => {
         expect(await screen.findByRole("status", { name: "Starting RCS sidecar" })).toBeInTheDocument();
         expect(outside).toHaveFocus();
         expect(request.mock.calls.filter(([method]) => method === "POST")).toHaveLength(2);
-        expect(request.mock.calls.filter(([method]) => method === "GET")).toHaveLength(1);
+        // One reread after the failed save (revision 1 is unchanged, so the rollback shows the last
+        // confirmed "off") and one after the confirmed save (it finds revision 2).
+        expect(request.mock.calls.filter(([method]) => method === "GET").map(([, path]) => path)).toEqual([
+            "/api/v1/config/snapshot",
+            "/api/v1/config/snapshot"
+        ]);
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(showSuccessToast).toHaveBeenCalledTimes(1);

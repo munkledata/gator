@@ -22,6 +22,7 @@ import {
     createConfigPersistenceListener,
     serverConfigSnapshotReceived
 } from "./configPersistence";
+import type { ConfigItem } from "./configContract";
 import ConfigReducer, {
     setConfig,
     setConfigBulk,
@@ -81,6 +82,19 @@ function versionedSnapshot(
         authority: { generation, revision },
         config: { ...SANITIZED_CONFIG_FIXTURE, ...overrides }
     };
+}
+
+// The action the dashboard dispatches once it accepts revision `revision` of generation A,
+// from the startup read, a reread or a live config-snapshot event.
+function acceptedSnapshot(revision: number, items: ConfigItem[]) {
+    return serverConfigSnapshotReceived({
+        mode: "versioned",
+        authority: { generation: GEN_A, revision },
+        items,
+        advanceRevision: true,
+        allowGenerationChange: false,
+        diagnostics: []
+    });
 }
 
 beforeEach(() => {
@@ -264,11 +278,9 @@ describe("config persistence listener", () => {
     it("applies a live server snapshot without writing it back to the daemon", async () => {
         const store = testStore({ server_address: "https://stale.example" });
 
-        store.dispatch(serverConfigSnapshotReceived({
-            mode: "legacy",
-            items: [{ name: "server_address", value: "https://live.example", saveToDb: false }],
-            advanceRevision: true
-        }));
+        store.dispatch(acceptedSnapshot(1, [
+            { name: "server_address", value: "https://live.example", saveToDb: false }
+        ]));
         await flushEffects();
 
         expect(store.getState().config.server_address).toBe("https://live.example");
@@ -278,14 +290,16 @@ describe("config persistence listener", () => {
     it("keeps a newer optimistic value visible when an older live snapshot arrives", async () => {
         const write = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(write.promise);
+        // The reread that follows the confirmed write finds it saved as revision 2.
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 2, { proxyService: "newer-optimistic" })
+        );
         const store = testStore({ proxy_service: "confirmed" });
 
         store.dispatch(setConfig({ name: "proxy_service", value: "newer-optimistic" }));
-        store.dispatch(serverConfigSnapshotReceived({
-            mode: "legacy",
-            items: [{ name: "proxy_service", value: "older-live-snapshot", saveToDb: false }],
-            advanceRevision: true
-        }));
+        store.dispatch(acceptedSnapshot(1, [
+            { name: "proxy_service", value: "older-live-snapshot", saveToDb: false }
+        ]));
 
         expect(store.getState().config.proxy_service).toBe("newer-optimistic");
         expect(store.getState().configMutations.proxy_service?.status).toBe("pending");
@@ -303,11 +317,9 @@ describe("config persistence listener", () => {
         const store = testStore({ proxy_service: "initial" });
 
         store.dispatch(setConfig({ name: "proxy_service", value: "newer-optimistic" }));
-        store.dispatch(serverConfigSnapshotReceived({
-            mode: "legacy",
-            items: [{ name: "proxy_service", value: "latest-server-truth", saveToDb: false }],
-            advanceRevision: true
-        }));
+        store.dispatch(acceptedSnapshot(1, [
+            { name: "proxy_service", value: "latest-server-truth", saveToDb: false }
+        ]));
         write.reject(new Error("write rejected"));
         await flushEffects();
 
@@ -373,11 +385,7 @@ describe("config persistence listener", () => {
             store.dispatch({ type: setConfig.type, payload: item } as never);
         }
         store.dispatch({ type: setConfigBulk.type, payload: staleItems } as never);
-        store.dispatch(serverConfigSnapshotReceived({
-            mode: "legacy",
-            items: staleItems as never,
-            advanceRevision: true
-        }));
+        store.dispatch(acceptedSnapshot(1, staleItems as never));
         await flushEffects();
 
         expect(store.getState().config).toEqual({});
@@ -398,11 +406,7 @@ describe("config persistence listener", () => {
             store.dispatch({ type: setConfig.type, payload: item } as never);
         }
         store.dispatch({ type: setConfigBulk.type, payload: staleItems } as never);
-        store.dispatch(serverConfigSnapshotReceived({
-            mode: "legacy",
-            items: staleItems as never,
-            advanceRevision: true
-        }));
+        store.dispatch(acceptedSnapshot(1, staleItems as never));
         await flushEffects();
 
         expect(store.getState().config).toEqual({});
