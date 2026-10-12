@@ -529,6 +529,33 @@ describe("versioned authority", () => {
         }
     });
 
+    it("rolls a failed save back 15 s after its reread request, even when it joined a reread still running", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            // Another reread is already running when the failed save asks for one, and no read ever answers.
+            mockGetConfigSnapshot
+                .mockReturnValueOnce(new Promise(() => undefined))
+                .mockReturnValueOnce(new Promise(() => undefined));
+            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+            await vi.advanceTimersByTimeAsync(5_000);
+
+            mockUpdateConfig.mockRejectedValueOnce(new Error("write rejected"));
+            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            // At 15 s the first read gives up and the shared reread starts its second read, which
+            // would give up only at 30 s. The failed save must not wait for that.
+            await vi.advanceTimersByTimeAsync(14_999);
+            expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+
+            await vi.advanceTimersByTimeAsync(1);
+            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+            expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("confirms a write with one POST, then one reread that supplies the other fields", async () => {
         const post = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(post.promise);
