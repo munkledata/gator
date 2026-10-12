@@ -1226,6 +1226,19 @@ export interface ActionOperationDeps {
 /**
  * Wrap a send handler body so a retried request with the same `tempGuid` replays the first ack
  * rather than sending twice. No tempGuid (or no cache wired) → run the body directly, unchanged.
+ *
+ * A body whose send fails calls `lease.retainRejection()` when the send may still have happened.
+ * That holds the key, so a retry with the same tempGuid is refused instead of sending again. The
+ * bodies below use three different rules for this on purpose, so a new body should copy the rule
+ * of the sibling it most resembles:
+ * - MessageSender sends (send-message's reply branch, send-contact's iMessage branch and
+ *   send-location) hold the key when `messageDispatchMayHaveOccurred(error)` is true.
+ * - Dedicated helper commands (send-imessage-effect, -mention and -formatted-message,
+ *   rename-imessage-group, add/remove-imessage-group-participant, leave-chat and
+ *   remove-group-icon) hold it only for that command's own outcome-unknown error.
+ * - send-imessage-text holds it for every error except its three pre-dispatch errors (invalid
+ *   target, unavailable, rejected) and reports the others as outcome unknown.
+ * Bodies that pass the lease to a gateway `dispatch` follow the rules in MessagingGateway.ts.
  */
 function withIdempotency<T>(
     deps: ActionOperationDeps,
