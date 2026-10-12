@@ -25,7 +25,6 @@ vi.mock("lib/adminContractClient", () => ({
 vi.mock("./utils/IpcUtils", () => ({
     checkPermissions: vi.fn(),
     getAlerts: vi.fn(),
-    getConfig: vi.fn(),
     getDevices: vi.fn(),
     getPrivateApiRequirements: vi.fn(),
     updateConfig: vi.fn()
@@ -36,15 +35,12 @@ import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubble
 import {
     checkPermissions,
     getAlerts,
-    getConfig,
     getDevices,
     getPrivateApiRequirements,
     updateConfig
 } from "./utils/IpcUtils";
-import { ApiError } from "lib/apiClient";
 import { listWebhooks } from "./utils/WebhooksApi";
 import BootstrapReducer, {
-    acceptLiveConfigSnapshot,
     acceptLiveVersionedConfigSnapshot,
     bootstrapApplication,
     BOOTSTRAP_RESOURCE_TIMEOUT_MS,
@@ -64,7 +60,6 @@ import NotificationsReducer, { add as addAlertLocally, addAll as addAlertsLocall
 import RuntimeStatusReducer from "./slices/RuntimeStatusSlice";
 import WebhooksReducer from "./slices/WebhooksSlice";
 
-const mockGetConfig = vi.mocked(getConfig);
 const mockGetDevices = vi.mocked(getDevices);
 const mockGetAlerts = vi.mocked(getAlerts);
 const mockGetPrivateApiRequirements = vi.mocked(getPrivateApiRequirements);
@@ -91,25 +86,6 @@ const validConfigSnapshot = () =>
             webpush: { enabled: false }
         }
     }) satisfies Partial<ConfigValueMap>;
-
-const canonicalConfigSnapshot = () => ({
-    configSchemaVersion: 1,
-    setupState: "complete",
-    socketPort: 2468,
-    serverAddress: "https://example.test",
-    autoCaffeinate: true,
-    enablePrivateApi: false,
-    tunnelProvider: "lan",
-    tlsEnabled: true,
-    rcsEnabled: false,
-    messageBackupEnabled: true,
-    tutorialIsDone: true,
-    notifications: {
-        defaultProvider: "fcm",
-        fcm: { enabled: true },
-        webpush: { enabled: false }
-    }
-});
 
 const alertSnapshot = (id: string, message: string, created: number) => ({
     id,
@@ -139,6 +115,16 @@ const versionedSnapshot = (
 ): ConfigSnapshotResult => ({
     authority: { generation, revision },
     config: { ...SANITIZED_CONFIG_FIXTURE, ...overrides }
+});
+
+// The default startup read: revision 1 of generation A, for a Mac that finished setup.
+const startupSnapshot = (): ConfigSnapshotResult =>
+    versionedSnapshot(GEN_A, 1, { setupState: "complete", tutorialIsDone: true, tutorial_is_done: true });
+
+// A snapshot that also carries a field this dashboard does not know.
+const withUnknownField = (snapshot: ConfigSnapshotResult): ConfigSnapshotResult => ({
+    ...snapshot,
+    config: { ...snapshot.config, removed_plugin_setting: "stale" } as ConfigSnapshotResult["config"]
 });
 
 const makeStore = () => {
@@ -173,9 +159,7 @@ const deferred = <T>() => {
 beforeEach(() => {
     vi.resetAllMocks();
     mockIsAdminRouteBridgeAvailable.mockReturnValue(true);
-    mockGetConfigSnapshot.mockRejectedValue(new ApiError("legacy config route missing", 404));
-    mockAdminGetConfig.mockResolvedValue(validConfigSnapshot());
-    mockGetConfig.mockResolvedValue(validConfigSnapshot());
+    mockGetConfigSnapshot.mockResolvedValue(startupSnapshot());
     mockGetDevices.mockResolvedValue([]);
     mockGetAlerts.mockResolvedValue([]);
     mockGetPrivateApiRequirements.mockResolvedValue([]);
@@ -190,8 +174,8 @@ afterEach(() => {
 
 describe("application bootstrap coordinator", () => {
     it("starts every resource once under Strict Mode and withholds setup state until config is ready", async () => {
-        const config = deferred<ReturnType<typeof validConfigSnapshot>>();
-        mockGetConfig.mockReturnValueOnce(config.promise);
+        const config = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(config.promise);
         const store = makeStore();
 
         const first = store.dispatch(bootstrapApplication());
@@ -201,13 +185,13 @@ describe("application bootstrap coordinator", () => {
         expect(selectBootstrapPhase(store.getState())).toBe("loading");
         expect(store.getState().config.setup_state).toBeUndefined();
         expect(store.getState().config.tutorial_is_done).toBeUndefined();
-        expect(mockGetConfig).toHaveBeenCalledTimes(1);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
         expect(mockGetDevices).toHaveBeenCalledTimes(1);
         expect(mockGetAlerts).toHaveBeenCalledTimes(1);
         expect(mockListWebhooks).toHaveBeenCalledTimes(1);
         expect(mockGetPrivateApiRequirements).toHaveBeenCalledTimes(1);
         expect(mockCheckPermissions).toHaveBeenCalledTimes(1);
-        config.resolve(validConfigSnapshot());
+        config.resolve(startupSnapshot());
         await Promise.all([first, strictModeReplay]);
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
@@ -217,7 +201,15 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("normalizes the first-class REST response before configuration enters dashboard state", async () => {
-        mockGetConfig.mockResolvedValueOnce(canonicalConfigSnapshot());
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 1, {
+                setupState: "complete",
+                socketPort: 2468,
+                serverAddress: "https://example.test",
+                tutorialIsDone: true,
+                tutorial_is_done: true
+            })
+        );
         const store = makeStore();
 
         await store.dispatch(bootstrapApplication());
@@ -237,15 +229,16 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("starts normally with reviewed historical config aliases and nullable proxy state", async () => {
-        mockGetConfig.mockResolvedValueOnce({
-            ...canonicalConfigSnapshot(),
-            autoStartMethod: "unset",
-            tunnelProvider: "lan",
-            proxyService: "Zrok",
-            auto_start_method: "launch-agent",
-            tunnel_provider: "cloudflare",
-            proxy_service: null
-        });
+        mockGetConfigSnapshot.mockResolvedValueOnce(
+            versionedSnapshot(GEN_A, 1, {
+                autoStartMethod: "unset",
+                tunnelProvider: "lan",
+                proxyService: "Zrok",
+                auto_start_method: "launch-agent",
+                tunnel_provider: "cloudflare",
+                proxy_service: null
+            })
+        );
         const store = makeStore();
 
         await store.dispatch(bootstrapApplication());
@@ -264,11 +257,9 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("blocks onboarding when the server returns a future config version", async () => {
-        mockGetConfig.mockResolvedValueOnce({
-            ...validConfigSnapshot(),
-            config_schema_version: 2,
-            setup_state: "required",
-            tutorial_is_done: false
+        mockGetConfigSnapshot.mockResolvedValueOnce({
+            authority: { generation: GEN_A, revision: 1 },
+            config: { ...SANITIZED_CONFIG_FIXTURE, configSchemaVersion: 2 }
         });
         const store = makeStore();
 
@@ -281,16 +272,16 @@ describe("application bootstrap coordinator", () => {
         expect(store.getState().config.tutorial_is_done).toBeUndefined();
     });
 
-    it.each(["config_schema_version", "setup_state"] as const)(
+    it.each([
+        ["config_schema_version", "configSchemaVersion"],
+        ["setup_state", "setupState"]
+    ] as const)(
         "blocks onboarding when authoritative metadata %s is missing despite the legacy tutorial value",
-        async missingKey => {
-            const snapshot = {
-                ...validConfigSnapshot(),
-                setup_state: "required",
-                tutorial_is_done: false
-            };
-            Reflect.deleteProperty(snapshot, missingKey);
-            mockGetConfig.mockResolvedValueOnce(snapshot);
+        async (_dashboardKey, snapshotKey) => {
+            // The shared fixture has setup "required" and tutorial_is_done false.
+            const snapshot = versionedSnapshot(GEN_A, 1);
+            Reflect.deleteProperty(snapshot.config, snapshotKey);
+            mockGetConfigSnapshot.mockResolvedValueOnce(snapshot);
             const store = makeStore();
 
             await store.dispatch(bootstrapApplication());
@@ -312,7 +303,7 @@ describe("application bootstrap coordinator", () => {
         await store.dispatch(bootstrapApplication());
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
-        expect(mockGetConfig).toHaveBeenCalledTimes(1);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
         expect(mockGetAlerts).toHaveBeenCalledTimes(1);
         expect(mockGetDevices).not.toHaveBeenCalled();
     });
@@ -675,7 +666,7 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("blocks on a config failure, then retries only that resource", async () => {
-        mockGetConfig.mockRejectedValueOnce(new Error("private transport detail"));
+        mockGetConfigSnapshot.mockRejectedValueOnce(new Error("private transport detail"));
         const store = makeStore();
 
         await store.dispatch(bootstrapApplication());
@@ -688,23 +679,18 @@ describe("application bootstrap coordinator", () => {
         await store.dispatch(bootstrapApplication(["config"]));
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
-        expect(mockGetConfig).toHaveBeenCalledTimes(2);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
         expect(mockGetDevices).toHaveBeenCalledTimes(1);
     });
 
     it("recovers a failed config load from a valid live snapshot without another read", async () => {
-        mockGetConfig.mockRejectedValueOnce(new Error("temporary startup failure"));
+        mockGetConfigSnapshot.mockRejectedValueOnce(new Error("temporary startup failure"));
         const store = makeStore();
 
         await store.dispatch(bootstrapApplication());
         expect(selectBootstrapPhase(store.getState())).toBe("error");
 
-        store.dispatch(
-            acceptLiveConfigSnapshot({
-                ...validConfigSnapshot(),
-                socket_port: 4321
-            })
-        );
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })));
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(store.getState().config.socket_port).toBe(4321);
@@ -714,23 +700,18 @@ describe("application bootstrap coordinator", () => {
             error: null,
             diagnostics: []
         });
-        expect(mockGetConfig).toHaveBeenCalledTimes(1);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
     });
 
     it("uses a valid live snapshot received before bootstrap and loads only untouched resources", async () => {
         const store = makeStore();
-        store.dispatch(
-            acceptLiveConfigSnapshot({
-                ...validConfigSnapshot(),
-                socket_port: 4321
-            })
-        );
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })));
 
         await store.dispatch(bootstrapApplication());
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(store.getState().config.socket_port).toBe(4321);
-        expect(mockGetConfig).not.toHaveBeenCalled();
+        expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
         expect(mockGetDevices).toHaveBeenCalledTimes(1);
         expect(mockGetAlerts).toHaveBeenCalledTimes(1);
         expect(mockListWebhooks).toHaveBeenCalledTimes(1);
@@ -739,22 +720,20 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("keeps a newer live snapshot when an older startup read resolves", async () => {
-        const startupConfig = deferred<ReturnType<typeof validConfigSnapshot>>();
-        mockGetConfig.mockReturnValueOnce(startupConfig.promise);
+        const startupConfig = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(startupConfig.promise);
         const store = makeStore();
 
         const first = store.dispatch(bootstrapApplication());
         const strictModeReplay = store.dispatch(bootstrapApplication());
         await Promise.resolve();
         store.dispatch(
-            acceptLiveConfigSnapshot({
-                ...validConfigSnapshot(),
-                socket_port: 4321,
-                removed_plugin_setting: "stale"
-            })
+            acceptLiveVersionedConfigSnapshot(withUnknownField(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })))
         );
 
-        startupConfig.resolve({ ...validConfigSnapshot(), socket_port: 9999 });
+        // The startup read was sent first but answers last. Its later revision is on purpose: the
+        // revision check alone would accept it, so only the startup fence keeps the live snapshot.
+        startupConfig.resolve(versionedSnapshot(GEN_A, 3, { socketPort: 9999 }));
         await Promise.all([first, strictModeReplay]);
 
         expect(store.getState().config.socket_port).toBe(4321);
@@ -762,24 +741,19 @@ describe("application bootstrap coordinator", () => {
         expect(store.getState().bootstrap.resources.config).toMatchObject({
             status: "degraded",
             error: null,
-            diagnostics: ["Ignored 1 unsupported config-update field"]
+            diagnostics: ["Ignored 1 unsupported config-snapshot field"]
         });
-        expect(mockGetConfig).toHaveBeenCalledTimes(1);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
     });
 
     it("keeps a newer live snapshot when an older startup read rejects", async () => {
-        const startupConfig = deferred<ReturnType<typeof validConfigSnapshot>>();
-        mockGetConfig.mockReturnValueOnce(startupConfig.promise);
+        const startupConfig = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(startupConfig.promise);
         const store = makeStore();
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await Promise.resolve();
-        store.dispatch(
-            acceptLiveConfigSnapshot({
-                ...validConfigSnapshot(),
-                socket_port: 4321
-            })
-        );
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })));
         startupConfig.reject(new Error("stale startup failure"));
         await bootstrap;
 
@@ -794,17 +768,12 @@ describe("application bootstrap coordinator", () => {
 
     it("keeps a newer live snapshot when an older startup read times out", async () => {
         vi.useFakeTimers();
-        mockGetConfig.mockReturnValueOnce(new Promise(() => undefined));
+        mockGetConfigSnapshot.mockReturnValueOnce(new Promise(() => undefined));
         const store = makeStore();
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await Promise.resolve();
-        store.dispatch(
-            acceptLiveConfigSnapshot({
-                ...validConfigSnapshot(),
-                socket_port: 4321
-            })
-        );
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })));
         await vi.advanceTimersByTimeAsync(BOOTSTRAP_RESOURCE_TIMEOUT_MS);
         await bootstrap;
 
@@ -818,20 +787,26 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("does not let an invalid live snapshot fence a valid startup response", async () => {
-        const startupConfig = deferred<ReturnType<typeof validConfigSnapshot>>();
-        mockGetConfig.mockReturnValueOnce(startupConfig.promise);
+        const startupConfig = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(startupConfig.promise);
         const store = makeStore();
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await Promise.resolve();
-        store.dispatch(acceptLiveConfigSnapshot({ socket_port: 4321 }));
-
-        expect(store.getState().bootstrap.configRevision).toBe(0);
-        expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
-            "startup.config.invalid_update_ignored"
+        store.dispatch(
+            acceptLiveVersionedConfigSnapshot({
+                authority: { generation: GEN_A, revision: 2 },
+                config: { socket_port: 4321 }
+            } as never)
         );
 
-        startupConfig.resolve(validConfigSnapshot());
+        expect(store.getState().bootstrap.configRevision).toBe(0);
+        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(0);
+        expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
+            "startup.config.invalid_versioned_update_ignored"
+        );
+
+        startupConfig.resolve(startupSnapshot());
         await bootstrap;
 
         expect(store.getState().config.socket_port).toBe(1234);
@@ -910,10 +885,10 @@ describe("application bootstrap coordinator", () => {
 
     it("times out a hung config read and ignores its result after a successful retry", async () => {
         vi.useFakeTimers();
-        const lateConfig = deferred<ReturnType<typeof validConfigSnapshot>>();
-        mockGetConfig
+        const lateConfig = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot
             .mockReturnValueOnce(lateConfig.promise)
-            .mockResolvedValueOnce({ ...validConfigSnapshot(), socket_port: 5678 });
+            .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { socketPort: 5678 }));
         const store = makeStore();
 
         const firstAttempt = store.dispatch(bootstrapApplication());
@@ -930,7 +905,9 @@ describe("application bootstrap coordinator", () => {
         expect(store.getState().config.socket_port).toBe(5678);
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
 
-        lateConfig.resolve({ ...validConfigSnapshot(), socket_port: 9999 });
+        // The late answer's later revision is on purpose: the revision check alone would accept it,
+        // so only the timed-out read's cancellation keeps it out.
+        lateConfig.resolve(versionedSnapshot(GEN_A, 3, { socketPort: 9999 }));
         await Promise.resolve();
         await Promise.resolve();
 
@@ -959,10 +936,7 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("quarantines unknown config fields and reports the otherwise usable snapshot as degraded", async () => {
-        mockGetConfig.mockResolvedValueOnce({
-            ...validConfigSnapshot(),
-            removed_plugin_setting: "stale"
-        });
+        mockGetConfigSnapshot.mockResolvedValueOnce(withUnknownField(startupSnapshot()));
         const store = makeStore();
 
         await store.dispatch(bootstrapApplication());
@@ -976,13 +950,10 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("retains the last validated config when a degraded-state retry fails", async () => {
-        mockGetConfig.mockResolvedValueOnce({
-            ...validConfigSnapshot(),
-            removed_plugin_setting: "stale"
-        });
+        mockGetConfigSnapshot.mockResolvedValueOnce(withUnknownField(startupSnapshot()));
         const store = makeStore();
         await store.dispatch(bootstrapApplication());
-        mockGetConfig.mockRejectedValueOnce(new Error("temporary failure"));
+        mockGetConfigSnapshot.mockRejectedValueOnce(new Error("temporary failure"));
 
         await store.dispatch(bootstrapApplication(["config"]));
 
@@ -996,16 +967,13 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("does not let a config retry overwrite a newer pending dashboard edit", async () => {
-        mockGetConfig.mockResolvedValueOnce({
-            ...validConfigSnapshot(),
-            removed_plugin_setting: "stale"
-        });
+        mockGetConfigSnapshot.mockResolvedValueOnce(withUnknownField(startupSnapshot()));
         const store = makeStore();
         await store.dispatch(bootstrapApplication());
 
-        const retrySnapshot = deferred<ReturnType<typeof validConfigSnapshot>>();
+        const retrySnapshot = deferred<ConfigSnapshotResult>();
         const pendingWrite = deferred<Partial<ConfigValueMap>>();
-        mockGetConfig.mockReturnValueOnce(retrySnapshot.promise);
+        mockGetConfigSnapshot.mockReturnValueOnce(retrySnapshot.promise);
         mockUpdateConfig.mockReturnValueOnce(pendingWrite.promise);
 
         const retry = store.dispatch(bootstrapApplication(["config"]));
@@ -1015,15 +983,21 @@ describe("application bootstrap coordinator", () => {
         });
         expect(store.getState().configMutations.socket_port?.status).toBe("pending");
 
-        retrySnapshot.resolve({ ...validConfigSnapshot(), socket_port: 2222 });
+        retrySnapshot.resolve(versionedSnapshot(GEN_A, 2, { socketPort: 2222 }));
         await retry;
 
         expect(store.getState().config.socket_port).toBe(7777);
         expect(store.getState().bootstrap.resources.config.status).toBe("ready");
 
+        // Once the write is confirmed, the dashboard rereads the versioned snapshot, which now
+        // holds the saved value.
+        mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { socketPort: 7777 }));
         pendingWrite.resolve({ ...validConfigSnapshot(), socket_port: 7777 });
         await vi.waitFor(() => {
             expect(store.getState().configMutations.socket_port?.status).toBe("confirmed");
+        });
+        await vi.waitFor(() => {
+            expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
         });
         expect(store.getState().config.socket_port).toBe(7777);
     });
@@ -1047,8 +1021,7 @@ describe("application bootstrap coordinator", () => {
 });
 
 describe("versioned config authority (the path production uses)", () => {
-    // The tests above answer the snapshot route with 404 to reach the legacy path. A shipped
-    // daemon always serves it, so production takes this path. Here startup reads revision 4.
+    // How authority moves after startup. Here startup reads revision 4.
     beforeEach(() => {
         mockGetConfigSnapshot.mockResolvedValue(versionedSnapshot(GEN_A, 4, { socketPort: 2468 }));
     });
@@ -1064,7 +1037,6 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
-        expect(mockGetConfig).not.toHaveBeenCalled();
         expect(mockAdminGetConfig).not.toHaveBeenCalled();
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(store.getState().config.socket_port).toBe(2468);
@@ -1127,13 +1099,11 @@ describe("versioned config authority (the path production uses)", () => {
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
     });
 
-    it("never lets a legacy event replace versioned authority", async () => {
+    it("never lets a legacy-mode snapshot replace versioned authority", async () => {
         const store = await bootstrapVersioned();
         const startingConfigRevision = store.getState().bootstrap.configRevision;
 
-        // The live legacy event a v2 daemon still sends, then the same downgrade sent straight
-        // to the reducer and the persistence listener.
-        store.dispatch(acceptLiveConfigSnapshot({ ...validConfigSnapshot(), socket_port: 4321 }));
+        // A legacy-mode snapshot sent straight to the reducer and the persistence listener.
         store.dispatch(
             serverConfigSnapshotReceived({
                 mode: "legacy",

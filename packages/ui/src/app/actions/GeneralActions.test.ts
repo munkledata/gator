@@ -27,19 +27,6 @@ const mockInvoke = vi.mocked(invoke);
 const requestMock = vi.mocked(apiClient.request);
 const updateConfigMock = vi.mocked(updateConfig);
 
-const legacyState = () => ({
-    bootstrap: {
-        configAuthorityMode: "legacy" as const,
-        configLegacyCompatibilityConfirmed: true,
-        configAuthorityRereadInFlight: false,
-        configRevision: 0
-    },
-    config: { setup_state: "required" as "complete" | "required" }
-});
-
-const runToggle = (toggle: boolean, state: ReturnType<typeof legacyState>) =>
-    toggleTutorialCompleted(toggle)(vi.fn() as never, () => state as never, undefined);
-
 // One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
 const GEN_A = "11111111-1111-4111-8111-111111111111";
 
@@ -90,18 +77,18 @@ beforeEach(() => {
 
 describe("GeneralActions", () => {
     it("toggleTutorialCompleted writes the authoritative setup state", async () => {
-        const state = legacyState();
-        updateConfigMock.mockImplementation(async patch => {
-            state.config.setup_state = patch.setup_state as "complete" | "required";
-            state.bootstrap.configRevision += 1;
-            return { setup_state: state.config.setup_state } as never;
-        });
+        const store = versionedStore();
+        updateConfigMock.mockImplementation(async patch => ({ setup_state: patch.setup_state }) as never);
 
-        await runToggle(true, state);
+        mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { setupState: "complete" }));
+        await runVersionedToggle(true, store);
         expect(updateConfigMock).toHaveBeenCalledWith({ setup_state: "complete" });
+        expect(store.getState().config.setup_state).toBe("complete");
 
-        await runToggle(false, state);
+        mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { setupState: "required" }));
+        await runVersionedToggle(false, store);
         expect(updateConfigMock).toHaveBeenLastCalledWith({ setup_state: "required" });
+        expect(store.getState().config.setup_state).toBe("required");
         expect(requestMock).not.toHaveBeenCalled();
         expect(mockInvoke).not.toHaveBeenCalled();
     });
@@ -111,12 +98,13 @@ describe("GeneralActions", () => {
         ["wrong", { setup_state: "required" }],
         ["malformed", { setup_state: 1 }]
     ])("rejects a %s successful response that does not confirm completion", async (_label, result) => {
-        const state = legacyState();
+        const store = versionedStore();
         updateConfigMock.mockResolvedValueOnce(result as never);
 
-        await expect(runToggle(true, state)).rejects.toThrow(
+        await expect(runVersionedToggle(true, store)).rejects.toThrow(
             "The server did not confirm the requested setup state"
         );
+        expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
     });
 
     it("resetApp invokes reset-app", async () => {
