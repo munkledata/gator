@@ -48,18 +48,19 @@ export interface BackendOperationCapabilityAvailability {
 
 export interface BackendOperationRuntimeOptions {
     backendLogging: Pick<BackendLoggingComposition, "activateRuntime">;
-    readPersistAllLogs: () => boolean;
+    /** The persistLogs setting at startup: whether bbd.log also keeps lines below warning level. */
+    persistAllLogs: boolean;
     configStore: ConfigStore;
     configService: ConfigService;
     configBus: Pick<EventBus<ConfigEvents>, "on">;
     /** Stored password changes revoke sockets only when no fixed runtime password overrides them. */
     revokeSharedPasswordSocketsOnPasswordChange: boolean;
-    readNotificationsConfig: () => NotificationsConfig;
+    notificationsConfig: NotificationsConfig;
     port: number;
     logger: Logger;
-    readFirebaseSetupFetch: () => OAuthFetch | undefined;
-    readFcmFetch: () => FcmFetch | undefined;
-    readFcmSign: () => JwtSigner | undefined;
+    firebaseSetupFetch: OAuthFetch | undefined;
+    fcmFetch: FcmFetch | undefined;
+    fcmSign: JwtSigner | undefined;
     webPushTestFetch: TestOnlyWebPushFetch | undefined;
     webPushTestResolver: OutboundResolver | undefined;
     urlPreviewProxy?: UrlPreviewProxy;
@@ -71,7 +72,7 @@ export interface BackendOperationRuntimeOptions {
     registerEagerResource: (resource: BackendCompositionResource) => void;
     logBuffer: LogBuffer;
     fileLogSink: FileLogSink;
-    readCloudflareDdnsFetch: () => DdnsFetch | undefined;
+    cloudflareDdnsFetch: DdnsFetch | undefined;
     access: Pick<BackendAccessComposition, "auth" | "downloadGrants" | "deviceCredentials">;
     readModel: BackendReadModelComposition;
     writePath: BackendWritePathComposition;
@@ -124,19 +125,19 @@ export function composeBackendOperationRuntime(
 
     // Switch logging to its runtime mode. From now on, lines below warning level also go to bbd.log
     // when the persistLogs setting is on, and every line also goes to the onRendererLog callback, if set.
-    options.backendLogging.activateRuntime(options.readPersistAllLogs());
+    options.backendLogging.activateRuntime(options.persistAllLogs);
 
     const notifications = composeNotifications({
         configStore: options.configStore,
         configService: options.configService,
-        initialConfig: options.readNotificationsConfig(),
+        initialConfig: options.notificationsConfig,
         redirectUri: `http://127.0.0.1:${options.port}/oauth/callback`,
         emitToAuthed,
         emitConfig: emitToAuthed,
         logger: options.logger,
-        firebaseSetupFetch: options.readFirebaseSetupFetch(),
-        fcmFetch: options.readFcmFetch(),
-        fcmSign: options.readFcmSign(),
+        firebaseSetupFetch: options.firebaseSetupFetch,
+        fcmFetch: options.fcmFetch,
+        fcmSign: options.fcmSign,
         readServerInstallationId: () => options.access.deviceCredentials.serverInstallationId(),
         webPushTestFetch: options.webPushTestFetch,
         webPushTestResolver: options.webPushTestResolver,
@@ -183,11 +184,10 @@ export function composeBackendOperationRuntime(
     const rcsSender = rcsOutbound.sender;
     const emitRcsSendError = rcsOutbound.emitSendError;
 
-    // Read the optional process-owned fetch seam only at DDNS's established construction point.
     const ddns = composeCloudflareDdns({
         configStore: options.configStore,
         logger: options.logger,
-        fetch: options.readCloudflareDdnsFetch()
+        fetch: options.cloudflareDdnsFetch
     });
     const { privateApi, attachmentWrites } = options.writePath;
     const { sender } = privateApi;
