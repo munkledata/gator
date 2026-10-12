@@ -504,6 +504,44 @@ test("narrow group leave replaces the legacy route with a strict durable REST co
     }
 });
 
+test("the nine narrow iMessage commands apply the same required-tempGuid rule", async t => {
+    const sender = new MessageSender(
+        new FakeTransport(),
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const boundMessage = "tempGuid must be well-formed UTF-8 up to 256 bytes";
+    for (const name of [
+        "send-imessage-effect",
+        "send-imessage-mention",
+        "send-imessage-formatted-message",
+        "send-imessage-text",
+        "rename-imessage-group",
+        "add-imessage-group-participant",
+        "remove-imessage-group-participant",
+        "leave-chat",
+        "remove-group-icon"
+    ]) {
+        await t.test(name, () => {
+            const input = operations.find(operation => operation.name === name)!.input;
+            // The other fields are left out on purpose; only the tempGuid issue is checked here.
+            const tempGuidIssues = (tempGuid: string): string[] => {
+                const parsed = input.safeParse({ tempGuid });
+                if (parsed.success) assert.fail("an input without its required fields was accepted");
+                return parsed.error.issues
+                    .filter(issue => issue.path[0] === "tempGuid")
+                    .map(issue => (issue.code === "custom" ? issue.message : issue.code));
+            };
+            assert.deepEqual(tempGuidIssues(""), ["too_small"], "an empty tempGuid is refused");
+            assert.deepEqual(tempGuidIssues("\ud800"), [boundMessage], "malformed UTF-8 is refused");
+            assert.deepEqual(tempGuidIssues("x".repeat(257)), [boundMessage], "257 bytes are refused");
+            assert.deepEqual(tempGuidIssues("x".repeat(256)), [], "exactly 256 bytes are accepted");
+        });
+    }
+});
+
 test("unsupported RCS mutations fail before iMessage dispatch when the bridge is disabled or unwired", async () => {
     type UnsupportedMutationName = Exclude<
         keyof typeof UNSUPPORTED_RCS_ACTION_ERRORS,
