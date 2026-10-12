@@ -18,7 +18,12 @@ import { sanitizeConfig } from "../src/config/sanitize";
 // rules (configFields.ts and client.ts) are checked against the same contract in
 // packages/admin-contract/test/validationParity.test.ts.
 
-/** Values tried for every setting: each type, every enum member and both edges of every number range. */
+/**
+ * Values tried for every setting: each type, every enum member and both edges of every number range.
+ * This list is written by hand, and a value that is not listed is never tried as a probe. So when
+ * configSchema.ts gains an enum value or a new number range, add it here too; otherwise a value that
+ * only the daemon accepts can slip through unnoticed.
+ */
 const PROBE_VALUES: readonly unknown[] = [
     ...[undefined, null, true, false, "", "x", {}, []],
     ...["required", "complete"], // setupState
@@ -27,7 +32,9 @@ const PROBE_VALUES: readonly unknown[] = [
     ...["self-signed", "letsencrypt", "custom"], // tlsMode
     ...["folder", "smb"], // messageBackupDestinationType
     ...["hourly", "daily", "weekly"], // messageBackupInterval
-    ...["fcm", "webpush", "unifiedpush"], // notifications.defaultProvider; "unifiedpush" is retired
+    // Notification provider names, tried only as whole setting values ("unifiedpush" is retired). They never
+    // reach notifications.defaultProvider, which is covered by {} (default "fcm") and the two objects below.
+    ...["fcm", "webpush", "unifiedpush"],
     ...[-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY], // not positive whole numbers
     ...[0, 1, Number.MAX_SAFE_INTEGER], // rcsDiscoveryMinutes and messageBackupRetainSnapshots: 1 and up
     ...[239, 240], // rcsPingMinutes: 1 to 239
@@ -68,7 +75,7 @@ function keptAsWritten(config: Config, key: string, value: unknown): boolean {
     return Object.hasOwn(config, key) && isDeepStrictEqual((config as Record<string, unknown>)[key], value);
 }
 
-test("every value the daemon can store for a setting still passes the config response contract", () => {
+test("each probe value the daemon accepts for a setting keeps the config response within the contract", () => {
     const refused: string[] = [];
     const keysNeverKeptAsWritten = new Set<string>(ACCEPTED_CONFIG_PATCH_KEYS);
     // ACCEPTED_CONFIG_PATCH_KEYS is every key the daemon's config parser lets through.
@@ -89,7 +96,7 @@ test("every value the daemon can store for a setting still passes the config res
         }
     }
 
-    assert.deepEqual(refused, [], "the daemon stores these values, but the config response contract refuses them");
+    assert.deepEqual(refused, [], "the daemon accepts these values, but its config response then fails the contract");
     // Without this, a setting whose type matches no probe value would pass without being checked.
     // undefined never counts: the daemon clears the setting, uses its default or refuses it.
     assert.deepEqual([...keysNeverKeptAsWritten], [], "add a probe value that these settings store unchanged");
