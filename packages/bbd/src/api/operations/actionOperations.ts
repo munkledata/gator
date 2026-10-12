@@ -36,7 +36,7 @@ import {
 import { isRcsChatGuid, rcsChatGuid } from "../../rcs/rcsMapping";
 import { isRcsProviderEpoch, RCS_MESSAGE_GUID_PREFIX } from "../../rcs/rcsProviderIdentity";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
-import type { RcsMediaDispatchGate } from "../attachmentUploadRoutes";
+import type { RcsMediaDispatchGate } from "../../rcs/rcsMediaDispatchGate";
 import { RcsUnavailableError } from "./rcsOperations";
 import { IMessageNewChatInputSchema } from "../../private-api/IMessageNewChatCreator";
 import {

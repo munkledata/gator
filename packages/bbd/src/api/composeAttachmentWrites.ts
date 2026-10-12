@@ -1,9 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import type { Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
+import { RcsMediaDispatchGate } from "../rcs/rcsMediaDispatchGate";
 import {
     mountAttachmentUploadRoute,
-    RcsMediaDispatchGate,
     SecureBufferedAttachmentStager,
     stagingSweepAgeMsForUploadTimeout,
     type AttachmentUploadDeps,

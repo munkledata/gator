@@ -5,13 +5,12 @@ import path from "node:path";
 import Fastify from "fastify";
 import fastifyMultipart from "@fastify/multipart";
 import {
-    base64EncodedByteLength,
     mountAttachmentUploadRoute,
-    RcsMediaDispatchGate,
     UploadConcurrencyGate,
     UploadStagingError,
     type UploadStagingReservation
 } from "../../src/api/attachmentUploadRoutes";
+import { base64EncodedByteLength, RcsMediaDispatchGate } from "../../src/rcs/rcsMediaDispatchGate";
 import { createConsoleLogger } from "../../src/core/logger";
 import { MessageSender } from "../../src/messaging/MessageSender";
 import { IdempotencyCache } from "../../src/messaging/IdempotencyCache";

@@ -12,13 +12,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
     ATTACHMENT_TEXT_MAX_UTF8_BYTES,
-    base64EncodedByteLength,
-    DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY,
-    DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES,
     mountAttachmentUploadRoute,
-    RCS_MEDIA_MAX_BYTES,
-    RcsMediaDispatchError,
-    RcsMediaDispatchGate,
     SecureBufferedAttachmentStager,
     STAGING_CAPACITY_LOCK_FILE,
     STAGING_COORDINATION_DIRECTORY,
@@ -30,6 +24,14 @@ import {
     UploadStagingSweeper,
     UploadStagingError
 } from "../src/api/attachmentUploadRoutes";
+import {
+    base64EncodedByteLength,
+    DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY,
+    DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES,
+    RCS_MEDIA_MAX_BYTES,
+    RcsMediaDispatchError,
+    RcsMediaDispatchGate
+} from "../src/rcs/rcsMediaDispatchGate";
 import { UploadFileSizeLimitError } from "../src/api/multipartUpload";
 import { composeAttachmentWrites } from "../src/api/composeAttachmentWrites";
 import { mountFastify } from "../src/api/fastifyAdapter";

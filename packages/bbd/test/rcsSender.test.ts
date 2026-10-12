@@ -28,7 +28,7 @@ import type { PrivateApiTransport, TransportRequest, TransportResponse } from ".
 import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
 import { createConsoleLogger } from "../src/core/logger";
 import type { Logger } from "../src/core/logger";
-import { RcsMediaDispatchGate } from "../src/api/attachmentUploadRoutes";
+import { RcsMediaDispatchGate } from "../src/rcs/rcsMediaDispatchGate";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
