@@ -491,10 +491,10 @@ interface ClearedFieldCase {
 }
 
 /**
- * Each row clears one optional config field, or both spellings of one setting. A new optional
- * setting needs a row here. Rows that also set a canonical value check that it commits in the same
- * write. The other optional fields have their own tests in this file: the SMB URL alias, the
- * metadata, tutorial and Zrok-enable fields, and the two credential aliases.
+ * Each row clears one or two optional config fields. A new optional setting needs a row here. Rows
+ * that also set a canonical value check that it commits in the same write. The other optional
+ * fields have their own tests in this file: the SMB URL alias, the metadata, tutorial and
+ * Zrok-enable fields, and the two credential aliases.
  */
 const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
     {
@@ -1104,7 +1104,8 @@ const REJECTED_WRITE_CASES: RejectedWriteCase[] = [
 
 // Each row sends an invalid value together with a new credential. The whole write must be rejected
 // with a ZodError before anything is stored, logged or published. Every row is sent straight to the
-// vault and through ConfigService.update, the production caller, with a post-commit callback.
+// vault and through ConfigService.update with a post-commit callback (ConfigService is the only
+// production code that calls the vault's setConfig).
 test("an invalid optional config value blocks a mixed credential before any Vault or ConfigService effect", async t => {
     for (const row of REJECTED_WRITE_CASES) {
         await t.test(row.name, async () => {
