@@ -726,7 +726,8 @@ const IDEMPOTENCY_OPERATION_ERRORS = [
 ] as const satisfies readonly OperationErrorContract[];
 
 /**
- * Inventory of action handlers that can use the bridge-readiness or idempotency helpers below.
+ * Inventory of action handlers that can use the bridge-readiness or idempotency helpers
+ * (actionOperationErrors below, withIdempotency in actionOperations.ts).
  * Helper arguments are narrowed from this map, while operation metadata is generated from the
  * same source. A newly capable action therefore cannot compile until it joins this inventory, and
  * the contract regression test verifies that every inventoried action publishes the matching
