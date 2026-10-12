@@ -12,6 +12,7 @@ import { serializeMessage } from "../serialize/messageSerializer";
 import {
     assertHandleMatchesPath,
     assertOwnedPath,
+    assertPinnedDirectory,
     assertSingleLinkFile,
     assertTargetUnchanged,
     identityAfterWrite,
@@ -19,13 +20,15 @@ import {
     identityOf,
     isMissing,
     noFollowFlags,
+    openPinnedDirectory,
     removeIfOwned,
     replaceableTargetIdentity,
-    sameIdentity,
     writeComplete,
     type FileCheckErrors,
     type FileHandle,
-    type PathIdentity
+    type OpenDirectoryErrors,
+    type PathIdentity,
+    type PinnedDirectory
 } from "./destinationFs";
 import type { BackupManifest, ChatExportState } from "./manifest";
 
@@ -50,12 +53,15 @@ const CONVERSATION_FILE_ERRORS: FileCheckErrors = {
     writeMadeNoProgress: "Conversation write did not make valid progress."
 };
 
-interface PinnedDirectory {
-    requestedPath: string;
-    canonicalPath: string;
-    identity: PathIdentity;
-    handle: FileHandle;
-}
+/**
+ * The conversation export's wording for its two pinned folders, the backup root and
+ * conversations/, both when it opens them and when it checks them again.
+ */
+const CONVERSATION_DIRECTORY_ERRORS: OpenDirectoryErrors = {
+    notDirectory: "Conversation destination is not a real directory.",
+    moved: "Conversation destination directory changed identity.",
+    changed: "Conversation destination directory changed identity."
+};
 
 interface ConversationDestination {
     root: PinnedDirectory;
@@ -294,11 +300,16 @@ export class ConversationExporter {
 
 async function openConversationDestination(backupRoot: string): Promise<ConversationDestination> {
     const requestedRoot = path.resolve(backupRoot);
-    await fsp.mkdir(requestedRoot, { recursive: true });
-    const root = await openPinnedDirectory(requestedRoot, true);
+    // The backup root is created when missing, and it may be reached through a symbolic link or an
+    // alias such as /var -> /private/var. missingIsNull is false, so this never returns null.
+    const root = (await openPinnedDirectory(
+        requestedRoot,
+        { create: true, missingIsNull: false, allowAlias: true },
+        CONVERSATION_DIRECTORY_ERRORS
+    ))!;
     let conversations: PinnedDirectory | undefined;
     try {
-        await assertPinnedDirectory(root);
+        await assertPinnedDirectory(root, CONVERSATION_DIRECTORY_ERRORS);
         const conversationsPath = path.join(root.canonicalPath, "conversations");
         let createdConversations = false;
         try {
@@ -307,8 +318,20 @@ async function openConversationDestination(backupRoot: string): Promise<Conversa
         } catch (error) {
             if (!isAlreadyExists(error)) throw error;
         }
-        await assertPinnedDirectory(root);
-        conversations = await openPinnedDirectory(conversationsPath, false);
+        await assertPinnedDirectory(root, CONVERSATION_DIRECTORY_ERRORS);
+        // conversations/ was made just above if it was missing. It must be a real folder directly
+        // inside the pinned root: not a symbolic link, and its path already its real path. As above,
+        // this never returns null.
+        conversations = (await openPinnedDirectory(
+            conversationsPath,
+            {
+                create: false,
+                missingIsNull: false,
+                allowAlias: false,
+                notRealPathError: "Conversation destination directory is not a real direct child."
+            },
+            CONVERSATION_DIRECTORY_ERRORS
+        ))!;
         if (path.dirname(conversations.canonicalPath) !== root.canonicalPath) {
             throw new Error("Conversation destination is outside the backup root.");
         }
@@ -341,65 +364,13 @@ async function closeConversationDestination(destination: ConversationDestination
     if (closeError !== undefined) throw closeError;
 }
 
-async function openPinnedDirectory(requestedPath: string, allowRequestedAlias: boolean): Promise<PinnedDirectory> {
-    const canonicalPath = await fsp.realpath(requestedPath);
-    if (!allowRequestedAlias) {
-        const requestedStats = await fsp.lstat(requestedPath, { bigint: true });
-        if (
-            !requestedStats.isDirectory() ||
-            requestedStats.isSymbolicLink() ||
-            canonicalPath !== path.resolve(requestedPath)
-        ) {
-            throw new Error("Conversation destination directory is not a real direct child.");
-        }
-    }
-    const handle = await fsp.open(
-        canonicalPath,
-        noFollowFlags(fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0))
-    );
-    try {
-        const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-            handle.stat({ bigint: true }),
-            fsp.lstat(canonicalPath, { bigint: true }),
-            fsp.realpath(requestedPath)
-        ]);
-        assertDirectory(descriptorStats);
-        assertDirectory(pathStats);
-        const identity = identityOf(descriptorStats);
-        if (currentCanonicalPath !== canonicalPath || !sameIdentity(identity, identityOf(pathStats))) {
-            throw new Error("Conversation destination directory changed identity.");
-        }
-        return { requestedPath, canonicalPath, identity, handle };
-    } catch (error) {
-        await handle.close().catch(() => undefined);
-        throw error;
-    }
-}
-
-async function assertPinnedDirectory(directory: PinnedDirectory): Promise<void> {
-    const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-        directory.handle.stat({ bigint: true }),
-        fsp.lstat(directory.canonicalPath, { bigint: true }),
-        fsp.realpath(directory.requestedPath)
-    ]);
-    assertDirectory(descriptorStats);
-    assertDirectory(pathStats);
-    if (
-        currentCanonicalPath !== directory.canonicalPath ||
-        !sameIdentity(directory.identity, identityOf(descriptorStats)) ||
-        !sameIdentity(directory.identity, identityOf(pathStats))
-    ) {
-        throw new Error("Conversation destination directory changed identity.");
-    }
-}
-
 async function assertConversationDestination(destination: ConversationDestination): Promise<void> {
-    await assertPinnedDirectory(destination.root);
-    await assertPinnedDirectory(destination.conversations);
+    await assertPinnedDirectory(destination.root, CONVERSATION_DIRECTORY_ERRORS);
+    await assertPinnedDirectory(destination.conversations, CONVERSATION_DIRECTORY_ERRORS);
     if (path.dirname(destination.conversations.canonicalPath) !== destination.root.canonicalPath) {
         throw new Error("Conversation destination left the backup root.");
     }
-    await assertPinnedDirectory(destination.root);
+    await assertPinnedDirectory(destination.root, CONVERSATION_DIRECTORY_ERRORS);
 }
 
 async function hasVerifiedConversationFile(
@@ -570,12 +541,6 @@ async function commitConversationFile(
     if (closeError !== undefined) {
         if (renamed) throw new ConversationExportOutcomeUnknownError();
         throw closeError;
-    }
-}
-
-function assertDirectory(stats: fs.BigIntStats): void {
-    if (!stats.isDirectory() || stats.isSymbolicLink()) {
-        throw new Error("Conversation destination is not a real directory.");
     }
 }
 
