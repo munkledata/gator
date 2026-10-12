@@ -137,23 +137,10 @@ interface ExpectedSourceFile {
 export class SourceAccessError extends Error {}
 class SnapshotOutcomeUnknownError extends Error {}
 
-/**
- * Constant-memory, descriptor-owned atomic copy retained as a callable compatibility API.
- * Existing destinations must be safe regular single-link files; they are replaced only after
- * the random exclusive stage has been completely written and flushed.
- */
-export async function copyFileStreaming(src: string, dest: string): Promise<void> {
-    try {
-        await copySnapshotFile(src, dest);
-    } catch (error) {
-        throw publicSnapshotError(error);
-    }
-}
-
 async function copySnapshotFile(
     src: string,
     dest: string,
-    expectedSource?: ExpectedSourceFile
+    expectedSource: ExpectedSourceFile
 ): Promise<number> {
     let root: PinnedDestinationRoot | undefined;
     let sourceHandle: FileHandle | undefined;
@@ -357,7 +344,7 @@ async function assertPinnedDestinationRoot(root: PinnedDestinationRoot): Promise
     }
 }
 
-async function openVerifiedSource(src: string, expected?: ExpectedSourceFile): Promise<OpenSourceFile> {
+async function openVerifiedSource(src: string, expected: ExpectedSourceFile): Promise<OpenSourceFile> {
     const pathStats = await fsp.lstat(src, { bigint: true });
     assertSafeRegularFile(pathStats);
     const handle = await fsp.open(
@@ -371,8 +358,8 @@ async function openVerifiedSource(src: string, expected?: ExpectedSourceFile): P
         if (
             !sameIdentity(identity, identityOf(pathStats)) ||
             descriptorStats.size !== pathStats.size ||
-            (expected !== undefined &&
-                (!sameIdentity(expected.identity, identity) || descriptorStats.size !== expected.size))
+            !sameIdentity(expected.identity, identity) ||
+            descriptorStats.size !== expected.size
         ) {
             throw new Error("Snapshot source changed identity.");
         }
