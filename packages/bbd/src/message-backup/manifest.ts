@@ -9,7 +9,6 @@ import {
     assertOwnedPath,
     assertPinnedDirectory,
     assertSingleLinkFile,
-    assertTargetUnchanged,
     identityAfterWrite,
     identityForCleanup,
     identityOf,
@@ -17,11 +16,12 @@ import {
     noFollowFlags,
     openPinnedDirectory,
     removeIfOwned,
-    replaceableTargetIdentity,
     sameIdentity,
     writeComplete,
+    writeFileAtomically,
+    WriteOutcomeUnknownError,
+    type AtomicWriteErrors,
     type DirectoryCheckErrors,
-    type FileCheckErrors,
     type FileHandle,
     type OpenDirectoryErrors,
     type PathIdentity
@@ -104,13 +104,17 @@ const BACKUP_DESTINATION_PROBE_ERROR = "Backup destination could not be safely t
 const BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR = "Backup destination test outcome could not be confirmed.";
 const BACKUP_DESTINATION_PROBE_BYTES = Buffer.from("gator-backup-destination-probe", "utf8");
 
-/** The manifest, backup-info and probe files' wording for the shared checks in destinationFs.ts. */
-const MANIFEST_FILE_ERRORS: FileCheckErrors = {
+/**
+ * The manifest, backup-info and probe files' wording for the shared checks in destinationFs.ts.
+ * Only writeFileAtomically uses stageNotEmpty; the probe has its own text for that check.
+ */
+const MANIFEST_FILE_ERRORS: AtomicWriteErrors = {
     notSingleLinkFile: "Manifest is not a regular single-link file.",
     handleAndPathDiffer: "Manifest temporary file changed identity.",
     ownedFileChanged: "Manifest file changed identity.",
     targetChanged: "Manifest target changed identity.",
-    writeMadeNoProgress: "Manifest write did not make valid progress."
+    writeMadeNoProgress: "Manifest write did not make valid progress.",
+    stageNotEmpty: "Temporary manifest was not empty."
 };
 
 /** The manifest, backup-info and probe writers' wording when they open the backup root. */
@@ -126,7 +130,6 @@ const BACKUP_ROOT_ERRORS: DirectoryCheckErrors = {
     changed: "Backup root changed identity."
 };
 
-class SaveOutcomeUnknownError extends Error {}
 class ProbeOutcomeUnknownError extends Error {}
 
 export function emptyManifest(): BackupManifest {
@@ -160,7 +163,7 @@ export async function saveManifest(
         if (bytes.byteLength > MAX_MANIFEST_BYTES) throw new Error("Manifest exceeds its size limit.");
         await writeDestinationSnapshot(backupRoot, MANIFEST_NAME, bytes, hooks);
     } catch (error) {
-        if (error instanceof SaveOutcomeUnknownError) {
+        if (error instanceof WriteOutcomeUnknownError) {
             throw withSafeErrorCode(new Error(SAVE_OUTCOME_UNKNOWN_ERROR), error);
         }
         throw withSafeErrorCode(new Error(SAVE_ERROR), error);
@@ -178,7 +181,7 @@ export async function saveBackupInfo(
         if (typeof serialized !== "string") throw new Error("Backup information serialization failed.");
         await writeDestinationSnapshot(backupRoot, BACKUP_INFO_NAME, Buffer.from(serialized, "utf8"), hooks);
     } catch (error) {
-        if (error instanceof SaveOutcomeUnknownError) {
+        if (error instanceof WriteOutcomeUnknownError) {
             throw withSafeErrorCode(new Error(BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR), error);
         }
         throw withSafeErrorCode(new Error(BACKUP_INFO_SAVE_ERROR), error);
@@ -300,102 +303,25 @@ async function writeDestinationSnapshot(
     );
     if (!root) throw new Error("Backup root was not created.");
 
-    const targetPath = path.join(root.canonicalPath, targetName);
-    let existingIdentity: PathIdentity | null;
-    let temporaryPath = "";
-    let temporaryHandle: FileHandle | undefined;
-    let temporaryIdentity: PathIdentity | undefined;
-    let renamed = false;
-    let primaryError: unknown;
     try {
-        existingIdentity = await replaceableTargetIdentity(targetPath, MANIFEST_FILE_ERRORS);
-        temporaryPath = path.join(
-            root.canonicalPath,
-            `.${targetName}.${process.pid}.${randomBytes(16).toString("hex")}.partial`
-        );
-        temporaryHandle = await fsp.open(
-            temporaryPath,
-            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
-            MANIFEST_FILE_MODE
-        );
-        const openedStats = await temporaryHandle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, MANIFEST_FILE_ERRORS);
-        if (openedStats.size !== 0n) throw new Error("Temporary manifest was not empty.");
-        temporaryIdentity = identityOf(openedStats);
-        await assertHandleMatchesPath(temporaryPath, temporaryHandle, temporaryIdentity, 0n, MANIFEST_FILE_ERRORS);
-
-        await writeComplete(temporaryHandle, bytes, MANIFEST_FILE_ERRORS);
-        temporaryIdentity = await identityAfterWrite(temporaryHandle);
-        await assertHandleMatchesPath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(bytes.byteLength),
-            MANIFEST_FILE_ERRORS
-        );
-        await temporaryHandle.sync();
-        await assertHandleMatchesPath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(bytes.byteLength),
-            MANIFEST_FILE_ERRORS
-        );
-        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-
-        const completedTemporaryHandle = temporaryHandle;
-        temporaryHandle = undefined;
-        await completedTemporaryHandle.close();
-
-        await hooks.beforeRename?.({
-            canonicalRoot: root.canonicalPath,
-            temporaryPath,
-            targetPath
+        await writeFileAtomically({
+            directory: root,
+            assertDirectories: () => assertPinnedDirectory(root, BACKUP_ROOT_ERRORS),
+            targetName,
+            stageName: `.${targetName}.${process.pid}.${randomBytes(16).toString("hex")}.partial`,
+            bytes,
+            errors: MANIFEST_FILE_ERRORS,
+            extraChecks: false,
+            beforeRename: (stagePath, targetPath) =>
+                hooks.beforeRename?.({ canonicalRoot: root.canonicalPath, temporaryPath: stagePath, targetPath })
         });
-        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(bytes.byteLength), MANIFEST_FILE_ERRORS);
-        await assertTargetUnchanged(targetPath, existingIdentity, MANIFEST_FILE_ERRORS);
-
-        // Node does not expose descriptor-relative renameat(2), so the final pathname checks
-        // and rename are necessarily sequential. Random exclusive direct-child temps and
-        // post-rename identity verification keep that remaining interval narrow and detectable.
-        try {
-            await fsp.rename(temporaryPath, targetPath);
-        } catch {
-            throw new SaveOutcomeUnknownError();
-        }
-        renamed = true;
-
-        try {
-            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(bytes.byteLength), MANIFEST_FILE_ERRORS);
-            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-            await root.handle.sync();
-        } catch {
-            throw new SaveOutcomeUnknownError();
-        }
     } catch (error) {
-        primaryError = error;
+        // The write's failure is the error the caller gets, so a failure to close the root is ignored.
+        await root.handle.close().catch(() => undefined);
         throw error;
-    } finally {
-        if (temporaryHandle) {
-            if (temporaryIdentity) temporaryIdentity = await identityForCleanup(temporaryHandle, temporaryIdentity);
-            try {
-                await temporaryHandle.close();
-            } catch (error) {
-                if (primaryError === undefined) primaryError = error;
-            }
-        }
-        if (!renamed && temporaryIdentity) {
-            await removeIfOwned(temporaryPath, temporaryIdentity).catch(() => undefined);
-        }
-        try {
-            await root.handle.close();
-        } catch (error) {
-            if (primaryError === undefined) primaryError = error;
-        }
     }
-    // Only reached when the try block succeeded: this makes a close failure observable.
-    if (primaryError !== undefined) throw primaryError;
+    // After a successful write, a failure to close the root is reported.
+    await root.handle.close();
 }
 
 async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
