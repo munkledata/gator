@@ -2,6 +2,7 @@ import { createAction, createListenerMiddleware, isAnyOf } from '@reduxjs/toolki
 import type { ConfigAuthority, ConfigSnapshotResult } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { updateConfig } from './utils/IpcUtils';
+import { withTimeout } from './utils/TimeoutUtils';
 import {
     isWriteOnlyConfigKey,
     isConfigKey,
@@ -104,21 +105,12 @@ const CONFIG_WRITE_TIMEOUT_MS = 15_000;
 class ConfigAuthorityRereadTimeoutError extends Error {}
 class ConfigWriteTimeoutError extends Error {}
 
-const readConfigAuthorityWithDeadline = async (): Promise<ConfigSnapshotResult> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new ConfigAuthorityRereadTimeoutError()),
-            CONFIG_AUTHORITY_REREAD_TIMEOUT_MS
-        );
-    });
-
-    try {
-        return await Promise.race([adminContractClient.getConfigSnapshot(), timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const readConfigAuthorityWithDeadline = (): Promise<ConfigSnapshotResult> =>
+    withTimeout(
+        adminContractClient.getConfigSnapshot(),
+        CONFIG_AUTHORITY_REREAD_TIMEOUT_MS,
+        new ConfigAuthorityRereadTimeoutError()
+    );
 
 interface ConfigWriteAttempt {
     readonly observed: Promise<Awaited<ReturnType<typeof updateConfig>>>;
@@ -143,23 +135,8 @@ const beginConfigWriteWithDeadline = (
     return { observed, physical };
 };
 
-const waitForConfigAuthorityRereadWithDeadline = async (
-    completion: Promise<void>
-): Promise<void> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new ConfigAuthorityRereadTimeoutError()),
-            CONFIG_AUTHORITY_REREAD_TIMEOUT_MS
-        );
-    });
-
-    try {
-        await Promise.race([completion, timeout]);
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    }
-};
+const waitForConfigAuthorityRereadWithDeadline = (completion: Promise<void>): Promise<void> =>
+    withTimeout(completion, CONFIG_AUTHORITY_REREAD_TIMEOUT_MS, new ConfigAuthorityRereadTimeoutError());
 
 /**
  * Keep network work outside Redux reducers while preserving the existing synchronous controls.
