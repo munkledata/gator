@@ -3,11 +3,13 @@ import fsp from "node:fs/promises";
 
 /**
  * File-safety checks shared by the message-backup writers that save files on the backup
- * destination: the manifest writer (manifest.ts) and the conversation export
- * (ConversationExporter.ts). Each writer passes its own FileCheckErrors for these checks'
- * failures. The only error text this file sets itself is the one noFollowFlags throws,
- * "No-follow file opens are unavailable.", which both writers used before they shared this
- * file. A writer whose no-follow error says something else cannot use noFollowFlags unchanged.
+ * destination: the manifest writer (manifest.ts), the conversation export
+ * (ConversationExporter.ts) and the chat.db snapshot (ChatDbSnapshotter.ts). The snapshot also
+ * uses some of them on its local scratch copy of chat.db, the file it copies from. Each writer
+ * passes its own FileCheckErrors for these checks' failures. The only error text this file sets
+ * itself is the one noFollowFlags throws, "No-follow file opens are unavailable.", which all
+ * three writers used before they shared this file. A writer whose no-follow error says
+ * something else cannot use noFollowFlags unchanged.
  *
  * Keep calling the filesystem through the default `fsp` import and the FileHandle it returns:
  * the backup tests inject failures by replacing properties on those objects (for example

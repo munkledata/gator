@@ -9,6 +9,23 @@ import {
     removeOwnerOnlyFile
 } from "../core/ownerOnlyFs";
 import { withSafeErrorCode } from "../core/safeError";
+import {
+    assertHandleMatchesPath,
+    assertOwnedPath,
+    assertSingleLinkFile,
+    assertTargetUnchanged,
+    identityAfterWrite,
+    identityForCleanup,
+    identityOf,
+    isMissing,
+    noFollowFlags,
+    removeIfOwned,
+    replaceableTargetIdentity,
+    sameIdentity,
+    type FileCheckErrors,
+    type FileHandle,
+    type PathIdentity
+} from "./destinationFs";
 
 /**
  * Produces a consistent standalone snapshot of the live Apple chat.db.
@@ -101,19 +118,33 @@ export class ChatDbSnapshotter {
 
 const COPY_BUFFER_BYTES = 1024 * 1024;
 const DESTINATION_FILE_MODE = 0o600;
-const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 const SNAPSHOT_SAVE_ERROR = "Messages database snapshot could not be safely saved.";
 const SNAPSHOT_OUTCOME_UNKNOWN_ERROR =
     "Messages database snapshot save outcome could not be confirmed.";
 const SNAPSHOT_CLEANUP_OUTCOME_UNKNOWN_ERROR =
     "Messages database snapshot was saved, but temporary-file cleanup could not be confirmed.";
 
-type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
+/**
+ * The snapshot files' wording for the shared checks in destinationFs.ts. copyComplete below also
+ * uses writeMadeNoProgress, because the snapshot copies with its own read-and-write loop instead
+ * of writeComplete.
+ */
+const SNAPSHOT_FILE_ERRORS: FileCheckErrors = {
+    notSingleLinkFile: "Snapshot file is not a regular single-link file.",
+    handleAndPathDiffer: "Snapshot staging file changed identity.",
+    ownedFileChanged: "Snapshot file changed identity.",
+    targetChanged: "Snapshot destination changed identity.",
+    writeMadeNoProgress: "Snapshot write did not make valid progress."
+};
 
-interface PathIdentity {
-    dev: string;
-    ino: string;
-}
+/**
+ * The same texts for the checks on the local copy of chat.db, except that a mismatch between its
+ * open file and its path says the source changed while it was copied.
+ */
+const SNAPSHOT_SOURCE_ERRORS: FileCheckErrors = {
+    ...SNAPSHOT_FILE_ERRORS,
+    handleAndPathDiffer: "Snapshot source changed while it was copied."
+};
 
 interface PinnedDestinationRoot {
     requestedPath: string;
@@ -158,7 +189,7 @@ async function copySnapshotFile(
         const requestedRoot = path.dirname(dest);
         root = await openPinnedDestinationRoot(requestedRoot);
         const destinationPath = path.join(root.canonicalPath, destinationName);
-        const existingIdentity = await replaceableDestinationIdentity(destinationPath);
+        const existingIdentity = await replaceableTargetIdentity(destinationPath, SNAPSHOT_FILE_ERRORS);
 
         const source = await openVerifiedSource(src, expectedSource);
         sourceHandle = source.handle;
@@ -179,30 +210,29 @@ async function copySnapshotFile(
             DESTINATION_FILE_MODE
         );
         const openedStats = await temporaryHandle.stat({ bigint: true });
-        assertSafeRegularFile(openedStats);
+        assertSingleLinkFile(openedStats, SNAPSHOT_FILE_ERRORS);
         if (openedStats.size !== 0n) throw new Error("Snapshot staging file was not empty.");
         temporaryIdentity = identityOf(openedStats);
-        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
+        await assertHandleMatchesPath(temporaryPath, temporaryHandle, temporaryIdentity, 0n, SNAPSHOT_FILE_ERRORS);
 
         await copyComplete(sourceHandle, temporaryHandle, copiedBytes);
-        await assertSafeSource(src, sourceHandle, source.identity, source.size);
-        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
-        // write. Take the identity again from our own open descriptor now that the file holds its
-        // data; the next check still proves the path names that same file.
-        temporaryIdentity = identityOf(await temporaryHandle.stat({ bigint: true }));
-        await assertSafeFilePath(
+        await assertHandleMatchesPath(src, sourceHandle, source.identity, source.size, SNAPSHOT_SOURCE_ERRORS);
+        temporaryIdentity = await identityAfterWrite(temporaryHandle);
+        await assertHandleMatchesPath(
             temporaryPath,
             temporaryHandle,
             temporaryIdentity,
-            source.size
+            source.size,
+            SNAPSHOT_FILE_ERRORS
         );
         await temporaryHandle.sync();
-        await assertSafeSource(src, sourceHandle, source.identity, source.size);
-        await assertSafeFilePath(
+        await assertHandleMatchesPath(src, sourceHandle, source.identity, source.size, SNAPSHOT_SOURCE_ERRORS);
+        await assertHandleMatchesPath(
             temporaryPath,
             temporaryHandle,
             temporaryIdentity,
-            source.size
+            source.size,
+            SNAPSHOT_FILE_ERRORS
         );
         await assertPinnedDestinationRoot(root);
 
@@ -214,8 +244,8 @@ async function copySnapshotFile(
         await completedTemporaryHandle.close();
 
         await assertPinnedDestinationRoot(root);
-        await assertOwnedPath(temporaryPath, temporaryIdentity, source.size);
-        await assertDestinationUnchanged(destinationPath, existingIdentity);
+        await assertOwnedPath(temporaryPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
+        await assertTargetUnchanged(destinationPath, existingIdentity, SNAPSHOT_FILE_ERRORS);
 
         // Node has no descriptor-relative renameat(2). The identity checks immediately around
         // this call narrow and detect pathname replacement; a rejected rename remains ambiguous
@@ -228,10 +258,10 @@ async function copySnapshotFile(
         renamed = true;
 
         try {
-            await assertOwnedPath(destinationPath, temporaryIdentity, source.size);
+            await assertOwnedPath(destinationPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
             await assertPinnedDestinationRoot(root);
             await root.handle.sync();
-            await assertOwnedPath(destinationPath, temporaryIdentity, source.size);
+            await assertOwnedPath(destinationPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
             await assertPinnedDestinationRoot(root);
         } catch {
             throw new SnapshotOutcomeUnknownError();
@@ -256,15 +286,7 @@ async function copySnapshotFile(
         // The local now owns the sole close; invalidate the outer cleanup slot first.
         // eslint-disable-next-line no-useless-assignment
         temporaryHandle = undefined;
-        if (temporaryIdentity) {
-            // A write that failed part-way can change the placeholder inode on exFAT and FAT.
-            // Refresh it from our own descriptor so the cleanup below still finds our file.
-            try {
-                temporaryIdentity = identityOf(await ownedHandle.stat({ bigint: true }));
-            } catch {
-                // Keep the last known identity.
-            }
-        }
+        if (temporaryIdentity) temporaryIdentity = await identityForCleanup(ownedHandle, temporaryIdentity);
         try {
             await ownedHandle.close();
         } catch (error) {
@@ -346,14 +368,14 @@ async function assertPinnedDestinationRoot(root: PinnedDestinationRoot): Promise
 
 async function openVerifiedSource(src: string, expected: ExpectedSourceFile): Promise<OpenSourceFile> {
     const pathStats = await fsp.lstat(src, { bigint: true });
-    assertSafeRegularFile(pathStats);
+    assertSingleLinkFile(pathStats, SNAPSHOT_SOURCE_ERRORS);
     const handle = await fsp.open(
         src,
         noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
     );
     try {
         const descriptorStats = await handle.stat({ bigint: true });
-        assertSafeRegularFile(descriptorStats);
+        assertSingleLinkFile(descriptorStats, SNAPSHOT_SOURCE_ERRORS);
         const identity = identityOf(descriptorStats);
         if (
             !sameIdentity(identity, identityOf(pathStats)) ||
@@ -368,28 +390,6 @@ async function openVerifiedSource(src: string, expected: ExpectedSourceFile): Pr
     } catch (error) {
         await handle.close().catch(() => undefined);
         throw error;
-    }
-}
-
-async function assertSafeSource(
-    src: string,
-    handle: FileHandle,
-    expected: PathIdentity,
-    expectedSize: bigint
-): Promise<void> {
-    const [descriptorStats, pathStats] = await Promise.all([
-        handle.stat({ bigint: true }),
-        fsp.lstat(src, { bigint: true })
-    ]);
-    assertSafeRegularFile(descriptorStats);
-    assertSafeRegularFile(pathStats);
-    if (
-        !sameIdentity(expected, identityOf(descriptorStats)) ||
-        !sameIdentity(expected, identityOf(pathStats)) ||
-        descriptorStats.size !== expectedSize ||
-        pathStats.size !== expectedSize
-    ) {
-        throw new Error("Snapshot source changed while it was copied.");
     }
 }
 
@@ -416,84 +416,11 @@ async function copyComplete(source: FileHandle, destination: FileHandle, expecte
                 bytesWritten <= 0 ||
                 bytesWritten > bytesRead - chunkOffset
             ) {
-                throw new Error("Snapshot write did not make valid progress.");
+                throw new Error(SNAPSHOT_FILE_ERRORS.writeMadeNoProgress);
             }
             chunkOffset += bytesWritten;
         }
         offset += bytesRead;
-    }
-}
-
-async function replaceableDestinationIdentity(destinationPath: string): Promise<PathIdentity | null> {
-    try {
-        const stats = await fsp.lstat(destinationPath, { bigint: true });
-        assertSafeRegularFile(stats);
-        return identityOf(stats);
-    } catch (error) {
-        if (isMissing(error)) return null;
-        throw error;
-    }
-}
-
-async function assertDestinationUnchanged(
-    destinationPath: string,
-    expected: PathIdentity | null
-): Promise<void> {
-    try {
-        const stats = await fsp.lstat(destinationPath, { bigint: true });
-        assertSafeRegularFile(stats);
-        if (!expected || !sameIdentity(expected, identityOf(stats))) {
-            throw new Error("Snapshot destination changed identity.");
-        }
-    } catch (error) {
-        if (isMissing(error) && expected === null) return;
-        throw error;
-    }
-}
-
-async function assertSafeFilePath(
-    filePath: string,
-    handle: FileHandle,
-    expected: PathIdentity,
-    expectedSize: bigint
-): Promise<void> {
-    const [descriptorStats, pathStats] = await Promise.all([
-        handle.stat({ bigint: true }),
-        fsp.lstat(filePath, { bigint: true })
-    ]);
-    assertSafeRegularFile(descriptorStats);
-    assertSafeRegularFile(pathStats);
-    if (
-        !sameIdentity(expected, identityOf(descriptorStats)) ||
-        !sameIdentity(expected, identityOf(pathStats)) ||
-        descriptorStats.size !== expectedSize ||
-        pathStats.size !== expectedSize
-    ) {
-        throw new Error("Snapshot staging file changed identity.");
-    }
-}
-
-async function assertOwnedPath(filePath: string, expected: PathIdentity, expectedSize: bigint): Promise<void> {
-    const stats = await fsp.lstat(filePath, { bigint: true });
-    assertSafeRegularFile(stats);
-    if (!sameIdentity(expected, identityOf(stats)) || stats.size !== expectedSize) {
-        throw new Error("Snapshot file changed identity.");
-    }
-}
-
-async function removeIfOwned(filePath: string, expected: PathIdentity): Promise<void> {
-    try {
-        const stats = await fsp.lstat(filePath, { bigint: true });
-        if (
-            stats.isFile() &&
-            !stats.isSymbolicLink() &&
-            stats.nlink === 1n &&
-            sameIdentity(expected, identityOf(stats))
-        ) {
-            await fsp.unlink(filePath);
-        }
-    } catch (error) {
-        if (!isMissing(error)) throw error;
     }
 }
 
@@ -521,12 +448,6 @@ function removeScratchFileIfOwned(
     return removeOwnerOnlyFile(directory, fileName);
 }
 
-function assertSafeRegularFile(stats: fs.BigIntStats): void {
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) {
-        throw new Error("Snapshot file is not a regular single-link file.");
-    }
-}
-
 function assertDirectFileName(fileName: string): void {
     if (!fileName || fileName === "." || fileName === ".." || path.basename(fileName) !== fileName) {
         throw new Error("Snapshot name must be one direct path segment.");
@@ -538,25 +459,6 @@ function safeFileSize(size: bigint): number {
         throw new Error("Snapshot size is outside the supported range.");
     }
     return Number(size);
-}
-
-function noFollowFlags(flags: number): number {
-    if (typeof fs.constants.O_NOFOLLOW !== "number") {
-        throw new Error("No-follow file opens are unavailable.");
-    }
-    return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
-}
-
-function identityOf(stats: { dev: bigint | number; ino: bigint | number }): PathIdentity {
-    return { dev: String(stats.dev), ino: String(stats.ino) };
-}
-
-function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
-    return left.dev === right.dev && left.ino === right.ino;
-}
-
-function isMissing(error: unknown): boolean {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 function publicSnapshotError(error: unknown): Error {
