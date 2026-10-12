@@ -9,6 +9,9 @@ import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core"
  * config nor secret and would bloat that lifecycle, so it lives in its own file. The phone
  * is the real datastore; this cache keeps history queryable while the phone naps and is
  * what Prompt 6 serves through the frozen v1 read endpoints.
+ *
+ * rcs_ingest_log, rcs_meta and rcs_expired_messages are used only through raw SQL, so their
+ * CREATE TABLE statements in RcsCacheStore.ts are their only definition.
  */
 
 /** One Google Messages conversation (SMS or RCS — no type filtering). */
@@ -144,29 +147,4 @@ export const rcsSyncStateTable = sqliteTable("rcs_sync_state", {
      * permanent-skip failure as setCursor(convId, null, true), reached through queue starvation.
      */
     gapCursor: text("gap_cursor")
-});
-
-/**
- * The app-facing journal — "what has this server learned, and in what order?"
- *
- * A monotonic per-message sequence so a client can ask "everything since N" instead of relying
- * on having been connected at the right instant. `seq` is UNIQUE, so a message appears exactly
- * once; re-journalling a changed message MOVES it to the head rather than duplicating it.
- */
-export const rcsIngestLogTable = sqliteTable("rcs_ingest_log", {
-    msgId: text("msg_id").primaryKey(),
-    seq: integer("seq").notNull()
-});
-
-/**
- * Tiny key/value sidecar for the journal counter (`seq`), the per-file `generation` uuid, and
- * the one-shot `seeded` marker.
- *
- * `generation` exists so a deleted or restored `rcs.db` cannot silently suppress everything: a
- * new file mints a new uuid, and a client whose stored generation no longer matches knows to
- * reset its cursor rather than trusting a sequence number from a different history.
- */
-export const rcsMetaTable = sqliteTable("rcs_meta", {
-    k: text("k").primaryKey(),
-    v: text("v").notNull()
 });

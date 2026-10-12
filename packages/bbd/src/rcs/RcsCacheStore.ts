@@ -1178,10 +1178,22 @@ export class RcsCacheStore {
                  last_error      TEXT,
                  gap_cursor      TEXT
              );
+             -- The app-facing journal — "what has this server learned, and in what order?" A monotonic
+             -- per-message sequence so a client can ask "everything since N" instead of relying on
+             -- having been connected at the right instant. seq is UNIQUE, so a message appears exactly
+             -- once; re-journalling a changed message MOVES it to the head rather than duplicating it.
              CREATE TABLE IF NOT EXISTS rcs_ingest_log (
                  msg_id TEXT PRIMARY KEY,
                  seq    INTEGER NOT NULL
              );
+             -- Tiny key/value table: the journal counter ('seq'), the 'generation' uuid, the one-shot
+             -- 'seeded' and 'legacy_walks_reset' markers, and the paired-phone markers ('phone_epoch',
+             -- 'provider_epoch', 'phone_epoch_cleanup_required').
+             -- 'generation' exists so a deleted or restored rcs.db cannot silently suppress everything:
+             -- a new file mints a new uuid, and a client whose stored generation no longer matches
+             -- knows to reset its cursor rather than trusting a sequence number from a different
+             -- history. Retention mints a new one when it removes messages or unreadable journal rows,
+             -- and so does every local erase.
              CREATE TABLE IF NOT EXISTS rcs_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
              -- Ids (no content) of messages retention removed, so a later sweep does not store them
              -- again. ensureExactRcsIndexes checks only its own index list, and an older Gator
