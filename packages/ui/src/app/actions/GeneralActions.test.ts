@@ -18,7 +18,7 @@ import { SANITIZED_CONFIG_FIXTURE, type ConfigSnapshotResult } from "@bluebubble
 import { apiClient, invoke } from "lib/apiClient";
 import { updateConfig } from "../utils/IpcUtils";
 import BootstrapReducer, { acceptLiveVersionedConfigSnapshot } from "../bootstrap";
-import { createConfigPersistenceListener } from "../configPersistence";
+import { configAuthorityRereadRequested, createConfigPersistenceListener } from "../configPersistence";
 import ConfigReducer from "../slices/ConfigSlice";
 import ConfigMutationReducer from "../slices/ConfigMutationSlice";
 import { toggleTutorialCompleted, resetApp } from "./GeneralActions";
@@ -148,6 +148,38 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
         );
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
         expect(store.getState().config.setup_state).toBe("required");
+    });
+
+    it("stops waiting 15 s after its own reread request, even when it joined a reread still running", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            // Another reread is already running when the save asks for one, and no read ever answers.
+            mockGetConfigSnapshot
+                .mockReturnValueOnce(new Promise(() => undefined))
+                .mockReturnValueOnce(new Promise(() => undefined));
+            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+            await vi.advanceTimersByTimeAsync(5_000);
+
+            const outcome = vi.fn();
+            void runVersionedToggle(true, store).then(
+                () => outcome("resolved"),
+                (error: Error) => outcome("rejected", error.message)
+            );
+            // At 15 s the first read gives up and the shared reread starts its second read, which
+            // would give up only at 30 s. The save must not wait for that.
+            await vi.advanceTimersByTimeAsync(14_999);
+            expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+            expect(outcome).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(1);
+            expect(outcome).toHaveBeenCalledExactlyOnceWith(
+                "rejected",
+                "The server did not confirm the requested setup state"
+            );
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     // Last on purpose: if this test fails before its second queued snapshot is used, no later test

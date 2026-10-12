@@ -20,7 +20,7 @@ import BootstrapReducer, {
     initialBootstrapState,
     type BootstrapState
 } from "../bootstrap";
-import { createConfigPersistenceListener } from "../configPersistence";
+import { configAuthorityRereadRequested, createConfigPersistenceListener } from "../configPersistence";
 import ConfigReducer from "../slices/ConfigSlice";
 import ConfigMutationReducer from "../slices/ConfigMutationSlice";
 import { selectDynamicDnsProxy } from "./ProxyActions";
@@ -146,6 +146,36 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
             const outcome = expect(selectDynamicDns(store)).rejects.toThrow(CONFIRMATION_ERROR);
             await vi.advanceTimersByTimeAsync(BOOTSTRAP_RESOURCE_TIMEOUT_MS);
             await outcome;
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("stops waiting 15 s after its own reread request, even when it joined a reread still running", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
+            // Another reread is already running when the selection asks for one, and no read ever answers.
+            mockGetConfigSnapshot
+                .mockReturnValueOnce(new Promise(() => undefined))
+                .mockReturnValueOnce(new Promise(() => undefined));
+            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
+            await vi.advanceTimersByTimeAsync(5_000);
+
+            const outcome = vi.fn();
+            void selectDynamicDns(store).then(
+                () => outcome("resolved"),
+                (error: Error) => outcome("rejected", error.message)
+            );
+            // At 15 s the first read gives up and the shared reread starts its second read, which
+            // would give up only at 30 s. The selection must not wait for that.
+            await vi.advanceTimersByTimeAsync(14_999);
+            expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+            expect(outcome).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(1);
+            expect(outcome).toHaveBeenCalledExactlyOnceWith("rejected", CONFIRMATION_ERROR);
         } finally {
             vi.useRealTimers();
         }
