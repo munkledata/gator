@@ -82,8 +82,8 @@ function versionedSnapshot(
     };
 }
 
-// The action the dashboard dispatches once it accepts revision `revision` of generation A,
-// from the startup read, a reread or a live config-snapshot event.
+// The action a same-generation reread, or a live config-snapshot event with no unsupported
+// fields, dispatches once the dashboard accepts revision `revision` of generation A.
 function acceptedSnapshot(revision: number, items: ConfigItem[]) {
     return serverConfigSnapshotReceived({
         authority: { generation: GEN_A, revision },

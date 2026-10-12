@@ -4,7 +4,7 @@ import { fireEvent, renderWithProviders, screen, userEvent, waitFor, cleanup } f
 
 const { mockGetConfigSnapshot } = vi.hoisted(() => ({ mockGetConfigSnapshot: vi.fn() }));
 
-// Showing the confirmed LAN mode must never send a config write of its own.
+// The switch to LAN URL mode runs no shell command, so invoke must stay unused.
 vi.mock("lib/apiClient", () => ({
     invoke: vi.fn().mockResolvedValue({ success: true }),
     isAdminRouteBridgeAvailable: vi.fn(() => true),
