@@ -14,9 +14,10 @@ import {
  * How rcs.db is created and upgraded. RcsCacheStore takes these steps, in this order, every time
  * it opens an rcs.db file (when the store is created, and when a local erase swaps in a new file):
  *
- * 1. prepareSqlitePath (or prepareSqliteChild, for a file in a folder that is already prepared)
- *    makes the folder and the database files private to this user, refusing symlinks and files
- *    another user owns, and creates an empty private file when there is none.
+ * 1. prepareSqlitePath makes the folder private to this user and calls prepareSqliteChild, which
+ *    makes the database files private, refusing symlinks and files another user owns, and creates
+ *    an empty private file when there is none. A local erase calls prepareSqliteChild directly,
+ *    because its folder is already prepared.
  * 2. RcsCacheStore opens the file with openOwnerOnlySqlite.
  * 3. enableWalMode switches the file to WAL mode.
  * 4. RcsCacheStore turns on secure_delete.
@@ -25,7 +26,8 @@ import {
  *
  * rcsTables.ts describes six of the nine tables for Drizzle queries. A new column in one of those
  * six needs adding in three places: there, in the CREATE TABLE text below, and in an upgrade step
- * for files that already exist.
+ * for files that already exist. A test in rcsCacheStore.test.ts compares the columns on disk with
+ * rcsTables.ts, for a new file and for an upgraded older one.
  */
 
 export interface PreparedSqlitePath {
@@ -112,8 +114,9 @@ export function enableWalMode(sqlite: Database.Database): void {
  * 2. ensureExactRcsIndexes creates each missing index and rebuilds one whose definition is wrong.
  * 3. Older files get the cached_at_ms columns (existing rows are stamped with the time
  *    retentionNow returns) and the two outbound-correlation columns.
- * 4. seedForwardState repairs a missing or unusable 'generation' every time, and seeds the
- *    journal, its 'seq' counter and the watermarks once, behind the 'seeded' marker.
+ * 4. seedForwardState checks 'generation' every time and replaces it when it is missing or
+ *    unusable, and seeds the journal, its 'seq' counter and the watermarks once, behind the
+ *    'seeded' marker.
  * 5. resetLegacyUnfinishedWalks runs once, behind the 'legacy_walks_reset' marker.
  *
  * retentionNow is RcsCacheStore's retention clock. It is read once, after step 2, on every call.
