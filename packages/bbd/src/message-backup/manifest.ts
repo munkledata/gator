@@ -7,6 +7,7 @@ import { withSafeErrorCode } from "../core/safeError";
 import {
     assertHandleMatchesPath,
     assertOwnedPath,
+    assertPinnedDirectory,
     assertSingleLinkFile,
     assertTargetUnchanged,
     identityAfterWrite,
@@ -14,12 +15,15 @@ import {
     identityOf,
     isMissing,
     noFollowFlags,
+    openPinnedDirectory,
     removeIfOwned,
     replaceableTargetIdentity,
     sameIdentity,
     writeComplete,
+    type DirectoryCheckErrors,
     type FileCheckErrors,
     type FileHandle,
+    type OpenDirectoryErrors,
     type PathIdentity
 } from "./destinationFs";
 
@@ -109,12 +113,18 @@ const MANIFEST_FILE_ERRORS: FileCheckErrors = {
     writeMadeNoProgress: "Manifest write did not make valid progress."
 };
 
-interface PinnedRoot {
-    requestedPath: string;
-    canonicalPath: string;
-    identity: PathIdentity;
-    handle: FileHandle;
-}
+/** The manifest, backup-info and probe writers' wording when they open the backup root. */
+const BACKUP_ROOT_OPEN_ERRORS: OpenDirectoryErrors = {
+    notDirectory: "Backup root is not stable.",
+    moved: "Backup root is not stable.",
+    changed: "Backup root changed identity."
+};
+
+/** Their wording when they check the open backup root again. */
+const BACKUP_ROOT_ERRORS: DirectoryCheckErrors = {
+    notDirectory: "Backup root changed identity.",
+    changed: "Backup root changed identity."
+};
 
 class SaveOutcomeUnknownError extends Error {}
 class ProbeOutcomeUnknownError extends Error {}
@@ -192,7 +202,13 @@ export async function probeBackupDestination(backupRoot: string): Promise<void> 
 }
 
 async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> {
-    const root = await openPinnedRoot(backupRoot, false);
+    // A missing backup root means there is no manifest yet. The root may be reached through a
+    // symbolic link or an alias such as /var -> /private/var.
+    const root = await openPinnedDirectory(
+        backupRoot,
+        { create: false, missingIsNull: true, allowAlias: true },
+        BACKUP_ROOT_OPEN_ERRORS
+    );
     if (!root) return null;
 
     const targetPath = path.join(root.canonicalPath, MANIFEST_NAME);
@@ -204,7 +220,7 @@ async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> 
             pathStats = await fsp.lstat(targetPath, { bigint: true });
         } catch (error) {
             if (isMissing(error)) {
-                await assertPinnedRoot(root);
+                await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
                 return null;
             }
             throw error;
@@ -242,7 +258,7 @@ async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> 
         ) {
             throw new Error("Manifest changed while it was being read.");
         }
-        await assertPinnedRoot(root);
+        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
         return bytes;
     } catch (error) {
         primaryError = error;
@@ -275,7 +291,13 @@ async function writeDestinationSnapshot(
     if (path.basename(targetName) !== targetName || targetName === "." || targetName === "..") {
         throw new Error("Backup destination name must be one direct child.");
     }
-    const root = await openPinnedRoot(backupRoot, true);
+    // The backup root is created when missing, and it may be reached through a symbolic link or an
+    // alias such as /var -> /private/var.
+    const root = await openPinnedDirectory(
+        backupRoot,
+        { create: true, missingIsNull: false, allowAlias: true },
+        BACKUP_ROOT_OPEN_ERRORS
+    );
     if (!root) throw new Error("Backup root was not created.");
 
     const targetPath = path.join(root.canonicalPath, targetName);
@@ -319,7 +341,7 @@ async function writeDestinationSnapshot(
             BigInt(bytes.byteLength),
             MANIFEST_FILE_ERRORS
         );
-        await assertPinnedRoot(root);
+        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
 
         const completedTemporaryHandle = temporaryHandle;
         temporaryHandle = undefined;
@@ -330,7 +352,7 @@ async function writeDestinationSnapshot(
             temporaryPath,
             targetPath
         });
-        await assertPinnedRoot(root);
+        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
         await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(bytes.byteLength), MANIFEST_FILE_ERRORS);
         await assertTargetUnchanged(targetPath, existingIdentity, MANIFEST_FILE_ERRORS);
 
@@ -346,7 +368,7 @@ async function writeDestinationSnapshot(
 
         try {
             await assertOwnedPath(targetPath, temporaryIdentity, BigInt(bytes.byteLength), MANIFEST_FILE_ERRORS);
-            await assertPinnedRoot(root);
+            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
             await root.handle.sync();
         } catch {
             throw new SaveOutcomeUnknownError();
@@ -377,7 +399,12 @@ async function writeDestinationSnapshot(
 }
 
 async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
-    const root = await openPinnedRoot(backupRoot, true);
+    // The same rules as writeDestinationSnapshot's.
+    const root = await openPinnedDirectory(
+        backupRoot,
+        { create: true, missingIsNull: false, allowAlias: true },
+        BACKUP_ROOT_OPEN_ERRORS
+    );
     if (!root) throw new Error("Backup root was not created.");
 
     let probePath = "";
@@ -409,13 +436,13 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
         await probeHandle.sync();
         await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
-        await assertPinnedRoot(root);
+        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
 
         const completedProbeHandle = probeHandle;
         probeHandle = undefined;
         await completedProbeHandle.close();
 
-        await assertPinnedRoot(root);
+        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
         await assertOwnedPath(probePath, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
         removalDispatched = true;
         try {
@@ -425,10 +452,10 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         }
         try {
             await assertPathMissing(probePath);
-            await assertPinnedRoot(root);
+            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
             await root.handle.sync();
             await assertPathMissing(probePath);
-            await assertPinnedRoot(root);
+            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
             removalConfirmed = true;
         } catch {
             throw new ProbeOutcomeUnknownError();
@@ -454,10 +481,10 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         try {
             await removeIfOwned(probePath, probeIdentity);
             await assertPathMissing(probePath);
-            await assertPinnedRoot(root);
+            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
             await root.handle.sync();
             await assertPathMissing(probePath);
-            await assertPinnedRoot(root);
+            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
         } catch (error) {
             primaryError ??= error;
         }
@@ -469,58 +496,6 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         primaryError ??= error;
     }
     if (primaryError !== undefined) throw primaryError;
-}
-
-async function openPinnedRoot(backupRoot: string, create: boolean): Promise<PinnedRoot | null> {
-    if (create) await fsp.mkdir(backupRoot, { recursive: true });
-
-    let canonicalPath: string;
-    try {
-        canonicalPath = await fsp.realpath(backupRoot);
-    } catch (error) {
-        if (!create && isMissing(error)) return null;
-        throw error;
-    }
-    const handle = await fsp.open(canonicalPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY));
-    try {
-        const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-            handle.stat({ bigint: true }),
-            fsp.lstat(canonicalPath, { bigint: true }),
-            fsp.realpath(backupRoot)
-        ]);
-        if (
-            !descriptorStats.isDirectory() ||
-            !pathStats.isDirectory() ||
-            pathStats.isSymbolicLink() ||
-            currentCanonicalPath !== canonicalPath
-        ) {
-            throw new Error("Backup root is not stable.");
-        }
-        const identity = identityOf(descriptorStats);
-        if (!sameIdentity(identity, identityOf(pathStats))) throw new Error("Backup root changed identity.");
-        return { requestedPath: backupRoot, canonicalPath, identity, handle };
-    } catch (error) {
-        await handle.close().catch(() => undefined);
-        throw error;
-    }
-}
-
-async function assertPinnedRoot(root: PinnedRoot): Promise<void> {
-    const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-        root.handle.stat({ bigint: true }),
-        fsp.lstat(root.canonicalPath, { bigint: true }),
-        fsp.realpath(root.requestedPath)
-    ]);
-    if (
-        !descriptorStats.isDirectory() ||
-        !pathStats.isDirectory() ||
-        pathStats.isSymbolicLink() ||
-        currentCanonicalPath !== root.canonicalPath ||
-        !sameIdentity(root.identity, identityOf(descriptorStats)) ||
-        !sameIdentity(root.identity, identityOf(pathStats))
-    ) {
-        throw new Error("Backup root changed identity.");
-    }
 }
 
 function parseManifest(bytes: Buffer): BackupManifest {
