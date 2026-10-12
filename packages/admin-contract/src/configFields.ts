@@ -16,33 +16,33 @@ export const CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS = 60;
  * request loop.
  */
 export const CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS = Math.floor(2_147_483_647 / 1000);
-export const SETUP_STATE_VALUES = ["required", "complete"] as const;
-export const AUTO_START_METHOD_VALUES = ["unset", "login-item"] as const;
+export const SETUP_STATE_VALUES = Object.freeze(["required", "complete"] as const);
+export const AUTO_START_METHOD_VALUES = Object.freeze(["unset", "login-item"] as const);
 /** The legacy auto_start_method spelling also keeps the values older builds stored. */
-export const LEGACY_AUTO_START_METHOD_VALUES = ["unset", "login-item", "none", "launch-agent"] as const;
-export const TUNNEL_PROVIDER_VALUES = ["zrok", "lan", "none"] as const;
+export const LEGACY_AUTO_START_METHOD_VALUES = Object.freeze(["unset", "login-item", "none", "launch-agent"] as const);
+export const TUNNEL_PROVIDER_VALUES = Object.freeze(["zrok", "lan", "none"] as const);
 /** The legacy tunnel_provider spelling also keeps the removed Cloudflare tunnel mode. */
-export const LEGACY_TUNNEL_PROVIDER_VALUES = ["cloudflare", "zrok", "lan", "none"] as const;
-export const TLS_MODE_VALUES = ["self-signed", "letsencrypt", "custom"] as const;
-export const MESSAGE_BACKUP_DESTINATION_TYPE_VALUES = ["folder", "smb"] as const;
-export const MESSAGE_BACKUP_INTERVAL_VALUES = ["hourly", "daily", "weekly"] as const;
+export const LEGACY_TUNNEL_PROVIDER_VALUES = Object.freeze(["cloudflare", "zrok", "lan", "none"] as const);
+export const TLS_MODE_VALUES = Object.freeze(["self-signed", "letsencrypt", "custom"] as const);
+export const MESSAGE_BACKUP_DESTINATION_TYPE_VALUES = Object.freeze(["folder", "smb"] as const);
+export const MESSAGE_BACKUP_INTERVAL_VALUES = Object.freeze(["hourly", "daily", "weekly"] as const);
 
 /** Derived runtime identity belongs to the live status route, never durable configuration. */
-export const RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS = [
+export const RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS = Object.freeze([
     "computerId",
     "computer_id",
     "detectedImessage",
     "detected_imessage"
-] as const;
+] as const);
 /** Retired reserved-share preferences; the daemon supports public Zrok shares only. */
-export const RETIRED_ZROK_CONFIG_KEYS = [
+export const RETIRED_ZROK_CONFIG_KEYS = Object.freeze([
     "zrokReserveTunnel",
     "zrok_reserve_tunnel",
     "zrokReservedName",
     "zrok_reserved_name"
-] as const;
+] as const);
 /** Retired enrollment credentials; externally enrolled public shares need no daemon token. */
-export const RETIRED_ZROK_TOKEN_CONFIG_KEYS = ["zrokToken", "zrok_token"] as const;
+export const RETIRED_ZROK_TOKEN_CONFIG_KEYS = Object.freeze(["zrokToken", "zrok_token"] as const);
 
 export type ConfigValueGuard = (value: unknown) => boolean;
 type UnknownGuard = ConfigValueGuard;
