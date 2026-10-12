@@ -734,7 +734,10 @@ export interface RcsCursorState {
 export class RcsCacheStore {
     readonly name = "rcs-database";
     #db: BetterSQLite3Database;
-    /** The raw handle, kept for the seeding + counter statements Drizzle can't express. */
+    /**
+     * The raw handle, for transactions and for SQL written by hand rather than through Drizzle, for
+     * example retention, the local erase and the journal counter.
+     */
     #sqlite: Database.Database;
     #owner: OwnerOnlySqliteHandle;
     readonly #storage: PreparedSqlitePath;
