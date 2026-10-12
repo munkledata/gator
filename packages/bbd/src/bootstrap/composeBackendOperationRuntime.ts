@@ -122,8 +122,9 @@ export function composeBackendOperationRuntime(
         }
     });
 
-    // Switch logging to its runtime mode. From now on, lines below warning level also go to bbd.log
-    // when the persistLogs setting is on, and every line also goes to the onRendererLog callback, if set.
+    // Switch logging to its runtime mode. From now on, bbd.log also keeps lines below warning level
+    // if the persistLogs setting was on when bbd started (a change saved while it runs applies at
+    // its next start), and every line also goes to the onRendererLog callback, if set.
     options.backendLogging.activateRuntime(options.persistAllLogs);
 
     const notifications = composeNotifications({
