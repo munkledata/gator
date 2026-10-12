@@ -24,7 +24,9 @@ import type { ApplicationDatabaseConnection } from "../data/config-db/Applicatio
  *
  * create() prunes the table to {@link RUN_HISTORY_LIMIT} rows, so reads load the whole table.
  * A row that is not a valid run (builds before 2026-08-30 stored raw, possibly over-long error
- * text) is never returned, and the next create() deletes it.
+ * text) is never returned, and the next create() deletes it unless a write has made it valid by
+ * then. markInterrupted() can do that: it rewrites every `running` row, so a malformed running
+ * row can become a valid failed run, which is then returned and kept like any other.
  */
 export class DrizzleBackupRunStore implements BackupRunStore {
     readonly #sqlite: Database.Database;
