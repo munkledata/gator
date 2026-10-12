@@ -1,6 +1,5 @@
 import React, { useId, useRef, useState } from 'react';
 import { Box, Text, ActionIcon, Tooltip } from '@mantine/core';
-import type { ActivateLanResult } from '@bluebubbles/admin-contract';
 import { selectLanProxy } from '../../actions/ProxyActions';
 import { showSuccessToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../modals/ConfirmationDialog';
@@ -21,16 +20,6 @@ const DISABLE_ERROR =
     'The switch to LAN URL mode could not be confirmed. Zrok may already be stopped. ' +
     'Review the settings before trying again.';
 
-interface LanFocusHandoffOwner {
-    token: symbol;
-    focusOrigin: Element | null;
-    target: HTMLSelectElement | null;
-}
-
-let lanFocusHandoffOwner: LanFocusHandoffOwner | null = null;
-
-const ownsLanFocusHandoff = (owner: LanFocusHandoffOwner): boolean => lanFocusHandoffOwner?.token === owner.token;
-
 export const ZrokDisableField = ({ helpText }: ZrokDisableFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
     const {
@@ -48,67 +37,29 @@ export const ZrokDisableField = ({ helpText }: ZrokDisableFieldProps): React.JSX
 
     const disable = async (): Promise<void> => {
         if (!canActivateLan) return;
+        // Note these before the switch, while this dialog and the Zrok mode are still on screen:
+        // where focus is (only if it is inside this dialog), and the Connection Mode select
+        // (only if it still shows Zrok).
         const activeElement = document.activeElement;
-        const confirmationRoot = alertRef.current?.closest('[role="dialog"]');
-        const candidate = document.getElementById(PROXY_SERVICE_SELECT_ID);
-        const focusOwner: LanFocusHandoffOwner = {
-            token: Symbol('zrok disable LAN focus handoff'),
-            focusOrigin:
-                activeElement !== null &&
-                (activeElement === alertRef.current || confirmationRoot?.contains(activeElement) === true)
-                    ? activeElement
-                    : null,
-            target:
-                candidate instanceof HTMLSelectElement && candidate.isConnected && candidate.value === 'zrok'
-                    ? candidate
-                    : null
-        };
-        lanFocusHandoffOwner = focusOwner;
+        const dialog = alertRef.current?.closest('[role="dialog"]');
+        const focusOrigin = dialog?.contains(activeElement) ? activeElement : null;
+        const select = document.getElementById(PROXY_SERVICE_SELECT_ID);
+        const connectionMode = select instanceof HTMLSelectElement && select.value === 'zrok' ? select : null;
 
-        let result: ActivateLanResult;
-        try {
-            result = await dispatch(selectLanProxy());
-        } catch (error) {
-            if (ownsLanFocusHandoff(focusOwner)) lanFocusHandoffOwner = null;
-            throw error;
-        }
+        const result = await dispatch(selectLanProxy());
+
         // This field unmounts as soon as the confirmed LAN mode reaches Redux, so the
         // dialog cannot return focus to its now-removed Disable Zrok opener. Wait for
-        // that render to commit, then hand focus to the persistent mode selector.
-        if (ownsLanFocusHandoff(focusOwner)) {
-            try {
-                window.requestAnimationFrame(() => {
-                    if (!ownsLanFocusHandoff(focusOwner)) return;
-                    try {
-                        const currentActiveElement = document.activeElement;
-                        if (
-                            currentActiveElement !== null &&
-                            currentActiveElement !== document.body &&
-                            currentActiveElement !== focusOwner.focusOrigin
-                        ) {
-                            return;
-                        }
-                        const connectionMode = focusOwner.target;
-                        if (
-                            !connectionMode ||
-                            !connectionMode.isConnected ||
-                            connectionMode.id !== PROXY_SERVICE_SELECT_ID ||
-                            connectionMode.value !== 'lan-url'
-                        ) {
-                            return;
-                        }
-                        connectionMode.focus({ preventScroll: true });
-                    } catch {
-                        // Focus restoration is best-effort and must not surface a detached DOM error.
-                    } finally {
-                        if (ownsLanFocusHandoff(focusOwner)) lanFocusHandoffOwner = null;
-                    }
-                });
-            } catch {
-                if (ownsLanFocusHandoff(focusOwner)) {
-                    lanFocusHandoffOwner = null;
+        // that render to commit, then hand focus to the persistent mode selector,
+        // unless focus has already moved on to something else.
+        if (connectionMode) {
+            window.requestAnimationFrame(() => {
+                const focused = document.activeElement;
+                const focusIsFree = focused === null || focused === document.body || focused === focusOrigin;
+                if (focusIsFree && connectionMode.isConnected && connectionMode.value === 'lan-url') {
+                    connectionMode.focus({ preventScroll: true });
                 }
-            }
+            });
         }
         showSuccessToast({
             id: 'settings',
