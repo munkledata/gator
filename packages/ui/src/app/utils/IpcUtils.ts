@@ -45,10 +45,6 @@ export type {
 export type ContactSummary = Contact;
 export type ConfigPatch = Partial<ConfigValueMap>;
 
-export const getConfig = async (): Promise<unknown> => {
-    return await adminContractClient.getConfig();
-};
-
 export const updateConfig = async (patch: ConfigPatch): Promise<ConfigState> => {
     const response = await adminContractClient.updateConfig(patch);
     const parsed = parseLegacyConfigUpdate(response);

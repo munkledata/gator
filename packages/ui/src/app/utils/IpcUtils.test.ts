@@ -35,7 +35,6 @@ const {
     getWebPushStatusMock,
     getAttachmentCacheInfoMock,
     clearAttachmentCacheMock,
-    getConfigMock,
     updateConfigMock
 } = vi.hoisted(() => ({
     invokeMock: vi.fn(),
@@ -45,7 +44,6 @@ const {
     getWebPushStatusMock: vi.fn(),
     getAttachmentCacheInfoMock: vi.fn(),
     clearAttachmentCacheMock: vi.fn(),
-    getConfigMock: vi.fn(),
     updateConfigMock: vi.fn()
 }));
 vi.mock("lib/apiClient", () => ({
@@ -67,7 +65,6 @@ vi.mock("lib/adminContractClient", async importOriginal => {
     getWebPushStatusMock.mockImplementation(() => actual.adminContractClient.getWebPushStatus());
     getAttachmentCacheInfoMock.mockImplementation(() => actual.adminContractClient.getAttachmentCacheInfo());
     clearAttachmentCacheMock.mockImplementation(() => actual.adminContractClient.clearAttachmentCache());
-    getConfigMock.mockImplementation(() => actual.adminContractClient.getConfig());
     updateConfigMock.mockImplementation(input => actual.adminContractClient.updateConfig(input));
     return {
         ...actual,
@@ -78,7 +75,6 @@ vi.mock("lib/adminContractClient", async importOriginal => {
             getWebPushStatus: getWebPushStatusMock,
             getAttachmentCacheInfo: getAttachmentCacheInfoMock,
             clearAttachmentCache: clearAttachmentCacheMock,
-            getConfig: getConfigMock,
             updateConfig: updateConfigMock
         }
     };
@@ -95,7 +91,6 @@ beforeEach(() => {
     getWebPushStatusMock.mockClear();
     getAttachmentCacheInfoMock.mockClear();
     clearAttachmentCacheMock.mockClear();
-    getConfigMock.mockClear();
     updateConfigMock.mockClear();
 });
 
@@ -581,45 +576,6 @@ describe("openLogLocation", () => {
 
         expect(invokeMock).toHaveBeenCalledExactlyOnceWith("open-log-location");
         expect(requestMock).not.toHaveBeenCalled();
-    });
-});
-
-describe("config REST operation", () => {
-    it("reads a detached strict configuration through the shared first-class route", async () => {
-        const config = structuredClone(SANITIZED_CONFIG_FIXTURE);
-        requestMock.mockResolvedValue(config);
-
-        const result = await Ipc.getConfig();
-        config.serverAddress = "PRIVATE_MUTATED_CONFIG_CANARY";
-
-        expect(result).toEqual(SANITIZED_CONFIG_FIXTURE);
-        expect(getConfigMock).toHaveBeenCalledExactlyOnceWith();
-        expect(requestMock).toHaveBeenCalledExactlyOnceWith("GET", "/api/v1/config");
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects extra response fields through the fixed shared boundary", async () => {
-        requestMock.mockResolvedValue({
-            ...SANITIZED_CONFIG_FIXTURE,
-            privateConfigCanary: "must-not-cross-the-config-boundary"
-        });
-
-        const rejection = (await Ipc.getConfig().catch(reason => reason)) as Error;
-
-        expect(rejection.message).toBe("The server returned an invalid response for get-config");
-        expect(String(rejection)).not.toContain("must-not-cross-the-config-boundary");
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("preserves the exact transport rejection", async () => {
-        const rejection = new Error("config read rejected");
-        requestMock.mockRejectedValue(rejection);
-
-        await expect(Ipc.getConfig()).rejects.toBe(rejection);
-
-        expect(getConfigMock).toHaveBeenCalledExactlyOnceWith();
-        expect(requestMock).toHaveBeenCalledExactlyOnceWith("GET", "/api/v1/config");
-        expect(invokeMock).not.toHaveBeenCalled();
     });
 });
 
