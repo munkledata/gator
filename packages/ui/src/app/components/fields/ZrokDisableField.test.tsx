@@ -26,8 +26,10 @@ vi.mock("../../utils/ToastUtils", () => ({
 
 import { invoke } from "lib/apiClient";
 import { activateLan } from "app/utils/IpcUtils";
+import { useAppSelector } from "app/hooks";
 import { showSuccessToast } from "../../utils/ToastUtils";
 import { initialBootstrapState } from "../../bootstrap";
+import { ProxySetupField } from "./ProxySetupField";
 import { ZrokDisableField } from "./ZrokDisableField";
 
 const activateLanMock = vi.mocked(activateLan);
@@ -55,6 +57,18 @@ const legacyBootstrap = () => ({
     configAuthorityRereadInFlight: false,
     configRevision: 0
 });
+
+// Like ConnectionSettings: the Connection Mode select stays on the page, and the Zrok field
+// is shown only while Zrok is the saved connection mode.
+const ConnectionModeWithZrokField = () => {
+    const zrokSelected = useAppSelector(state => state.config.proxy_service === "Zrok");
+    return (
+        <>
+            <ProxySetupField />
+            {zrokSelected ? <ZrokDisableField /> : null}
+        </>
+    );
+};
 
 function deferred<T>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
@@ -201,5 +215,25 @@ describe("ZrokDisableField", () => {
         expect(activateLan).toHaveBeenCalledTimes(2);
         expect(showSuccessToast).toHaveBeenCalledTimes(1);
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    test("after Zrok is disabled and the field unmounts, keyboard focus moves to the Connection Mode select", async () => {
+        renderWithProviders(<ConnectionModeWithZrokField />, {
+            preloadedState: { bootstrap: legacyBootstrap(), config: initialConfig }
+        });
+        const connectionMode = screen.getByRole("combobox", { name: "Connection Mode" });
+        expect(connectionMode).toHaveValue("zrok");
+
+        await userEvent.click(screen.getByRole("button", { name: "Disable Zrok" }));
+        await screen.findByRole("dialog", { name: "Are you sure?" });
+        await userEvent.click(screen.getByRole("button", { name: "Yes" }));
+
+        // The saved LAN mode removes the Zrok field, its dialog and the Disable Zrok opener,
+        // so focus cannot go back to the opener. It moves to the Connection Mode select instead.
+        await waitFor(() => expect(connectionMode).toHaveFocus());
+        expect(connectionMode).toHaveValue("lan-url");
+        expect(screen.queryByRole("button", { name: "Disable Zrok" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(activateLan).toHaveBeenCalledTimes(1);
     });
 });
