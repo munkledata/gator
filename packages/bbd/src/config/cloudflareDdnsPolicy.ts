@@ -1,13 +1,17 @@
+import {
+    CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS,
+    CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS
+} from "@bluebubbles/admin-contract";
+
 /**
  * Timer policy shared by persisted configuration and the runtime scheduler.
  *
- * Node clamps delays above a signed 32-bit millisecond value to a near-immediate timer. Keep the
- * configured seconds inside that boundary so a corrupted/legacy value cannot turn DDNS into a
- * request loop.
+ * The interval's range is defined once in @bluebubbles/admin-contract (configFields.ts), so the
+ * dashboard checks the same numbers. Its maximum keeps the timer inside Node's signed 32-bit
+ * millisecond limit.
  */
+export { CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS, CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS };
 export const CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS = 300;
-export const CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS = 60;
-export const CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS = Math.floor(2_147_483_647 / 1000);
 
 /** Defensive runtime normalization for settings that did not pass through ConfigSchema. */
 export function normalizeCloudflareDdnsIntervalSeconds(value: number): number {

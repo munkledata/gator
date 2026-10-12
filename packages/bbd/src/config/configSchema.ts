@@ -1,5 +1,21 @@
 import { z } from "zod";
-import { isAcceptedConfigPatchKey } from "@bluebubbles/admin-contract";
+import {
+    AUTO_START_METHOD_VALUES,
+    CONFIG_PORT_MAX,
+    CONFIG_PORT_MIN,
+    isAcceptedConfigPatchKey,
+    LEGACY_AUTO_START_METHOD_VALUES,
+    LEGACY_TUNNEL_PROVIDER_VALUES,
+    MESSAGE_BACKUP_DESTINATION_TYPE_VALUES,
+    MESSAGE_BACKUP_INTERVAL_VALUES,
+    RCS_PING_MINUTES_MAX,
+    RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
+    RETIRED_ZROK_CONFIG_KEYS,
+    RETIRED_ZROK_TOKEN_CONFIG_KEYS,
+    SETUP_STATE_VALUES,
+    TLS_MODE_VALUES,
+    TUNNEL_PROVIDER_VALUES
+} from "@bluebubbles/admin-contract";
 import {
     CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS,
     CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS,
@@ -18,7 +34,7 @@ import {
 export const ProviderNameSchema = z.enum(["fcm", "webpush"]);
 
 /** Primary listener port shared by canonical runtime config and its legacy dashboard alias. */
-const SocketPortSchema = z.number().int().min(1).max(65535);
+const SocketPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
 
 /**
  * Public-address storage shape shared by canonical config and its legacy dashboard alias.
@@ -57,10 +73,10 @@ const AutoCaffeinateAliasSchema = z.boolean();
 const AutoStartSchema = z.boolean();
 
 /** Current host-login modes accepted by the canonical runtime setting. */
-const AutoStartMethodSchema = z.enum(["unset", "login-item"]);
+const AutoStartMethodSchema = z.enum(AUTO_START_METHOD_VALUES);
 
 /** Exact auto-start method values shipped by the retired dashboard/database contract. */
-const LegacyAutoStartMethodAliasSchema = z.enum(["unset", "login-item", "none", "launch-agent"]);
+const LegacyAutoStartMethodAliasSchema = z.enum(LEGACY_AUTO_START_METHOD_VALUES);
 
 /** Messages Private API opt-in shared by canonical runtime config and its dashboard alias. */
 const EnablePrivateApiSchema = z.boolean();
@@ -69,10 +85,10 @@ const EnablePrivateApiSchema = z.boolean();
 const EnableFtPrivateApiSchema = z.boolean();
 
 /** Current tunnel modes accepted by the daemon's runtime authority. */
-const TunnelProviderSchema = z.enum(["zrok", "lan", "none"]);
+const TunnelProviderSchema = z.enum(TUNNEL_PROVIDER_VALUES);
 
 /** Exact compatibility labels recognized by the dashboard, including removed Cloudflare mode. */
-const LegacyTunnelProviderAliasSchema = z.enum(["cloudflare", "zrok", "lan", "none"]);
+const LegacyTunnelProviderAliasSchema = z.enum(LEGACY_TUNNEL_PROVIDER_VALUES);
 
 /** Public Zrok admission shared by the two historical runtime spellings. */
 const ZrokEnabledSchema = z.boolean();
@@ -81,10 +97,10 @@ const ZrokEnabledSchema = z.boolean();
 const TlsEnabledSchema = z.boolean();
 
 /** Built-in HTTPS listener port shared by canonical runtime config and its dashboard alias. */
-const TlsPortSchema = z.number().int().min(1).max(65535);
+const TlsPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
 
 /** Built-in HTTPS certificate source shared by canonical runtime config and its dashboard alias. */
-const TlsModeSchema = z.enum(["self-signed", "letsencrypt", "custom"]);
+const TlsModeSchema = z.enum(TLS_MODE_VALUES);
 
 /** Built-in HTTPS certificate/key paths shared by canonical runtime config and dashboard aliases. */
 const TlsCertificateFilePathSchema = z.string();
@@ -93,7 +109,7 @@ const TlsCertificateFilePathSchema = z.string();
 const MessageBackupEnabledSchema = z.boolean();
 
 /** Message Backup destination mode shared by canonical runtime config and its dashboard alias. */
-const MessageBackupDestinationTypeSchema = z.enum(["folder", "smb"]);
+const MessageBackupDestinationTypeSchema = z.enum(MESSAGE_BACKUP_DESTINATION_TYPE_VALUES);
 
 /** Message Backup folder path shared by canonical runtime config and its legacy dashboard alias. */
 const MessageBackupFolderPathSchema = z.string();
@@ -112,7 +128,7 @@ const MessageBackupSmbUsernameSchema = z.string();
 const MessageBackupSmbPasswordSchema = z.string();
 
 /** Message Backup cadence shared by canonical runtime config and its legacy dashboard alias. */
-const MessageBackupIntervalSchema = z.enum(["hourly", "daily", "weekly"]);
+const MessageBackupIntervalSchema = z.enum(MESSAGE_BACKUP_INTERVAL_VALUES);
 
 /** Message Backup snapshot retention shared by canonical runtime config and its dashboard alias. */
 const MessageBackupRetainSnapshotsSchema = z.number().int().min(1);
@@ -155,8 +171,6 @@ const EncryptComsSchema = z.boolean();
 /** RCS discovery cadence shared by canonical runtime config and its legacy dashboard alias. */
 const RcsDiscoveryMinutesSchema = z.number().int().min(1);
 
-const RCS_PING_MINUTES_MAX = 239;
-
 /**
  * libgm accepts whole-minute liveness pings in [1 minute, 4 hours). Keep the user-visible
  * configuration inside that effective range instead of persisting a value the sidecar ignores.
@@ -184,27 +198,8 @@ const ErrorLogIngestionEnabledAliasSchema = z.boolean();
 /** Version of the JSON configuration payload stored in the `config` row. */
 export const CURRENT_CONFIG_SCHEMA_VERSION = 1 as const;
 
-/** Derived runtime identity belongs to the live status route, never durable configuration. */
-export const RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS = [
-    "computerId",
-    "computer_id",
-    "detectedImessage",
-    "detected_imessage"
-] as const;
-
-/** Retired reserved-share preferences; the daemon supports public Zrok shares only. */
-export const RETIRED_ZROK_CONFIG_KEYS = [
-    "zrokReserveTunnel",
-    "zrok_reserve_tunnel",
-    "zrokReservedName",
-    "zrok_reserved_name"
-] as const;
-
-/** Retired enrollment credentials; externally enrolled public shares need no daemon token. */
-export const RETIRED_ZROK_TOKEN_CONFIG_KEYS = ["zrokToken", "zrok_token"] as const;
-
 /** Authoritative first-run state. Legacy tutorial booleans are migrated into this field. */
-export const SetupStateSchema = z.enum(["required", "complete"]);
+export const SetupStateSchema = z.enum(SETUP_STATE_VALUES);
 export type SetupState = z.infer<typeof SetupStateSchema>;
 
 /**
@@ -587,7 +582,7 @@ function coerceLegacy(input: unknown): unknown {
         if (v.autoStartMethod === "launch-agent") v.autoStartMethod = "login-item";
         // (2) Coerce any other legacy/unknown method (old builds also had a 'none') to 'unset' so a
         //     stale value can't fail the enum and crash boot — same guard style as tunnelProvider.
-        if (v.autoStartMethod !== undefined && !["unset", "login-item"].includes(v.autoStartMethod as string)) {
+        if (v.autoStartMethod !== undefined && !AutoStartMethodSchema.safeParse(v.autoStartMethod).success) {
             v.autoStartMethod = "unset";
         }
         // (3) Carry the old boolean forward: `autoStart: true` -> start at login, when the new key
