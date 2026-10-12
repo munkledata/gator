@@ -2234,7 +2234,7 @@ test("recordSweep stamps deep_swept_at only for a deep sweep", () => {
 });
 
 test("recordSweep rejects impossible results", () => {
-    withStore(store => {
+    withStorePath((store, dbPath) => {
         const asResult = (value: unknown): RcsSweepResult => value as RcsSweepResult;
         const refused = { name: "Error", message: "invalid RCS sweep result" };
         store.recordSweep("c1", { outcome: "clean", newMax: 10, newMaxTsMs: 100, deep: true, now: 1000 });
@@ -2278,11 +2278,17 @@ test("recordSweep rejects impossible results", () => {
         }
 
         assert.deepEqual(store.getSyncState("c1"), before, "a refused result writes nothing");
-        assert.deepEqual(
-            store.listSyncStates().map(state => state.convId),
-            ["c1"],
-            "a refused conversation id gets no row"
-        );
+        // Read the table itself: listSyncStates() leaves out a row whose conv_id is empty.
+        const raw = new Database(dbPath, { readonly: true });
+        try {
+            assert.deepEqual(
+                raw.prepare("SELECT conv_id FROM rcs_sync_state").pluck().all(),
+                ["c1"],
+                "a refused conversation id gets no row"
+            );
+        } finally {
+            raw.close();
+        }
     });
 });
 
