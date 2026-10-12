@@ -4,6 +4,24 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { TextDecoder } from "node:util";
 import { withSafeErrorCode } from "../core/safeError";
+import {
+    assertHandleMatchesPath,
+    assertOwnedPath,
+    assertSingleLinkFile,
+    assertTargetUnchanged,
+    identityAfterWrite,
+    identityForCleanup,
+    identityOf,
+    isMissing,
+    noFollowFlags,
+    removeIfOwned,
+    replaceableTargetIdentity,
+    sameIdentity,
+    writeComplete,
+    type FileCheckErrors,
+    type FileHandle,
+    type PathIdentity
+} from "./destinationFs";
 
 /**
  * The incremental-state manifest, stored ON THE DESTINATION (`attachments-manifest.json`
@@ -72,7 +90,6 @@ export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const MANIFEST_FILE_MODE = 0o600;
-const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const LOAD_ERROR = "Backup manifest could not be safely read.";
 const SAVE_ERROR = "Backup manifest could not be safely saved.";
@@ -83,12 +100,14 @@ const BACKUP_DESTINATION_PROBE_ERROR = "Backup destination could not be safely t
 const BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR = "Backup destination test outcome could not be confirmed.";
 const BACKUP_DESTINATION_PROBE_BYTES = Buffer.from("gator-backup-destination-probe", "utf8");
 
-type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
-
-interface PathIdentity {
-    dev: string;
-    ino: string;
-}
+/** The manifest, backup-info and probe files' wording for the shared checks in destinationFs.ts. */
+const MANIFEST_FILE_ERRORS: FileCheckErrors = {
+    notSingleLinkFile: "Manifest is not a regular single-link file.",
+    handleAndPathDiffer: "Manifest temporary file changed identity.",
+    ownedFileChanged: "Manifest file changed identity.",
+    targetChanged: "Manifest target changed identity.",
+    writeMadeNoProgress: "Manifest write did not make valid progress."
+};
 
 interface PinnedRoot {
     requestedPath: string;
@@ -190,12 +209,12 @@ async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> 
             }
             throw error;
         }
-        assertSafeRegularManifest(pathStats);
+        assertSingleLinkFile(pathStats, MANIFEST_FILE_ERRORS);
         if (pathStats.size > BigInt(MAX_MANIFEST_BYTES)) throw new Error("Manifest exceeds its size limit.");
 
         targetHandle = await fsp.open(targetPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
         const openedStats = await targetHandle.stat({ bigint: true });
-        assertSafeRegularManifest(openedStats);
+        assertSingleLinkFile(openedStats, MANIFEST_FILE_ERRORS);
         if (openedStats.size > BigInt(MAX_MANIFEST_BYTES)) {
             throw new Error("Manifest exceeds its size limit.");
         }
@@ -206,7 +225,7 @@ async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> 
         const size = Number(openedStats.size);
         const bytes = await readExactManifest(targetHandle, size);
         const betweenStats = await targetHandle.stat({ bigint: true });
-        assertSafeRegularManifest(betweenStats);
+        assertSingleLinkFile(betweenStats, MANIFEST_FILE_ERRORS);
         if (!sameManifestSnapshot(openedStats, betweenStats)) {
             throw new Error("Manifest changed while it was being read.");
         }
@@ -215,8 +234,8 @@ async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> 
             targetHandle.stat({ bigint: true }),
             fsp.lstat(targetPath, { bigint: true })
         ]);
-        assertSafeRegularManifest(finalDescriptorStats);
-        assertSafeRegularManifest(finalPathStats);
+        assertSingleLinkFile(finalDescriptorStats, MANIFEST_FILE_ERRORS);
+        assertSingleLinkFile(finalPathStats, MANIFEST_FILE_ERRORS);
         if (
             !sameManifestSnapshot(openedStats, finalDescriptorStats) ||
             !sameManifestSnapshot(openedStats, finalPathStats)
@@ -267,7 +286,7 @@ async function writeDestinationSnapshot(
     let renamed = false;
     let primaryError: unknown;
     try {
-        existingIdentity = await replaceableFinalIdentity(targetPath);
+        existingIdentity = await replaceableTargetIdentity(targetPath, MANIFEST_FILE_ERRORS);
         temporaryPath = path.join(
             root.canonicalPath,
             `.${targetName}.${process.pid}.${randomBytes(16).toString("hex")}.partial`
@@ -278,19 +297,28 @@ async function writeDestinationSnapshot(
             MANIFEST_FILE_MODE
         );
         const openedStats = await temporaryHandle.stat({ bigint: true });
-        assertSafeRegularManifest(openedStats);
+        assertSingleLinkFile(openedStats, MANIFEST_FILE_ERRORS);
         if (openedStats.size !== 0n) throw new Error("Temporary manifest was not empty.");
         temporaryIdentity = identityOf(openedStats);
-        await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
+        await assertHandleMatchesPath(temporaryPath, temporaryHandle, temporaryIdentity, 0n, MANIFEST_FILE_ERRORS);
 
-        await writeComplete(temporaryHandle, bytes);
-        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
-        // write. Take the identity again from our own open descriptor now that the file holds its
-        // data; the next check still proves the path names that same file.
-        temporaryIdentity = identityOf(await temporaryHandle.stat({ bigint: true }));
-        await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(bytes.byteLength));
+        await writeComplete(temporaryHandle, bytes, MANIFEST_FILE_ERRORS);
+        temporaryIdentity = await identityAfterWrite(temporaryHandle);
+        await assertHandleMatchesPath(
+            temporaryPath,
+            temporaryHandle,
+            temporaryIdentity,
+            BigInt(bytes.byteLength),
+            MANIFEST_FILE_ERRORS
+        );
         await temporaryHandle.sync();
-        await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(bytes.byteLength));
+        await assertHandleMatchesPath(
+            temporaryPath,
+            temporaryHandle,
+            temporaryIdentity,
+            BigInt(bytes.byteLength),
+            MANIFEST_FILE_ERRORS
+        );
         await assertPinnedRoot(root);
 
         const completedTemporaryHandle = temporaryHandle;
@@ -303,8 +331,8 @@ async function writeDestinationSnapshot(
             targetPath
         });
         await assertPinnedRoot(root);
-        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(bytes.byteLength));
-        await assertFinalUnchanged(targetPath, existingIdentity);
+        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(bytes.byteLength), MANIFEST_FILE_ERRORS);
+        await assertTargetUnchanged(targetPath, existingIdentity, MANIFEST_FILE_ERRORS);
 
         // Node does not expose descriptor-relative renameat(2), so the final pathname checks
         // and rename are necessarily sequential. Random exclusive direct-child temps and
@@ -317,7 +345,7 @@ async function writeDestinationSnapshot(
         renamed = true;
 
         try {
-            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(bytes.byteLength));
+            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(bytes.byteLength), MANIFEST_FILE_ERRORS);
             await assertPinnedRoot(root);
             await root.handle.sync();
         } catch {
@@ -328,15 +356,7 @@ async function writeDestinationSnapshot(
         throw error;
     } finally {
         if (temporaryHandle) {
-            if (temporaryIdentity) {
-                // A write that failed part-way can change the placeholder inode on exFAT and FAT.
-                // Refresh it from our own descriptor so the cleanup below still finds our file.
-                try {
-                    temporaryIdentity = identityOf(await temporaryHandle.stat({ bigint: true }));
-                } catch {
-                    // Keep the last known identity.
-                }
-            }
+            if (temporaryIdentity) temporaryIdentity = await identityForCleanup(temporaryHandle, temporaryIdentity);
             try {
                 await temporaryHandle.close();
             } catch (error) {
@@ -378,20 +398,17 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
             MANIFEST_FILE_MODE
         );
         const openedStats = await probeHandle.stat({ bigint: true });
-        assertSafeRegularManifest(openedStats);
+        assertSingleLinkFile(openedStats, MANIFEST_FILE_ERRORS);
         if (openedStats.size !== 0n) throw new Error("Backup destination probe was not empty.");
         probeIdentity = identityOf(openedStats);
-        await assertSafePathIdentity(probePath, probeHandle, probeIdentity, 0n);
+        await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, 0n, MANIFEST_FILE_ERRORS);
 
-        await writeComplete(probeHandle, BACKUP_DESTINATION_PROBE_BYTES);
-        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
-        // write. Take the identity again from our own open descriptor now that the file holds its
-        // data; the next check still proves the path names that same file.
-        probeIdentity = identityOf(await probeHandle.stat({ bigint: true }));
+        await writeComplete(probeHandle, BACKUP_DESTINATION_PROBE_BYTES, MANIFEST_FILE_ERRORS);
+        probeIdentity = await identityAfterWrite(probeHandle);
         const expectedSize = BigInt(BACKUP_DESTINATION_PROBE_BYTES.byteLength);
-        await assertSafePathIdentity(probePath, probeHandle, probeIdentity, expectedSize);
+        await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
         await probeHandle.sync();
-        await assertSafePathIdentity(probePath, probeHandle, probeIdentity, expectedSize);
+        await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
         await assertPinnedRoot(root);
 
         const completedProbeHandle = probeHandle;
@@ -399,7 +416,7 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         await completedProbeHandle.close();
 
         await assertPinnedRoot(root);
-        await assertOwnedPath(probePath, probeIdentity, expectedSize);
+        await assertOwnedPath(probePath, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
         removalDispatched = true;
         try {
             await fsp.unlink(probePath);
@@ -425,15 +442,7 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         // The local now owns the sole close; invalidate the outer cleanup slot first.
         // eslint-disable-next-line no-useless-assignment
         probeHandle = undefined;
-        if (probeIdentity) {
-            // A write that failed part-way can change the placeholder inode on exFAT and FAT.
-            // Refresh it from our own descriptor so the cleanup below still finds our file.
-            try {
-                probeIdentity = identityOf(await ownedProbeHandle.stat({ bigint: true }));
-            } catch {
-                // Keep the last known identity.
-            }
-        }
+        if (probeIdentity) probeIdentity = await identityForCleanup(ownedProbeHandle, probeIdentity);
         try {
             await ownedProbeHandle.close();
         } catch (error) {
@@ -630,92 +639,6 @@ async function confirmExactManifest(handle: FileHandle, expected: Buffer): Promi
     }
 }
 
-async function writeComplete(handle: FileHandle, bytes: Buffer): Promise<void> {
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-        const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
-        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > bytes.byteLength - offset) {
-            throw new Error("Manifest write did not make valid progress.");
-        }
-        offset += bytesWritten;
-    }
-}
-
-async function replaceableFinalIdentity(targetPath: string): Promise<PathIdentity | null> {
-    try {
-        const stats = await fsp.lstat(targetPath, { bigint: true });
-        assertSafeRegularManifest(stats);
-        return identityOf(stats);
-    } catch (error) {
-        if (isMissing(error)) return null;
-        throw error;
-    }
-}
-
-async function assertFinalUnchanged(targetPath: string, expected: PathIdentity | null): Promise<void> {
-    try {
-        const stats = await fsp.lstat(targetPath, { bigint: true });
-        assertSafeRegularManifest(stats);
-        if (!expected || !sameIdentity(expected, identityOf(stats)))
-            throw new Error("Manifest target changed identity.");
-    } catch (error) {
-        if (isMissing(error) && expected === null) return;
-        throw error;
-    }
-}
-
-async function assertSafePathIdentity(
-    filePath: string,
-    handle: FileHandle,
-    expected: PathIdentity,
-    expectedSize: bigint
-): Promise<void> {
-    const [descriptorStats, pathStats] = await Promise.all([
-        handle.stat({ bigint: true }),
-        fsp.lstat(filePath, { bigint: true })
-    ]);
-    assertSafeRegularManifest(descriptorStats);
-    assertSafeRegularManifest(pathStats);
-    if (
-        !sameIdentity(expected, identityOf(descriptorStats)) ||
-        !sameIdentity(expected, identityOf(pathStats)) ||
-        descriptorStats.size !== expectedSize ||
-        pathStats.size !== expectedSize
-    ) {
-        throw new Error("Manifest temporary file changed identity.");
-    }
-}
-
-async function assertOwnedPath(filePath: string, expected: PathIdentity, expectedSize: bigint): Promise<void> {
-    const stats = await fsp.lstat(filePath, { bigint: true });
-    assertSafeRegularManifest(stats);
-    if (!sameIdentity(expected, identityOf(stats)) || stats.size !== expectedSize) {
-        throw new Error("Manifest file changed identity.");
-    }
-}
-
-function assertSafeRegularManifest(stats: fs.BigIntStats): void {
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) {
-        throw new Error("Manifest is not a regular single-link file.");
-    }
-}
-
-async function removeIfOwned(filePath: string, expected: PathIdentity): Promise<void> {
-    try {
-        const stats = await fsp.lstat(filePath, { bigint: true });
-        if (
-            stats.isFile() &&
-            !stats.isSymbolicLink() &&
-            stats.nlink === 1n &&
-            sameIdentity(expected, identityOf(stats))
-        ) {
-            await fsp.unlink(filePath);
-        }
-    } catch (error) {
-        if (!isMissing(error)) throw error;
-    }
-}
-
 async function assertPathMissing(filePath: string): Promise<void> {
     try {
         await fsp.lstat(filePath, { bigint: true });
@@ -726,19 +649,6 @@ async function assertPathMissing(filePath: string): Promise<void> {
     throw new Error("Backup destination probe still exists.");
 }
 
-function noFollowFlags(flags: number): number {
-    if (typeof fs.constants.O_NOFOLLOW !== "number") throw new Error("No-follow file opens are unavailable.");
-    return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
-}
-
-function identityOf(stats: { dev: bigint | number; ino: bigint | number }): PathIdentity {
-    return { dev: String(stats.dev), ino: String(stats.ino) };
-}
-
-function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
-    return left.dev === right.dev && left.ino === right.ino;
-}
-
 function sameManifestSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
     return (
         sameIdentity(identityOf(left), identityOf(right)) &&
@@ -746,8 +656,4 @@ function sameManifestSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): bool
         left.mtimeNs === right.mtimeNs &&
         left.ctimeNs === right.ctimeNs
     );
-}
-
-function isMissing(error: unknown): boolean {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
