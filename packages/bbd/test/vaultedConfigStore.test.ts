@@ -393,3419 +393,757 @@ test("an explicit clear still deletes only the service account", async () => {
     assert.equal(await storedSecret(inner, secrets, "webpush.vapidPrivateKey"), "vapid-priv");
 });
 
-test("Auto Lock tombstones cross ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
+/**
+ * Counts the inner store's config commits for the two tables below: `ordinaryWrites` counts
+ * setConfig calls, and `atomicWrites` counts setConfigAndSecrets and
+ * setConfigAndSecretsAndSharedPasswordVerifier calls (config committed together with ciphertext or
+ * the password verifier).
+ */
+class WriteCountingStore extends SharedPasswordVerifierRecordingStore {
+    ordinaryWrites = 0;
+    atomicWrites = 0;
 
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
+    override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
+        this.ordinaryWrites += 1;
+        return super.setConfig(patch);
     }
 
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            autoLockMac: true,
-            auto_lock_mac: false
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-
-        await store.setConfig({
-            autoLockMac: undefined,
-            auto_lock_mac: undefined,
-            ...(mode === "atomic-password" ? { password: "VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY" } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()]) {
-            assert.equal(Object.hasOwn(config, "autoLockMac"), false, `${mode}: canonical removed`);
-            assert.equal(Object.hasOwn(config, "auto_lock_mac"), false, `${mode}: alias removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(
-                store,
-                inner,
-                "VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY",
-                "atomic sibling password is verified"
-            );
-            assert.ok(!rawPersisted(inner).includes("VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY"));
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "autoLockMac"), false, `${mode}: restart canonical`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_lock_mac"), false, `${mode}: restart alias`);
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
+    override async setConfigAndSecrets(
+        patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
+        blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
+    ) {
+        this.atomicWrites += 1;
+        return super.setConfigAndSecrets(patch, blob);
     }
-});
+}
 
-test("a malformed Auto Lock leaf blocks a mixed password before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
+/** Counts writes and deletes in the in-memory Keychain stand-in. */
+class WriteCountingSecrets extends InMemorySecretStore {
+    writes = 0;
+    deletes = 0;
 
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
+    override async set(account: string, secret: string): Promise<void> {
+        this.writes += 1;
+        return super.set(account, secret);
     }
 
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
+    override async delete(account: string): Promise<void> {
+        this.deletes += 1;
+        return super.delete(account);
     }
+}
 
-    const canary = "VAULT_MALFORMED_AUTO_LOCK_PASSWORD_CANARY";
-    const inner = new RecordingStore({ password: "before-password", autoLockMac: false });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
+/**
+ * The credential a table row sends in the same write as its config change. The vault stores the
+ * shared password as a verifier, and the Cloudflare token and the SMB password as ciphertext.
+ */
+type MixedSecret = "password" | "cloudflareDdnsApiToken" | "messageBackupSmbPassword";
 
-    await assert.rejects(
-        store.setConfig({
-            autoLockMac: { marker: canary },
-            password: canary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary config commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic secret/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the reviewed validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed password never reaches persistence");
-});
-
-test("custom-certificate tombstones cross ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
+/** Check a credential that was saved in the same write as a config change. */
+async function assertMixedSecretSaved(
+    store: VaultedConfigStore,
+    inner: InMemoryConfigStore,
+    secrets: InMemorySecretStore,
+    secret: MixedSecret,
+    value: string,
+    label: string
+): Promise<void> {
+    assert.equal(await secrets.get(secret), null, `${label}: the credential is never its own Keychain item`);
+    if (secret === "password") {
+        await assertSharedPasswordProtected(store, inner, value, `${label}: the new password verifies`);
+        return;
     }
+    assert.equal(store.getConfig()[secret], value, `${label}: the live credential is hydrated`);
+    assert.equal(inner.getConfig()[secret], "", `${label}: the stored config stays redacted`);
+    assert.equal(await storedSecret(inner, secrets, secret), value, `${label}: the ciphertext decrypts`);
+}
 
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            useCustomCertificate: true,
-            use_custom_certificate: false
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-
-        await store.setConfig({
-            useCustomCertificate: undefined,
-            use_custom_certificate: undefined,
-            ...(mode === "atomic-password" ? { password: "VAULT_TOMBSTONE_PASSWORD_CANARY" } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()]) {
-            assert.equal(Object.hasOwn(config, "useCustomCertificate"), false, `${mode}: canonical removed`);
-            assert.equal(Object.hasOwn(config, "use_custom_certificate"), false, `${mode}: alias removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(
-                store,
-                inner,
-                "VAULT_TOMBSTONE_PASSWORD_CANARY",
-                "atomic sibling password is verified"
-            );
-            assert.ok(!rawPersisted(inner).includes("VAULT_TOMBSTONE_PASSWORD_CANARY"));
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "useCustomCertificate"), false, `${mode}: restart canonical`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "use_custom_certificate"), false, `${mode}: restart alias`);
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
+/** After a restart, check that the credential came back (`value`) or is still unset (null). */
+async function assertMixedSecretAfterRestart(
+    restarted: VaultedConfigStore,
+    inner: InMemoryConfigStore,
+    secret: MixedSecret,
+    value: string | null,
+    label: string
+): Promise<void> {
+    if (secret === "password") {
+        await assertSharedPasswordState(restarted, inner, value, `${label}: restart password state`);
+        return;
     }
-});
-
-test("a malformed custom-certificate leaf blocks a mixed password before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_CUSTOM_CERTIFICATE_PASSWORD_CANARY";
-    const inner = new RecordingStore({ password: "before-password", useCustomCertificate: false });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            useCustomCertificate: { marker: canary },
-            password: canary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary config commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic secret/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the reviewed validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed password never reaches persistence");
-});
-
-test("logging alias tombstones cross ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    const specs = [
-        { label: "persist logs", canonical: "persistLogs", alias: "persist_logs" },
-        {
-            label: "error-log ingestion",
-            canonical: "errorLogIngestionEnabled",
-            alias: "error_log_ingestion_enabled"
-        }
-    ] as const;
-
-    for (const spec of specs) {
-        for (const mode of ["ordinary", "atomic-password"] as const) {
-            const secrets = new InMemorySecretStore();
-            const inner = new RecordingStore({
-                [spec.canonical]: true,
-                [spec.alias]: false
-            });
-            const store = await VaultedConfigStore.create(inner, secrets, silent);
-            inner.ordinaryWrites = 0;
-            inner.atomicWrites = 0;
-            const password = `VAULT_${spec.alias.toUpperCase()}_TOMBSTONE_PASSWORD_CANARY`;
-
-            await store.setConfig({
-                [spec.alias]: undefined,
-                ...(mode === "atomic-password" ? { password } : {})
-            } as never);
-
-            for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-                assert.equal(config[spec.canonical], true, `${spec.label}/${mode}: canonical survives`);
-                assert.equal(
-                    Object.hasOwn(config, spec.alias),
-                    false,
-                    `${spec.label}/${mode}: alias is removed`
-                );
-            }
-            assert.equal(
-                inner.ordinaryWrites,
-                mode === "ordinary" ? 1 : 0,
-                `${spec.label}/${mode}: ordinary write count`
-            );
-            assert.equal(
-                inner.atomicWrites,
-                mode === "atomic-password" ? 1 : 0,
-                `${spec.label}/${mode}: atomic write count`
-            );
-
-            if (mode === "atomic-password") {
-                await assertSharedPasswordProtected(store, inner, password);
-                assert.ok(!rawPersisted(inner).includes(password), `${spec.label}: plaintext stays out of storage`);
-            }
-
-            const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-            const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-            assert.equal(restarted.getConfig()[spec.canonical], true, `${spec.label}/${mode}: restart canonical`);
-            assert.equal(
-                Object.hasOwn(restarted.getConfig(), spec.alias),
-                false,
-                `${spec.label}/${mode}: restart alias`
-            );
-            assert.equal(
-                inner.ordinaryWrites + inner.atomicWrites,
-                writesBeforeRestart,
-                `${spec.label}/${mode}: restart performs no rewrite`
-            );
-        }
-    }
-});
-
-test("malformed logging aliases block a mixed password before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const specs = [
-        { canonical: "persistLogs", alias: "persist_logs" },
-        { canonical: "errorLogIngestionEnabled", alias: "error_log_ingestion_enabled" }
-    ] as const;
-
-    for (const spec of specs) {
-        const canary = `VAULT_MALFORMED_${spec.alias.toUpperCase()}_PASSWORD_CANARY`;
-        const inner = new RecordingStore({ password: "before-password", [spec.canonical]: false });
-        const secrets = new RecordingSecrets();
-        const log = recordingLogger();
-        const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        secrets.writes = 0;
-        secrets.deletes = 0;
-        log.calls.length = 0;
-        const configBefore = structuredClone(store.getConfig());
-        const diskBefore = structuredClone(inner.getConfig());
-        const envelopesBefore = inner.getSecretsBlob();
-
-        await assert.rejects(
-            store.setConfig({ [spec.alias]: { marker: canary }, password: canary } as never),
-            error => error instanceof z.ZodError
-        );
-
-        assert.deepEqual(store.getConfig(), configBefore, `${spec.alias}: live config stays unchanged`);
-        assert.deepEqual(inner.getConfig(), diskBefore, `${spec.alias}: persisted config stays unchanged`);
-        assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, `${spec.alias}: ciphertext stays unchanged`);
-        assert.equal(inner.ordinaryWrites, 0, `${spec.alias}: no ordinary commit is attempted`);
-        assert.equal(inner.atomicWrites, 0, `${spec.alias}: no atomic commit is attempted`);
-        assert.equal(secrets.writes, 0, `${spec.alias}: the data-key store is not written`);
-        assert.equal(secrets.deletes, 0, `${spec.alias}: legacy key-store items are not deleted`);
-        assert.deepEqual(log.calls, [], `${spec.alias}: validation rejection is not logged`);
-        assert.ok(!rawPersisted(inner).includes(canary), `${spec.alias}: mixed password is not persisted`);
-    }
-});
-
-test("auto-caffeinate alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ autoCaffeinate: true, auto_caffeinate: false });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_AUTO_CAFFEINATE_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            auto_caffeinate: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.autoCaffeinate, true, `${mode}: canonical runtime intent survives`);
-            assert.equal(Object.hasOwn(config, "auto_caffeinate"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().autoCaffeinate, true, `${mode}: restart canonical`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "auto_caffeinate"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed auto-caffeinate alias blocks a mixed password before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_AUTO_CAFFEINATE_PASSWORD_CANARY";
-    const inner = new RecordingStore({ password: "before-password", autoCaffeinate: false });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ auto_caffeinate: { marker: canary }, password: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed password is not persisted");
-});
-
-test("auto_start alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ autoStart: false, autoStartMethod: "unset", auto_start: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_AUTO_START_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            auto_start: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.autoStart, false, `${mode}: canonical legacy toggle stays off`);
-            assert.equal(config.autoStartMethod, "unset", `${mode}: host method stays off`);
-            assert.equal(Object.hasOwn(config, "auto_start"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().autoStart, false, `${mode}: restart canonical toggle`);
-        assert.equal(restarted.getConfig().autoStartMethod, "unset", `${mode}: restart host method`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_start"), false, `${mode}: restart alias`);
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed auto_start alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_AUTO_START_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_AUTO_START_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        autoStart: false,
-        autoStartMethod: "unset",
-        auto_start: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ auto_start: { marker: aliasCanary }, password: passwordCanary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("auto_start_method alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ autoStartMethod: "unset", auto_start_method: "launch-agent" });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_AUTO_START_METHOD_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            autoStartMethod: "login-item",
-            auto_start_method: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.autoStartMethod, "login-item", `${mode}: canonical host method commits exactly`);
-            assert.equal(Object.hasOwn(config, "auto_start_method"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().autoStartMethod, "login-item", `${mode}: restart canonical method`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_start_method"), false, `${mode}: restart alias`);
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed auto_start_method alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_AUTO_START_METHOD_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_AUTO_START_METHOD_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        autoStartMethod: "unset",
-        auto_start_method: "launch-agent"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ auto_start_method: { marker: aliasCanary }, password: passwordCanary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-});
-
-test("enable_private_api alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ enable_private_api: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(store.getConfig().enablePrivateApi, false, `${mode}: canonical runtime flag defaults off`);
-        assert.equal(store.getConfig().enable_private_api, true, `${mode}: healthy alias stays exact`);
-        assert.equal(inner.getConfig().enablePrivateApi, false, `${mode}: inner canonical flag defaults off`);
-        assert.equal(inner.getConfig().enable_private_api, true, `${mode}: inner alias stays exact`);
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_MESSAGES_PRIVATE_API_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            enablePrivateApi: true,
-            enable_private_api: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.enablePrivateApi, true, `${mode}: canonical runtime flag commits exactly`);
-            assert.equal(Object.hasOwn(config, "enable_private_api"), false, `${mode}: alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"enable_private_api"'), `${mode}: raw storage has no retired alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().enablePrivateApi, true, `${mode}: restart canonical flag`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "enable_private_api"),
-            false,
-            `${mode}: restart alias stays absent`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed enable_private_api alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_MESSAGES_PRIVATE_API_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_MESSAGES_PRIVATE_API_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        enable_private_api: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    assert.equal(store.getConfig().enablePrivateApi, false, "canonical runtime flag defaults off");
-    assert.equal(store.getConfig().enable_private_api, true, "healthy alias stays exact before rejection");
-
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const rawBefore = rawPersisted(inner);
-
-    await assert.rejects(
-        store.setConfig({ enable_private_api: { marker: aliasCanary }, password: passwordCanary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-});
-
-test("tls_enabled alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ tls_enabled: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(store.getConfig().tlsEnabled, false, `${mode}: canonical listener gate defaults off`);
-        assert.equal(store.getConfig().tls_enabled, true, `${mode}: healthy alias stays exact`);
-        assert.equal(inner.getConfig().tlsEnabled, false, `${mode}: inner canonical listener gate defaults off`);
-        assert.equal(inner.getConfig().tls_enabled, true, `${mode}: inner alias stays exact`);
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_TLS_ENABLED_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            tlsEnabled: true,
-            tls_enabled: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.tlsEnabled, true, `${mode}: canonical listener gate commits exactly`);
-            assert.equal(Object.hasOwn(config, "tls_enabled"), false, `${mode}: alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"tls_enabled"'), `${mode}: raw storage has no retired alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().tlsEnabled, true, `${mode}: restart canonical listener gate`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "tls_enabled"), false, `${mode}: restart alias stays absent`);
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed tls_enabled alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_TLS_ENABLED_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_TLS_ENABLED_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        tls_enabled: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    assert.equal(store.getConfig().tlsEnabled, false, "canonical listener gate defaults off");
-    assert.equal(store.getConfig().tls_enabled, true, "healthy alias stays exact before rejection");
-
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const rawBefore = rawPersisted(inner);
-
-    await assert.rejects(
-        store.setConfig({ tls_enabled: { marker: aliasCanary }, password: passwordCanary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-});
-
-test("tls_port alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ tls_port: 8443 });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(store.getConfig().tlsPort, 1235, `${mode}: canonical listener port keeps its default`);
-        assert.equal(store.getConfig().tls_port, 8443, `${mode}: healthy alias stays exact`);
-        assert.equal(inner.getConfig().tlsPort, 1235, `${mode}: inner canonical listener port keeps its default`);
-        assert.equal(inner.getConfig().tls_port, 8443, `${mode}: inner alias stays exact`);
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_TLS_PORT_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            tlsPort: 9443,
-            tls_port: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.tlsPort, 9443, `${mode}: canonical listener port commits exactly`);
-            assert.equal(Object.hasOwn(config, "tls_port"), false, `${mode}: alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"tls_port"'), `${mode}: raw storage has no retired alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().tlsPort, 9443, `${mode}: restart canonical listener port`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "tls_port"), false, `${mode}: restart alias stays absent`);
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("tls_mode alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ tls_mode: "letsencrypt" });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(store.getConfig().tlsMode, "self-signed", `${mode}: canonical certificate mode keeps its default`);
-        assert.equal(store.getConfig().tls_mode, "letsencrypt", `${mode}: healthy alias stays exact`);
-        assert.equal(
-            inner.getConfig().tlsMode,
-            "self-signed",
-            `${mode}: inner canonical certificate mode keeps its default`
-        );
-        assert.equal(inner.getConfig().tls_mode, "letsencrypt", `${mode}: inner alias stays exact`);
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_TLS_MODE_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            tlsMode: "custom",
-            tls_mode: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.tlsMode, "custom", `${mode}: canonical certificate mode commits exactly`);
-            assert.equal(Object.hasOwn(config, "tls_mode"), false, `${mode}: alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"tls_mode"'), `${mode}: raw storage has no retired alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().tlsMode, "custom", `${mode}: restart canonical certificate mode`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "tls_mode"), false, `${mode}: restart alias stays absent`);
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("TLS certificate-path alias tombstones cross ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
+    assert.equal(restarted.getConfig()[secret], value ?? "", `${label}: restart credential`);
+}
+
+interface ClearedFieldCase {
+    /** Subtest name: the field or fields the write clears. */
+    name: string;
+    /** What the inner store holds when the vault starts. It holds every field the write clears. */
+    seed: Record<string, unknown>;
+    /** Values the live and stored config show right after startup, when worth pinning. */
+    loaded?: Record<string, unknown>;
+    /** The write. A field set to undefined must be removed; any other field is set in the same write. */
+    patch: Record<string, unknown>;
+    /** Values the live, stored and restarted config must hold after the write. */
+    expected: Record<string, unknown>;
+    /** Other text that must be gone from storage after the write. */
+    goneText?: string;
+    /** The credential written alongside in "atomic" mode. Defaults to the shared password. */
+    secret?: MixedSecret;
+}
+
+/**
+ * Each row clears one optional config field, or both spellings of one setting. A new optional
+ * setting needs a row here. Rows that also set a canonical value check that it commits in the same
+ * write.
+ */
+const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
+    {
+        name: "autoLockMac and auto_lock_mac",
+        seed: { autoLockMac: true, auto_lock_mac: false },
+        patch: { autoLockMac: undefined, auto_lock_mac: undefined },
+        expected: {}
+    },
+    {
+        name: "useCustomCertificate and use_custom_certificate",
+        seed: { useCustomCertificate: true, use_custom_certificate: false },
+        patch: { useCustomCertificate: undefined, use_custom_certificate: undefined },
+        expected: {}
+    },
+    {
+        name: "persist_logs",
+        seed: { persistLogs: true, persist_logs: false },
+        patch: { persist_logs: undefined },
+        expected: { persistLogs: true }
+    },
+    {
+        name: "error_log_ingestion_enabled",
+        seed: { errorLogIngestionEnabled: true, error_log_ingestion_enabled: false },
+        patch: { error_log_ingestion_enabled: undefined },
+        expected: { errorLogIngestionEnabled: true }
+    },
+    {
+        name: "auto_caffeinate",
+        seed: { autoCaffeinate: true, auto_caffeinate: false },
+        patch: { auto_caffeinate: undefined },
+        expected: { autoCaffeinate: true }
+    },
+    {
+        name: "auto_start",
+        seed: { autoStart: false, autoStartMethod: "unset", auto_start: true },
+        patch: { auto_start: undefined },
+        expected: { autoStart: false, autoStartMethod: "unset" }
+    },
+    {
+        name: "auto_start_method",
+        seed: { autoStartMethod: "unset", auto_start_method: "launch-agent" },
+        patch: { autoStartMethod: "login-item", auto_start_method: undefined },
+        expected: { autoStartMethod: "login-item" }
+    },
+    {
+        name: "enable_private_api",
+        seed: { enable_private_api: true },
+        loaded: { enablePrivateApi: false, enable_private_api: true },
+        patch: { enablePrivateApi: true, enable_private_api: undefined },
+        expected: { enablePrivateApi: true }
+    },
+    {
+        name: "tls_enabled",
+        seed: { tls_enabled: true },
+        loaded: { tlsEnabled: false, tls_enabled: true },
+        patch: { tlsEnabled: true, tls_enabled: undefined },
+        expected: { tlsEnabled: true }
+    },
+    {
+        name: "tls_port",
+        seed: { tls_port: 8443 },
+        loaded: { tlsPort: 1235, tls_port: 8443 },
+        patch: { tlsPort: 9443, tls_port: undefined },
+        expected: { tlsPort: 9443 }
+    },
+    {
+        name: "tls_mode",
+        seed: { tls_mode: "letsencrypt" },
+        loaded: { tlsMode: "self-signed", tls_mode: "letsencrypt" },
+        patch: { tlsMode: "custom", tls_mode: undefined },
+        expected: { tlsMode: "custom" }
+    },
+    {
+        name: "tls_cert_path and tls_key_path",
+        seed: { tls_cert_path: "  ../legacy/Certificate File.pem  ", tls_key_path: "../legacy/Private Key.pem\n" },
+        loaded: {
+            tlsCertPath: "",
+            tlsKeyPath: "",
             tls_cert_path: "  ../legacy/Certificate File.pem  ",
             tls_key_path: "../legacy/Private Key.pem\n"
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.tlsCertPath, "", `${mode}: canonical certificate path keeps its default`);
-            assert.equal(config.tlsKeyPath, "", `${mode}: canonical key path keeps its default`);
-            assert.equal(
-                config.tls_cert_path,
-                "  ../legacy/Certificate File.pem  ",
-                `${mode}: certificate alias stays exact`
-            );
-            assert.equal(config.tls_key_path, "../legacy/Private Key.pem\n", `${mode}: key alias stays exact`);
-        }
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_TLS_CERTIFICATE_PATH_TOMBSTONE_PASSWORD_CANARY";
-        const nextCertPath = "  ./current/Certificate File.pem  ";
-        const nextKeyPath = "./current/Private Key.pem\n";
-
-        await store.setConfig({
-            tlsCertPath: nextCertPath,
+        },
+        patch: {
+            tlsCertPath: "  ./current/Certificate File.pem  ",
             tls_cert_path: undefined,
-            tlsKeyPath: nextKeyPath,
-            tls_key_path: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.tlsCertPath, nextCertPath, `${mode}: canonical certificate path commits exactly`);
-            assert.equal(config.tlsKeyPath, nextKeyPath, `${mode}: canonical key path commits exactly`);
-            assert.equal(Object.hasOwn(config, "tls_cert_path"), false, `${mode}: certificate alias is removed`);
-            assert.equal(Object.hasOwn(config, "tls_key_path"), false, `${mode}: key alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"tls_cert_path"'), `${mode}: raw storage has no retired cert alias`);
-        assert.ok(!rawAfterCommit.includes('"tls_key_path"'), `${mode}: raw storage has no retired key alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().tlsCertPath, nextCertPath, `${mode}: restart certificate path`);
-        assert.equal(restarted.getConfig().tlsKeyPath, nextKeyPath, `${mode}: restart key path`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "tls_cert_path"),
-            false,
-            `${mode}: restart certificate alias stays absent`
-        );
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "tls_key_path"),
-            false,
-            `${mode}: restart key alias stays absent`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("ARCH-04 product-independent alias tombstones cross ordinary and atomic-password Vault writes", async t => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    const fixtures = [
-        {
-            name: "TLS domain",
-            canonicalKey: "tlsDomain",
-            aliasKey: "tls_domain",
-            defaultValue: "",
-            aliasValue: "  Legacy.MixedCase.Example.test\n  ",
-            canonicalValue: "  Current.MixedCase.Example.test\n  "
+            tlsKeyPath: "./current/Private Key.pem\n",
+            tls_key_path: undefined
         },
-        {
-            name: "RCS enabled",
-            canonicalKey: "rcsEnabled",
-            aliasKey: "rcs_enabled",
-            defaultValue: false,
-            aliasValue: true,
-            canonicalValue: true
+        expected: { tlsCertPath: "  ./current/Certificate File.pem  ", tlsKeyPath: "./current/Private Key.pem\n" }
+    },
+    {
+        name: "tls_domain",
+        seed: { tls_domain: "  Legacy.MixedCase.Example.test\n  " },
+        loaded: { tlsDomain: "", tls_domain: "  Legacy.MixedCase.Example.test\n  " },
+        patch: { tlsDomain: "  Current.MixedCase.Example.test\n  ", tls_domain: undefined },
+        expected: { tlsDomain: "  Current.MixedCase.Example.test\n  " }
+    },
+    {
+        name: "rcs_enabled",
+        seed: { rcs_enabled: true },
+        loaded: { rcsEnabled: false, rcs_enabled: true },
+        patch: { rcsEnabled: true, rcs_enabled: undefined },
+        expected: { rcsEnabled: true }
+    },
+    {
+        name: "rcs_ping_minutes",
+        seed: { rcs_ping_minutes: 239 },
+        loaded: { rcsPingMinutes: 20, rcs_ping_minutes: 239 },
+        patch: { rcsPingMinutes: 37, rcs_ping_minutes: undefined },
+        expected: { rcsPingMinutes: 37 }
+    },
+    {
+        name: "tunnel_provider",
+        seed: { tunnel_provider: "cloudflare" },
+        loaded: { tunnelProvider: "none", tunnel_provider: "cloudflare" },
+        patch: { tunnelProvider: "zrok", tunnel_provider: undefined },
+        expected: { tunnelProvider: "zrok" }
+    },
+    {
+        name: "enable_ft_private_api",
+        seed: { enable_ft_private_api: true },
+        loaded: { enableFtPrivateApi: false, enable_ft_private_api: true },
+        patch: { enableFtPrivateApi: true, enable_ft_private_api: undefined },
+        expected: { enableFtPrivateApi: true }
+    },
+    {
+        name: "encrypt_coms",
+        seed: { encryptComs: false, encrypt_coms: true },
+        patch: { encryptComs: true, encrypt_coms: undefined },
+        expected: { encryptComs: true }
+    },
+    {
+        name: "open_findmy_on_startup",
+        seed: { openFindmyOnStartup: false, open_findmy_on_startup: true },
+        patch: { open_findmy_on_startup: undefined },
+        expected: { openFindmyOnStartup: false }
+    },
+    {
+        name: "socket_port",
+        seed: { socketPort: 4321, socket_port: 5678 },
+        patch: { socket_port: undefined },
+        expected: { socketPort: 4321 }
+    },
+    {
+        name: "message_backup_smb_username",
+        seed: { messageBackupSmbUsername: "canonical-user", message_backup_smb_username: "legacy-user" },
+        patch: { message_backup_smb_username: undefined },
+        expected: { messageBackupSmbUsername: "canonical-user" },
+        secret: "messageBackupSmbPassword"
+    },
+    {
+        name: "message_backup_interval",
+        seed: { messageBackupInterval: "weekly", message_backup_interval: "hourly" },
+        patch: { message_backup_interval: undefined },
+        expected: { messageBackupInterval: "weekly" }
+    },
+    {
+        name: "message_backup_retain_snapshots",
+        seed: { messageBackupRetainSnapshots: 7, message_backup_retain_snapshots: 11 },
+        patch: { message_backup_retain_snapshots: undefined },
+        expected: { messageBackupRetainSnapshots: 7 }
+    },
+    {
+        name: "message_backup_destination_type",
+        seed: { messageBackupDestinationType: "folder", message_backup_destination_type: "smb" },
+        patch: { message_backup_destination_type: undefined },
+        expected: { messageBackupDestinationType: "folder" }
+    },
+    {
+        name: "message_backup_folder_path",
+        seed: {
+            messageBackupFolderPath: "/Volumes/Canonical Backups",
+            message_backup_folder_path: "/Users/legacy/Private Backups"
         },
-        {
-            name: "RCS ping minutes",
-            canonicalKey: "rcsPingMinutes",
-            aliasKey: "rcs_ping_minutes",
-            defaultValue: 20,
-            aliasValue: 239,
-            canonicalValue: 37
-        }
-    ] as const;
+        patch: { message_backup_folder_path: undefined },
+        expected: { messageBackupFolderPath: "/Volumes/Canonical Backups" },
+        goneText: "/Users/legacy/Private Backups"
+    },
+    {
+        name: "message_backup_enabled",
+        seed: { messageBackupEnabled: true, message_backup_enabled: false },
+        patch: { message_backup_enabled: undefined },
+        expected: { messageBackupEnabled: true }
+    },
+    {
+        name: "acme_email",
+        seed: { acmeEmail: "canonical@example.com", acme_email: "legacy@example.com" },
+        patch: { acme_email: undefined },
+        expected: { acmeEmail: "canonical@example.com" },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "acme_staging",
+        seed: { acmeStaging: true, acme_staging: false },
+        patch: { acme_staging: undefined },
+        expected: { acmeStaging: true },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_enabled",
+        seed: { cloudflareDdnsEnabled: false, cloudflare_ddns_enabled: true },
+        patch: { cloudflare_ddns_enabled: undefined },
+        expected: { cloudflareDdnsEnabled: false },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_record",
+        seed: {
+            cloudflareDdnsRecord: "  Canonical.Example.TEST.  ",
+            cloudflare_ddns_record: "  Legacy.Example.TEST.  "
+        },
+        patch: { cloudflare_ddns_record: undefined },
+        expected: { cloudflareDdnsRecord: "  Canonical.Example.TEST.  " },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_zone",
+        seed: { cloudflareDdnsZone: "  Canonical.Example.TEST.  ", cloudflare_ddns_zone: "  Legacy.Example.TEST.  " },
+        patch: { cloudflare_ddns_zone: undefined },
+        expected: { cloudflareDdnsZone: "  Canonical.Example.TEST.  " },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_proxied",
+        seed: { cloudflareDdnsProxied: false, cloudflare_ddns_proxied: true },
+        patch: { cloudflare_ddns_proxied: undefined },
+        expected: { cloudflareDdnsProxied: false },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_interval_seconds",
+        seed: { cloudflareDdnsIntervalSeconds: 600, cloudflare_ddns_interval_seconds: 60 },
+        patch: { cloudflare_ddns_interval_seconds: undefined },
+        expected: { cloudflareDdnsIntervalSeconds: 600 },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "rcs_discovery_minutes",
+        seed: { rcsDiscoveryMinutes: 5, rcs_discovery_minutes: Number.MAX_VALUE },
+        patch: { rcs_discovery_minutes: undefined },
+        expected: { rcsDiscoveryMinutes: 5 }
+    },
+    {
+        name: "server_address",
+        seed: {
+            serverAddress: "http://public-legacy.example.test:1234",
+            server_address: "https://legacy-alias.example.test:4321"
+        },
+        patch: { server_address: undefined },
+        expected: { serverAddress: "http://public-legacy.example.test:1234" }
+    },
+    {
+        name: "rcs_reconcile_enabled",
+        seed: { rcsReconcileEnabled: false, rcs_reconcile_enabled: true },
+        patch: { rcs_reconcile_enabled: undefined },
+        expected: { rcsReconcileEnabled: false }
+    }
+];
 
-    for (const fixture of fixtures) {
-        await t.test(fixture.name, async () => {
-            for (const mode of ["ordinary", "atomic-password"] as const) {
-                const secrets = new InMemorySecretStore();
-                const inner = new RecordingStore({ [fixture.aliasKey]: fixture.aliasValue });
-                const store = await VaultedConfigStore.create(inner, secrets, silent);
-
-                for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-                    assert.deepEqual(
-                        config[fixture.canonicalKey],
-                        fixture.defaultValue,
-                        `${mode}: alias-only load keeps the canonical default`
-                    );
-                    assert.deepEqual(
-                        config[fixture.aliasKey],
-                        fixture.aliasValue,
-                        `${mode}: healthy alias stays byte/value exact`
-                    );
+// Each row clears fields with explicit undefined, once in an ordinary write and once in the same
+// write as a credential (an atomic commit), then restarts the vault. The inner store keeps its own
+// copy of the config and merges each write over that copy, so the vault must pass every clear on to
+// it or the stored config keeps the old value. VaultedConfigStore does this with one loop over the
+// patch, and a row fails if that loop skips its field.
+test("cleared optional config fields stay cleared through ordinary and atomic Vault writes and a restart", async t => {
+    for (const row of CLEARED_FIELD_CASES) {
+        await t.test(row.name, async () => {
+            const secret = row.secret ?? "password";
+            const secretValue = `VAULT_CLEARED_FIELD_${secret.toUpperCase()}_CANARY`;
+            const clearedKeys = Object.keys(row.patch).filter(key => row.patch[key] === undefined);
+            const assertFieldsAfterWrite = (config: Record<string, unknown>, label: string): void => {
+                for (const key of clearedKeys) {
+                    assert.equal(Object.hasOwn(config, key), false, `${label}: ${key} is removed`);
                 }
+                for (const [key, value] of Object.entries(row.expected)) {
+                    assert.deepEqual(config[key], value, `${label}: ${key}`);
+                }
+            };
 
+            for (const mode of ["ordinary", "atomic"] as const) {
+                const secrets = new InMemorySecretStore();
+                const inner = new WriteCountingStore(row.seed);
+                const store = await VaultedConfigStore.create(inner, secrets, silent);
+                for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
+                    for (const key of clearedKeys) {
+                        assert.equal(Object.hasOwn(config, key), true, `${mode}: ${key} is present before the write`);
+                    }
+                    for (const [key, value] of Object.entries(row.loaded ?? {})) {
+                        assert.deepEqual(config[key], value, `${mode}: ${key} after startup`);
+                    }
+                }
                 inner.ordinaryWrites = 0;
                 inner.atomicWrites = 0;
-                const password = `VAULT_${fixture.aliasKey.toUpperCase()}_TOMBSTONE_PASSWORD_CANARY`;
-                const patch: Record<string, unknown> = {
-                    [fixture.canonicalKey]: fixture.canonicalValue,
-                    [fixture.aliasKey]: undefined,
-                    ...(mode === "atomic-password" ? { password } : {})
-                };
-                await store.setConfig(patch as never);
 
-                for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-                    assert.deepEqual(
-                        config[fixture.canonicalKey],
-                        fixture.canonicalValue,
-                        `${mode}: canonical value commits exactly`
-                    );
-                    assert.equal(Object.hasOwn(config, fixture.aliasKey), false, `${mode}: alias is removed`);
-                }
+                await store.setConfig({
+                    ...row.patch,
+                    ...(mode === "atomic" ? { [secret]: secretValue } : {})
+                } as never);
+
+                assertFieldsAfterWrite(store.getConfig() as Record<string, unknown>, `${mode} live`);
+                assertFieldsAfterWrite(inner.getConfig() as Record<string, unknown>, `${mode} stored`);
                 const rawAfterCommit = rawPersisted(inner);
+                for (const text of [...clearedKeys, ...(row.goneText === undefined ? [] : [row.goneText])]) {
+                    assert.equal(rawAfterCommit.includes(text), false, `${mode}: storage no longer holds ${text}`);
+                }
                 assert.equal(
-                    rawAfterCommit.includes(`"${fixture.aliasKey}"`),
+                    rawAfterCommit.includes(secretValue),
                     false,
-                    `${mode}: raw storage has no retired alias`
+                    `${mode}: credential plaintext is not stored`
                 );
                 assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-                assert.equal(
-                    inner.atomicWrites,
-                    mode === "atomic-password" ? 1 : 0,
-                    `${mode}: atomic write count`
-                );
-
-                if (mode === "atomic-password") {
-                    await assertSharedPasswordProtected(store, inner, password);
-                    assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret Keychain item");
-                    assert.equal(rawAfterCommit.includes(password), false, "plaintext stays out of persisted storage");
+                assert.equal(inner.atomicWrites, mode === "atomic" ? 1 : 0, `${mode}: atomic write count`);
+                if (mode === "atomic") {
+                    await assertMixedSecretSaved(store, inner, secrets, secret, secretValue, mode);
                 }
 
+                const envelopesBeforeRestart = inner.getSecretsBlob();
                 const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
                 const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-                assert.deepEqual(
-                    (restarted.getConfig() as unknown as Record<string, unknown>)[fixture.canonicalKey],
-                    fixture.canonicalValue,
-                    `${mode}: restart keeps the canonical value exact`
+                assertFieldsAfterWrite(restarted.getConfig() as Record<string, unknown>, `${mode} restarted`);
+                await assertMixedSecretAfterRestart(
+                    restarted,
+                    inner,
+                    secret,
+                    mode === "atomic" ? secretValue : null,
+                    mode
                 );
-                assert.equal(
-                    Object.hasOwn(restarted.getConfig(), fixture.aliasKey),
-                    false,
-                    `${mode}: restart keeps the alias retired`
-                );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
                 assert.equal(
                     inner.ordinaryWrites + inner.atomicWrites,
                     writesBeforeRestart,
                     `${mode}: restart performs no rewrite`
                 );
                 assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves storage byte-stable`);
-                assert.equal(rawPersisted(inner).includes(password), false, `${mode}: restart storage has no plaintext`);
+                assert.deepEqual(
+                    inner.getSecretsBlob(),
+                    envelopesBeforeRestart,
+                    `${mode}: restart keeps the ciphertext`
+                );
+                assert.equal(
+                    rawPersisted(inner).includes(secretValue),
+                    false,
+                    `${mode}: restart storage has no plaintext`
+                );
             }
         });
     }
 });
 
-test("malformed ARCH-04 product-independent aliases block a mixed password before every Vault effect", async t => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
+/** Marker inside the invalid object values below; it must never reach storage, logs or events. */
+const REJECTED_VALUE_CANARY = "VAULT_REJECTED_VALUE_CANARY";
 
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
+interface RejectedWriteCase {
+    /** Subtest name. */
+    name: string;
+    /** What the inner store holds when the vault starts. A `password` here must still verify afterwards. */
+    seed: Record<string, unknown>;
+    /** Values the live and stored config show right after startup, when worth pinning. */
+    loaded?: Record<string, unknown>;
+    /** The invalid part of the write. The test adds a new value for `secret`. */
+    patch: Record<string, unknown>;
+    /** Text of the invalid value that must not be stored or echoed anywhere. */
+    rejectedText?: string;
+    /** The credential sent in the same write. Defaults to the shared password. */
+    secret?: MixedSecret;
+}
 
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const fixtures = [
-        {
-            name: "TLS domain",
-            canonicalKey: "tlsDomain",
-            aliasKey: "tls_domain",
-            canonicalDefault: "",
-            healthyAlias: "legacy.test"
-        },
-        {
-            name: "RCS enabled",
-            canonicalKey: "rcsEnabled",
-            aliasKey: "rcs_enabled",
-            canonicalDefault: false,
-            healthyAlias: true
-        },
-        {
-            name: "RCS ping minutes",
-            canonicalKey: "rcsPingMinutes",
-            aliasKey: "rcs_ping_minutes",
-            canonicalDefault: 20,
-            healthyAlias: 21
-        }
-    ] as const;
-
-    for (const fixture of fixtures) {
-        await t.test(fixture.name, async () => {
-            const passwordCanary = `VAULT_MALFORMED_${fixture.aliasKey.toUpperCase()}_PASSWORD_CANARY`;
-            const aliasCanary = `VAULT_MALFORMED_${fixture.aliasKey.toUpperCase()}_ALIAS_CANARY`;
-            const inner = new RecordingStore({
-                password: "before-password",
-                [fixture.aliasKey]: fixture.healthyAlias
-            });
-            const secrets = new RecordingSecrets();
-            const log = recordingLogger();
-            const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-            assert.deepEqual(
-                (store.getConfig() as unknown as Record<string, unknown>)[fixture.canonicalKey],
-                fixture.canonicalDefault,
-                "alias-only load keeps the canonical runtime default"
-            );
-            assert.deepEqual(
-                (store.getConfig() as unknown as Record<string, unknown>)[fixture.aliasKey],
-                fixture.healthyAlias,
-                "healthy alias is present before the rejected write"
-            );
-
-            inner.ordinaryWrites = 0;
-            inner.atomicWrites = 0;
-            secrets.writes = 0;
-            secrets.deletes = 0;
-            log.calls.length = 0;
-            const configBefore = structuredClone(store.getConfig());
-            const diskBefore = structuredClone(inner.getConfig());
-            const envelopesBefore = inner.getSecretsBlob();
-            const rawBefore = rawPersisted(inner);
-            const isRcsRangeCase = fixture.canonicalKey === "rcsPingMinutes";
-            const malformedPatch = {
-                [isRcsRangeCase ? fixture.canonicalKey : fixture.aliasKey]: isRcsRangeCase
-                    ? 240
-                    : { marker: aliasCanary },
-                ...(isRcsRangeCase ? { [fixture.aliasKey]: undefined } : {}),
-                password: passwordCanary
-            };
-
-            await assert.rejects(
-                store.setConfig(malformedPatch as never),
-                error => error instanceof z.ZodError
-            );
-
-            assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-            assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-            assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-            assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-            await assertSharedPasswordProtected(store, inner, "before-password", "old password authority stays exact");
-            assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-            assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-            assert.equal(secrets.writes, 0, "the Keychain data-key store is not written");
-            assert.equal(secrets.deletes, 0, "legacy Keychain items are not deleted");
-            assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-            assert.equal(rawPersisted(inner).includes(aliasCanary), false, "malformed alias is not persisted");
-            if (isRcsRangeCase) {
-                assert.equal(rawPersisted(inner).includes('"rcsPingMinutes":240'), false, "overflow is not persisted");
-            }
-            assert.equal(rawPersisted(inner).includes(passwordCanary), false, "mixed password is not persisted");
-        });
-    }
-});
-
-test("tunnel_provider alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ tunnel_provider: "cloudflare" });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(store.getConfig().tunnelProvider, "none", `${mode}: canonical runtime provider defaults off`);
-        assert.equal(store.getConfig().tunnel_provider, "cloudflare", `${mode}: healthy legacy alias stays exact`);
-        assert.equal(inner.getConfig().tunnelProvider, "none", `${mode}: inner canonical provider defaults off`);
-        assert.equal(inner.getConfig().tunnel_provider, "cloudflare", `${mode}: inner legacy alias stays exact`);
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_TUNNEL_PROVIDER_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            tunnelProvider: "zrok",
-            tunnel_provider: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.tunnelProvider, "zrok", `${mode}: canonical runtime provider commits exactly`);
-            assert.equal(Object.hasOwn(config, "tunnel_provider"), false, `${mode}: legacy alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"tunnel_provider"'), `${mode}: raw storage has no retired alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().tunnelProvider, "zrok", `${mode}: restart canonical runtime provider`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "tunnel_provider"),
-            false,
-            `${mode}: restart alias stays absent`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("malformed or unknown tunnel_provider aliases block a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const fixtures = [
-        {
-            name: "unknown string",
-            value: "ngrok",
-            canary: "ngrok"
-        },
-        {
-            name: "non-string object",
-            value: { marker: "VAULT_MALFORMED_TUNNEL_PROVIDER_ALIAS_CANARY" },
-            canary: "VAULT_MALFORMED_TUNNEL_PROVIDER_ALIAS_CANARY"
-        }
-    ] as const;
-
-    for (const fixture of fixtures) {
-        const passwordCanary = `VAULT_MALFORMED_TUNNEL_PROVIDER_PASSWORD_CANARY_${fixture.name}`;
-        const inner = new RecordingStore({
+/** One row per invalid value. Object values carry REJECTED_VALUE_CANARY. */
+const REJECTED_WRITE_CASES: RejectedWriteCase[] = [
+    {
+        name: "autoLockMac as an object",
+        seed: { password: "before-password", autoLockMac: false },
+        patch: { autoLockMac: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "useCustomCertificate as an object",
+        seed: { password: "before-password", useCustomCertificate: false },
+        patch: { useCustomCertificate: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "persist_logs as an object",
+        seed: { password: "before-password", persistLogs: false },
+        patch: { persist_logs: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "error_log_ingestion_enabled as an object",
+        seed: { password: "before-password", errorLogIngestionEnabled: false },
+        patch: { error_log_ingestion_enabled: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "auto_caffeinate as an object",
+        seed: { password: "before-password", autoCaffeinate: false },
+        patch: { auto_caffeinate: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "auto_start as an object",
+        seed: { password: "before-password", autoStart: false, autoStartMethod: "unset", auto_start: true },
+        patch: { auto_start: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "auto_start_method as an object",
+        seed: { password: "before-password", autoStartMethod: "unset", auto_start_method: "launch-agent" },
+        patch: { auto_start_method: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "enable_private_api as an object",
+        seed: { password: "before-password", enable_private_api: true },
+        loaded: { enablePrivateApi: false, enable_private_api: true },
+        patch: { enable_private_api: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "tls_enabled as an object",
+        seed: { password: "before-password", tls_enabled: true },
+        loaded: { tlsEnabled: false, tls_enabled: true },
+        patch: { tls_enabled: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "tls_domain as an object",
+        seed: { password: "before-password", tls_domain: "legacy.test" },
+        loaded: { tlsDomain: "", tls_domain: "legacy.test" },
+        patch: { tls_domain: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "rcs_enabled as an object",
+        seed: { password: "before-password", rcs_enabled: true },
+        loaded: { rcsEnabled: false, rcs_enabled: true },
+        patch: { rcs_enabled: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "rcsPingMinutes above its maximum while clearing rcs_ping_minutes",
+        seed: { password: "before-password", rcs_ping_minutes: 21 },
+        loaded: { rcsPingMinutes: 20, rcs_ping_minutes: 21 },
+        patch: { rcsPingMinutes: 240, rcs_ping_minutes: undefined },
+        rejectedText: '"rcsPingMinutes":240'
+    },
+    {
+        name: "tunnel_provider as an unknown provider",
+        seed: { password: "before-password", tunnel_provider: "cloudflare" },
+        loaded: { tunnelProvider: "none", tunnel_provider: "cloudflare" },
+        patch: { tunnel_provider: "ngrok" },
+        rejectedText: '"ngrok"'
+    },
+    {
+        name: "tunnel_provider as an object",
+        seed: { password: "before-password", tunnel_provider: "cloudflare" },
+        loaded: { tunnelProvider: "none", tunnel_provider: "cloudflare" },
+        patch: { tunnel_provider: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "enable_ft_private_api as an object",
+        seed: { password: "before-password", enable_ft_private_api: true },
+        loaded: { enableFtPrivateApi: false, enable_ft_private_api: true },
+        patch: { enable_ft_private_api: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "encrypt_coms as an object",
+        seed: { password: "before-password", encryptComs: false, encrypt_coms: true },
+        patch: { encrypt_coms: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "open_findmy_on_startup as an object",
+        seed: { password: "before-password", openFindmyOnStartup: false },
+        patch: { open_findmy_on_startup: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "socket_port as an object",
+        seed: { password: "before-password", socketPort: 4321 },
+        patch: { socket_port: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "message_backup_smb_username as an object",
+        seed: { messageBackupSmbUsername: "before-user" },
+        patch: { message_backup_smb_username: { marker: REJECTED_VALUE_CANARY } },
+        secret: "messageBackupSmbPassword"
+    },
+    {
+        name: "message_backup_interval as an unknown interval",
+        seed: { password: "before-password", messageBackupInterval: "daily" },
+        patch: { message_backup_interval: "monthly" }
+    },
+    {
+        name: "message_backup_retain_snapshots as an object",
+        seed: { password: "before-password", messageBackupRetainSnapshots: 7, message_backup_retain_snapshots: 11 },
+        patch: { message_backup_retain_snapshots: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "message_backup_destination_type as an unknown type",
+        seed: {
             password: "before-password",
-            tunnel_provider: "cloudflare"
-        });
-        const secrets = new RecordingSecrets();
-        const log = recordingLogger();
-        const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-        assert.equal(store.getConfig().tunnelProvider, "none", `${fixture.name}: canonical runtime provider stays off`);
-        assert.equal(
-            store.getConfig().tunnel_provider,
-            "cloudflare",
-            `${fixture.name}: healthy alias stays exact before rejection`
-        );
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        secrets.writes = 0;
-        secrets.deletes = 0;
-        log.calls.length = 0;
-        const configBefore = structuredClone(store.getConfig());
-        const diskBefore = structuredClone(inner.getConfig());
-        const envelopesBefore = inner.getSecretsBlob();
-        const rawBefore = rawPersisted(inner);
-
-        await assert.rejects(
-            store.setConfig({ tunnel_provider: fixture.value, password: passwordCanary } as never),
-            error => error instanceof z.ZodError
-        );
-
-        assert.deepEqual(store.getConfig(), configBefore, `${fixture.name}: live config stays unchanged`);
-        assert.deepEqual(inner.getConfig(), diskBefore, `${fixture.name}: persisted config stays unchanged`);
-        assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, `${fixture.name}: ciphertext stays unchanged`);
-        assert.equal(rawPersisted(inner), rawBefore, `${fixture.name}: raw state stays byte-stable`);
-        await assertSharedPasswordProtected(
-            store,
-            inner,
-            "before-password",
-            `${fixture.name}: old password authority stays exact`
-        );
-        assert.equal(inner.ordinaryWrites, 0, `${fixture.name}: no ordinary commit is attempted`);
-        assert.equal(inner.atomicWrites, 0, `${fixture.name}: no atomic commit is attempted`);
-        assert.equal(secrets.writes, 0, `${fixture.name}: keychain data-key store is not written`);
-        assert.equal(secrets.deletes, 0, `${fixture.name}: legacy keychain items are not deleted`);
-        assert.deepEqual(log.calls, [], `${fixture.name}: validation rejection is not logged`);
-        assert.ok(!rawPersisted(inner).includes(fixture.canary), `${fixture.name}: rejected alias is not persisted`);
-        assert.ok(!rawPersisted(inner).includes(passwordCanary), `${fixture.name}: mixed password is not persisted`);
-    }
-});
-
-test("enable_ft_private_api alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ enable_ft_private_api: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(store.getConfig().enableFtPrivateApi, false, `${mode}: canonical runtime flag defaults off`);
-        assert.equal(store.getConfig().enable_ft_private_api, true, `${mode}: healthy alias stays exact`);
-        assert.equal(inner.getConfig().enableFtPrivateApi, false, `${mode}: inner canonical flag defaults off`);
-        assert.equal(inner.getConfig().enable_ft_private_api, true, `${mode}: inner alias stays exact`);
-
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_FT_PRIVATE_API_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            enableFtPrivateApi: true,
-            enable_ft_private_api: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.enableFtPrivateApi, true, `${mode}: canonical runtime flag commits exactly`);
-            assert.equal(Object.hasOwn(config, "enable_ft_private_api"), false, `${mode}: alias is removed`);
-        }
-        const rawAfterCommit = rawPersisted(inner);
-        assert.ok(!rawAfterCommit.includes('"enable_ft_private_api"'), `${mode}: raw storage has no retired alias`);
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().enableFtPrivateApi, true, `${mode}: restart canonical flag`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "enable_ft_private_api"),
-            false,
-            `${mode}: restart alias stays absent`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.equal(rawPersisted(inner), rawAfterCommit, `${mode}: restart leaves raw storage byte-stable`);
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed enable_ft_private_api alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_FT_PRIVATE_API_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_FT_PRIVATE_API_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        enable_ft_private_api: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    assert.equal(store.getConfig().enableFtPrivateApi, false, "canonical runtime flag defaults off");
-    assert.equal(store.getConfig().enable_ft_private_api, true, "healthy alias stays exact before rejection");
-
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const rawBefore = rawPersisted(inner);
-
-    await assert.rejects(
-        store.setConfig({ enable_ft_private_api: { marker: aliasCanary }, password: passwordCanary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-});
-
-test("encrypt_coms alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ encryptComs: false, encrypt_coms: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_ENCRYPT_COMS_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            encryptComs: true,
-            encrypt_coms: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.encryptComs, true, `${mode}: canonical live encryption intent survives`);
-            assert.equal(Object.hasOwn(config, "encrypt_coms"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().encryptComs, true, `${mode}: restart canonical flag`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "encrypt_coms"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed encrypt_coms alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_ENCRYPT_COMS_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_ENCRYPT_COMS_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        encryptComs: false,
-        encrypt_coms: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            encrypt_coms: { marker: aliasCanary },
-            password: passwordCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("Find My startup alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            openFindmyOnStartup: false,
-            open_findmy_on_startup: true
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_FINDMY_STARTUP_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            open_findmy_on_startup: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.openFindmyOnStartup, false, `${mode}: canonical false survives exactly`);
-            assert.equal(Object.hasOwn(config, "open_findmy_on_startup"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(
-            rawPersisted(inner).includes("open_findmy_on_startup"),
-            false,
-            `${mode}: raw persistence retires the alias`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().openFindmyOnStartup, false, `${mode}: restart canonical false`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "open_findmy_on_startup"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed Find My startup alias blocks a mixed password before every downstream effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_FINDMY_STARTUP_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_FINDMY_STARTUP_ALIAS_CANARY";
-    const inner = new RecordingStore({ password: "before-password", openFindmyOnStartup: false });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const publishedKeys: string[] = [];
-    let launcherAdmissions = 0;
-    const bus = new EventBus<ConfigEvents>();
-    bus.on("config-changed", changes => {
-        publishedKeys.push(...changes.map(change => change.key));
-        if (changes.some(change => change.key === "openFindmyOnStartup" || change.key === "open_findmy_on_startup")) {
-            launcherAdmissions += 1;
-        }
-    });
-    const configService = new ConfigService(store, bus, log.logger);
-
-    await assert.rejects(
-        configService.update({
-            open_findmy_on_startup: { marker: aliasCanary },
-            password: passwordCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic password/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.deepEqual(publishedKeys, [], "no config event is published");
-    assert.equal(launcherAdmissions, 0, "no event-driven launcher admission is possible");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("socket-port alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ socketPort: 4321, socket_port: 5678 });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_SOCKET_PORT_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            socket_port: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.socketPort, 4321, `${mode}: canonical port survives exactly`);
-            assert.equal(Object.hasOwn(config, "socket_port"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(
-            rawPersisted(inner).includes("socket_port"),
-            false,
-            `${mode}: raw persistence retires the alias`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().socketPort, 4321, `${mode}: restart canonical port`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "socket_port"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed socket-port alias blocks a mixed password before every downstream effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_SOCKET_PORT_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_SOCKET_PORT_ALIAS_CANARY";
-    const inner = new RecordingStore({ password: "before-password", socketPort: 4321 });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const publishedKeys: string[] = [];
-    let listenerEffects = 0;
-    let postCommitEffects = 0;
-    const bus = new EventBus<ConfigEvents>();
-    bus.on("config-changed", changes => {
-        publishedKeys.push(...changes.map(change => change.key));
-        if (changes.some(change => change.key === "socketPort" || change.key === "socket_port")) {
-            listenerEffects += 1;
-        }
-    });
-    const configService = new ConfigService(store, bus, log.logger);
-
-    await assert.rejects(
-        configService.update(
-            {
-                socket_port: { marker: aliasCanary },
-                password: passwordCanary
-            } as never,
-            () => {
-                postCommitEffects += 1;
-            }
-        ),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic password/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.deepEqual(publishedKeys, [], "no config event is published");
-    assert.equal(listenerEffects, 0, "no event-driven listener effect is possible");
-    assert.equal(postCommitEffects, 0, "the post-commit callback is not admitted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("message-backup SMB username alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            messageBackupSmbUsername: "canonical-user",
-            message_backup_smb_username: "legacy-user"
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const smbPassword = "VAULT_MESSAGE_BACKUP_SMB_USERNAME_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            message_backup_smb_username: undefined,
-            ...(mode === "atomic-secret" ? { messageBackupSmbPassword: smbPassword } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupSmbUsername, "canonical-user", `${mode}: canonical username survives`);
-            assert.equal(
-                Object.hasOwn(config, "message_backup_smb_username"),
-                false,
-                `${mode}: alias is removed`
-            );
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().messageBackupSmbPassword, smbPassword, "live secret is hydrated");
-            assert.equal(inner.getConfig().messageBackupSmbPassword, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "messageBackupSmbPassword"), smbPassword);
-            assert.ok(!rawPersisted(inner).includes(smbPassword), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().messageBackupSmbUsername, "canonical-user", `${mode}: restart canonical`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_smb_username"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            restarted.getConfig().messageBackupSmbPassword,
-            mode === "atomic-secret" ? smbPassword : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed message-backup SMB username alias blocks a mixed SMB password before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_MESSAGE_BACKUP_SMB_USERNAME_PASSWORD_CANARY";
-    const inner = new RecordingStore({ messageBackupSmbUsername: "before-user" });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            message_backup_smb_username: { marker: canary },
-            messageBackupSmbPassword: canary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed SMB password is not persisted");
-});
-
-test("message-backup interval alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            messageBackupInterval: "weekly",
-            message_backup_interval: "hourly"
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_MESSAGE_BACKUP_INTERVAL_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            message_backup_interval: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupInterval, "weekly", `${mode}: canonical cadence survives`);
-            assert.equal(
-                Object.hasOwn(config, "message_backup_interval"),
-                false,
-                `${mode}: alias is removed`
-            );
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().messageBackupInterval, "weekly", `${mode}: restart canonical`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_interval"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed message-backup interval alias blocks a mixed password before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_MESSAGE_BACKUP_INTERVAL_PASSWORD_CANARY";
-    const inner = new RecordingStore({ password: "before-password", messageBackupInterval: "daily" });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ message_backup_interval: "monthly", password: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed password is not persisted");
-});
-
-test("message-backup retain-snapshots alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            messageBackupRetainSnapshots: 7,
-            message_backup_retain_snapshots: 11
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_MESSAGE_BACKUP_RETAIN_SNAPSHOTS_PASSWORD_CANARY";
-
-        await store.setConfig({
-            message_backup_retain_snapshots: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupRetainSnapshots, 7, `${mode}: canonical retention survives exactly`);
-            assert.equal(
-                Object.hasOwn(config, "message_backup_retain_snapshots"),
-                false,
-                `${mode}: alias is removed`
-            );
-        }
-        assert.equal(
-            rawPersisted(inner).includes("message_backup_retain_snapshots"),
-            false,
-            `${mode}: raw persistence retires the alias`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().messageBackupRetainSnapshots, 7, `${mode}: restart canonical retention`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_retain_snapshots"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed message-backup retain-snapshots alias blocks a mixed password before every effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MESSAGE_BACKUP_RETAIN_SNAPSHOTS_PASSWORD_REJECTION_CANARY";
-    const aliasCanary = "VAULT_MESSAGE_BACKUP_RETAIN_SNAPSHOTS_ALIAS_REJECTION_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        messageBackupRetainSnapshots: 7,
-        message_backup_retain_snapshots: 11
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const publishedKeys: string[] = [];
-    let retentionEffects = 0;
-    let postCommitEffects = 0;
-    const bus = new EventBus<ConfigEvents>();
-    bus.on("config-changed", changes => {
-        publishedKeys.push(...changes.map(change => change.key));
-        if (
-            changes.some(
-                change =>
-                    change.key === "messageBackupRetainSnapshots" ||
-                    change.key === "message_backup_retain_snapshots"
-            )
-        ) {
-            retentionEffects += 1;
-        }
-    });
-    const configService = new ConfigService(store, bus, log.logger);
-
-    await assert.rejects(
-        configService.update(
-            {
-                message_backup_retain_snapshots: { marker: aliasCanary },
-                password: passwordCanary
-            } as never,
-            () => {
-                postCommitEffects += 1;
-            }
-        ),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic password/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.deepEqual(publishedKeys, [], "no config event is published");
-    assert.equal(retentionEffects, 0, "no retention effect is possible");
-    assert.equal(postCommitEffects, 0, "the post-commit callback is not admitted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("message-backup destination-type alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
             messageBackupDestinationType: "folder",
             message_backup_destination_type: "smb"
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_MESSAGE_BACKUP_DESTINATION_TYPE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            message_backup_destination_type: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupDestinationType, "folder", `${mode}: canonical destination survives`);
-            assert.equal(
-                Object.hasOwn(config, "message_backup_destination_type"),
-                false,
-                `${mode}: alias is removed`
-            );
-        }
-        assert.equal(
-            rawPersisted(inner).includes("message_backup_destination_type"),
-            false,
-            `${mode}: raw persistence retires the alias`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            restarted.getConfig().messageBackupDestinationType,
-            "folder",
-            `${mode}: restart canonical destination`
-        );
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_destination_type"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
+        },
+        patch: { message_backup_destination_type: "ftp" },
+        rejectedText: '"ftp"'
+    },
+    {
+        name: "message_backup_folder_path as an object holding a private path",
+        seed: {
+            password: "before-password",
+            messageBackupFolderPath: "/Volumes/Canonical Backups",
+            message_backup_folder_path: "/Volumes/Legacy Backups"
+        },
+        patch: { message_backup_folder_path: { path: `/Users/private/${REJECTED_VALUE_CANARY}` } }
+    },
+    {
+        name: "message_backup_enabled as an object",
+        seed: { password: "before-password", messageBackupEnabled: false, message_backup_enabled: true },
+        patch: { message_backup_enabled: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "acme_email as an object",
+        seed: { acmeEmail: "before@example.com", cloudflareDdnsApiToken: "before-token" },
+        patch: { acme_email: { marker: REJECTED_VALUE_CANARY } },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "acme_staging as a string",
+        seed: { acmeStaging: false, cloudflareDdnsApiToken: "before-token" },
+        patch: { acme_staging: "true" },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_enabled as a string",
+        seed: { cloudflareDdnsEnabled: false, cloudflareDdnsApiToken: "before-token" },
+        patch: { cloudflare_ddns_enabled: "false" },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_record as an object",
+        seed: { cloudflareDdnsRecord: "before.example.test", cloudflareDdnsApiToken: "before-token" },
+        patch: { cloudflare_ddns_record: { marker: REJECTED_VALUE_CANARY } },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_zone as an object",
+        seed: { cloudflareDdnsZone: "before.example.test", cloudflareDdnsApiToken: "before-token" },
+        patch: { cloudflare_ddns_zone: { marker: REJECTED_VALUE_CANARY } },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_proxied as a string",
+        seed: { cloudflareDdnsProxied: false, cloudflareDdnsApiToken: "before-token" },
+        patch: { cloudflare_ddns_proxied: "false" },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "cloudflare_ddns_interval_seconds below its minimum",
+        seed: { cloudflareDdnsIntervalSeconds: 300, cloudflareDdnsApiToken: "before-token" },
+        patch: { cloudflare_ddns_interval_seconds: 59 },
+        secret: "cloudflareDdnsApiToken"
+    },
+    {
+        name: "rcs_discovery_minutes as an object",
+        seed: { password: "before-password", rcsDiscoveryMinutes: 5, rcs_discovery_minutes: 9 },
+        patch: { rcs_discovery_minutes: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "server_address as an object",
+        seed: {
+            password: "before-password",
+            serverAddress: "https://before.example.test",
+            server_address: "http://historical-public.example.test:1234"
+        },
+        patch: { server_address: { marker: REJECTED_VALUE_CANARY } }
+    },
+    {
+        name: "rcs_reconcile_enabled as an object",
+        seed: { password: "before-password", rcsReconcileEnabled: false, rcs_reconcile_enabled: true },
+        patch: { rcs_reconcile_enabled: { marker: REJECTED_VALUE_CANARY } }
     }
-});
+];
 
-test("a malformed message-backup destination-type alias blocks a mixed password before every effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
+// Each row sends an invalid value together with a new credential. The whole write must be rejected
+// with a ZodError before anything is stored, logged or published. Every row is sent straight to the
+// vault and through ConfigService.update, the production caller, with a post-commit callback.
+test("an invalid optional config value blocks a mixed credential before any Vault or ConfigService effect", async t => {
+    for (const row of REJECTED_WRITE_CASES) {
+        await t.test(row.name, async () => {
+            const secret = row.secret ?? "password";
+            const secretValue = `VAULT_REJECTED_WRITE_${secret.toUpperCase()}_CANARY`;
+            for (const via of ["vault", "ConfigService"] as const) {
+                const inner = new WriteCountingStore(row.seed);
+                const secrets = new WriteCountingSecrets();
+                const log = recordingLogger();
+                const store = await VaultedConfigStore.create(inner, secrets, log.logger);
+                for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
+                    for (const [key, value] of Object.entries(row.loaded ?? {})) {
+                        assert.deepEqual(config[key], value, `${via}: ${key} after startup`);
+                    }
+                }
+                inner.ordinaryWrites = 0;
+                inner.atomicWrites = 0;
+                secrets.writes = 0;
+                secrets.deletes = 0;
+                log.calls.length = 0;
+                const configBefore = structuredClone(store.getConfig());
+                const diskBefore = structuredClone(inner.getConfig());
+                const envelopesBefore = inner.getSecretsBlob();
+                const rawBefore = rawPersisted(inner);
+                const published: unknown[] = [];
+                const bus = new EventBus<ConfigEvents>();
+                bus.on("config-changed", changes => {
+                    published.push(changes);
+                });
+                const configService = new ConfigService(store, bus, log.logger);
+                let postCommitCalls = 0;
+                const write = { ...row.patch, [secret]: secretValue } as never;
 
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
+                await assert.rejects(
+                    via === "vault"
+                        ? store.setConfig(write)
+                        : configService.update(write, () => {
+                              postCommitCalls += 1;
+                          }),
+                    error => error instanceof z.ZodError
+                );
 
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MESSAGE_BACKUP_DESTINATION_TYPE_PASSWORD_REJECTION_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        messageBackupDestinationType: "folder",
-        message_backup_destination_type: "smb"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const publishedKeys: string[] = [];
-    let destinationEffects = 0;
-    let postCommitEffects = 0;
-    const bus = new EventBus<ConfigEvents>();
-    bus.on("config-changed", changes => {
-        publishedKeys.push(...changes.map(change => change.key));
-        if (
-            changes.some(
-                change =>
-                    change.key === "messageBackupDestinationType" ||
-                    change.key === "message_backup_destination_type"
-            )
-        ) {
-            destinationEffects += 1;
-        }
-    });
-    const configService = new ConfigService(store, bus, log.logger);
-
-    await assert.rejects(
-        configService.update(
-            {
-                message_backup_destination_type: "ftp",
-                password: passwordCanary
-            } as never,
-            () => {
-                postCommitEffects += 1;
+                assert.deepEqual(store.getConfig(), configBefore, `${via}: live config stays unchanged`);
+                assert.deepEqual(inner.getConfig(), diskBefore, `${via}: stored config stays unchanged`);
+                assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, `${via}: ciphertext stays unchanged`);
+                assert.equal(rawPersisted(inner), rawBefore, `${via}: storage stays byte-stable`);
+                if (typeof row.seed.password === "string") {
+                    await assertSharedPasswordProtected(
+                        store,
+                        inner,
+                        row.seed.password,
+                        `${via}: the old password still verifies`
+                    );
+                }
+                assert.equal(inner.ordinaryWrites, 0, `${via}: no ordinary commit is attempted`);
+                assert.equal(inner.atomicWrites, 0, `${via}: no atomic commit is attempted`);
+                assert.equal(secrets.writes, 0, `${via}: the Keychain data-key store is not written`);
+                assert.equal(secrets.deletes, 0, `${via}: no Keychain item is deleted`);
+                assert.deepEqual(log.calls, [], `${via}: the validation rejection is not logged`);
+                assert.deepEqual(published, [], `${via}: no config event is published`);
+                assert.equal(postCommitCalls, 0, `${via}: the post-commit callback does not run`);
+                const observable = JSON.stringify({
+                    live: store.getConfig(),
+                    disk: inner.getConfig(),
+                    envelopes: inner.getSecretsBlob(),
+                    logs: log.calls,
+                    published
+                });
+                const rejectedTexts = [secretValue, REJECTED_VALUE_CANARY];
+                if (row.rejectedText !== undefined) rejectedTexts.push(row.rejectedText);
+                for (const text of rejectedTexts) {
+                    assert.equal(observable.includes(text), false, `${via}: ${text} is not echoed`);
+                    assert.equal(rawPersisted(inner).includes(text), false, `${via}: ${text} is not stored`);
+                }
             }
-        ),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic password/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.deepEqual(publishedKeys, [], "no config event is published");
-    assert.equal(destinationEffects, 0, "no destination effect is possible");
-    assert.equal(postCommitEffects, 0, "the post-commit callback is not admitted");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.equal(rawPersisted(inner).includes("ftp"), false, "the malformed alias is not persisted");
-});
-
-test("message-backup folder-path alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const canonicalPath = "/Volumes/Canonical Backups";
-        const legacyPath = "/Users/legacy/Private Backups";
-        const inner = new RecordingStore({
-            messageBackupFolderPath: canonicalPath,
-            message_backup_folder_path: legacyPath
         });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_MESSAGE_BACKUP_FOLDER_PATH_PASSWORD_CANARY";
-
-        await store.setConfig({
-            message_backup_folder_path: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupFolderPath, canonicalPath, `${mode}: canonical folder path survives`);
-            assert.equal(
-                Object.hasOwn(config, "message_backup_folder_path"),
-                false,
-                `${mode}: alias is removed`
-            );
-        }
-        assert.equal(
-            rawPersisted(inner).includes("message_backup_folder_path"),
-            false,
-            `${mode}: raw persistence retires the alias key`
-        );
-        assert.equal(
-            rawPersisted(inner).includes(legacyPath),
-            false,
-            `${mode}: raw persistence retires the private alias value`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            restarted.getConfig().messageBackupFolderPath,
-            canonicalPath,
-            `${mode}: restart canonical folder path`
-        );
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_folder_path"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
     }
-});
-
-test("a malformed message-backup folder-path alias blocks a mixed password before every effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const privatePathCanary = "/Users/private/VAULT_MESSAGE_BACKUP_FOLDER_PATH_REJECTION_CANARY";
-    const passwordCanary = "VAULT_MESSAGE_BACKUP_FOLDER_PATH_PASSWORD_REJECTION_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        messageBackupFolderPath: "/Volumes/Canonical Backups",
-        message_backup_folder_path: "/Volumes/Legacy Backups"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const publishedKeys: string[] = [];
-    let folderPathEffects = 0;
-    let postCommitEffects = 0;
-    const bus = new EventBus<ConfigEvents>();
-    bus.on("config-changed", changes => {
-        publishedKeys.push(...changes.map(change => change.key));
-        if (
-            changes.some(
-                change => change.key === "messageBackupFolderPath" || change.key === "message_backup_folder_path"
-            )
-        ) {
-            folderPathEffects += 1;
-        }
-    });
-    const configService = new ConfigService(store, bus, log.logger);
-
-    await assert.rejects(
-        configService.update(
-            {
-                message_backup_folder_path: { path: privatePathCanary },
-                password: passwordCanary
-            } as never,
-            () => {
-                postCommitEffects += 1;
-            }
-        ),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic password/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.deepEqual(publishedKeys, [], "no config event is published");
-    assert.equal(folderPathEffects, 0, "no folder-path effect is possible");
-    assert.equal(postCommitEffects, 0, "the post-commit callback is not admitted");
-    const observable = JSON.stringify({
-        live: store.getConfig(),
-        disk: inner.getConfig(),
-        envelopes: inner.getSecretsBlob(),
-        logs: log.calls,
-        publishedKeys
-    });
-    assert.equal(observable.includes(privatePathCanary), false, "the private path is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-    assert.equal(rawPersisted(inner).includes(privatePathCanary), false, "the malformed path is not persisted");
-    assert.equal(rawPersisted(inner).includes(passwordCanary), false, "the mixed password is not persisted");
-});
-
-test("message-backup enabled alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            messageBackupEnabled: true,
-            message_backup_enabled: false
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_MESSAGE_BACKUP_ENABLED_PASSWORD_CANARY";
-
-        await store.setConfig({
-            message_backup_enabled: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupEnabled, true, `${mode}: canonical enabled setting survives`);
-            assert.equal(Object.hasOwn(config, "message_backup_enabled"), false, `${mode}: alias is removed`);
-        }
-        const durableRaw = rawPersisted(inner);
-        assert.equal(
-            durableRaw.includes("message_backup_enabled"),
-            false,
-            `${mode}: raw persistence retires the alias key`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.equal(durableRaw.includes(password), false, "password plaintext stays out of persistence");
-        }
-
-        const envelopesBeforeRestart = inner.getSecretsBlob();
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().messageBackupEnabled, true, `${mode}: restart canonical enabled setting`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_enabled"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(rawPersisted(inner), durableRaw, `${mode}: restart leaves raw persistence byte-stable`);
-        assert.deepEqual(inner.getSecretsBlob(), envelopesBeforeRestart, `${mode}: restart preserves ciphertext`);
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed message-backup enabled alias blocks a mixed password before every effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const privateFlagCanary = "VAULT_MESSAGE_BACKUP_ENABLED_REJECTION_CANARY";
-    const passwordCanary = "VAULT_MESSAGE_BACKUP_ENABLED_PASSWORD_REJECTION_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        messageBackupEnabled: false,
-        message_backup_enabled: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-    const publishedKeys: string[] = [];
-    let backupEffects = 0;
-    let postCommitEffects = 0;
-    const bus = new EventBus<ConfigEvents>();
-    bus.on("config-changed", changes => {
-        publishedKeys.push(...changes.map(change => change.key));
-        if (
-            changes.some(
-                change => change.key === "messageBackupEnabled" || change.key === "message_backup_enabled"
-            )
-        ) {
-            backupEffects += 1;
-        }
-    });
-    const configService = new ConfigService(store, bus, log.logger);
-
-    await assert.rejects(
-        configService.update(
-            {
-                message_backup_enabled: { marker: privateFlagCanary },
-                password: passwordCanary
-            } as never,
-            () => {
-                postCommitEffects += 1;
-            }
-        ),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic password/config commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.deepEqual(publishedKeys, [], "no config event is published");
-    assert.equal(backupEffects, 0, "no backup enablement effect is possible");
-    assert.equal(postCommitEffects, 0, "the post-commit callback is not admitted");
-    const observable = JSON.stringify({
-        live: store.getConfig(),
-        disk: inner.getConfig(),
-        envelopes: inner.getSecretsBlob(),
-        logs: log.calls,
-        publishedKeys
-    });
-    assert.equal(observable.includes(privateFlagCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-    assert.equal(rawPersisted(inner).includes(privateFlagCanary), false, "the malformed flag is not persisted");
-    assert.equal(rawPersisted(inner).includes(passwordCanary), false, "the mixed password is not persisted");
 });
 
 test("message-backup SMB URL alias tombstone survives ordinary and atomic SMB-password rotation", async () => {
@@ -4051,1411 +1389,6 @@ test("invalid SMB URL winners block a mixed SMB password before every Vault and 
             assert.equal(rawPersisted(inner).includes(canary), false, `${fixture.name}: ${canary} is not persisted`);
         }
     }
-});
-
-test("ACME email alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            acmeEmail: "canonical@example.com",
-            acme_email: "legacy@example.com"
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_ACME_EMAIL_TOMBSTONE_CLOUDFLARE_TOKEN_CANARY";
-
-        await store.setConfig({
-            acme_email: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.acmeEmail, "canonical@example.com", `${mode}: canonical email survives`);
-            assert.equal(Object.hasOwn(config, "acme_email"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().acmeEmail, "canonical@example.com", `${mode}: restart canonical`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "acme_email"), false, `${mode}: restart alias`);
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed ACME email alias blocks a mixed Cloudflare token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_ACME_EMAIL_CLOUDFLARE_TOKEN_CANARY";
-    const inner = new RecordingStore({
-        acmeEmail: "before@example.com",
-        cloudflareDdnsApiToken: "before-token"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ acme_email: { marker: canary }, cloudflareDdnsApiToken: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed Cloudflare token is not persisted");
-});
-
-test("ACME staging alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ acmeStaging: true, acme_staging: false });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_ACME_STAGING_TOMBSTONE_CLOUDFLARE_TOKEN_CANARY";
-
-        await store.setConfig({
-            acme_staging: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.acmeStaging, true, `${mode}: canonical selection survives`);
-            assert.equal(Object.hasOwn(config, "acme_staging"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().acmeStaging, true, `${mode}: restart canonical`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "acme_staging"), false, `${mode}: restart alias`);
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed ACME staging alias blocks a mixed Cloudflare token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_ACME_STAGING_CLOUDFLARE_TOKEN_CANARY";
-    const inner = new RecordingStore({ acmeStaging: false, cloudflareDdnsApiToken: "before-token" });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ acme_staging: "true", cloudflareDdnsApiToken: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed Cloudflare token is not persisted");
-});
-
-test("Cloudflare DDNS enabled alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ cloudflareDdnsEnabled: false, cloudflare_ddns_enabled: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_CLOUDFLARE_DDNS_ENABLED_TOMBSTONE_TOKEN_CANARY";
-
-        await store.setConfig({
-            cloudflare_ddns_enabled: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.cloudflareDdnsEnabled, false, `${mode}: canonical enablement survives`);
-            assert.equal(Object.hasOwn(config, "cloudflare_ddns_enabled"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().cloudflareDdnsEnabled, false, `${mode}: restart canonical`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_enabled"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed Cloudflare DDNS enabled alias blocks a mixed API token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_ENABLED_TOKEN_CANARY";
-    const inner = new RecordingStore({ cloudflareDdnsEnabled: false, cloudflareDdnsApiToken: "before-token" });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ cloudflare_ddns_enabled: "false", cloudflareDdnsApiToken: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed API token is not persisted");
-});
-
-test("Cloudflare DDNS record alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            cloudflareDdnsRecord: "  Canonical.Example.TEST.  ",
-            cloudflare_ddns_record: "  Legacy.Example.TEST.  "
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_CLOUDFLARE_DDNS_RECORD_TOMBSTONE_TOKEN_CANARY";
-
-        await store.setConfig({
-            cloudflare_ddns_record: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(
-                config.cloudflareDdnsRecord,
-                "  Canonical.Example.TEST.  ",
-                `${mode}: canonical record survives exactly`
-            );
-            assert.equal(Object.hasOwn(config, "cloudflare_ddns_record"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsRecord,
-            "  Canonical.Example.TEST.  ",
-            `${mode}: restart canonical record`
-        );
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_record"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed Cloudflare DDNS record alias blocks a mixed API token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const tokenCanary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_RECORD_TOKEN_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_RECORD_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        cloudflareDdnsRecord: "before.example.test",
-        cloudflareDdnsApiToken: "before-token"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            cloudflare_ddns_record: { marker: aliasCanary },
-            cloudflareDdnsApiToken: tokenCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(tokenCanary), "the mixed API token is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("Cloudflare DDNS zone alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            cloudflareDdnsZone: "  Canonical.Example.TEST.  ",
-            cloudflare_ddns_zone: "  Legacy.Example.TEST.  "
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_CLOUDFLARE_DDNS_ZONE_TOMBSTONE_TOKEN_CANARY";
-
-        await store.setConfig({
-            cloudflare_ddns_zone: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(
-                config.cloudflareDdnsZone,
-                "  Canonical.Example.TEST.  ",
-                `${mode}: canonical zone survives exactly`
-            );
-            assert.equal(Object.hasOwn(config, "cloudflare_ddns_zone"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsZone,
-            "  Canonical.Example.TEST.  ",
-            `${mode}: restart canonical zone`
-        );
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_zone"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed Cloudflare DDNS zone alias blocks a mixed API token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const tokenCanary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_ZONE_TOKEN_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_ZONE_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        cloudflareDdnsZone: "before.example.test",
-        cloudflareDdnsApiToken: "before-token"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            cloudflare_ddns_zone: { marker: aliasCanary },
-            cloudflareDdnsApiToken: tokenCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(tokenCanary), "the mixed API token is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("Cloudflare DDNS proxied alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({ cloudflareDdnsProxied: false, cloudflare_ddns_proxied: true });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_CLOUDFLARE_DDNS_PROXIED_TOMBSTONE_TOKEN_CANARY";
-
-        await store.setConfig({
-            cloudflare_ddns_proxied: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.cloudflareDdnsProxied, false, `${mode}: canonical proxy mode survives`);
-            assert.equal(Object.hasOwn(config, "cloudflare_ddns_proxied"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().cloudflareDdnsProxied, false, `${mode}: restart canonical`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_proxied"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed Cloudflare DDNS proxied alias blocks a mixed API token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_PROXIED_TOKEN_CANARY";
-    const inner = new RecordingStore({ cloudflareDdnsProxied: false, cloudflareDdnsApiToken: "before-token" });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ cloudflare_ddns_proxied: "false", cloudflareDdnsApiToken: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed API token is not persisted");
-});
-
-test("Cloudflare DDNS interval alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            cloudflareDdnsIntervalSeconds: 600,
-            cloudflare_ddns_interval_seconds: 60
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const apiToken = "VAULT_CLOUDFLARE_DDNS_INTERVAL_TOMBSTONE_TOKEN_CANARY";
-
-        await store.setConfig({
-            cloudflare_ddns_interval_seconds: undefined,
-            ...(mode === "atomic-secret" ? { cloudflareDdnsApiToken: apiToken } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.cloudflareDdnsIntervalSeconds, 600, `${mode}: canonical cadence survives`);
-            assert.equal(
-                Object.hasOwn(config, "cloudflare_ddns_interval_seconds"),
-                false,
-                `${mode}: alias is removed`
-            );
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, apiToken, "live secret is hydrated");
-            assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), apiToken);
-            assert.ok(!rawPersisted(inner).includes(apiToken), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().cloudflareDdnsIntervalSeconds, 600, `${mode}: restart canonical`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_interval_seconds"),
-            false,
-            `${mode}: restart alias`
-        );
-        assert.equal(
-            restarted.getConfig().cloudflareDdnsApiToken,
-            mode === "atomic-secret" ? apiToken : "",
-            `${mode}: restart secret`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("a malformed Cloudflare DDNS interval alias blocks a mixed API token before Vault effects", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const canary = "VAULT_MALFORMED_CLOUDFLARE_DDNS_INTERVAL_TOKEN_CANARY";
-    const inner = new RecordingStore({
-        cloudflareDdnsIntervalSeconds: 300,
-        cloudflareDdnsApiToken: "before-token"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({ cloudflare_ddns_interval_seconds: 59, cloudflareDdnsApiToken: canary } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy key-store items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(canary), "the mixed API token is not persisted");
-});
-
-test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            rcsDiscoveryMinutes: 5,
-            rcs_discovery_minutes: Number.MAX_VALUE
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_RCS_DISCOVERY_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            rcs_discovery_minutes: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.rcsDiscoveryMinutes, 5, `${mode}: canonical cadence survives exactly`);
-            assert.equal(Object.hasOwn(config, "rcs_discovery_minutes"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().rcsDiscoveryMinutes, 5, `${mode}: restart canonical cadence`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "rcs_discovery_minutes"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed RCS discovery-minutes alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_RCS_DISCOVERY_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_RCS_DISCOVERY_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        rcsDiscoveryMinutes: 5,
-        rcs_discovery_minutes: 9
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            rcs_discovery_minutes: { marker: aliasCanary },
-            password: passwordCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("server-address alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const historicalCanonical = "http://public-legacy.example.test:1234";
-        const inner = new RecordingStore({
-            serverAddress: historicalCanonical,
-            server_address: "https://legacy-alias.example.test:4321"
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_SERVER_ADDRESS_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            server_address: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(
-                config.serverAddress,
-                historicalCanonical,
-                `${mode}: the historical canonical address survives exactly`
-            );
-            assert.equal(Object.hasOwn(config, "server_address"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            restarted.getConfig().serverAddress,
-            historicalCanonical,
-            `${mode}: restart preserves the canonical address exactly`
-        );
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "server_address"),
-            false,
-            `${mode}: restart keeps the alias absent`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a non-string server-address alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_SERVER_ADDRESS_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_SERVER_ADDRESS_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        serverAddress: "https://before.example.test",
-        server_address: "http://historical-public.example.test:1234"
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            server_address: { marker: aliasCanary },
-            password: passwordCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
-});
-
-test("RCS reconcile-enabled alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends SharedPasswordVerifierRecordingStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            rcsReconcileEnabled: false,
-            rcs_reconcile_enabled: true
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-        const password = "VAULT_RCS_RECONCILE_TOMBSTONE_PASSWORD_CANARY";
-
-        await store.setConfig({
-            rcs_reconcile_enabled: undefined,
-            ...(mode === "atomic-password" ? { password } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.rcsReconcileEnabled, false, `${mode}: canonical flag remains off exactly`);
-            assert.equal(Object.hasOwn(config, "rcs_reconcile_enabled"), false, `${mode}: alias is removed`);
-        }
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        if (mode === "atomic-password") {
-            await assertSharedPasswordProtected(store, inner, password);
-            assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
-            assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
-        }
-
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().rcsReconcileEnabled, false, `${mode}: restart canonical flag`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "rcs_reconcile_enabled"),
-            false,
-            `${mode}: restart alias`
-        );
-        await assertSharedPasswordState(
-            restarted,
-            inner,
-            mode === "atomic-password" ? password : null,
-            `${mode}: restart password state`
-        );
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-        assert.ok(!rawPersisted(inner).includes(password), `${mode}: restart storage has no plaintext`);
-    }
-});
-
-test("a malformed RCS reconcile-enabled alias blocks a mixed password before every Vault effect", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    class RecordingSecrets extends InMemorySecretStore {
-        writes = 0;
-        deletes = 0;
-
-        override async set(account: string, secret: string): Promise<void> {
-            this.writes += 1;
-            return super.set(account, secret);
-        }
-
-        override async delete(account: string): Promise<void> {
-            this.deletes += 1;
-            return super.delete(account);
-        }
-    }
-
-    const passwordCanary = "VAULT_MALFORMED_RCS_RECONCILE_PASSWORD_CANARY";
-    const aliasCanary = "VAULT_MALFORMED_RCS_RECONCILE_ALIAS_CANARY";
-    const inner = new RecordingStore({
-        password: "before-password",
-        rcsReconcileEnabled: false,
-        rcs_reconcile_enabled: true
-    });
-    const secrets = new RecordingSecrets();
-    const log = recordingLogger();
-    const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-    inner.ordinaryWrites = 0;
-    inner.atomicWrites = 0;
-    secrets.writes = 0;
-    secrets.deletes = 0;
-    log.calls.length = 0;
-    const configBefore = structuredClone(store.getConfig());
-    const diskBefore = structuredClone(inner.getConfig());
-    const envelopesBefore = inner.getSecretsBlob();
-
-    await assert.rejects(
-        store.setConfig({
-            rcs_reconcile_enabled: { marker: aliasCanary },
-            password: passwordCanary
-        } as never),
-        error => error instanceof z.ZodError
-    );
-
-    assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
-    assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
-    assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
-    assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
-    assert.equal(secrets.deletes, 0, "legacy keychain items are not deleted");
-    assert.deepEqual(log.calls, [], "the validation rejection is not logged");
-    assert.ok(!rawPersisted(inner).includes(passwordCanary), "the mixed password is not persisted");
-    assert.ok(!rawPersisted(inner).includes(aliasCanary), "the malformed alias is not persisted");
 });
 
 test("a missing encrypted-blob writer cannot silently redact or accept a credential", async () => {
