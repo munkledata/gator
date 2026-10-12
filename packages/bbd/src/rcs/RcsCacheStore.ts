@@ -88,7 +88,7 @@ export interface RcsCacheClearResult {
     syncStatesRemoved: number;
 }
 
-export type RcsPhoneEpochDisposition = "current" | "unbound" | "reset-required";
+export type RcsPhoneEpochDisposition = "current" | "reset-required";
 
 const DEFAULT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_MESSAGES = 50_000;
@@ -1985,16 +1985,10 @@ export class RcsCacheStore {
     }
 
     /**
-     * Erase every identifier-scoped row before accepting a different paired phone. Message,
-     * conversation, attachment, reaction, and cursor identifiers are only unique inside one phone
-     * epoch, so retaining any of them would let a reused id inherit the old phone's content.
+     * Erase all pairing-scoped data and atomically bind the replacement DB to the exact pairing.
+     * Message, conversation, attachment, reaction, and cursor identifiers are only unique inside one
+     * pairing, so retaining any of them would let a reused id inherit the old pairing's content.
      */
-    clearForPhoneEpoch(phoneId: string): RcsCacheClearResult {
-        const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
-        return this.#clearSessionData({ phoneId: admittedPhoneId });
-    }
-
-    /** Erase all pairing-scoped data and atomically bind the replacement DB to the exact pairing. */
     clearForProviderEpoch(phoneId: string, providerEpoch: string): RcsCacheClearResult {
         return this.#clearSessionData({
             phoneId: this.#admitPhoneEpoch(phoneId),
@@ -2003,28 +1997,10 @@ export class RcsCacheStore {
     }
 
     /**
-     * Compare the persisted cache owner without changing it. A missing/malformed marker grants no
-     * ownership over retained rows: old installations get one conservative reset instead of
-     * guessing that unscoped identifiers belong to the current phone. Even an empty unbound cache
-     * must pass through the caller's media-first reset because decrypted files live outside SQLite.
-     */
-    phoneEpochDisposition(phoneId: string): RcsPhoneEpochDisposition {
-        const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
-        const cleanupRequired = this.#sqlite
-            .prepare("SELECT 1 FROM rcs_meta WHERE k = 'phone_epoch_cleanup_required' LIMIT 1")
-            .get();
-        if (cleanupRequired !== undefined) return "reset-required";
-        const row = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").get() as
-            { v: unknown } | undefined;
-        if (isBoundedRcsPhoneId(row?.v) && row.v.length > 0) {
-            return row.v === admittedPhoneId ? "current" : "reset-required";
-        }
-        return this.#hasLogicalSessionData() ? "reset-required" : "unbound";
-    }
-
-    /**
-     * Compare both physical-phone and pairing-generation ownership. A pre-upgrade DB that has only
-     * `phone_epoch` is deliberately untrusted and receives one conservative media-first reset.
+     * Compare both physical-phone and pairing-generation ownership without changing either. A
+     * missing or malformed marker grants no ownership: a pre-upgrade DB that has only `phone_epoch`
+     * is deliberately untrusted and receives one conservative media-first reset. Even an empty
+     * cache without markers needs that reset, because decrypted media files live outside SQLite.
      */
     providerEpochDisposition(phoneId: string, providerEpoch: string): RcsPhoneEpochDisposition {
         const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
@@ -2049,9 +2025,9 @@ export class RcsCacheStore {
      * Shared all-or-nothing logical erase and physical scrub for unpair and observed phone changes.
      * The journal generation changes and its sequence returns to zero, so no previous epoch cursor
      * can be mistaken for current history. The replacement database optionally carries the new
-     * phone marker in the same atomic pathname swap.
+     * phone and provider-epoch markers in the same atomic pathname swap.
      */
-    #clearSessionData(identity?: { phoneId: string; providerEpoch?: string }): RcsCacheClearResult {
+    #clearSessionData(identity?: { phoneId: string; providerEpoch: string }): RcsCacheClearResult {
         this.start();
         const result = this.#sqlite.transaction((): RcsCacheClearResult => {
             // The idle-retention scratch table is connection-local, but drop it as part of this
@@ -2101,7 +2077,7 @@ export class RcsCacheStore {
      * unpair lifecycle must drain every other SQLite user first: WAL companions cannot safely be
      * rotated while another process or connection owns the old database.
      */
-    #rotateDatabaseFiles(identity?: { phoneId: string; providerEpoch?: string }): void {
+    #rotateDatabaseFiles(identity?: { phoneId: string; providerEpoch: string }): void {
         const temporaryName = `.${this.#storage.fileName}-reset-${randomUUID()}`;
         const temporaryStorage: PreparedSqlitePath = {
             directory: this.#storage.directory,
@@ -2117,11 +2093,9 @@ export class RcsCacheStore {
                 temporary.sqlite
                     .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('phone_epoch', ?)")
                     .run(identity.phoneId);
-                if (identity.providerEpoch !== undefined) {
-                    temporary.sqlite
-                        .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('provider_epoch', ?)")
-                        .run(identity.providerEpoch);
-                }
+                temporary.sqlite
+                    .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('provider_epoch', ?)")
+                    .run(identity.providerEpoch);
             }
             this.#checkpointWalTruncate(temporary.sqlite);
             temporary.owner.close();
@@ -2216,23 +2190,6 @@ export class RcsCacheStore {
         return providerEpoch;
     }
 
-    #hasLogicalSessionData(): boolean {
-        const row = this.#sqlite
-            .prepare(
-                `SELECT CASE WHEN
-                    EXISTS (SELECT 1 FROM rcs_conversations) OR
-                    EXISTS (SELECT 1 FROM rcs_messages) OR
-                    EXISTS (SELECT 1 FROM rcs_attachments) OR
-                    EXISTS (SELECT 1 FROM rcs_reactions) OR
-                    EXISTS (SELECT 1 FROM rcs_cursor) OR
-                    EXISTS (SELECT 1 FROM rcs_sync_state) OR
-                    EXISTS (SELECT 1 FROM rcs_ingest_log)
-                 THEN 1 ELSE 0 END AS present`
-            )
-            .get() as { present: unknown };
-        return row.present === 1;
-    }
-
     #retentionNow(): number {
         const now = this.#now();
         if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("RCS retention clock must return epoch ms");
@@ -2263,24 +2220,6 @@ export class RcsCacheStore {
             if (admitted) attachments.push(rowToAttachment(admitted));
         }
         return attachments;
-    }
-
-    /** Look up one attachment by its mediaID (Prompt 6's `POST /media/:mediaID` route). */
-    getAttachmentByMediaId(mediaId: string): StoredRcsAttachment | undefined {
-        const admittedMediaId = classifyRcsAttachmentIdentifier(mediaId);
-        if (!admittedMediaId) return undefined;
-        const rows = this.#db
-            .select(RCS_ATTACHMENT_SELECTION)
-            .from(rcsAttachmentsTable)
-            .innerJoin(rcsMessagesTable, ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL)
-            .where(and(eq(rcsAttachmentsTable.mediaId, admittedMediaId), ADMITTED_RCS_ATTACHMENT_SQL))
-            .limit(2)
-            .all();
-        if (rows.length !== 1) return undefined;
-        const row = rows[0];
-        if (!row) return undefined;
-        const admitted = classifyPersistedRcsAttachmentRow(row);
-        return admitted ? { messageId: admitted.messageId, ...rowToAttachment(admitted) } : undefined;
     }
 
     /** Exact owner-qualified lookup used by epoch-scoped public attachment identifiers. */
@@ -2750,43 +2689,6 @@ export class RcsCacheStore {
             guarded.senderIsMe = true;
         }
         return this.#upsertClassifiedMessage(guarded);
-    }
-
-    /**
-     * Reset every watermark to 0 and drop send ownership from other phone epochs. Used when
-     * `/status` reports a different `phoneID` than the one the watermarks were recorded under. A
-     * new pairing means a new message-id space, so old cursors and correlations are not comparable.
-     */
-    resetWatermarksForPhone(phoneId: string): void {
-        const admittedPhoneId: unknown = phoneId;
-        if (!isBoundedRcsPhoneId(admittedPhoneId) || admittedPhoneId.length === 0) {
-            throw new Error(INVALID_RCS_PHONE_EPOCH_RESET_MESSAGE);
-        }
-        this.#sqlite.transaction(() => {
-            this.#sqlite
-                .prepare(
-                    `UPDATE rcs_sync_state SET
-                        phone_id       = ?,
-                        hw_msg_id      = 0,
-                        hw_ts_ms       = 0,
-                        swept_at       = 0,
-                        deep_swept_at  = 0,
-                        attempts       = 0,
-                        next_attempt_at = 0,
-                        outcome        = '',
-                        last_error     = NULL,
-                        gap_cursor     = NULL`
-                )
-                .run(admittedPhoneId);
-            this.#sqlite
-                .prepare(
-                    `UPDATE rcs_messages
-                     SET outbound_correlation = NULL, outbound_correlation_phone_id = NULL
-                     WHERE outbound_correlation IS NOT NULL
-                       AND (outbound_correlation_phone_id IS NULL OR outbound_correlation_phone_id <> ?)`
-                )
-                .run(admittedPhoneId);
-        })();
     }
 
     /** The handle opens eagerly for composition; supervision still verifies it before listeners start. */

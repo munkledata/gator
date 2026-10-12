@@ -2684,7 +2684,7 @@ test("RcsListener rejects malformed backfill reactions before persistence and re
         );
         assert.equal(pageCalls, 1);
         assert.equal(cache.getMessage("backfill-message"), undefined);
-        assert.equal(cache.getAttachmentByMediaId("backfill-media"), undefined);
+        assert.equal(cache.getAttachment("backfill-message", "backfill-media"), undefined);
         assert.deepEqual(cache.getReactions("backfill-message"), []);
         assert.notEqual(cache.getCursor("reaction-conv")?.backfilledComplete, true);
         assert.equal(accessorReads, 0, "the invalid accessor was classified without evaluation");
@@ -2694,7 +2694,7 @@ test("RcsListener rejects malformed backfill reactions before persistence and re
         await waitFor(() => cache.getCursor("reaction-conv")?.backfilledComplete === true, 3_000);
         assert.equal(cache.getMessage("backfill-message")?.text, "hello");
         assert.deepEqual(cache.getReactions("backfill-message"), [{ emoji: "👍", sender: "+15550001" }]);
-        assert.equal(cache.getAttachmentByMediaId("backfill-media")?.messageId, "backfill-message");
+        assert.equal(cache.getAttachment("backfill-message", "backfill-media")?.messageId, "backfill-message");
         assert.equal(pageCalls, 2);
     } finally {
         releaseRetry.resolve();

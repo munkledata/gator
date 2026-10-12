@@ -19,6 +19,9 @@ const WAL_SETUP_MAX_ATTEMPTS = 20;
 const WAL_SETUP_BUSY_TIMEOUT_MS = 100;
 const WAL_SETUP_RETRY_DELAY_MS = 10;
 
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const REPLACEMENT_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
+
 const RCS_CACHE_STORE_WORKER_SOURCE = [
     `import { RcsCacheStore } from ${JSON.stringify(new URL("../src/rcs/RcsCacheStore.ts", import.meta.url).href)};`,
     "process.stdout.write('ready\\n');",
@@ -776,14 +779,6 @@ test("outbound attempt correlation is sticky within a phone epoch and cannot cro
             clientAttemptGeneration: 1
         });
         assert.equal(Object.hasOwn(store.getMessage("m1") ?? {}, "tmpID"), false);
-        store.upsertMessage(
-            msg({
-                messageID: "old-phone-message",
-                conversationID: "old-phone-conversation",
-                tmpID: first.wireTmpId,
-                phoneID: "phone-A"
-            })
-        );
 
         store.upsertMessage(
             msg({
@@ -796,9 +791,6 @@ test("outbound attempt correlation is sticky within a phone epoch and cannot cro
         assert.equal(store.getOutboundAttempt("m1", "phone-B"), undefined);
 
         store.upsertMessage(msg({ tmpID: inconsistent.wireTmpId, phoneID: "phone-B" }));
-        store.resetWatermarksForPhone("phone-B");
-        assert.equal(store.getMessage("old-phone-message")?.outboundAttempt, undefined);
-        assert.equal(store.getOutboundAttempt("old-phone-message", "phone-A"), undefined);
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-B"), {
             tempGuid: inconsistent.tempGuid,
             attemptGuid: inconsistent.attemptGuid,
@@ -840,18 +832,18 @@ test("attachment MERGE: a keyless re-send of the same mediaID keeps the learned 
         store.upsertMessage(
             msg({ attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png", decryptionKey: "a2V5" }] })
         );
-        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "a2V5");
+        assert.equal(store.getAttachment("m1", "a1")?.decryptionKey, "a2V5");
 
         // Frame 2: a status re-delivery re-sends the SAME mediaID WITHOUT the key. The old wholesale
         // delete+reinsert wiped it here → the media route 404'd and the picture never loaded.
         store.upsertMessage(
             msg({ status: "delivered", attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png" }] })
         );
-        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "a2V5", "key preserved (COALESCE)");
+        assert.equal(store.getAttachment("m1", "a1")?.decryptionKey, "a2V5", "key preserved (COALESCE)");
 
         // Frame 3: a text-only frame omits attachments entirely → media must NOT be dropped.
         store.upsertMessage(msg({ status: "read", text: "seen", attachments: [] }));
-        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "a2V5", "key survived a text-only re-delivery");
+        assert.equal(store.getAttachment("m1", "a1")?.decryptionKey, "a2V5", "key survived a text-only re-delivery");
     });
 });
 
@@ -859,7 +851,7 @@ test("attachment MERGE: learns a late key, adds newly-downloaded media, keeps ea
     withStore(store => {
         // Frame 1: mediaID a1 arrives BEFORE its key is downloaded (async sidecar decrypt).
         store.upsertMessage(msg({ attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png" }] }));
-        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, undefined, "no key yet");
+        assert.equal(store.getAttachment("m1", "a1")?.decryptionKey, undefined, "no key yet");
 
         // Frame 2: a1's key arrives AND a second media b1 has now downloaded.
         store.upsertMessage(
@@ -872,8 +864,8 @@ test("attachment MERGE: learns a late key, adds newly-downloaded media, keeps ea
             })
         );
         assert.equal(store.getAttachments("m1").length, 2, "both media present (mediaIDs are stable per message)");
-        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "k1", "a1 key learned");
-        assert.equal(store.getAttachmentByMediaId("b1")?.decryptionKey, "k2", "b1 added with key");
+        assert.equal(store.getAttachment("m1", "a1")?.decryptionKey, "k1", "a1 key learned");
+        assert.equal(store.getAttachment("m1", "b1")?.decryptionKey, "k2", "b1 added with key");
     });
 });
 
@@ -1287,7 +1279,7 @@ test("RcsCacheStore validates attachment members before message persistence auth
             })
         );
         assert.equal(
-            store.getAttachmentByMediaId("accepted")?.decryptionKey,
+            store.getAttachment("accepted-message", "accepted")?.decryptionKey,
             "KEY",
             "a keyless update preserves the learned key"
         );
@@ -1377,7 +1369,7 @@ test("RcsCacheStore rolls back the message and every attachment when a later att
             ["existing-first", "reject-write", "seed"]
         );
         assert.equal(
-            store.getAttachmentByMediaId("seed")?.decryptionKey,
+            store.getAttachment("existing-atomic", "seed")?.decryptionKey,
             "KEPT-KEY",
             "a successful keyless retry preserves the learned key"
         );
@@ -1929,16 +1921,12 @@ test("a different phoneId resets the watermark instead of comparing incomparable
     });
 });
 
-test("resetWatermarksForPhone zeroes every conversation", () => {
+test("a provider epoch reset clears every conversation's watermark", () => {
     withStore(store => {
         store.advanceWatermark("a", "10", 1, "p1");
         store.advanceWatermark("b", "20", 2, "p1");
-        store.resetWatermarksForPhone("p2");
-        for (const st of store.listSyncStates()) {
-            assert.equal(st.hwMsgId, 0, `${st.convId} watermark cleared`);
-            assert.equal(st.phoneId, "p2");
-        }
-        assert.equal(store.listSyncStates().length, 2);
+        assert.equal(store.clearForProviderEpoch("p2", PROVIDER_EPOCH).syncStatesRemoved, 2);
+        assert.deepEqual(store.listSyncStates(), [], "no watermark from the old pairing survives");
     });
 });
 
@@ -2373,7 +2361,7 @@ test("RCS unpair cleanup clears every local metadata table and removes canaries 
         });
         assert.equal(store.getConversation("unpair-conv"), undefined);
         assert.equal(store.getMessage("unpair-message"), undefined);
-        assert.equal(store.getAttachmentByMediaId("unpair-media"), undefined);
+        assert.equal(store.getAttachment("unpair-message", "unpair-media"), undefined);
         assert.deepEqual(store.getReactions("unpair-message"), []);
         assert.equal(store.getCursor("unpair-conv"), undefined);
         assert.equal(store.getSyncState("unpair-conv"), undefined);
@@ -2437,10 +2425,12 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
     const oldAttempt = createRcsAttemptCorrelation("old-temp-guid", "11111111-1111-4111-8111-111111111111", 1);
     try {
         store = new RcsCacheStore(dbPath, { now: () => now, retentionMs: 100 });
-        assert.equal(store.phoneEpochDisposition("phone-A"), "unbound");
+        // There is no "unbound" answer: a cache without markers, even an empty one, is "reset-required",
+        // so the caller clears the decrypted-media cache before the reset binds it to a pairing.
+        assert.equal(store.providerEpochDisposition("phone-A", PROVIDER_EPOCH), "reset-required");
         assert.equal(
-            store.phoneEpochDisposition("phone-B"),
-            "unbound",
+            store.providerEpochDisposition("phone-A", PROVIDER_EPOCH),
+            "reset-required",
             "observing an empty cache does not bind it before the external media cache is cleared"
         );
         store.upsertConversation({
@@ -2477,7 +2467,7 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
 
         const generationBefore = store.generation();
         assert.equal(
-            store.phoneEpochDisposition("phone-B"),
+            store.providerEpochDisposition("phone-B", PROVIDER_EPOCH),
             "reset-required",
             "an unbound legacy cache with rows cannot be guessed to belong to the observed phone"
         );
@@ -2487,7 +2477,7 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
             clientAttemptGeneration: 1
         });
 
-        assert.deepEqual(store.clearForPhoneEpoch("phone-B"), {
+        assert.deepEqual(store.clearForProviderEpoch("phone-B", PROVIDER_EPOCH), {
             conversationsRemoved: 1,
             messagesRemoved: 1,
             attachmentsRemoved: 1,
@@ -2498,11 +2488,12 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
         });
         assert.equal(store.generation() === generationBefore, false);
         assert.equal(store.currentSeq(), 0);
-        assert.equal(store.phoneEpochDisposition("phone-B"), "current");
-        assert.equal(store.phoneEpochDisposition("phone-C"), "reset-required");
+        assert.equal(store.providerEpochDisposition("phone-B", PROVIDER_EPOCH), "current");
+        assert.equal(store.providerEpochDisposition("phone-C", PROVIDER_EPOCH), "reset-required");
+        assert.equal(store.providerEpochDisposition("phone-B", REPLACEMENT_PROVIDER_EPOCH), "reset-required");
         assert.equal(store.getConversation("shared-conversation"), undefined);
         assert.equal(store.getMessage("700"), undefined);
-        assert.equal(store.getAttachmentByMediaId("shared-media"), undefined);
+        assert.equal(store.getAttachment("700", "shared-media"), undefined);
         assert.deepEqual(store.getReactions("700"), []);
         assert.equal(store.getCursor("shared-conversation"), undefined);
         assert.equal(store.getSyncState("shared-conversation"), undefined);
@@ -2549,32 +2540,49 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
 
         store.close();
         store = new RcsCacheStore(dbPath, { now: () => now, retentionMs: 100 });
-        assert.equal(store.phoneEpochDisposition("phone-B"), "current", "the phone epoch survives reopening");
+        assert.equal(
+            store.providerEpochDisposition("phone-B", PROVIDER_EPOCH),
+            "current",
+            "the phone epoch survives reopening"
+        );
         now = 10_050;
         assert.equal(store.runRetention().messagesRemoved, 0, "the reused id received a fresh retention age");
         assert.equal(store.getMessage("700")?.text, "new phone text");
 
         store.clearForUnpair();
         assert.equal(
-            store.phoneEpochDisposition("phone-C"),
-            "unbound",
+            store.providerEpochDisposition("phone-B", PROVIDER_EPOCH),
+            "reset-required",
             "explicit unpair removes the old phone marker without silently binding an empty cache"
         );
-        assert.equal(store.phoneEpochDisposition("phone-D"), "unbound", "the disposition check is read-only");
+        assert.equal(
+            store.providerEpochDisposition("phone-B", PROVIDER_EPOCH),
+            "reset-required",
+            "the disposition check is read-only"
+        );
         store.upsertMessage(msg({ messageID: "malformed-epoch-row" }));
         store.close();
         store = undefined;
         const corrupted = new Database(dbPath);
         try {
+            assert.deepEqual(
+                corrupted.prepare("SELECT k FROM rcs_meta WHERE k IN ('phone_epoch', 'provider_epoch')").all(),
+                [],
+                "unpair leaves the cache bound to no phone and no pairing"
+            );
             corrupted
                 .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('phone_epoch', ?)")
                 .run(Buffer.from([0]));
+            // A valid provider marker, so only the malformed phone marker can make the answer "reset-required".
+            corrupted
+                .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('provider_epoch', ?)")
+                .run(PROVIDER_EPOCH);
         } finally {
             corrupted.close();
         }
         store = new RcsCacheStore(dbPath);
         assert.equal(
-            store.phoneEpochDisposition("phone-D"),
+            store.providerEpochDisposition("phone-D", PROVIDER_EPOCH),
             "reset-required",
             "a malformed marker cannot claim retained logical rows"
         );
@@ -2590,7 +2598,7 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
     let store: RcsCacheStore | undefined;
     try {
         store = new RcsCacheStore(dbPath);
-        store.clearForPhoneEpoch("rollback-phone");
+        store.clearForProviderEpoch("rollback-phone", PROVIDER_EPOCH);
         store.upsertConversation({
             conversationID: "rollback-conv",
             type: "RCS",
@@ -2619,8 +2627,9 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
         store.setCursor("rollback-conv", "rollback-cursor", false);
         store.advanceWatermark("rollback-conv", "123", 1, "rollback-phone");
         store.bumpIngestSeq("rollback-message");
+        assert.equal(store.providerEpochDisposition("rollback-phone", PROVIDER_EPOCH), "current");
         store.requirePhoneEpochCleanup();
-        assert.equal(store.phoneEpochDisposition("rollback-phone"), "reset-required");
+        assert.equal(store.providerEpochDisposition("rollback-phone", PROVIDER_EPOCH), "reset-required");
         const generationBefore = store.generation();
         const identityBefore = fs.statSync(dbPath, { bigint: true });
         const raw = new Database(dbPath);
@@ -2635,7 +2644,7 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
         assert.throws(() => activeStore.clearForUnpair(), /unpair cleanup blocked/);
         assert.ok(store.getConversation("rollback-conv"));
         assert.ok(store.getMessage("rollback-message"));
-        assert.ok(store.getAttachmentByMediaId("rollback-media"));
+        assert.ok(store.getAttachment("rollback-message", "rollback-media"));
         assert.deepEqual(store.getReactions("rollback-message"), [{ sender: "+1555", emoji: "👍" }]);
         assert.deepEqual(store.getCursor("rollback-conv"), {
             cursor: "rollback-cursor",
@@ -2646,7 +2655,7 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
         assert.equal(store.currentSeq(), 1);
         assert.equal(store.generation(), generationBefore);
         assert.equal(
-            store.phoneEpochDisposition("rollback-phone"),
+            store.providerEpochDisposition("rollback-phone", PROVIDER_EPOCH),
             "reset-required",
             "a failed local erase cannot forget the durable cleanup requirement"
         );
@@ -2920,8 +2929,8 @@ test("RCS retention applies strict age then count limits and removes sensitive d
             ["m3", "m4"],
             "m1 is older than the cutoff; m2 is exactly at it but then loses the count tie-break"
         );
-        assert.equal(store.getAttachmentByMediaId("media-m1"), undefined);
-        assert.equal(store.getAttachmentByMediaId("media-m2"), undefined);
+        assert.equal(store.getAttachment("m1", "media-m1"), undefined);
+        assert.equal(store.getAttachment("m2", "media-m2"), undefined);
         assert.deepEqual(store.getReactions("m1"), []);
         assert.notEqual(store.generation(), generationBefore, "retention rotates the internal journal generation once");
         assert.equal(store.currentSeq(), 4, "the sequence head remains monotonic across retention");
@@ -3080,7 +3089,7 @@ test("RCS retention rolls back and reports failure when dependent deletion canno
         assert.equal(result.failed, true);
         assert.equal(result.messagesRemoved, 0);
         assert.ok(store.getMessage("blocked"), "the transaction kept the message");
-        assert.ok(store.getAttachmentByMediaId("blocked-media"), "the transaction kept the attachment key");
+        assert.ok(store.getAttachment("blocked", "blocked-media"), "the transaction kept the attachment key");
         assert.deepEqual(store.getReactions("blocked"), [{ sender: "+1", emoji: "❤️" }]);
         assert.deepEqual(store.listIngestedSince(0), [{ msgId: "blocked", seq: 1 }]);
         assert.equal(store.generation(), generationBefore);
