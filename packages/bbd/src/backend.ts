@@ -23,6 +23,7 @@ import type { LogBuffer } from "./core/logBuffer";
 import type { SecretStore } from "./data/config-db/SecretStore";
 import { DeletionObservationStore } from "./data/config-db/DeletionObservationStore";
 import { DeletionObservationCoordinator } from "./data/imessage/DeletionObservationCoordinator";
+import { isExactIMessageChat } from "./data/imessage/exactIMessageChat";
 import type { AutoStartRuntimeReconciler } from "./api/operations/runtimeStatusOperations";
 import type { ShellSettings } from "./host-platform/shellSettings";
 import type { BackupExcluder } from "./host-platform/backupExclusion";
@@ -455,10 +456,7 @@ async function composeAndStartBackend(
             logger,
             scheduledSendIdempotency,
             scheduledAttachmentStager: attachmentWrites.stager,
-            isExistingOneToOneIMessageChat: guid => {
-                const row = chatReader.getChatByGuid(guid);
-                return row?.["service_name"] === "iMessage" && Number(row["style"]) === 45;
-            },
+            isExistingOneToOneIMessageChat: guid => isExactIMessageChat(chatReader.getChatByGuid(guid), guid, "direct"),
             supportsNarrowPdf: privateApi.supportsIMessagePdfAttachmentUpload,
             supportsNarrowCaption: privateApi.supportsIMessageAttachmentCaptionUpload,
             emitToAuthed,
@@ -586,10 +584,8 @@ async function composeAndStartBackend(
                 sender,
                 groupPhoto: privateApi.imessageGroupPhotoSender,
                 chatReader,
-                isExistingOneToOneIMessageChat: guid => {
-                    const row = chatReader.getChatByGuid(guid);
-                    return row?.["service_name"] === "iMessage" && Number(row["style"]) === 45;
-                },
+                isExistingOneToOneIMessageChat: guid =>
+                    isExactIMessageChat(chatReader.getChatByGuid(guid), guid, "direct"),
                 allowNarrowIMessagePdf: privateApi.supportsIMessagePdfAttachmentUpload,
                 allowNarrowIMessageCaption: privateApi.supportsIMessageAttachmentCaptionUpload,
                 rcsSender,
