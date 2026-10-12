@@ -27,10 +27,10 @@ import {
     type AttachmentUploadDeps,
     type UploadStagingReservation,
     UploadConcurrencyGate,
-    UploadFileSizeLimitError,
     UploadStagingSweeper,
     UploadStagingError
 } from "../src/api/attachmentUploadRoutes";
+import { UploadFileSizeLimitError } from "../src/api/multipartUpload";
 import { composeAttachmentWrites } from "../src/api/composeAttachmentWrites";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";

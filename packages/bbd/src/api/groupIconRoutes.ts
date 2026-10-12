@@ -26,22 +26,17 @@ import {
 import {
     assertSecureStagingDirectory,
     createSecureStagingDirectory,
-    declaredUploadLength,
     identifyStagedUploadFile,
     prepareSecureStagingRoot,
     readStagedUploadFile,
     removeSecureStagingDirectory,
     renameStagedUploadFile,
-    safeUploadFilename,
     stagingSweepAgeMsForUploadTimeout,
     stageUploadFile,
     stagingUploadClientError,
     sweepOldStagingDirs,
     touchSecureStagingDirectory,
-    trackMultipartClosingBoundary,
     UploadConcurrencyGate,
-    UploadFilenameError,
-    UploadFileSizeLimitError,
     type SecureStagingDirectory,
     type SecureStagingRoot,
     type StagedUploadFile,
@@ -54,6 +49,17 @@ import {
     GroupIconImageError,
     type GroupIconImageValidator
 } from "./groupIconImageValidator";
+import {
+    abortReason,
+    declaredUploadLength,
+    multipartClientError,
+    nextWithAbort,
+    safeUploadFilename,
+    trackMultipartClosingBoundary,
+    UploadFilenameError,
+    UploadFileSizeLimitError,
+    type UploadHttpResponse
+} from "./multipartUpload";
 
 const DEFAULT_GROUP_ICON_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 const MIN_GROUP_ICON_SWEEP_AGE_MS = 15 * 60 * 1000;
@@ -94,91 +100,8 @@ class GroupIconRoutingFieldError extends Error {
     }
 }
 
-interface GroupIconHttpResponse {
-    statusCode: number;
-    body: unknown;
-    closeConnection?: boolean;
-}
-
-const MULTIPART_LIMIT_ERROR_CODES = new Set([
-    "BBD_MULTIPART_LIMIT",
-    "FST_PARTS_LIMIT",
-    "FST_FILES_LIMIT",
-    "FST_FIELDS_LIMIT",
-    "FST_REQ_FILE_TOO_LARGE"
-]);
-const MULTIPART_BAD_REQUEST_ERROR_CODES = new Set([
-    "FST_PROTO_VIOLATION",
-    "FST_INVALID_MULTIPART_CONTENT_TYPE",
-    "FST_INVALID_JSON_FIELD_ERROR"
-]);
-
-function abortReason(signal: AbortSignal): Error {
-    return signal.reason instanceof Error ? signal.reason : new Error("group icon upload aborted");
-}
-
-function nextWithAbort<T>(iterator: AsyncIterator<T>, signal: AbortSignal): Promise<IteratorResult<T>> {
-    if (signal.aborted) return Promise.reject(abortReason(signal));
-    return new Promise((resolve, reject) => {
-        const onAbort = (): void => {
-            signal.removeEventListener("abort", onAbort);
-            reject(abortReason(signal));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        iterator.next().then(
-            value => {
-                signal.removeEventListener("abort", onAbort);
-                resolve(value);
-            },
-            error => {
-                signal.removeEventListener("abort", onAbort);
-                reject(error);
-            }
-        );
-    });
-}
-
-function multipartClientError(error: unknown): GroupIconHttpResponse | undefined {
-    const code =
-        typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
-            ? error.code
-            : undefined;
-    const message = error instanceof Error ? error.message : String(error);
-
-    if (code && MULTIPART_LIMIT_ERROR_CODES.has(code)) {
-        return {
-            statusCode: 413,
-            closeConnection: true,
-            body: failure(413, ResponseMessage.PAYLOAD_TOO_LARGE, {
-                type: "multipart_limit",
-                retryable: false,
-                message
-            })
-        };
-    }
-
-    if (
-        (code && MULTIPART_BAD_REQUEST_ERROR_CODES.has(code)) ||
-        /unexpected end of (?:form|multipart data)|part terminated early|premature close|malformed (?:multipart|part)|multipart.*boundary not found/i.test(
-            message
-        )
-    ) {
-        return {
-            statusCode: 400,
-            closeConnection: true,
-            body: failure(400, ResponseMessage.BAD_REQUEST, {
-                type: "malformed_multipart",
-                retryable: false,
-                message: "malformed multipart/form-data body"
-            })
-        };
-    }
-
-    return undefined;
-}
-
 /** Map image-policy failures to stable, permanent client errors without leaking decoder details. */
-function imageValidationClientError(error: unknown): GroupIconHttpResponse | undefined {
+function imageValidationClientError(error: unknown): UploadHttpResponse | undefined {
     if (!(error instanceof GroupIconImageError)) return undefined;
     const payloadTooLarge = error.type === "group_icon_dimensions_too_large" || error.type === "group_icon_too_large";
     const statusCode = payloadTooLarge ? 413 : 400;
@@ -192,7 +115,7 @@ function imageValidationClientError(error: unknown): GroupIconHttpResponse | und
     };
 }
 
-function groupPhotoClientError(error: unknown): GroupIconHttpResponse | undefined {
+function groupPhotoClientError(error: unknown): UploadHttpResponse | undefined {
     if (!(
         error instanceof IMessageGroupPhotoInvalidTargetError ||
         error instanceof IMessageGroupPhotoUnavailableError ||
@@ -399,7 +322,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
             );
             uploadTimer.unref();
 
-            let response: GroupIconHttpResponse | undefined;
+            let response: UploadHttpResponse | undefined;
             try {
                 upload: {
                     for (const prefix of ["gator-upload-", "gator-icon-"] as const) {
