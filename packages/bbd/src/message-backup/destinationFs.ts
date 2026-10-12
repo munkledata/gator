@@ -188,10 +188,10 @@ export async function writeComplete(handle: FileHandle, bytes: Buffer, errors: F
 
 // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
 // write, and a write that failed part-way can change it too. So the writers take the identity
-// again from their own open descriptor after writing, and again before cleaning up. An empty
-// file's number also changes when it is renamed, so the attachment copier, which keeps its file
-// open through the rename, takes the identity again after the rename too. The path checks that
-// follow still prove the path names that same file.
+// again from their own open descriptor after writing, and again before cleaning up after a
+// failed write. An empty file's number also changes when it is renamed, so the attachment
+// copier, which keeps its file open through the rename, takes the identity again after the
+// rename too. The path checks that follow still prove the path names that same file.
 
 /**
  * Our open file's identity after a write (the attachment copier also calls it after its rename).
