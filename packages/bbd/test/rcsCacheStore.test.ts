@@ -5,8 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
+import { getTableColumns, getTableName } from "drizzle-orm";
 import { RcsCacheStore, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
 import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import {
+    rcsAttachmentsTable,
+    rcsConversationsTable,
+    rcsCursorTable,
+    rcsMessagesTable,
+    rcsReactionsTable,
+    rcsSyncStateTable
+} from "../src/rcs/rcsTables";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
 interface NativeDatabasePrototype {
@@ -592,6 +601,58 @@ test(
         }
     }
 );
+
+test("rcs.db has the columns rcsTables.ts describes, in a new file and in an upgraded older one", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-columns-"));
+    const newPath = path.join(dir, "new.db");
+    const upgradedPath = path.join(dir, "upgraded.db");
+    try {
+        // An older file: no cached_at_ms columns and no outbound-correlation columns yet.
+        const legacy = new Database(upgradedPath);
+        legacy.exec(
+            `CREATE TABLE rcs_conversations (
+                 id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, participants_json TEXT NOT NULL,
+                 is_group INTEGER NOT NULL, snippet TEXT, last_ts_ms INTEGER NOT NULL, unread INTEGER NOT NULL
+             );
+             CREATE TABLE rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );`
+        );
+        legacy.close();
+        new RcsCacheStore(newPath).close();
+        new RcsCacheStore(upgradedPath).close();
+
+        const drizzleTables = [
+            rcsConversationsTable,
+            rcsMessagesTable,
+            rcsAttachmentsTable,
+            rcsReactionsTable,
+            rcsCursorTable,
+            rcsSyncStateTable
+        ];
+        for (const dbPath of [newPath, upgradedPath]) {
+            const inspected = new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                for (const table of drizzleTables) {
+                    const tableName = getTableName(table);
+                    // Each column as "name type", sorted, because an upgrade adds its columns at the end.
+                    const tableInfo = inspected.pragma(`table_info(${tableName})`) as { name: string; type: string }[];
+                    const onDisk = tableInfo.map(column => `${column.name} ${column.type.toLowerCase()}`).sort();
+                    const inCode = Object.values(getTableColumns(table))
+                        .map(column => `${column.name} ${column.getSQLType()}`)
+                        .sort();
+                    assert.deepEqual(onDisk, inCode, `${tableName} in ${path.basename(dbPath)}`);
+                }
+            } finally {
+                inspected.close();
+            }
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
 
 test("RCS live initialization preserves its SQLite write lock", { concurrency: false }, () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-lock-"));
