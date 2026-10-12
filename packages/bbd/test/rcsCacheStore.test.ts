@@ -2592,6 +2592,35 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
     }
 });
 
+test("RCS provider epoch check rejects a malformed or missing provider_epoch marker", () => {
+    withStorePath((store, dbPath) => {
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        store.upsertMessage(msg({ messageID: "retained-row" }));
+        assert.equal(store.providerEpochDisposition("phone-A", PROVIDER_EPOCH), "current");
+
+        const raw = new Database(dbPath);
+        try {
+            // The right epoch's bytes, but stored as a BLOB instead of text.
+            raw.prepare("UPDATE rcs_meta SET v = ? WHERE k = 'provider_epoch'").run(Buffer.from(PROVIDER_EPOCH));
+            assert.equal(
+                store.providerEpochDisposition("phone-A", PROVIDER_EPOCH),
+                "reset-required",
+                "a malformed provider marker cannot claim retained rows"
+            );
+
+            // A cache from before provider epochs existed has only the phone marker.
+            raw.prepare("DELETE FROM rcs_meta WHERE k = 'provider_epoch'").run();
+            assert.equal(
+                store.providerEpochDisposition("phone-A", PROVIDER_EPOCH),
+                "reset-required",
+                "a phone marker without a provider marker cannot claim retained rows"
+            );
+        } finally {
+            raw.close();
+        }
+    });
+});
+
 test("RCS unpair database cleanup rolls every table and cursor back when one delete fails", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unpair-rollback-"));
     const dbPath = path.join(dir, "rcs.db");
