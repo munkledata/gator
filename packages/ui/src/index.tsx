@@ -19,7 +19,6 @@ import { add as addLog } from './app/slices/LogsSlice';
 import { add as addAlert } from './app/slices/NotificationsSlice';
 import { getRandomInt } from './app/utils/GenericUtils';
 import {
-    acceptLiveConfigSnapshot,
     acceptLiveVersionedConfigSnapshot,
     refreshAlertsFromEvent,
     resourceDiagnosticReported
@@ -43,10 +42,8 @@ onEvent(AdminDashboardEvents.newLog.name, (data: unknown) => {
     }));
 });
 
-onEvent(AdminDashboardEvents.configUpdate.name, (cfg: unknown) => {
-    store.dispatch(acceptLiveConfigSnapshot(cfg));
-});
-
+// Config changes arrive as versioned snapshots. The daemon also sends an older, unversioned
+// config-update event at the same time; the dashboard does not listen to it.
 onEvent(AdminDashboardEvents.configSnapshot.name, (data: unknown) => {
     const snapshot = parseConfigSnapshot(data);
     if (snapshot === null) {

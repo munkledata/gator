@@ -7,10 +7,10 @@ import {
     type UnknownAction
 } from '@reduxjs/toolkit';
 import type { AdminAlert, ConfigAuthority, ConfigSnapshotResult } from '@bluebubbles/admin-contract';
-import { ApiError, isAdminRouteBridgeAvailable } from 'lib/apiClient';
+import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { adminContractClient } from 'lib/adminContractClient';
 
-import { checkPermissions, getAlerts, getConfig, getDevices, getPrivateApiRequirements } from './utils/IpcUtils';
+import { checkPermissions, getAlerts, getDevices, getPrivateApiRequirements } from './utils/IpcUtils';
 import { configItems, parseLegacyConfigSnapshot, summarizeQuarantinedConfigKeys } from './configContract';
 import {
     configAuthorityRereadFailed,
@@ -135,14 +135,6 @@ const BootstrapSlice = createSlice({
     name: 'bootstrap',
     initialState: initialBootstrapState,
     reducers: {
-        legacyConfigCompatibilityConfirmed: state => {
-            if (state.configAuthorityMode !== 'versioned') {
-                state.configLegacyCompatibilityConfirmed = true;
-            }
-        },
-        configRevisionAdvanced: state => {
-            state.configRevision = (state.configRevision ?? 0) + 1;
-        },
         alertsRevisionAdvanced: state => {
             state.alertsRevision = (state.alertsRevision ?? 0) + 1;
         },
@@ -283,8 +275,8 @@ const BootstrapSlice = createSlice({
                 state.configAuthorityRereadInFlight = true;
                 state.configAuthorityRereadTargetGeneration = targetGeneration;
                 state.configAuthorityRereadTargetRevision = targetRevision;
-                // Fence startup/retry reads without changing the accepted-event revision retained
-                // only for the exact-404 legacy setup-confirmation compatibility path.
+                // Fence startup/retry reads. A reread request is not an accepted snapshot, so
+                // configRevision stays as it is.
                 state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
             })
             .addCase(configAuthorityRereadSettled, (state, action) => {
@@ -354,7 +346,6 @@ const BootstrapSlice = createSlice({
 });
 
 const {
-    legacyConfigCompatibilityConfirmed,
     alertsRefreshTrackingStarted,
     alertsRefreshTrackingStopped,
     alertsRevisionAdvanced
@@ -368,47 +359,6 @@ interface BootstrapRootState {
         notifications: NotificationItem[];
     };
 }
-
-/**
- * Accept a complete live config snapshot as newer authority than any startup read already in
- * flight. Invalid snapshots are diagnosed without advancing the revision, so they cannot fence a
- * valid startup response.
- */
-export const acceptLiveConfigSnapshot =
-    (snapshot: unknown): ThunkAction<void, BootstrapRootState, unknown, UnknownAction> =>
-    (dispatch, getState) => {
-        // A v2 daemon deliberately emits the legacy event too during the compatibility window. Once
-        // versioned authority exists, do not parse or apply that unversioned duplicate.
-        if (getState().bootstrap.configAuthorityMode === 'versioned') return;
-        try {
-            const parsed = parseLegacyConfigSnapshot(snapshot);
-            const diagnostics =
-                parsed.quarantinedKeys.length > 0
-                    ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, 'config-update')]
-                    : [];
-
-            dispatch(
-                serverConfigSnapshotReceived({
-                    mode: 'legacy',
-                    items: configItems(parsed.values),
-                    advanceRevision: true,
-                    diagnostics
-                })
-            );
-            if (getState().bootstrap.configAuthorityRereadInFlight) {
-                // During the one-way legacy-to-v2 recovery window, an already captured v2 GET must not
-                // overwrite this newer compatibility event. Supersede it and require a fresh strict read.
-                dispatch(configAuthorityRereadRequested({ reason: 'commit' }));
-            }
-        } catch {
-            dispatch(
-                resourceDiagnosticReported({
-                    resource: 'config',
-                    diagnostic: 'startup.config.invalid_update_ignored'
-                })
-            );
-        }
-    };
 
 /** Admit one strictly parsed v2 event without comparing revisions across daemon generations. */
 export const acceptLiveVersionedConfigSnapshot =
@@ -585,49 +535,11 @@ type BootstrapLoader = (
 
 const LOADERS: Record<BootstrapResource, BootstrapLoader> = {
     config: async (dispatch, signal, isCurrent, getState) => {
-        let snapshot: ConfigSnapshotResult;
-        try {
-            snapshot = await adminContractClient.getConfigSnapshot();
-        } catch (error) {
-            throwIfCancelled(signal);
-            const isLegacyRouteMissing = error instanceof ApiError && error.status === 404;
-            if (isLegacyRouteMissing) dispatch(legacyConfigCompatibilityConfirmed());
-            throwIfSuperseded(isCurrent);
-            // Only an old daemon's exact route absence enables the compatibility path. Contract,
-            // auth, timeout, and server failures remain failures instead of silently downgrading.
-            if (!isLegacyRouteMissing) throw error;
-
-            const legacySnapshot = await getConfig();
-            throwIfCancelled(signal);
-            throwIfSuperseded(isCurrent);
-            if (getState().bootstrap.configAuthorityMode === 'versioned') {
-                // eslint-disable-next-line preserve-caught-error -- Do not retain old-daemon response text across this fixed privacy boundary.
-                throw new Error('versioned configuration authority is already established');
-            }
-            const parsedLegacy = parseLegacyConfigSnapshot(legacySnapshot);
-            throwIfSuperseded(isCurrent);
-            dispatch(
-                serverConfigSnapshotReceived({
-                    mode: 'legacy',
-                    items: configItems(parsedLegacy.values),
-                    advanceRevision: false
-                })
-            );
-            return parsedLegacy.quarantinedKeys.length > 0
-                ? [summarizeQuarantinedConfigKeys(parsedLegacy.quarantinedKeys)]
-                : [];
-        }
-
+        // A shipped build serves the dashboard from its own daemon, which always has this route.
+        // Any failure here, including a 404, is a startup failure with the usual retry.
+        const snapshot = await adminContractClient.getConfigSnapshot();
         throwIfCancelled(signal);
-        if (isCurrent && !isCurrent()) {
-            // A v2 daemon emits the legacy compatibility event first. If that event fences this
-            // first v2 GET and the versioned event is lost, schedule a fresh strict v2 read instead
-            // of leaving the session on legacy authority until some unrelated later commit.
-            if (getState().bootstrap.configAuthorityMode === 'legacy') {
-                dispatch(configAuthorityRereadRequested({ reason: 'commit' }));
-            }
-            throw new BootstrapResourceSupersededError();
-        }
+        throwIfSuperseded(isCurrent);
         const parsed = parseLegacyConfigSnapshot(snapshot.config);
         throwIfSuperseded(isCurrent);
         const current = getState().bootstrap.configAuthority;
