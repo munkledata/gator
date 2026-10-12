@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import fs, {
     existsSync,
@@ -884,6 +885,49 @@ test("Recently Deleted fingerprint and exported message rows share one SQLite sn
         writer.close();
         db.close();
         rmSync(container, { recursive: true, force: true });
+    }
+});
+
+test("golden values: a fixed fixture and nowMs give this exact chat state and conversation file", async () => {
+    // Recorded from the exporter at commit ce1b6635. No other test pins an exact export digest or
+    // the exported file bytes. This one fails if a change alters Alice's chat state in the manifest
+    // (values or key order) or any byte of her exported conversation file.
+    const db = seed();
+    // With this table present the exporter also records a digest of the visible message ROWIDs.
+    db.exec("CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER)");
+    const root = tmpRoot();
+    try {
+        const manifest = emptyManifest();
+        await new ConversationExporter(db).exportChanged(root, manifest, { nowMs: 12345 });
+
+        const aliceState = manifest.chats[ALICE_GUID];
+        assert.deepEqual(aliceState, {
+            maxMessageDate: 2000,
+            messageCount: 2,
+            visibleMessageRowIdsSha256: "f9763ada6d9501dc0ef9da4e181e6781d7c00da61a1b56b6646bb5088e960135",
+            contentSha256: "426fc6a5751d526fdf58d0d9f0813a2fdfde5e2262e5b43f44f9eeed7759a664",
+            payloadSha256: "cfbecb81ec972892990fa68fb33fad61f7bdcf2c5c9d02ca4d7001c08cfbde34",
+            payloadBytes: 2667
+        });
+        // The manifest is saved as JSON, so the key order is part of the saved bytes.
+        assert.deepEqual(Object.keys(aliceState ?? {}), [
+            "maxMessageDate",
+            "messageCount",
+            "visibleMessageRowIdsSha256",
+            "contentSha256",
+            "payloadSha256",
+            "payloadBytes"
+        ]);
+
+        const fileBytes = readFileSync(path.join(root, "conversations", aliceFileName()));
+        assert.equal(fileBytes.byteLength, 2667);
+        assert.equal(
+            createHash("sha256").update(fileBytes).digest("hex"),
+            "cfbecb81ec972892990fa68fb33fad61f7bdcf2c5c9d02ca4d7001c08cfbde34"
+        );
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
     }
 });
 
