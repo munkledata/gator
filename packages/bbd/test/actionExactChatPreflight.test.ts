@@ -252,6 +252,9 @@ const ROWS: ExactChatRow[] = [
         input: () => ({ guid: MESSAGE_GUID, chatGuid: ONE_TO_ONE_CHAT }),
         chatGuid: ONE_TO_ONE_CHAT,
         // Remote delete accepts one-to-one chats and groups, so the wrong style here is a third value.
+        // The style-43 check keeps the one-to-one guid on purpose: today's check accepts style 43 or
+        // 45 without comparing it with the guid's shape (;-; or ;+;). A real group guid is covered by
+        // the "group" case in imessageRemoteDeleteAction.test.ts.
         rightStyles: [ONE_TO_ONE, GROUP],
         wrongStyle: 44,
         helper: "remote delete helper",
@@ -339,9 +342,10 @@ function sendLedger(t: TestContext): IdempotencyCache<unknown> {
 }
 
 /**
- * Build the action operations with every narrow helper connected, send one request, and record
- * which helpers ran and which chat guids chat.db was asked for. The broad helper (disconnected)
- * and AppleScript are recorded too.
+ * Build the action operations with the narrow helper of every operation in the table connected,
+ * send one request, and record which helpers ran and which guids getChatByGuid (the chat-row
+ * lookup in chat.db) was asked for. The broad helper (disconnected) and AppleScript are recorded
+ * too. The message checks below are not recorded.
  */
 async function sendOnce(
     row: ExactChatRow,
