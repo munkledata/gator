@@ -24,9 +24,9 @@ export interface PathIdentity {
 export interface FileCheckErrors {
     /** assertSingleLinkFile: not a regular file with exactly one link. */
     notSingleLinkFile: string;
-    /** assertHandleMatchesPath: the open file and its path no longer match. */
+    /** assertHandleMatchesPath: the open file or its path is not the expected file with the expected size. */
     handleAndPathDiffer: string;
-    /** assertOwnedPath: the path no longer names our file. */
+    /** assertOwnedPath: the path does not name the expected file with the expected size. */
     ownedFileChanged: string;
     /** assertTargetUnchanged: the final name changed since replaceableTargetIdentity looked. */
     targetChanged: string;
