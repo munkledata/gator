@@ -499,18 +499,17 @@ async function composeAndStartBackend(
             logger,
             // A packaged/development Electron child may use only the shell-verified bundled binary.
             // Standalone headless operators use zrok v2's upstream executable name from PATH.
-            readZrokBinPath: () => options.zrokBinPath ?? (deploymentMode === "headless" ? "zrok2" : ""),
+            zrokBinPath: options.zrokBinPath ?? (deploymentMode === "headless" ? "zrok2" : ""),
             configStore,
             configService,
             emitToAuthed: (event, data) => emitToDeviceScopes(["server:read"], event, data),
             emitConfig: emitToAuthed,
             pushNewServer: notifications.pushNewServer,
-            readGetLanIpv4: () => options.getLanIpv4,
+            getLanIpv4: options.getLanIpv4,
             webPushMutations: notifications.webPushMutations,
             fcmFirebaseMutations: notifications.fcmFirebaseMutations,
             cloudflareDdns: ddns.client,
-            version: BBD_VERSION,
-            readStartedAt: () => Date.now()
+            version: BBD_VERSION
         });
         const { tunnelApi, zrok, adminOperations } = remoteAccess;
         attachZrokAvailability(zrok.isAvailable);

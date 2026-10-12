@@ -21,18 +21,17 @@ export interface BackendRemoteAccessOptions {
     auth: TunnelApiListenerOptions["auth"];
     sockets: TunnelApiListenerOptions["sockets"];
     logger: TunnelApiListenerOptions["logger"];
-    readZrokBinPath: () => string;
+    zrokBinPath: string;
     configStore: ZrokCompositionOptions["configStore"];
     configService: ZrokCompositionOptions["configService"];
     emitToAuthed: ZrokCompositionOptions["emitToAuthed"];
     emitConfig: ZrokCompositionOptions["emitConfig"];
     pushNewServer: ZrokCompositionOptions["pushNewServer"];
-    readGetLanIpv4: () => ZrokCompositionOptions["getLanIpv4"];
+    getLanIpv4: ZrokCompositionOptions["getLanIpv4"];
     webPushMutations: AdminOperationsCompositionOptions["webPushMutations"];
     fcmFirebaseMutations: AdminOperationsCompositionOptions["fcmFirebaseMutations"];
     cloudflareDdns: AdminOperationsCompositionOptions["cloudflareDdns"];
     version: AdminOperationsCompositionOptions["version"];
-    readStartedAt: () => number;
 }
 
 export interface BackendRemoteAccessComposition {
@@ -56,14 +55,14 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
     });
 
     const zrok = composeZrok({
-        binPath: options.readZrokBinPath(),
+        binPath: options.zrokBinPath,
         configStore: options.configStore,
         configService: options.configService,
         getBackendTarget: tunnelApi.backendTarget,
         emitToAuthed: options.emitToAuthed,
         emitConfig: options.emitConfig,
         pushNewServer: options.pushNewServer,
-        getLanIpv4: options.readGetLanIpv4(),
+        getLanIpv4: options.getLanIpv4,
         logger: options.logger
     });
 
@@ -76,7 +75,8 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
         cloudflareDdns: options.cloudflareDdns,
         networkTransitions: zrok.networkTransitions,
         version: options.version,
-        startedAt: options.readStartedAt()
+        // GET /api/v1/admin/status reports uptime counted from this moment.
+        startedAt: Date.now()
     });
     options.registry.registerAll(adminOperations.operations);
 
