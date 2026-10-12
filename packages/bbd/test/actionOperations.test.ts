@@ -2951,6 +2951,73 @@ test("iMessage new-chat refuses absent and volatile retry ledgers before dispatc
     }
 });
 
+test("the four group commands refuse absent and memory-only retry ledgers before any chat.db read or helper call", async t => {
+    const memoryOnly = new IdempotencyCache<unknown>();
+    t.after(() => memoryOnly.close());
+    const cases = [
+        {
+            name: "add-imessage-group-participant",
+            input: { guid: fakeGroupGuid, address: "new.person@example.com", tempGuid: "no-durable-ledger-add" }
+        },
+        {
+            name: "remove-imessage-group-participant",
+            input: { guid: fakeGroupGuid, address: "member@example.com", tempGuid: "no-durable-ledger-remove" }
+        },
+        { name: "leave-chat", input: { guid: fakeGroupGuid, tempGuid: "no-durable-ledger-leave" } },
+        { name: "remove-group-icon", input: { guid: fakeGroupGuid, tempGuid: "no-durable-ledger-icon" } }
+    ];
+
+    for (const [ledger, idempotency] of [
+        ["absent", undefined],
+        ["memory-only", memoryOnly]
+    ] as const) {
+        for (const item of cases) {
+            await t.test(`${item.name}, ledger ${ledger}`, async () => {
+                const transport = new FakeTransport();
+                const work: string[] = [];
+                const operation = buildActionOperations({
+                    sender: new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent),
+                    chatReader: {
+                        getChatByGuid(guid: string) {
+                            work.push("chat read");
+                            return fakeChatReader.getChatByGuid(guid);
+                        },
+                        getParticipants(rowIds: number[]) {
+                            work.push("participant read");
+                            return fakeChatReader.getParticipants(rowIds);
+                        }
+                    },
+                    ...(idempotency ? { idempotency } : {}),
+                    imessageGroupParticipantAdd: new HelperIMessageGroupParticipantAdder(transport, true),
+                    imessageGroupParticipantRemove: new HelperIMessageGroupParticipantRemover(transport, true),
+                    imessageGroupLeave: new HelperIMessageGroupLeaver(transport, true),
+                    imessageGroupPhoto: new HelperIMessageGroupPhotoSender(transport, true),
+                    imessageAvailability: {
+                        isConnected: () => true,
+                        check: async () => {
+                            work.push("availability check");
+                            return true;
+                        }
+                    },
+                    imessageAccountStatus: {
+                        isConnected: () => true,
+                        read: async () => {
+                            work.push("account read");
+                            throw new Error("the account status must not be read without a durable ledger");
+                        }
+                    }
+                }).find(candidate => candidate.name === item.name)!;
+
+                const response = await executeOperation(operation, { input: item.input, credential: "pw" }, ctx, auth);
+                assert.equal(response.status, 503);
+                assert.equal(response.error?.type, "idempotency_persistence_unavailable");
+                assert.deepEqual(work, [], "nothing is read before the durable-ledger check");
+                assert.deepEqual(transport.requests, [], "nothing reaches the helper");
+            });
+        }
+    }
+});
+
 test("new-chat rejects reuse of a tempGuid for a different request fingerprint", async t => {
     const { transport, by } = await setupDurablyIdempotent(t);
     transport.response = { data: { chatGuid: "iMessage;-;+15551234567" } };
