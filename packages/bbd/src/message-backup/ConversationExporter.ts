@@ -9,6 +9,24 @@ import { AttachmentReader } from "../data/imessage/AttachmentReader";
 import { hasRecoverableMessageIdentity, introspectSchema, type IMessageSchema } from "../data/imessage/schema";
 import { serializeChat } from "../serialize/chatSerializer";
 import { serializeMessage } from "../serialize/messageSerializer";
+import {
+    assertHandleMatchesPath,
+    assertOwnedPath,
+    assertSingleLinkFile,
+    assertTargetUnchanged,
+    identityAfterWrite,
+    identityForCleanup,
+    identityOf,
+    isMissing,
+    noFollowFlags,
+    removeIfOwned,
+    replaceableTargetIdentity,
+    sameIdentity,
+    writeComplete,
+    type FileCheckErrors,
+    type FileHandle,
+    type PathIdentity
+} from "./destinationFs";
 import type { BackupManifest, ChatExportState } from "./manifest";
 
 export interface ExportResult {
@@ -18,18 +36,19 @@ export interface ExportResult {
 
 const MESSAGE_PAGE = 500;
 const CONVERSATION_FILE_MODE = 0o600;
-const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 const EXPORT_SAVE_ERROR = "Conversation export could not be safely saved.";
 const EXPORT_OUTCOME_UNKNOWN_ERROR = "Conversation export save outcome could not be confirmed.";
 const INVALID_CHAT_STATE_ROW_ERROR = "Conversation export chat state is invalid.";
 const VISIBLE_MESSAGE_ROW_IDS_DIGEST_DOMAIN = Buffer.from("gator-visible-message-rowids-v1\0", "utf8");
 
-type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
-
-interface PathIdentity {
-    dev: string;
-    ino: string;
-}
+/** The conversation files' wording for the shared checks in destinationFs.ts. */
+const CONVERSATION_FILE_ERRORS: FileCheckErrors = {
+    notSingleLinkFile: "Conversation file is not a regular single-link file.",
+    handleAndPathDiffer: "Conversation stage changed identity.",
+    ownedFileChanged: "Conversation file changed identity.",
+    targetChanged: "Conversation final changed identity.",
+    writeMadeNoProgress: "Conversation write did not make valid progress."
+};
 
 interface PinnedDirectory {
     requestedPath: string;
@@ -408,10 +427,10 @@ async function hasVerifiedConversationFile(
     let primaryError: unknown;
     try {
         const openedStats = await handle.stat({ bigint: true });
-        assertSafeRegularFile(openedStats);
+        assertSingleLinkFile(openedStats, CONVERSATION_FILE_ERRORS);
         expectedIdentity = identityOf(openedStats);
         expectedSize = openedStats.size;
-        await assertSafeFilePath(targetPath, handle, expectedIdentity, expectedSize);
+        await assertHandleMatchesPath(targetPath, handle, expectedIdentity, expectedSize, CONVERSATION_FILE_ERRORS);
         if (expectedSize === BigInt(expectedBytes)) {
             // Bound the read by the known payload size and use the held no-follow descriptor.
             const digest = createHash("sha256");
@@ -431,7 +450,7 @@ async function hasVerifiedConversationFile(
             contentMatches = offset === expectedBytes && digest.digest("hex") === expectedDigest;
         }
         await assertConversationDestination(destination);
-        await assertSafeFilePath(targetPath, handle, expectedIdentity, expectedSize);
+        await assertHandleMatchesPath(targetPath, handle, expectedIdentity, expectedSize, CONVERSATION_FILE_ERRORS);
     } catch (error) {
         primaryError = error;
     }
@@ -446,7 +465,7 @@ async function hasVerifiedConversationFile(
         throw new Error("Conversation export identity was not established.");
     }
 
-    await assertOwnedPath(targetPath, expectedIdentity, expectedSize);
+    await assertOwnedPath(targetPath, expectedIdentity, expectedSize, CONVERSATION_FILE_ERRORS);
     await assertConversationDestination(destination);
     return contentMatches;
 }
@@ -465,7 +484,7 @@ async function commitConversationFile(
 
     try {
         await assertConversationDestination(destination);
-        const existingIdentity = await replaceableFinalIdentity(targetPath);
+        const existingIdentity = await replaceableTargetIdentity(targetPath, CONVERSATION_FILE_ERRORS);
         temporaryPath = path.join(
             destination.conversations.canonicalPath,
             `.${path.basename(targetPath)}.${process.pid}.${randomUUID()}.partial`
@@ -476,20 +495,29 @@ async function commitConversationFile(
             CONVERSATION_FILE_MODE
         );
         const openedStats = await temporaryHandle.stat({ bigint: true });
-        assertSafeRegularFile(openedStats);
+        assertSingleLinkFile(openedStats, CONVERSATION_FILE_ERRORS);
         if (openedStats.size !== 0n) throw new Error("Conversation stage was not empty.");
         temporaryIdentity = identityOf(openedStats);
-        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
+        await assertHandleMatchesPath(temporaryPath, temporaryHandle, temporaryIdentity, 0n, CONVERSATION_FILE_ERRORS);
 
-        await writeComplete(temporaryHandle, payload);
-        // exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
-        // write. Take the identity again from our own open descriptor now that the file holds its
-        // data; the next check still proves the path names that same file.
-        temporaryIdentity = identityOf(await temporaryHandle.stat({ bigint: true }));
-        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(payload.byteLength));
+        await writeComplete(temporaryHandle, payload, CONVERSATION_FILE_ERRORS);
+        temporaryIdentity = await identityAfterWrite(temporaryHandle);
+        await assertHandleMatchesPath(
+            temporaryPath,
+            temporaryHandle,
+            temporaryIdentity,
+            BigInt(payload.byteLength),
+            CONVERSATION_FILE_ERRORS
+        );
         await assertConversationDestination(destination);
         await temporaryHandle.sync();
-        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(payload.byteLength));
+        await assertHandleMatchesPath(
+            temporaryPath,
+            temporaryHandle,
+            temporaryIdentity,
+            BigInt(payload.byteLength),
+            CONVERSATION_FILE_ERRORS
+        );
         await assertConversationDestination(destination);
 
         const completedHandle = temporaryHandle;
@@ -497,8 +525,8 @@ async function commitConversationFile(
         await completedHandle.close();
 
         await assertConversationDestination(destination);
-        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(payload.byteLength));
-        await assertFinalUnchanged(targetPath, existingIdentity);
+        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(payload.byteLength), CONVERSATION_FILE_ERRORS);
+        await assertTargetUnchanged(targetPath, existingIdentity, CONVERSATION_FILE_ERRORS);
         try {
             await fsp.rename(temporaryPath, targetPath);
         } catch {
@@ -507,10 +535,10 @@ async function commitConversationFile(
         renamed = true;
 
         try {
-            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength));
+            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength), CONVERSATION_FILE_ERRORS);
             await assertConversationDestination(destination);
             await destination.conversations.handle.sync();
-            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength));
+            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength), CONVERSATION_FILE_ERRORS);
             await assertConversationDestination(destination);
         } catch {
             throw new ConversationExportOutcomeUnknownError();
@@ -524,15 +552,7 @@ async function commitConversationFile(
         // The local now owns the sole close; invalidate the outer cleanup slot first.
         // eslint-disable-next-line no-useless-assignment
         temporaryHandle = undefined;
-        if (temporaryIdentity) {
-            // A write that failed part-way can change the placeholder inode on exFAT and FAT.
-            // Refresh it from our own descriptor so the cleanup below still finds our file.
-            try {
-                temporaryIdentity = identityOf(await ownedHandle.stat({ bigint: true }));
-            } catch {
-                // Keep the last known identity.
-            }
-        }
+        if (temporaryIdentity) temporaryIdentity = await identityForCleanup(ownedHandle, temporaryIdentity);
         try {
             await ownedHandle.close();
         } catch (error) {
@@ -553,116 +573,10 @@ async function commitConversationFile(
     }
 }
 
-async function writeComplete(handle: FileHandle, payload: Buffer): Promise<void> {
-    let offset = 0;
-    while (offset < payload.byteLength) {
-        const { bytesWritten } = await handle.write(payload, offset, payload.byteLength - offset, offset);
-        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > payload.byteLength - offset) {
-            throw new Error("Conversation write did not make valid progress.");
-        }
-        offset += bytesWritten;
-    }
-}
-
-async function replaceableFinalIdentity(targetPath: string): Promise<PathIdentity | null> {
-    try {
-        const stats = await fsp.lstat(targetPath, { bigint: true });
-        assertSafeRegularFile(stats);
-        return identityOf(stats);
-    } catch (error) {
-        if (isMissing(error)) return null;
-        throw error;
-    }
-}
-
-async function assertFinalUnchanged(targetPath: string, expected: PathIdentity | null): Promise<void> {
-    try {
-        const stats = await fsp.lstat(targetPath, { bigint: true });
-        assertSafeRegularFile(stats);
-        if (expected === null || !sameIdentity(expected, identityOf(stats))) {
-            throw new Error("Conversation final changed identity.");
-        }
-    } catch (error) {
-        if (isMissing(error) && expected === null) return;
-        throw error;
-    }
-}
-
-async function assertSafeFilePath(
-    filePath: string,
-    handle: FileHandle,
-    expected: PathIdentity,
-    expectedSize: bigint
-): Promise<void> {
-    const [descriptorStats, pathStats] = await Promise.all([
-        handle.stat({ bigint: true }),
-        fsp.lstat(filePath, { bigint: true })
-    ]);
-    assertSafeRegularFile(descriptorStats);
-    assertSafeRegularFile(pathStats);
-    if (
-        !sameIdentity(expected, identityOf(descriptorStats)) ||
-        !sameIdentity(expected, identityOf(pathStats)) ||
-        descriptorStats.size !== expectedSize ||
-        pathStats.size !== expectedSize
-    ) {
-        throw new Error("Conversation stage changed identity.");
-    }
-}
-
-async function assertOwnedPath(filePath: string, expected: PathIdentity, expectedSize: bigint): Promise<void> {
-    const stats = await fsp.lstat(filePath, { bigint: true });
-    assertSafeRegularFile(stats);
-    if (!sameIdentity(expected, identityOf(stats)) || stats.size !== expectedSize) {
-        throw new Error("Conversation file changed identity.");
-    }
-}
-
-async function removeIfOwned(filePath: string, expected: PathIdentity): Promise<void> {
-    try {
-        const stats = await fsp.lstat(filePath, { bigint: true });
-        if (
-            stats.isFile() &&
-            !stats.isSymbolicLink() &&
-            stats.nlink === 1n &&
-            sameIdentity(expected, identityOf(stats))
-        ) {
-            await fsp.unlink(filePath);
-        }
-    } catch (error) {
-        if (!isMissing(error)) throw error;
-    }
-}
-
 function assertDirectory(stats: fs.BigIntStats): void {
     if (!stats.isDirectory() || stats.isSymbolicLink()) {
         throw new Error("Conversation destination is not a real directory.");
     }
-}
-
-function assertSafeRegularFile(stats: fs.BigIntStats): void {
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) {
-        throw new Error("Conversation file is not a regular single-link file.");
-    }
-}
-
-function noFollowFlags(flags: number): number {
-    if (typeof fs.constants.O_NOFOLLOW !== "number") {
-        throw new Error("No-follow file opens are unavailable.");
-    }
-    return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
-}
-
-function identityOf(stats: { dev: bigint | number; ino: bigint | number }): PathIdentity {
-    return { dev: String(stats.dev), ino: String(stats.ino) };
-}
-
-function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
-    return left.dev === right.dev && left.ino === right.ino;
-}
-
-function isMissing(error: unknown): boolean {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 function isAlreadyExists(error: unknown): boolean {
