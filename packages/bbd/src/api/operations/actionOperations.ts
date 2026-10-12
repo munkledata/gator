@@ -38,6 +38,7 @@ import { isRcsProviderEpoch, RCS_MESSAGE_GUID_PREFIX } from "../../rcs/rcsProvid
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../../rcs/rcsMediaDispatchGate";
 import { RcsUnavailableError } from "./rcsOperations";
+import { isExactIMessageChat, readChatRowOrThrow } from "../../data/imessage/exactIMessageChat";
 import { IMessageNewChatInputSchema } from "../../private-api/IMessageNewChatCreator";
 import {
     IMessageReadStateInvalidTargetError,
@@ -2176,17 +2177,12 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         throw new IMessageEffectInvalidTargetError();
                     }
 
-                    let chat: Record<string, unknown> | undefined;
-                    try {
-                        chat = deps.chatReader.getChatByGuid(input.chatGuid);
-                    } catch {
-                        throw new IMessageEffectUnavailableError();
-                    }
-                    if (
-                        chat?.["guid"] !== input.chatGuid ||
-                        chat["service_name"] !== "iMessage" ||
-                        chat["style"] !== 45
-                    ) {
+                    const chat = readChatRowOrThrow(
+                        deps.chatReader,
+                        input.chatGuid,
+                        () => new IMessageEffectUnavailableError()
+                    );
+                    if (!isExactIMessageChat(chat, input.chatGuid, "direct")) {
                         throw new IMessageEffectInvalidTargetError();
                     }
 
@@ -2265,17 +2261,12 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         throw new IMessageMentionInvalidTargetError();
                     }
 
-                    let chat: Record<string, unknown> | undefined;
-                    try {
-                        chat = deps.chatReader.getChatByGuid(input.chatGuid);
-                    } catch {
-                        throw new IMessageMentionUnavailableError();
-                    }
-                    if (
-                        chat?.["guid"] !== input.chatGuid ||
-                        chat["service_name"] !== "iMessage" ||
-                        chat["style"] !== 43
-                    ) {
+                    const chat = readChatRowOrThrow(
+                        deps.chatReader,
+                        input.chatGuid,
+                        () => new IMessageMentionUnavailableError()
+                    );
+                    if (!isExactIMessageChat(chat, input.chatGuid, "group")) {
                         throw new IMessageMentionInvalidTargetError();
                     }
 
@@ -2390,17 +2381,12 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         throw new IMessageFormattedInvalidTargetError();
                     }
 
-                    let chat: Record<string, unknown> | undefined;
-                    try {
-                        chat = deps.chatReader.getChatByGuid(input.chatGuid);
-                    } catch {
-                        throw new IMessageFormattedUnavailableError();
-                    }
-                    if (
-                        chat?.["guid"] !== input.chatGuid ||
-                        chat["service_name"] !== "iMessage" ||
-                        chat["style"] !== 45
-                    ) {
+                    const chat = readChatRowOrThrow(
+                        deps.chatReader,
+                        input.chatGuid,
+                        () => new IMessageFormattedUnavailableError()
+                    );
+                    if (!isExactIMessageChat(chat, input.chatGuid, "direct")) {
                         throw new IMessageFormattedInvalidTargetError();
                     }
 
@@ -2452,17 +2438,12 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 }
                 return withIdempotency(deps, input.tempGuid, "send-imessage-text", input, async lease => {
                     if (!isValidIMessageTextChatGuid(input.chatGuid)) throw new IMessageTextInvalidTargetError();
-                    let chat: Record<string, unknown> | undefined;
-                    try {
-                        chat = deps.chatReader.getChatByGuid(input.chatGuid);
-                    } catch {
-                        throw new IMessageTextUnavailableError();
-                    }
-                    if (
-                        chat?.["guid"] !== input.chatGuid ||
-                        chat["service_name"] !== "iMessage" ||
-                        chat["style"] !== 45
-                    ) {
+                    const chat = readChatRowOrThrow(
+                        deps.chatReader,
+                        input.chatGuid,
+                        () => new IMessageTextUnavailableError()
+                    );
+                    if (!isExactIMessageChat(chat, input.chatGuid, "direct")) {
                         throw new IMessageTextInvalidTargetError();
                     }
                     const plainText = deps.imessageText;
@@ -2608,12 +2589,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 } catch {
                     throw new IMessageEditUnavailableError();
                 }
-                if (
-                    chat?.["guid"] !== input.chatGuid ||
-                    chat["service_name"] !== "iMessage" ||
-                    chat["style"] !== 45 ||
-                    !eligible
-                ) {
+                if (!isExactIMessageChat(chat, input.chatGuid, "direct") || !eligible) {
                     throw new IMessageEditInvalidTargetError();
                 }
 
@@ -2660,12 +2636,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 } catch {
                     throw new IMessageUnsendUnavailableError();
                 }
-                if (
-                    chat?.["guid"] !== input.chatGuid ||
-                    chat["service_name"] !== "iMessage" ||
-                    chat["style"] !== 45 ||
-                    !eligible
-                ) {
+                if (!isExactIMessageChat(chat, input.chatGuid, "direct") || !eligible) {
                     throw new IMessageUnsendInvalidTargetError();
                 }
 
@@ -2716,12 +2687,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 } catch {
                     throw new IMessageRemoteDeleteUnavailableError();
                 }
-                if (
-                    chat?.["guid"] !== input.chatGuid ||
-                    chat["service_name"] !== "iMessage" ||
-                    (chat["style"] !== 43 && chat["style"] !== 45) ||
-                    !exactMessageInChat
-                ) {
+                if (!isExactIMessageChat(chat, input.chatGuid, "direct-or-group") || !exactMessageInChat) {
                     throw new IMessageRemoteDeleteInvalidTargetError();
                 }
 
@@ -2779,13 +2745,12 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         throw new IMessageGroupRenameInvalidTargetError();
                     }
 
-                    let chat: Record<string, unknown> | undefined;
-                    try {
-                        chat = deps.chatReader.getChatByGuid(input.guid);
-                    } catch {
-                        throw new IMessageGroupRenameUnavailableError();
-                    }
-                    if (chat?.["guid"] !== input.guid || chat["service_name"] !== "iMessage" || chat["style"] !== 43) {
+                    const chat = readChatRowOrThrow(
+                        deps.chatReader,
+                        input.guid,
+                        () => new IMessageGroupRenameUnavailableError()
+                    );
+                    if (!isExactIMessageChat(chat, input.guid, "group")) {
                         throw new IMessageGroupRenameInvalidTargetError();
                     }
 
