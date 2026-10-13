@@ -55,8 +55,8 @@ retired without fresh candidate evidence and an owner decision.
 6. Manually distribute the macOS artifact and manually upload the Android bundle to Google Play
    Internal Testing. Promotion beyond Internal Testing is a later owner decision.
 
-No ordinary `master` update, development build, ad-hoc-signed package, or debug-signed Android
-bundle is a production release.
+No ordinary `master` update, development build, ad-hoc-signed package, Apple Development-signed
+local package, or debug-signed Android bundle is a production release.
 
 ## Release gates
 
@@ -76,8 +76,9 @@ production command creates only local candidate files; a failed check produces n
 production-labelled artifact; and distribution still requires a separate manual action.
 
 **Current state:** paused. `npm run release` intentionally stops, which is the safe behavior. The
-existing `npm run build` and packaging-smoke commands are development/ad-hoc paths, not production
-release commands.
+existing `npm run build` and packaging-smoke commands are development/ad-hoc paths, and
+`npm run package:local-signed` is a local Apple Development-signed path; none of them is a
+production release command.
 
 ### [ ] CI-03 — Verify the exact local candidates
 
@@ -127,7 +128,7 @@ exact-candidate runtime checks pass.
 
 **Current state:** paused. The repository has the signing, notarization, verification, evidence, and
 installer building blocks, but it does not yet have a supported local production wrapper. No current
-ad-hoc package satisfies this gate.
+ad-hoc or Apple Development-signed local package satisfies this gate.
 
 **October 2 correction:** the previously listed deterministic helper re-signing/hash-mismatch blocker
 is already resolved in committed code. Native admission authenticates the reviewed source artifact,

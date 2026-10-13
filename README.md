@@ -150,6 +150,7 @@ npm test -w @bluebubbles/bbd           # tsx --test over packages/bbd/test
 npm test -w @bluebubbles/ui            # Vitest (jsdom + Testing Library), 70% coverage floor
 npm test -w @bluebubbles/protocol      # tsx --test over the frozen v1 wire contract
 npm run package:smoke                  # assemble/verify an unpacked app with ad-hoc signing; never publish
+npm run package:local-signed           # like package:smoke, but signed with your own Apple Development certificate (GATOR_SIGN_ID=<SHA-1>); never publish
 ```
 
 ### Push notifications setup
@@ -232,8 +233,10 @@ There is no in-app auto-updater and no currently supported public production art
 release work remains paused under the [owner's local release plan](RELEASE_PLAN_2026-09-12.md).
 The chosen production path is a locally built, signed and notarized candidate with a separate manual
 upload. The supported local production wrapper and exact-candidate acceptance are still pending.
-Existing local development packaging uses ad-hoc signing and is not notarized. The retained protected
-tag workflow is optional historical tooling, not a requirement or authorization to resume release.
+Local packaging is never notarized: `npm run package:smoke` uses ad-hoc signing, and
+`npm run package:local-signed` signs with your own Apple Development certificate so that macOS
+privacy grants survive reinstalls. The retained protected tag workflow is optional historical
+tooling, not a requirement or authorization to resume release.
 
 A Gatekeeper refusal does not mean a build is safe to deploy. Do not bypass Gatekeeper for a
 production install. Current capability limits, backup/restore, signatures and upgrade/rollback

@@ -55,9 +55,10 @@ workflow, and source revision. The extracted upstream macOS binary reports a Dev
 fails strict signature verification, so that metadata is recorded as invalid rather than trusted.
 Only after the original payload hash and build metadata match does the repository replace the broken
 seal with a valid no-timestamp ad-hoc hardened-runtime seal. Packaging then re-signs the copied
-payload with Gator's selected identity, refreshes the signed manifest copy, and requires strict
-nested-signature, same-Team Developer ID, and no-entitlement verification. This preserves upstream
-provenance without shipping or trusting a known-invalid code signature.
+payload with the build profile's identity (ad-hoc, Apple Development or Developer ID), refreshes the
+signed manifest copy, and requires strict nested-signature verification, no entitlements, and the
+same kind of signature as the outer app (for a certificate, also the same Team ID). This preserves
+upstream provenance without shipping or trusting a known-invalid code signature.
 
 The Messages helper has a separate `developer-id-resign-v1` packaging transform. Before production
 signing, bounded no-follow snapshots require single-link regular helper and manifest files and the
@@ -73,10 +74,14 @@ both real leaf certificates, and finishes with another complete app-seal check. 
 either the exact untransformed local source payload or the complete outer-sealed transform shape. A
 refreshed digest or self-asserted certificate without that chain is rejected.
 
-The separate `local-adhoc-resign-v1` transform applies only to local-compatible packaging with actual
-ad-hoc app and helper signatures. It reuses the same pinned source capture and independent canonical
-content comparison, retains hardened runtime and empty helper entitlements, and rejects certificate
-metadata or mixed signing profiles. The final helper bytes remain hash-bound to the sealed manifest.
+The separate `local-adhoc-resign-v1` transform applies only to local packaging, and always leaves an
+actual ad-hoc helper signature. Its record has two outer forms: an actual ad-hoc app
+(`local-compatible`), or an app signed with one Apple Development certificate
+(`local-apple-development`), whose exact certificate SHA-1 and Team ID the package verifier pins. It
+reuses the same pinned source capture and independent canonical content comparison, retains
+hardened runtime and empty helper entitlements, and rejects certificate metadata for the helper or
+a mix of local and Developer-ID records. The final helper bytes remain hash-bound to the sealed
+manifest.
 This signing form passed isolated AMFI-on signature validation on macOS 27.0.1 while preserving the
 launcher's never-named snapshot and anonymous credential delivery. There is no runtime re-signing,
 named-file fallback, or weakening of the Developer-ID release policy. Actual helper authentication

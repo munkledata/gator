@@ -126,4 +126,5 @@ instead of being treated as equivalent.
 Both attempts intentionally use the same clean checkout, locked dependency tree, account, and build
 host. A pass proves local repeatability under those fixed inputs; it does not prove cross-checkout or
 cross-host reproducibility. Independent CI hosts remain the appropriate place to collect that wider
-evidence.
+evidence. The proof also covers only the ad-hoc `package:smoke` path: an app built with
+`npm run package:local-signed` is never one of the compared builds.

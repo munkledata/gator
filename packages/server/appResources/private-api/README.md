@@ -86,12 +86,15 @@ recorded helper and outer fingerprints to their actual leaf certificates; runtim
 complete sealed record. Host tests cover the fail-closed policy, but a real signed, notarized,
 installed, and launched candidate is still required for release acceptance.
 
-Local-compatible packages use the separate `local-adhoc-resign-v1` transform. It replaces only the
-packaged helper's signature, requires the same source-to-final content comparison, and records the
-final bytes in the outer-sealed manifest. Both the helper and outer app must have valid ad-hoc
-signatures with hardened runtime; the helper keeps its exact identifier and no entitlements.
-Certificate metadata, mixed local/Developer-ID records, incomplete proof, and later byte changes
-are rejected. The tracked Apple Development-signed source and its provenance remain unchanged.
+Local packages use the separate `local-adhoc-resign-v1` transform. It replaces only the packaged
+helper's signature, requires the same source-to-final content comparison, and records the final
+bytes in the outer-sealed manifest. The helper must have a valid ad-hoc signature with hardened
+runtime in both local forms; it keeps its exact identifier and no entitlements. The record has two
+outer forms, both with hardened runtime: an ad-hoc outer app (the `local-compatible` profile), or
+an outer app signed with one Apple Development certificate (the `local-apple-development` profile),
+whose exact certificate the package verifier pins. Certificate metadata for the helper, mixed local/Developer-ID records,
+incomplete proof, and later byte changes are rejected. The tracked Apple Development-signed source
+and its provenance remain unchanged.
 This signing form passed isolated AMFI-on signature validation on macOS 27.0.1 with the existing
 anonymous helper snapshot. It does not briefly expose the launch copy through a filename.
 Credentials still use the separate anonymous descriptor.
