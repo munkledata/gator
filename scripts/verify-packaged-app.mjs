@@ -2581,29 +2581,78 @@ export function verifyPackagedApp(
     }
 }
 
+const VERIFIER_USAGE = [
+    "usage: verify-packaged-app [releases-dir]",
+    "       verify-packaged-app [releases-dir] --production --team-id TEAMID",
+    "       verify-packaged-app [releases-dir] --local-apple-development --team-id TEAMID --certificate-sha1 SHA1"
+].join("\n");
+
+/**
+ * Reads the command line. Exactly three shapes are accepted, and anything else is refused here,
+ * before any external command runs:
+ *   [releases-dir]                                          ad-hoc (or Developer ID) build
+ *   [releases-dir] --production --team-id T                 Developer ID release
+ *   [releases-dir] --local-apple-development --team-id T --certificate-sha1 S
+ * T is a 10-character Team ID and S the certificate's SHA-1, both in capital letters.
+ */
+export function parseVerifierArguments(argv) {
+    const refuse = problem => assert.fail(`${problem}\n${VERIFIER_USAGE}`);
+    const modes = new Set();
+    const values = new Map();
+    const directories = [];
+    for (let index = 0; index < argv.length; index += 1) {
+        const argument = argv[index];
+        if (argument === "--production" || argument === "--local-apple-development") {
+            if (modes.has(argument)) refuse(`${argument} was given more than once`);
+            modes.add(argument);
+        } else if (argument === "--team-id" || argument === "--certificate-sha1") {
+            if (values.has(argument)) refuse(`${argument} was given more than once`);
+            const value = argv[index + 1];
+            // An empty or unset shell variable arrives as "" or not at all.
+            if (!value || value.startsWith("--")) refuse(`${argument} needs a value`);
+            values.set(argument, value);
+            index += 1;
+        } else if (argument.startsWith("--")) {
+            refuse(`unknown option ${argument}`);
+        } else {
+            directories.push(argument);
+        }
+    }
+
+    const production = modes.has("--production");
+    const localAppleDevelopment = modes.has("--local-apple-development");
+    const expectedTeamId = values.get("--team-id");
+    const expectedCertificateSha1 = values.get("--certificate-sha1");
+    if (directories.length > 1) refuse("only one releases directory can be given");
+    if (production && localAppleDevelopment) refuse("--production and --local-apple-development cannot be combined");
+    if (production || localAppleDevelopment) {
+        if (!/^[A-Z0-9]{10}$/.test(expectedTeamId ?? "")) {
+            refuse("--team-id must be the 10-character Team ID in capital letters");
+        }
+    } else if (expectedTeamId !== undefined) {
+        refuse("--team-id is valid only with --production or --local-apple-development");
+    }
+    if (localAppleDevelopment) {
+        if (!/^[0-9A-F]{40}$/.test(expectedCertificateSha1 ?? "")) {
+            refuse(
+                "--certificate-sha1 must be the certificate's 40-character SHA-1 in capital letters, with no spaces"
+            );
+        }
+    } else if (expectedCertificateSha1 !== undefined) {
+        refuse("--certificate-sha1 is valid only with --local-apple-development");
+    }
+    return {
+        releasesDir: directories[0] ?? "packages/server/releases",
+        production,
+        localAppleDevelopment,
+        expectedTeamId,
+        expectedCertificateSha1
+    };
+}
+
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : "";
 if (import.meta.url === invokedPath) {
-    const argumentsList = process.argv.slice(2);
-    assert.ok(
-        argumentsList.filter(argument => argument === "--production").length <= 1 &&
-            argumentsList.filter(argument => argument === "--team-id").length <= 1,
-        "usage: verify-packaged-app [releases-dir] [--production --team-id TEAMID]"
-    );
-    const productionIndex = argumentsList.indexOf("--production");
-    const production = productionIndex >= 0;
-    if (production) argumentsList.splice(productionIndex, 1);
-    const teamIndex = argumentsList.indexOf("--team-id");
-    let expectedTeamId;
-    if (teamIndex >= 0) {
-        expectedTeamId = argumentsList[teamIndex + 1];
-        argumentsList.splice(teamIndex, 2);
-    }
-    assert.equal(production, expectedTeamId !== undefined, "--production and --team-id must be supplied together");
-    assert.ok(
-        argumentsList.length <= 1 && !argumentsList[0]?.startsWith("--"),
-        "usage: verify-packaged-app [releases-dir] [--production --team-id TEAMID]"
-    );
-    const releasesDir = path.resolve(argumentsList[0] ?? "packages/server/releases");
-    const app = verifyPackagedApp(releasesDir, { production, expectedTeamId });
+    const { releasesDir, ...options } = parseVerifierArguments(process.argv.slice(2));
+    const app = verifyPackagedApp(path.resolve(releasesDir), options);
     console.log(`verified packaged app: ${app}`);
 }

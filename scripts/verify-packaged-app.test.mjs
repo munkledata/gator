@@ -30,6 +30,7 @@ import {
     UNSUPPORTED_NATIVE_PAYLOADS,
     appleDevelopmentDesignatedRequirementPattern,
     appleDevelopmentRequirement,
+    parseVerifierArguments,
     verifyPackagedApp as verifyPackagedAppImpl
 } from "./verify-packaged-app.mjs";
 
@@ -1566,6 +1567,115 @@ test("packaging rejects Developer-ID helper evidence that does not match the out
         () => verifyPackagedApp(root, { run: developerIdRun(app) }),
         /helper transform certificate does not match the outer signer/
     );
+});
+
+test("the verifier command line accepts exactly three shapes", () => {
+    const noFlags = {
+        production: false,
+        localAppleDevelopment: false,
+        expectedTeamId: undefined,
+        expectedCertificateSha1: undefined
+    };
+    assert.deepEqual(parseVerifierArguments([]), { releasesDir: "packages/server/releases", ...noFlags });
+    assert.deepEqual(parseVerifierArguments(["out"]), { releasesDir: "out", ...noFlags });
+    assert.deepEqual(parseVerifierArguments(["out", "--production", "--team-id", "OUTERTEAM1"]), {
+        ...noFlags,
+        releasesDir: "out",
+        production: true,
+        expectedTeamId: "OUTERTEAM1"
+    });
+    // The exact shape the package:local-signed script passes.
+    assert.deepEqual(
+        parseVerifierArguments([
+            "packages/server/releases",
+            "--local-apple-development",
+            "--team-id",
+            "L7FS2LN3TW",
+            "--certificate-sha1",
+            "250D123DD98D8292B2CB88D9224F9CF88496494D"
+        ]),
+        {
+            ...noFlags,
+            releasesDir: "packages/server/releases",
+            localAppleDevelopment: true,
+            expectedTeamId: "L7FS2LN3TW",
+            expectedCertificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D"
+        }
+    );
+});
+
+test("the verifier command line refuses anything else", () => {
+    const team = "L7FS2LN3TW";
+    const sha1 = "250D123DD98D8292B2CB88D9224F9CF88496494D";
+    const local = (teamId, certificate) => [
+        "--local-apple-development",
+        "--team-id",
+        teamId,
+        "--certificate-sha1",
+        certificate
+    ];
+    for (const [argv, expected] of [
+        [["--production", "--production", "--team-id", team], /--production was given more than once/],
+        [[...local(team, sha1), "--local-apple-development"], /--local-apple-development was given more than once/],
+        [["--production", "--team-id", team, "--team-id", team], /--team-id was given more than once/],
+        [[...local(team, sha1), "--certificate-sha1", sha1], /--certificate-sha1 was given more than once/],
+        [["--production", ...local(team, sha1)], /--production and --local-apple-development cannot be combined/],
+        [["--certificate-sha1", sha1], /--certificate-sha1 is valid only with --local-apple-development/],
+        [
+            ["--production", "--team-id", team, "--certificate-sha1", sha1],
+            /--certificate-sha1 is valid only with --local-apple-development/
+        ],
+        [["--team-id", team], /--team-id is valid only with --production or --local-apple-development/],
+        // An empty shell variable in quotes arrives as "", an unset one without quotes not at all.
+        [local(team, ""), /--certificate-sha1 needs a value/],
+        [local(team, sha1).slice(0, -1), /--certificate-sha1 needs a value/],
+        [local("", sha1), /--team-id needs a value/],
+        [local(team, "--production"), /--certificate-sha1 needs a value/],
+        [["--production"], /--team-id must be the 10-character Team ID in capital letters/],
+        [["--local-apple-development", "--certificate-sha1", sha1], /--team-id must be the 10-character Team ID/],
+        [local(team.toLowerCase(), sha1), /--team-id must be the 10-character Team ID/],
+        [local(team.slice(1), sha1), /--team-id must be the 10-character Team ID/],
+        [["--local-apple-development", "--team-id", team], /--certificate-sha1 must be the certificate's 40-character/],
+        [local(team, sha1.toLowerCase()), /--certificate-sha1 must be the certificate's 40-character/],
+        [local(team, sha1.slice(1)), /--certificate-sha1 must be the certificate's 40-character/],
+        [local(team, `${sha1}0`), /--certificate-sha1 must be the certificate's 40-character/],
+        [local(team, ` ${sha1}`), /--certificate-sha1 must be the certificate's 40-character/],
+        [local(team, `${sha1} `), /--certificate-sha1 must be the certificate's 40-character/],
+        [["one", "two"], /only one releases directory can be given/],
+        [["--releases", "out"], /unknown option --releases/]
+    ]) {
+        assert.throws(() => parseVerifierArguments(argv), expected, argv.join(" "));
+    }
+});
+
+test("the verifier script reads its command line before it looks for a package", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-verifier-command-line-"));
+    temporaryRoots.push(root);
+    const missing = path.join(root, "missing-releases");
+    const script = fileURLToPath(new URL("./verify-packaged-app.mjs", import.meta.url));
+    const runScript = certificate =>
+        spawnSync(
+            process.execPath,
+            [
+                script,
+                missing,
+                "--local-apple-development",
+                "--team-id",
+                "L7FS2LN3TW",
+                "--certificate-sha1",
+                certificate
+            ],
+            { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } }
+        );
+
+    const refused = runScript("");
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /--certificate-sha1 needs a value/);
+    assert.doesNotMatch(refused.stderr, /package output directory does not exist/);
+
+    const accepted = runScript("250D123DD98D8292B2CB88D9224F9CF88496494D");
+    assert.equal(accepted.status, 1);
+    assert.match(accepted.stderr, /package output directory does not exist: .*missing-releases/);
 });
 
 test("package verification refuses mixed or incomplete signing modes before any external command", () => {
