@@ -571,6 +571,10 @@ test("local helper admission with an Apple Development outer app rejects near-mi
             "9-character outer Team ID",
             entry => (entry.packagingTransform.outerSignature.teamIdentifier = OUTER_TEAM_ID.slice(0, 9))
         ],
+        [
+            "11-character outer Team ID",
+            entry => (entry.packagingTransform.outerSignature.teamIdentifier = `${OUTER_TEAM_ID}0`)
+        ],
         ["numeric outer Team ID", entry => (entry.packagingTransform.outerSignature.teamIdentifier = 1234567890)],
         ["missing outer certificate", entry => delete entry.packagingTransform.outerSignature.certificateSha1],
         ["null outer certificate", entry => (entry.packagingTransform.outerSignature.certificateSha1 = null)],
@@ -581,6 +585,10 @@ test("local helper admission with an Apple Development outer app rejects near-mi
         [
             "39-character outer certificate",
             entry => (entry.packagingTransform.outerSignature.certificateSha1 = OUTER_CERTIFICATE_SHA1.slice(0, 39))
+        ],
+        [
+            "41-character outer certificate",
+            entry => (entry.packagingTransform.outerSignature.certificateSha1 = `${OUTER_CERTIFICATE_SHA1}0`)
         ],
         [
             "outer certificate inside a list",
