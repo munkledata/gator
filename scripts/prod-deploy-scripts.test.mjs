@@ -110,7 +110,8 @@ test("swap.sh's signing guard refuses another signer or a changed requirement un
     const passed = /^guard passed\n$/;
     const wrongSigner = /^refusing: the staged app is not signed with the owner's Apple Development certificate/;
     const changed = /^refusing: the staged app's designated requirement differs from the installed app's/;
-    const overridden = /^warning: GATOR_ALLOW_SIGNATURE_CHANGE=yes, so the signing checks are skipped[^\n]*\nguard passed\n$/;
+    const overridden =
+        /^warning: GATOR_ALLOW_SIGNATURE_CHANGE=yes, so the signing checks are skipped[^\n]*\nguard passed\n$/;
     const cases = [
         // [what, GATOR_ALLOW_SIGNATURE_CHANGE, staged app passes the team check, installed, staged,
         //  exit status, output]
