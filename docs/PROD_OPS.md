@@ -399,7 +399,8 @@ reason, do the next signed deploy and the window in one visit at the Mac:
   rolled back;
 - run its steps 1 to 9, and at its step 10 skip the rollback for this one reason;
 - start the window at its step 1 right away. Sending stays down from the swap until the window's
-  step 7.
+  step 7. If the window stops before its step 3 (AMFI is still off then), roll back (step 12) at
+  once; if it stops later, its steps 10 to 12 say what to do.
 
 Grants made for a signed build keep working after later signed deploys, because macOS ties each
 grant to the app's designated requirement, which names the certificate rather than one build's code.

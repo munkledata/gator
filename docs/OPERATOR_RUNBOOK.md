@@ -1647,7 +1647,7 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
 
     If Gator does not start (no menu bar icon after 2 minutes, a "Gator couldn't start" box, or a
     macOS "can't be opened" dialog), do not click Open Anyway and do not change any security
-    setting. Save the evidence below, go straight to steps 10 and 11, and get it reviewed before
+    setting. Save the evidence below, go straight to steps 10, 11 and 12, and get it reviewed before
     trying again:
 
     ```bash
@@ -1716,7 +1716,7 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
     was **Authorized** in step 8 but is not now, or a test message arrived in step 7 but a new one
     does not arrive now), or `chat-database` is still Unhealthy, do not press Request Permission, do
     not run `tccutil`, and do not switch anything in System Settings, Full Disk Access included. Save
-    the evidence, finish the other checks, and get it reviewed before trying anything else:
+    the evidence, finish the other checks, and get it reviewed before changing any privacy setting:
 
     ```bash
     /usr/bin/log show --info --last 15m --style compact --predicate 'process == "tccd"' | grep -E 'AddressBook|AppleEvents|Failed to match|prompt policy' > "$HOME/amfi-window-tccd.txt"
@@ -1727,8 +1727,10 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
     Mac's contact names. Sending is different. If the test message does not arrive (whether or not
     one arrived in step 7), wait a minute and send one more; if that also fails, quit and reopen
     Gator once and send another. If it still fails, the server cannot send: treat it as an outage,
-    roll back to the previous build if one is kept, and get help at once. Either way, leave AMFI off
-    for now, and treat running the server with AMFI on as its own, separately tested change.
+    roll back to the previous build if one is kept, and get help at once. Do the same if
+    `chat-database` is still Unhealthy after one quit and reopen, because Gator then reads no new
+    messages. Either way, leave AMFI off for now, and treat running the server with AMFI on as its
+    own, separately tested change.
 
 If macOS itself does not start normally after step 4 or step 11, hold the power button until the
 startup options appear, choose **Options**, and enter the administrator password. Open **Utilities
