@@ -54,7 +54,7 @@ const APPLE_DEVELOPMENT_TEAM_ID = "L7FS2LN3TW";
 // electron-builder skips signing without an error when it cannot find the GATOR_SIGN_ID identity.
 // This hint follows codesign's own message, or stands alone when the app is unsigned or ad-hoc.
 const LOCAL_APPLE_DEVELOPMENT_SIGNING_HINT =
-    "local-apple-development: if `codesign -dv` on this app shows no `Authority=Apple Development` line, " +
+    "local-apple-development: if `codesign -dvv` on this app shows no `Authority=Apple Development` line, " +
     "electron-builder did not find GATOR_SIGN_ID. In Terminal on this Mac's own screen, run " +
     "`security find-identity -p codesigning` and look for that exact SHA-1 in capitals.";
 

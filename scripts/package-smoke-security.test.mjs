@@ -787,7 +787,7 @@ test("afterSign seals a local-apple-development app: the record first, then a ti
 test("afterSign explains a local-apple-development app that was not signed with GATOR_SIGN_ID", () => {
     const { app } = createReviewedMessagesHelperApp();
     const hint =
-        "local-apple-development: if `codesign -dv` on this app shows no `Authority=Apple Development` line, " +
+        "local-apple-development: if `codesign -dvv` on this app shows no `Authority=Apple Development` line, " +
         "electron-builder did not find GATOR_SIGN_ID. In Terminal on this Mac's own screen, run " +
         "`security find-identity -p codesigning` and look for that exact SHA-1 in capitals.";
     const forbidden = () => assert.fail("nothing may be signed");
