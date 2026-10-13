@@ -304,7 +304,8 @@ curl -s -o /dev/null -w '%{http_code}\n' https://gator.munkledata.com/api/v1/pin
 
 Good looks like: one Gator main process, `gator-rcs`, `caffeinate -i -m -s -w <daemon PID>` when
 **Keep macOS Awake** is on, local ping `HTTP 200`, at least one `chat.db` handle,
-`startup-error.log` no bigger than in step 5, and no new `[error]` or `[fatal]` lines in bbd.log.
+`startup-error.log` no bigger than in step 5, and no new `[error]` or `[fatal]` lines in bbd.log
+other than `contacts load failed`, which is expected on this server (see step 10).
 
 About a minute after opening, check RCS too, because a sidecar that cannot reach Google passes every
 check above: the dashboard's Google Messages page shows Paired and Connected (unless it was already
@@ -317,14 +318,22 @@ network code reaches Google.
 grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed' ~/Library/Logs/Gator/bbd.log | tail -5
 ```
 
-**10. Look at the privacy grants and send a test message (from a browser or the phone).** Only
+**10. Look at the privacy grants and send a test message (Gator window, then the phone).** Only
 look; change nothing.
 
-- In the dashboard, choose **Contacts → Permissions → Refresh Permission Status** and note the
-  status. A browser never offers Request Permission, so this cannot change anything.
-- Check that **Home → Service Status** does not show `chat-database` as Unhealthy (see
+- In the Gator window (on the Mac itself, or over Screen Sharing as in
+  [section 3](#3-public-landing-page-dashboard-no-longer-exposed); a plain browser cannot sign in to
+  the dashboard), choose **Contacts → Permissions → Refresh Permission Status** and note the
+  status. While the status is Not Determined, that menu also offers **Request Permission**: do not
+  choose it (see below).
+- In the same window, check that **Home → Service Status** does not show `chat-database` as
+  Unhealthy (see
   [Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
-  Full Disk Access kept working after the 2026-10-10 install, but check it after every deploy.
+  Full Disk Access kept working after the 2026-10-10 install, but check it after every deploy. If
+  it is Unhealthy here (bbd.log:
+  `backend: read path degraded; source=chat-database; outcome=unavailable`), do not follow that
+  row's "Grant Full Disk Access" while AMFI is off: roll back (step 12) and get it reviewed before
+  changing anything.
 - Send one new short plain-text message from the phone into an existing chat and check that it
   arrives. If the release rebuilt gator-rcs, also send one RCS message from the Gator app and one
   from Google Messages on the phone, and check that each arrives.
@@ -337,7 +346,10 @@ Settings may not list Gator under Automation or Full Disk Access at all. On 2026
 press Request Permission, never run `tccutil reset`, and never add, remove or switch Gator's
 Contacts, Automation or Full Disk Access entries: a reset deletes a grant that only an AMFI-on
 window can create again. Make such changes only inside the
-[one-time AMFI-on window](OPERATOR_RUNBOOK.md#one-time-amfi-on-window-for-privacy-grants).
+[one-time AMFI-on window](OPERATOR_RUNBOOK.md#one-time-amfi-on-window-for-privacy-grants). In the
+window's step 1, this Mac must print exactly `-arm64e_preview_abi amfi_get_out_of_my_way=1`. If it
+prints anything else, stop and ask before step 3: the runbook's step 3 example line is right only
+for that exact value.
 
 This server does not use the Mac's contacts: the phone shows names from its own address book. So a
 Contacts status other than Authorized, and the `contacts load failed` line that bbd.log gets for
