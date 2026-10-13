@@ -70,8 +70,10 @@ last line checks that the owner's Apple Development certificate is in this Mac's
 - `1`: go on.
 - `0`: run `security find-identity -p codesigning | grep 250D123D`. Without `-v`, it also lists an
   identity that is not valid, with the reason in brackets. Then:
-    - if it shows the SHA-1 with a reason such as `CSSMERR_TP_NOT_TRUSTED`, the key is there but
-      its certificate chain is broken. Do not create a new certificate; the usual fix is Apple's
+    - if it shows the SHA-1 with `CSSMERR_TP_CERT_EXPIRED`, the certificate has expired (this one
+      expires on 2027-07-02): make a new one as in the last item below;
+    - if it shows the SHA-1 with another reason, such as `CSSMERR_TP_NOT_TRUSTED`, the key is there
+      but its certificate chain is broken. Do not create a new certificate; the usual fix is Apple's
       "Worldwide Developer Relations - G3" intermediate certificate from
       apple.com/certificateauthority;
     - if it shows no SHA-1, the key is not on this Mac. Make a new Apple Development certificate in
@@ -380,11 +382,16 @@ for that exact value.
 This server does not use the Mac's contacts: the phone shows names from its own address book. So a
 Contacts status other than Authorized, and the `contacts load failed` line that bbd.log gets for
 each phone contacts request (logged since the 2026-10-04 install), are expected and harmless here.
-The AMFI-on window is needed only when a grant that Gator actually uses is missing. For example, if
-the test message does not arrive, Automation ("Gator wants access to control Messages") may be
-missing: note it and plan the window. Grants made for a signed build keep working after later
-signed deploys, because macOS ties each grant to the app's designated requirement, which names the
-certificate rather than one build's code.
+The AMFI-on window is needed only when a grant that Gator actually uses is missing.
+
+If the test message does not arrive, wait a minute and send one more, because Messages may still be
+restarting. If that one does not arrive either, roll back (step 12): a build that cannot send must
+not stay installed. Then find the reason in bbd.log before changing anything. A missing Automation
+grant ("Gator wants access to control Messages") is one possible reason, and only the AMFI-on window
+can add it.
+
+Grants made for a signed build keep working after later signed deploys, because macOS ties each
+grant to the app's designated requirement, which names the certificate rather than one build's code.
 
 **11. Record it (build Mac).**
 

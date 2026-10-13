@@ -190,8 +190,9 @@ Local-compatible packaging applies `local-adhoc-resign-v1` to the reviewed helpe
 `local-adhoc-resign-v1` record; the Messages helper is the only part that stays ad-hoc. The outer
 app and every other nested part carry the Apple Development certificate, and the package verifier
 pins that exact certificate. The signing hook and package verifier
-independently prove that only the helper's signature changed, require the actual local app/helper
-signing profile, and bind the final helper digest to the sealed manifest. This preserves
+independently prove that the helper's code is unchanged (only its signature differs from the
+reviewed file), require the actual local app/helper signing profile, and bind the final helper
+digest to the sealed manifest. This preserves
 the launcher's anonymous helper and credential descriptors. On the AMFI-enabled macOS 27.0.1 test
 host, first validating the Apple Development-signed helper after unlinking its launch file fails;
 an ad-hoc-signed copy passes the isolated signature check. That diagnostic does not prove a live
