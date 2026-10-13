@@ -172,8 +172,9 @@ An ad-hoc build prints `# designated => cdhash H"…"` instead; never deploy one
 emergency path in step 8.
 
 After an intended change of the requirement (step 8), once the new build is installed, save its
-line over the old reference with the last command above, so that later `diff` lines compare with
-the new requirement. Never overwrite the file just to make a failing `diff` pass.
+line over the old reference with the "Save the reference" command above, so that later `diff`
+lines compare with the new requirement. Never overwrite the file just to make a failing `diff`
+pass.
 
 Also make sure the build holds this release's daemon: the first line below counts the version stamp
 that every daemon build carries and must not print 0. If
