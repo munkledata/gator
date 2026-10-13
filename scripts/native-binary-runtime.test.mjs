@@ -516,8 +516,9 @@ test("local helper admission rejects incomplete proofs, mixed signing profiles, 
     }
 });
 
-// The local-apple-development profile reuses the local-adhoc-resign-v1 record: the Messages helper
-// stays ad-hoc, and only the outer app is signed with an Apple Development certificate.
+// The local-apple-development profile reuses the local-adhoc-resign-v1 record. That build signs every
+// part with an Apple Development certificate except the Messages helper, which stays ad-hoc, so only
+// the record's outerSignature differs from the ad-hoc fixture.
 const OUTER_TEAM_ID = "L7FS2LN3TW";
 const OUTER_CERTIFICATE_SHA1 = "250D123DD98D8292B2CB88D9224F9CF88496494D";
 
