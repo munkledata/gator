@@ -47,6 +47,26 @@ if not ok:
 print("staged:", d["version"], d["commit"][:12])
 EOF
 
+# macOS keeps privacy grants (Contacts, Automation) for an app's designated requirement. Refuse a
+# build that would silently lose them, unless GATOR_ALLOW_SIGNATURE_CHANGE=yes is set on purpose
+# (docs/PROD_OPS.md step 8).
+if [ "${GATOR_ALLOW_SIGNATURE_CHANGE:-}" = yes ]; then
+    echo "warning: GATOR_ALLOW_SIGNATURE_CHANGE=yes, so the signing checks are skipped; Contacts and Automation grants may stop working"
+else
+    codesign --verify -R='identifier "com.gator.server" and anchor apple generic and certificate leaf[subject.OU] = "L7FS2LN3TW"' "$D/stage/Gator.app" ||
+        { echo "refusing: the staged app is not signed with the owner's Apple Development certificate (team L7FS2LN3TW)"; exit 1; }
+    installed_requirement="$(codesign -d -r- "$APP" 2>/dev/null || true)"
+    staged_requirement="$(codesign -d -r- "$D/stage/Gator.app" 2>/dev/null || true)"
+    # A missing or ad-hoc installed app has no lasting grant to keep: a fresh install, or the first signed deploy.
+    case "$installed_requirement" in
+        "" | "# designated => cdhash"*) ;;
+        *)
+            [ "$installed_requirement" = "$staged_requirement" ] ||
+                { echo "refusing: the staged app's designated requirement differs from the installed app's, so macOS would drop Gator's privacy grants"; exit 1; }
+            ;;
+    esac
+fi
+
 mkdir -m 700 "$D/rollback"
 mv "$APP" "$D/rollback/Gator.app"
 if ! mv "$D/stage/Gator.app" "$APP"; then
