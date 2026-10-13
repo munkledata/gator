@@ -42,10 +42,13 @@ path and do not authorize resuming it. A supported local production wrapper and 
 acceptance remain pending.
 
 `npm run release`, `npm run release-server`, and the package-level release command fail closed.
-Existing local development packages use an explicit ad-hoc identity and are never notarized; they
-are not production evidence. The retained manual `Production release candidate` workflow is
-historical optional tooling with its own protections, documented below for anyone who deliberately
-chooses that alternative later. Do not bypass Gatekeeper for installation.
+Local packages are never notarized and are not production evidence. `npm run package:smoke` and
+`npm run build:equivalence` use an explicit ad-hoc identity. `npm run package:local-signed` signs
+with one exact Apple Development certificate, named by its SHA-1 in `GATOR_SIGN_ID` (no identity is
+discovered), so a server owner's macOS privacy grants survive reinstalls. It is not Developer ID
+signing and does not satisfy `REL-02`. The retained manual `Production release candidate` workflow
+is historical optional tooling with its own protections, documented below for anyone who
+deliberately chooses that alternative later. Do not bypass Gatekeeper for installation.
 
 `@bluebubbles/bbd` is bundled as the Electron application's internal daemon resource. The former
 standalone Node SEA prototype and its disabled upload workflow are retired; there is no supported
@@ -180,20 +183,27 @@ Location on that release candidate remain mandatory release proof. Do not treat 
 Play v79 checks, local ad-hoc package, or host mocks
 as that proof.
 
-Local-compatible packaging applies `local-adhoc-resign-v1` to the reviewed helper. The signing hook
-and package verifier independently prove that only its signature changed, require the actual local
-app/helper signing profile, and bind the final helper digest to the sealed manifest. This preserves
+Local-compatible packaging applies `local-adhoc-resign-v1` to the reviewed helper. The
+`local-apple-development` profile re-signs the helper the same way, ad-hoc, under the same
+`local-adhoc-resign-v1` record; only the outer app carries the Apple Development certificate, and
+the package verifier pins that exact certificate. The signing hook and package verifier
+independently prove that only the helper's signature changed, require the actual local app/helper
+signing profile, and bind the final helper digest to the sealed manifest. This preserves
 the launcher's anonymous helper and credential descriptors. On the AMFI-enabled macOS 27.0.1 test
 host, first validating the Apple Development-signed helper after unlinking its launch file fails;
 an ad-hoc-signed copy passes the isolated signature check. That diagnostic does not prove a live
 Messages connection or a Developer-ID release. Require **Connected** on the installed candidate
 and record the host's SIP and library-validation settings separately from its AMFI setting.
 
-Gator never changes SIP, AMFI, or library validation itself. Earlier acceptance on this single-user
-host used fully disabled SIP and these NVRAM boot arguments:
+Gator never changes SIP, AMFI, or library validation itself. Earlier acceptance on the September
+2026 single-user test host used fully disabled SIP and these NVRAM boot arguments:
 `amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0`.
-They weaken code-signature enforcement systemwide. This records the historical host configuration,
-not a current application prerequisite or evidence that AMFI must be disabled. Gator no longer blocks
+They weaken code-signature enforcement systemwide. `amfi_get_out_of_my_way=1` also makes macOS
+refuse every privacy prompt for Gator without showing it, and System Settings may not list Gator's
+privacy entries at all (see [Grant macOS Contacts permission](#grant-macos-contacts-permission)).
+This records that host's configuration, not a current application prerequisite or evidence that
+AMFI must be disabled. Other hosts use other values, so read the host's own value with
+`nvram boot-args` before changing anything. Gator no longer blocks
 admission when those flags are absent. A successful authenticated connection on the actual host is
 still required; removing the policy check alone does not prove AMFI-enabled compatibility. Do not
 change host protections or attempt manual injection without a separate review.
@@ -232,21 +242,26 @@ whose outer app or reviewed nested code carries a different policy:
 | Plugin helper                                                                                                                                          | None                                   | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper.                                                 |
 | Electron/framework libraries, crash handler, updater frameworks, native Node bindings, the narrowly gated Messages helper dylib, RCS sidecar, and zrok | None                                   | They do not independently own a reviewed entitlement-dependent operation.                                                                 | No entitlement-specific weakening is accepted.                                                                                          |
 
-Local ad-hoc packages use the `local-compatible` signing profile. It adds disabled library validation
-only to the outer app and generic utility helper because an ad-hoc identity may otherwise reject
-Electron libraries signed under a different code requirement.
-That exception permits loading code outside the normal same-team library boundary, so it is not a
-production entitlement. A production build must set `GATOR_SIGNING_PROFILE=developer-id`; that
-profile requires a certificate identity and omits the exception. Package verification identifies
-the actual Developer ID signature and rejects a production artifact that still carries disabled
-library validation, regardless of the build environment's claimed profile.
+There are three signing profiles. Local ad-hoc packages use the default `local-compatible`
+profile. Local packages signed with one exact Apple Development certificate
+(`npm run package:local-signed`) use `local-apple-development`. Both local profiles add disabled
+library validation only to the outer app and generic utility helper, because an ad-hoc identity may
+otherwise reject Electron libraries signed under a different code requirement. The Apple
+Development profile keeps that exception for now, so its runtime behavior matches the ad-hoc
+package. That exception permits loading code outside the normal same-team library boundary, so it
+is not a release entitlement. A notarized release must set `GATOR_SIGNING_PROFILE=developer-id`;
+that profile requires a certificate identity and omits the exception. Package verification
+identifies the actual Developer ID signature and rejects a release artifact that still carries
+disabled library validation, regardless of the build environment's claimed profile.
 
 The app is not sandboxed, so `com.apple.security.files.user-selected.read-write` granted no useful
 boundary and has been removed. Full Disk Access and Accessibility are macOS Transparency, Consent,
 and Control (TCC) privacy grants, not code-signing entitlements. Full Disk Access remains necessary
 for Messages database access. Accessibility is used only for optional best-effort Find My window
 hiding; it is not needed by the read-only helper availability slice. Grant Contacts or Automation only
-when the corresponding feature is used.
+when the corresponding feature is used. Both are granted only by answering a macOS prompt, and a
+Mac that boots with `amfi_get_out_of_my_way=1` never shows one, so there they need the
+[one-time AMFI-on window](#one-time-amfi-on-window-for-privacy-grants).
 
 Do not replace the scoped signer with one inherited entitlement plist. Any future process that
 needs another entitlement must identify the exact executable role and operation, document why an
@@ -289,8 +304,9 @@ encryption and is not proof of an off-device backup.
 
 There is no automatic upgrade channel or in-app updater. Development setup is documented in the
 [root README](../README.md#development). A package produced by `npm run build` or
-`npm run package:smoke` is an ad-hoc local verification artifact and must never be passed to the
-trusted installer.
+`npm run package:smoke` is an ad-hoc local verification artifact, and one produced by
+`npm run package:local-signed` is a local Apple Development-signed package that is not notarized.
+Never pass either kind to the trusted installer.
 
 ### Moving from an Intel Mac
 
@@ -1512,8 +1528,8 @@ controls reading the phone's address book and never grants or prompts for Contac
 **No prompt on a Mac with AMFI turned off.** If the Mac starts with `amfi_get_out_of_my_way=1` in
 its boot arguments (check with `nvram boot-args`; the production Mac does, for the Messages
 helper), macOS refuses every privacy prompt for Gator without showing anything, and Gator cannot
-change that. Request Permission then simply leaves the status unchanged or **Denied**. The macOS
-privacy log shows why:
+change that. Request Permission then simply leaves the status unchanged or **Denied**, and switching
+Gator on in System Settings cannot create a missing grant either. The macOS privacy log shows why:
 
 ```bash
 /usr/bin/log show --info --last 10m --style compact --predicate 'process == "tccd"' | grep -E 'prompt policy|Policy disallows'
@@ -1521,21 +1537,185 @@ privacy log shows why:
 
 (Type the full `/usr/bin/log` path: zsh has an unrelated built-in `log` command.) Lines such as
 `CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny.` and `Policy disallows prompt
-for Sub:{com.gator.server} … kTCCServiceAddressBook denied` confirm it. To grant the permission,
-turn AMFI back on for a few minutes, at the Mac's screen:
+for Sub:{com.gator.server} … kTCCServiceAddressBook denied` confirm it. On such a Mac, never run
+`tccutil reset` for Gator outside the window below: it deletes a grant that only another window can
+create again.
 
-1. Run `nvram boot-args` and write the value down.
-2. Set the same value without `amfi_get_out_of_my_way=1` (for example
-   `sudo nvram boot-args="-arm64e_preview_abi"`), then restart.
-3. Open Gator, choose **Contacts → Permissions → Request Permission**, and approve the prompt. If
-   a "Gator wants to control Messages" prompt appears, approve it too.
-4. Put the original value back with `sudo nvram boot-args="<the value from step 1>"`, restart, and
-   open Gator. Check that contact names load.
+Contacts on the Mac is optional. Without it, messages still send and arrive; only the Mac's contact
+details, such as names, are missing (a phone app may show names from its own address book), and
+`bbd.log` gets a `contacts load failed` line for each contacts request. Plan the window below only
+for a grant the server actually uses.
 
-While AMFI is on, the Messages helper may not connect, so Private API features can be unavailable
-for those minutes. macOS ties the grant to the app's signature. With ad-hoc signing every new build
-counts as a new app, so the grant is lost at each install; a build signed with a stable certificate
-keeps it.
+### One-time AMFI-on window for privacy grants
+
+The window turns AMFI on for one start-up, so that macOS shows Gator's privacy prompts, and then
+turns it off again. Plan 20 to 30 minutes at the Mac's own keyboard, with its administrator
+password. There are two restarts, and Gator is offline for about 10 to 15 minutes. With FileVault
+on, each restart waits at the unlock screen until someone types the password at the keyboard;
+screen sharing does not work until then.
+
+Do it only once a build signed with a stable certificate is installed. macOS stores each grant with
+the app's designated requirement, which `codesign -d -r- /Applications/Gator.app` prints. Later
+builds keep the grant as long as they print the same requirement; for a certificate-signed build it
+names the certificate holder rather than one build's code. An ad-hoc build, a certificate with a
+different name, or a move to Developer ID changes the requirement, so the grant stops applying. It
+stays stored, and applies again when a build with the old requirement returns. Every ad-hoc build
+counts as a new app, so a window spent on one is wasted at the next install.
+
+Run the commands below in bash (type `bash` first in each Terminal window). Before the window:
+
+- Decide every answer in advance, and keep the answer card below next to the Mac.
+- Never swap in, roll back or open any other Gator build while AMFI is on. Another build could
+  answer a prompt and replace the stored entry.
+- Leave entries that already work, such as Full Disk Access and Accessibility, alone.
+- Never click Don't Allow by reflex: on a Mac that boots with AMFI off, only another window can
+  undo it.
+
+**Answer card.** It applies to any macOS dialog during the window, even before step 7. Read the
+title first. Prompts raised inside Messages may also appear as coming from Gator.
+
+| Dialog                                                   | Answer                                                                                               |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| "Gator" would like to access your contacts               | **Allow**                                                                                            |
+| "Gator" wants access to control "Messages"               | **OK**                                                                                               |
+| "Gator" wants access to control "System Events"          | **Don't Allow** is recommended: Gator uses it only to hide the Messages and Find My windows it opens |
+| "Gator" would like to access your Focus status           | **Don't Allow** (Gator does not need it)                                                             |
+| "Gator" would like to access data from other apps        | **Allow** only if you use Find My in Gator; otherwise **Don't Allow**                                |
+| "Gator" would like to find devices on your local network | **Allow** only if you back up to a network share; otherwise **Don't Allow**                          |
+| Anything else, or you are unsure                         | Leave it open, take a photo, and ask                                                                 |
+
+1. **Record the current settings.**
+
+    ```bash
+    hostname
+    nvram boot-args | tee "$HOME/boot-args-before-amfi-window.txt"
+    sysctl -n kern.bootargs
+    csrutil status
+    codesign --verify --deep --strict /Applications/Gator.app && echo "seal ok"
+    codesign -d --verbose=4 /Applications/Gator.app 2>&1 | grep -E '^(Authority|TeamIdentifier)='
+    ```
+
+    Expect the server's own host name; `boot-args`, a tab, and a value that includes
+    `amfi_get_out_of_my_way=1`; the same value from `sysctl`; the SIP status; `seal ok`; and the
+    certificate's `Authority=` lines with its `TeamIdentifier`. Also write the boot-args value on
+    paper. Stop if the two values differ (the NVRAM setting changed since the last start-up), if
+    the seal check fails (with AMFI on, a broken seal could stop Gator from starting), or if the
+    app is ad-hoc (no `Authority=` line). If the value holds other AMFI or signature words, such as
+    `amfi_allow_any_signature=1`, get the step 3 value reviewed before going on.
+
+2. **Note the normal state.** In the Gator window, note every **Home → Service Status** row, the
+   **Messages Helper** badge, the Google Messages page (Paired and Connected or not) and the
+   Contacts status. Then run:
+
+    ```bash
+    stat -f %z ~/Library/Logs/Gator/startup-error.log
+    grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log
+    ```
+
+3. **Turn AMFI on for the next start-up.** Set the step 1 value with only the word
+   `amfi_get_out_of_my_way=1` removed. For example, when step 1 printed
+   `-arm64e_preview_abi amfi_get_out_of_my_way=1`:
+
+    ```bash
+    sudo nvram boot-args="-arm64e_preview_abi"
+    nvram boot-args
+    ```
+
+    The second line must print `boot-args`, a tab, and the new value, without
+    `amfi_get_out_of_my_way`. Never use `nvram -c`: it clears every NVRAM setting.
+
+4. **Quit Gator and restart.** Quit from Gator's menu bar icon; then
+   `ps -axww -o pid=,comm= | grep -F /Applications/Gator.app/` must print nothing. Restart from the
+   Apple menu, unlock FileVault at the keyboard, and log in.
+5. **Check that AMFI is on.** `sysctl -n kern.bootargs` must not contain `amfi_get_out_of_my_way`.
+   If it does, the change did not take: go to step 10, restore, and stop.
+6. **Open Gator** with `open /Applications/Gator.app`, then menu bar icon → Open Gator. Expect
+   dialogs within seconds, and answer each from the card. For example, about 5 seconds after Gator
+   starts Messages, it asks System Events to hide the Messages window. While AMFI is on, the
+   Messages Helper may not connect (Private API features are then off for these minutes), Messages
+   may quit and reopen a few times, and `chat-database` may show Unhealthy if the Full Disk Access
+   entry was made for another signature. Gator still starts, and these should clear after step 11;
+   do not try to fix them.
+
+    If Gator does not start (no menu bar icon after 2 minutes, a "Gator couldn't start" box, or a
+    macOS "can't be opened" dialog), do not click Open Anyway and do not change any security
+    setting. Save the evidence below, go straight to steps 10 and 11, and get it reviewed before
+    trying again:
+
+    ```bash
+    tail -5 ~/Library/Logs/Gator/startup-error.log
+    ls -t ~/Library/Logs/DiagnosticReports | head -5
+    /usr/bin/log show --last 10m --style compact --predicate 'process == "amfid"' | tail -20
+    ```
+
+7. **Make the grants in the Gator desktop window** (a browser cannot raise a prompt).
+    - **Contacts**, if the server uses them: choose **Contacts → Permissions → Refresh Permission
+      Status**. If it says **Not Determined**, choose **Request Permission** and click **Allow**. If
+      it says **Denied**, run `tccutil reset AddressBook com.gator.server` (safe now, because AMFI
+      is on), then choose Request Permission and click Allow. Refresh again: it must say
+      **Authorized**. If no dialog appears even now, and the tccd log command above still shows
+      `prompt policy is Deny`, AMFI is not really on: go to step 10.
+    - **One test message, always:** send one new short plain-text message from the phone into an
+      existing chat. If "Gator wants access to control Messages" appears, click **OK** within 30
+      seconds. After 30 seconds Gator gives up and marks that send's outcome as unknown: never
+      resend it; write a new one. If the message does not arrive and no dialog appeared, wait a
+      minute (Messages may be restarting) and send one more new message. If that also fails, note
+      it and carry on; step 12 tests sending again.
+    - **Any other dialog:** answer from the card.
+8. **Check before restoring.** If you granted Contacts, **System Settings → Privacy & Security →
+   Contacts** shows Gator switched on, and the dashboard says **Authorized**. The tccd log command
+   above shows no `prompt policy is Deny` line from after the restart. Write down every dialog that
+   appeared and how you answered it.
+9. **Optional: record anything else AMFI refused.**
+
+    ```bash
+    /usr/bin/log show --last 30m --style compact --predicate 'process == "amfid"' | grep -iE 'denied|not valid|unsatisfied' | tail -20
+    ```
+
+10. **Restore exactly the saved value.** Build it from the file saved in step 1 rather than
+    retyping it:
+
+    ```bash
+    sudo nvram "boot-args=$(cut -f2- "$HOME/boot-args-before-amfi-window.txt")"
+    nvram boot-args | diff "$HOME/boot-args-before-amfi-window.txt" - && echo restored
+    ```
+
+    The second line must print `restored`. If it does not, do **not** restart: run the first line
+    again, and if it still does not print `restored`, get help before restarting.
+
+11. **Quit Gator and restart again.** Unlock FileVault, log in, and run
+    `open /Applications/Gator.app`. Open no other Gator build.
+12. **After-checks, with AMFI off again.**
+
+    ```bash
+    sysctl -n kern.bootargs
+    stat -f %z ~/Library/Logs/Gator/startup-error.log
+    grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log
+    ```
+
+    Expect the step 1 value; a `startup-error.log` no bigger than in step 2; Contacts still
+    **Authorized**, if you granted it; the Messages Helper **Connected** again (allow a minute; if it
+    is still not Connected after 10 minutes, quit and reopen Gator once); Service Status and Google
+    Messages as in step 2; a `contacts load failed` count that stops growing when the phone loads
+    contacts; and one new test message arriving.
+
+    Whether a grant made with AMFI on keeps working once AMFI is off again has not been tested yet,
+    so this step is that test. If Contacts was **Authorized** in step 8 but is not now, do not press
+    Request Permission and do not run `tccutil`. Save the evidence, then finish the other checks:
+
+    ```bash
+    /usr/bin/log show --info --last 15m --style compact --predicate 'process == "tccd"' | grep -E 'AddressBook|Failed to match|prompt policy' > "$HOME/amfi-window-tccd.txt"
+    wc -l "$HOME/amfi-window-tccd.txt"
+    ```
+
+    Gator then works as before, just without the Mac's contact names. Leave AMFI off, and treat
+    running the server with AMFI on as its own, separately tested change.
+
+If macOS itself does not start normally after step 4 or step 11, hold the power button until the
+startup options appear, choose **Options**, and enter the administrator password. Open **Utilities
+→ Terminal**, run `nvram boot-args="<the value written on paper in step 1>"` (this is expected to
+work from Recovery on Apple silicon), and restart. Never run `csrutil enable` or `csrutil clear`
+there.
 
 ## macOS Keychain failure
 
@@ -1871,7 +2051,9 @@ nonpublishing `package:smoke` path twice on the same host under one fixed `SOURC
 compares the complete unpacked applications. Each underlying build remains ARM64 and uses an
 explicit ad-hoc identity with `--publish never`. This proves only same-host unpacked-app
 repeatability under those fixed inputs. It is not Developer ID signing, DMG-byte reproducibility,
-notarization, stapling, or Gatekeeper evidence and does not establish production trust. The signing
+notarization, stapling, or Gatekeeper evidence and does not establish production trust. It covers
+only the ad-hoc path: an app built with `npm run package:local-signed` is never one of the compared
+builds, so its content is not proven equal to them. The signing
 job creates a run-specific owner-only temporary directory, a random-password auto-locking keychain,
 and exact P12/API-key files. It never grants `security import -A`, immediately removes the imported
 P12, restores the original keychain search list, locks/deletes the temporary keychain, unlinks the
@@ -1961,16 +2143,33 @@ remove the affected signing inputs, revoke both credentials at Apple, preserve s
 not resume until a new key/certificate and new tagged candidate pass. Never place a P12, private key,
 password, API-key contents, or Keychain export in a ticket, log, release asset, or repository secret.
 
+The Apple Development certificate used by `npm run package:local-signed` is valid for one year.
+Renew it in Xcode (Settings → Accounts → Manage Certificates) before it expires, and use the new
+certificate's SHA-1 in `GATOR_SIGN_ID`. Before deploying the first build signed with it, compare
+that build's `codesign -d -r-` line with the line saved from the previous signed build. macOS
+privacy grants follow that line, which names the certificate holder rather than the certificate's
+SHA-1, so a renewed certificate with the same name is expected to keep them. If the line changed,
+the grants stop applying: plan an [AMFI-on window](#one-time-amfi-on-window-for-privacy-grants) if
+the server boots with AMFI off, and deploy with the `GATOR_ALLOW_SIGNATURE_CHANGE=yes` override of
+[swap.sh](ops/deploy/swap.sh) on purpose. Retire the old certificate only after the renewed build
+is installed. If its private key may be exposed, revoke the certificate, stop building with it,
+and make a new one before the next signed build.
+
 Older developer machines may still contain the retired self-signed identity at
 `~/Library/Keychains/gator-signing.keychain-db` and raw material under `~/.gator-signing` (including
 an unencrypted private key, P12, and password files). Current source never reads or unlocks either
-location. After a trusted Developer ID app is installed, its matching rollback window has expired,
-and every old local artifact is retired, delete that exact keychain with `security delete-keychain`,
-move the exact `.gator-signing` directory to an approved recoverable quarantine, then permanently
-remove it and its backups under the organization's retention policy. Do this on every former build
-host. A self-signed certificate has no central revocation service, so removing all private-key/P12
-copies, old app artifacts, Keychain entries, and obsolete macOS privacy entries is the revocation
-procedure. Do not delete the login Keychain or any broader Keychains directory.
+location, and `local-apple-development` accepts only the exact certificate SHA-1 in `GATOR_SIGN_ID`:
+never use the self-signed identity for it. After a certificate-signed app (Apple Development or
+Developer ID) is installed on every former server, its matching rollback window has expired, and
+every old local artifact is retired, delete that exact keychain with `security delete-keychain`,
+which also takes it off the keychain search list. Then move the exact `.gator-signing` directory to
+an approved recoverable quarantine, and permanently remove it and its backups under the
+organization's retention policy. Do this on every former build host. A self-signed certificate has
+no central revocation service, so removing all private-key/P12 copies, old app artifacts, Keychain
+entries, and obsolete macOS privacy entries is the revocation procedure. On a Mac that boots with
+AMFI off, change Gator's Full Disk Access and Automation entries only inside an
+[AMFI-on window](#one-time-amfi-on-window-for-privacy-grants). Do not delete the login Keychain or
+any broader Keychains directory.
 
 Until the chosen local release gates and exact-candidate acceptance conditions are met, keep production
 release work paused and

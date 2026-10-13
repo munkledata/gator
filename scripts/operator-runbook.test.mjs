@@ -78,6 +78,8 @@ test("operator runbook covers the repository-controlled recovery and incident bo
         "## Built-in self-signed TLS certificate compatibility",
         "## Find My key backup and compatibility",
         "## Password rotation and device revocation",
+        "## Grant macOS Contacts permission",
+        "### One-time AMFI-on window for privacy grants",
         "## macOS Keychain failure",
         "## Disable public exposure",
         "## Collect and redact logs safely",
