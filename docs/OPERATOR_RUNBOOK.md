@@ -185,8 +185,9 @@ as that proof.
 
 Local-compatible packaging applies `local-adhoc-resign-v1` to the reviewed helper. The
 `local-apple-development` profile re-signs the helper the same way, ad-hoc, under the same
-`local-adhoc-resign-v1` record; only the outer app carries the Apple Development certificate, and
-the package verifier pins that exact certificate. The signing hook and package verifier
+`local-adhoc-resign-v1` record; the Messages helper is the only part that stays ad-hoc. The outer
+app and every other nested part carry the Apple Development certificate, and the package verifier
+pins that exact certificate. The signing hook and package verifier
 independently prove that only the helper's signature changed, require the actual local app/helper
 signing profile, and bind the final helper digest to the sealed manifest. This preserves
 the launcher's anonymous helper and credential descriptors. On the AMFI-enabled macOS 27.0.1 test
@@ -1559,8 +1560,9 @@ the app's designated requirement, which `codesign -d -r- /Applications/Gator.app
 builds keep the grant as long as they print the same requirement; for a certificate-signed build it
 names the certificate holder rather than one build's code. An ad-hoc build, a certificate with a
 different name, or a move to Developer ID changes the requirement, so the grant stops applying. It
-stays stored, and applies again when a build with the old requirement returns. Every ad-hoc build
-counts as a new app, so a window spent on one is wasted at the next install.
+stays stored, and is expected to apply again when a build with the old requirement returns (not
+yet tested). Every ad-hoc build counts as a new app, so a window spent on one is wasted at the next
+install.
 
 Run the commands below in bash (type `bash` first in each Terminal window). Before the window:
 
@@ -1568,8 +1570,8 @@ Run the commands below in bash (type `bash` first in each Terminal window). Befo
 - Never swap in, roll back or open any other Gator build while AMFI is on. Another build could
   answer a prompt and replace the stored entry.
 - Leave entries that already work, such as Full Disk Access and Accessibility, alone.
-- Never click Don't Allow by reflex: on a Mac that boots with AMFI off, only another window can
-  undo it.
+- Never click Don't Allow by reflex: on a Mac that boots with AMFI off, it can most likely be undone
+  only in another window.
 
 **Answer card.** It applies to any macOS dialog during the window, even before step 7. Read the
 title first. Prompts raised inside Messages may also appear as coming from Gator.
@@ -1652,8 +1654,9 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
     - **Contacts**, if the server uses them: choose **Contacts → Permissions → Refresh Permission
       Status**. If it says **Not Determined**, choose **Request Permission** and click **Allow**. If
       it says **Denied**, run `tccutil reset AddressBook com.gator.server` (safe now, because AMFI
-      is on), then choose Request Permission and click Allow. Refresh again: it must say
-      **Authorized**. If no dialog appears even now, and the tccd log command above still shows
+      is on), then choose **Refresh Permission Status**, which should now say **Not Determined**,
+      then **Request Permission**, and click **Allow**. Refresh again: it must say **Authorized**.
+      If no dialog appears even now, and the tccd log command above still shows
       `prompt policy is Deny`, AMFI is not really on: go to step 10.
     - **One test message, always:** send one new short plain-text message from the phone into an
       existing chat. If "Gator wants access to control Messages" appears, click **OK** within 30
@@ -1665,7 +1668,7 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
 8. **Check before restoring.** If you granted Contacts, **System Settings → Privacy & Security →
    Contacts** shows Gator switched on, and the dashboard says **Authorized**. The tccd log command
    above shows no `prompt policy is Deny` line from after the restart. Write down every dialog that
-   appeared and how you answered it.
+   appeared and how you answered it, and whether the step 7 test message arrived.
 9. **Optional: record anything else AMFI refused.**
 
     ```bash
@@ -1696,20 +1699,23 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
     Expect the step 1 value; a `startup-error.log` no bigger than in step 2; Contacts still
     **Authorized**, if you granted it; the Messages Helper **Connected** again (allow a minute; if it
     is still not Connected after 10 minutes, quit and reopen Gator once); Service Status and Google
-    Messages as in step 2; a `contacts load failed` count that stops growing when the phone loads
-    contacts; and one new test message arriving.
+    Messages as in step 2; if you granted Contacts, a `contacts load failed` count that stops growing
+    when the phone loads contacts; and one new test message arriving.
 
     Whether a grant made with AMFI on keeps working once AMFI is off again has not been tested yet,
-    so this step is that test. If Contacts was **Authorized** in step 8 but is not now, do not press
-    Request Permission and do not run `tccutil`. Save the evidence, then finish the other checks:
+    so this step is that test. If a grant that worked during the window no longer works (Contacts
+    was **Authorized** in step 8 but is not now, or a test message arrived in step 7 but a new one
+    does not arrive now), do not press Request Permission, do not run `tccutil`, and do not switch
+    anything in System Settings. Save the evidence, finish the other checks, and get it reviewed
+    before trying anything else:
 
     ```bash
-    /usr/bin/log show --info --last 15m --style compact --predicate 'process == "tccd"' | grep -E 'AddressBook|Failed to match|prompt policy' > "$HOME/amfi-window-tccd.txt"
+    /usr/bin/log show --info --last 15m --style compact --predicate 'process == "tccd"' | grep -E 'AddressBook|AppleEvents|Failed to match|prompt policy' > "$HOME/amfi-window-tccd.txt"
     wc -l "$HOME/amfi-window-tccd.txt"
     ```
 
-    Gator then works as before, just without the Mac's contact names. Leave AMFI off, and treat
-    running the server with AMFI on as its own, separately tested change.
+    Gator then works as it did before the window, without that grant. Leave AMFI off for now, and
+    treat running the server with AMFI on as its own, separately tested change.
 
 If macOS itself does not start normally after step 4 or step 11, hold the power button until the
 startup options appear, choose **Options**, and enter the administrator password. Open **Utilities
