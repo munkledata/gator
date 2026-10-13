@@ -124,6 +124,7 @@ test("swap.sh's signing guard refuses another signer or a changed requirement un
         ["staged app is ad-hoc", "", "no", adhoc, adhoc, 1, wrongSigner],
         ["requirement changed", "", "yes", signed, renamed, 1, changed],
         ["override skips both checks", "yes", "no", signed, adhoc, 0, overridden],
+        ["override also passes an unreadable installed app", "yes", "no", "", adhoc, 0, overridden],
         ["only the exact word yes overrides", "YES", "no", signed, adhoc, 1, wrongSigner]
     ];
     for (const [what, override, teamOk, installed, staged, status, output] of cases) {
