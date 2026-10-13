@@ -28,10 +28,11 @@ you're off the home network. First connect to a new address may need
 **Why it exists:** production runs local builds by the owner's choice. Starting with 2.0.19 they
 are signed with the owner's Apple Development certificate through the `local-apple-development`
 signing profile (`npm run package:local-signed`); earlier builds were ad-hoc (signed without a
-certificate). An ad-hoc app is known to macOS only by a hash of its exact code, so every deploy
-looked like a new app and lost its privacy grants. A certificate-signed app keeps the same identity
-from build to build, so a grant made once keeps working after later deploys. These builds are not
-notarized, and the trusted installer in
+certificate). An ad-hoc app is known to macOS only by a hash of its exact code, so to macOS's
+privacy checks every deploy looked like a new app, and a grant such as Contacts could not carry
+over (Full Disk Access and message sending kept working anyway, for reasons not yet understood; see
+step 10). A certificate-signed app keeps the same identity from build to build, so a grant made
+once keeps working after later deploys. These builds are not notarized, and the trusted installer in
 [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md#install-upgrade-and-rollback-boundary) refuses them: it
 is only for notarized Developer ID releases and must never be given a local build, so it does not
 apply here. The deployed app is also not one of the two `npm run build:equivalence` builds; that
@@ -137,13 +138,21 @@ signing lines must show `Authority=Apple Development: … (85Z9TE23F3)`, `TeamId
 and a `Timestamp=` line, then `owner team ok` and `same requirement`. The last line compares the
 app's designated requirement, the rule macOS stores with each privacy grant, with the copy saved in
 `$HOME/gator-signing-requirement.txt`. If `diff` shows anything, stop: macOS would treat this build
-as a different app, and swap.sh would refuse it in step 8.
+as a different app. swap.sh also refuses such a build in step 8, but only while a certificate-signed
+build is installed. At the first signed deploy, and after a rollback or an emergency deploy to an
+ad-hoc build, this `diff` is the only check.
 
-That reference file stays on the build Mac (step 13 never deletes it). It is saved once, at the
-first signed build, when the `diff` line cannot work yet: build twice, check that both builds print
-the same requirement, and save it with
-`codesign -d -r- "$APP" 2>/dev/null > "$HOME/gator-signing-requirement.txt"`. Expect a line of this
-form, with the certificate holder's name:
+That reference file stays on the build Mac (step 13 never deletes it). It is made once, at the
+first signed build, when the `diff` line cannot work yet:
+
+- After the first build, save its line with
+  `codesign -d -r- "$APP" 2>/dev/null > "$HOME/gator-dr-build1.txt"`.
+- Run the step 1 build line again, and check that
+  `codesign -d -r- "$APP" 2>/dev/null | diff "$HOME/gator-dr-build1.txt" -` prints nothing.
+- Save the reference with
+  `codesign -d -r- "$APP" 2>/dev/null > "$HOME/gator-signing-requirement.txt"`.
+
+Expect a line of this form, with the certificate holder's name:
 
 ```text
 designated => identifier "com.gator.server" and anchor apple generic and certificate leaf[subject.CN] = "Apple Development: <name> (85Z9TE23F3)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */
@@ -151,6 +160,10 @@ designated => identifier "com.gator.server" and anchor apple generic and certifi
 
 An ad-hoc build prints `# designated => cdhash H"…"` instead; never deploy one, except through the
 emergency path in step 8.
+
+After an intended change of the requirement (step 8), once the new build is installed, save its
+line over the old reference with the last command above, so that later `diff` lines compare with
+the new requirement. Never overwrite the file just to make a failing `diff` pass.
 
 Also make sure the build holds this release's daemon: the first line below counts the version stamp
 that every daemon build carries and must not print 0. If
@@ -284,11 +297,13 @@ lost, the certificate has expired, or Apple's timestamp service is down on a day
 out): build with `npm run package:smoke` in place of the step 1 build line, skip the three signing
 lines of step 2, and swap with
 `GATOR_ALLOW_SIGNATURE_CHANGE=yes bash swap.sh "$VERSION" <release commit>`. The override prints a
-warning and skips only the two checks above. The Contacts and Automation grants then stop working
-until a build signed with the same certificate name is installed again; until then, follow the
-rules in step 12. Use the same override, deliberately, for an intended change of the requirement (a
-renewed certificate with a different name, or a move to Developer ID), and then plan an AMFI-on
-window (step 10) for any grant that is still needed.
+warning and skips only the two checks above. Any grant made for the signed build, such as Contacts
+(or Automation, if it was granted in an AMFI-on window), then stops working until a build signed
+with the same certificate name is installed again; until then, follow the rules in step 12. Keep
+the step 2 reference file as it is: the next signed build must still match it. Use the same
+override, deliberately, for an intended change of the requirement (a renewed certificate with a
+different name, or a move to Developer ID). Then plan an AMFI-on window (step 10) for any grant
+that is still needed, and replace the step 2 reference file once that build is installed.
 
 **9. Verify (production Mac, then build Mac).** On the production Mac:
 
@@ -384,11 +399,12 @@ Do the same if the dashboard misbehaves after going back to an older Electron (f
 newer one wrote. Gator's own databases are not affected by that.
 
 Going back from a signed build to an ad-hoc one (2.0.18 or older) makes macOS treat Gator as a
-different app, so any grant made for the signed build, such as Contacts or Automation, stops
-working until a signed build is installed again. The grant itself stays stored. While the ad-hoc
-build runs, do not press Request Permission and do not run `tccutil reset`, even though the desktop
-app's Contacts page may suggest Request Permission. Going back to an older signed build keeps the
-grants. Never roll back, or swap in any other build, while AMFI is on during an AMFI-on window.
+different app, so any grant made for the signed build, such as Contacts (or Automation, if it was
+granted in an AMFI-on window), stops working. The grant itself stays stored, and is expected to
+apply again once a signed build returns (not yet tested). While the ad-hoc build runs, do not press
+Request Permission and do not run `tccutil reset`, even though the desktop app's Contacts page may
+suggest Request Permission. Going back to an older signed build keeps the grants. Never roll back,
+or swap in any other build, while AMFI is on during an AMFI-on window.
 
 **13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so
 there is no quick way back afterwards. A failed backup attempt leaves a folder ending in
