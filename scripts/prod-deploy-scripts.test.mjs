@@ -61,7 +61,8 @@ test("swap.sh and rollback.sh refuse a malformed version or commit before any ot
 });
 
 test("swap.sh checks the staged app's signer and designated requirement before anything changes", () => {
-    // The tests above stop at "nothing staged", before these checks, so check where they are.
+    // Running swap.sh here stops long before these checks (at the argument check, or at "nothing
+    // staged" with an empty HOME), so check where they sit in the file instead.
     const swap = fs.readFileSync(path.join(deployDirectory, "swap.sh"), "utf8");
     const firstChange = swap.indexOf('mkdir -m 700 "$D/rollback"');
     assert.ok(firstChange > 0 && firstChange < swap.indexOf('mv "$APP"'), "swap.sh must make rollback/ first");
