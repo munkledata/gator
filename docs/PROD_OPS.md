@@ -297,8 +297,11 @@ source) are right. Two more checks protect Gator's privacy grants:
   staged app is ad-hoc (for example a `package:smoke` build) or signed by someone else.
 - `refusing: the staged app's designated requirement differs from the installed app's, …`: the
   installed app is certificate-signed, and macOS would treat the new one as a different app and
-  drop its grants. This check is skipped when the installed app is ad-hoc or missing, as at the
-  first signed deploy.
+  drop its grants. This check is skipped when the installed app is ad-hoc, as at the first signed
+  deploy.
+- `refusing: cannot read the installed app's designated requirement; …`: codesign could not read
+  the installed app's signature, for example because the app is missing or damaged. Do not
+  override; get it reviewed.
 
 Then it moves the old app to `rollback/`, moves the new app into `/Applications`, checks it again
 and opens it. Note the UTC time on its `opening at` line. If it stops before that line, Gator is

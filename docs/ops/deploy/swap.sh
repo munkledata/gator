@@ -57,9 +57,14 @@ else
         { echo "refusing: the staged app is not signed with the owner's Apple Development certificate (team L7FS2LN3TW)"; exit 1; }
     installed_requirement="$(codesign -d -r- "$APP" 2>/dev/null || true)"
     staged_requirement="$(codesign -d -r- "$D/stage/Gator.app" 2>/dev/null || true)"
-    # A missing or ad-hoc installed app has no lasting grant to keep: a fresh install, or the first signed deploy.
+    # An ad-hoc installed app has no lasting grant to keep, as at the first signed deploy. An installed
+    # app whose requirement cannot be read is refused, so a damaged app cannot hide a changed requirement.
     case "$installed_requirement" in
-        "" | "# designated => cdhash"*) ;;
+        "")
+            echo "refusing: cannot read the installed app's designated requirement; set GATOR_ALLOW_SIGNATURE_CHANGE=yes only if losing its privacy grants is intended"
+            exit 1
+            ;;
+        "# designated => cdhash"*) ;;
         *)
             [ "$installed_requirement" = "$staged_requirement" ] ||
                 { echo "refusing: the staged app's designated requirement differs from the installed app's, so macOS would drop Gator's privacy grants"; exit 1; }

@@ -73,7 +73,8 @@ test("swap.sh checks the staged app's signer and designated requirement before a
         'installed_requirement="$(codesign -d -r- "$APP" 2>/dev/null || true)"',
         'staged_requirement="$(codesign -d -r- "$D/stage/Gator.app" 2>/dev/null || true)"',
         '[ "$installed_requirement" = "$staged_requirement" ] ||',
-        `{ echo "refusing: the staged app's designated requirement differs from the installed app's, so macOS would drop Gator's privacy grants"; exit 1; }`
+        `{ echo "refusing: the staged app's designated requirement differs from the installed app's, so macOS would drop Gator's privacy grants"; exit 1; }`,
+        `echo "refusing: cannot read the installed app's designated requirement; set GATOR_ALLOW_SIGNATURE_CHANGE=yes only if losing its privacy grants is intended"`
     ];
     for (const line of guardLines) {
         const position = swap.indexOf(line);
@@ -86,7 +87,7 @@ test("swap.sh's signing guard refuses another signer or a changed requirement un
     // Run only the guard block, from its "if" line to its "fi" line. A bash function named codesign
     // replaces the real tool, so no app is read. It answers from the FAKE_* variables: FAKE_TEAM_OK
     // says whether the staged app passes the team requirement, and FAKE_INSTALLED and FAKE_STAGED are
-    // what "codesign -d -r-" prints for each app (empty: there is no app, so codesign fails).
+    // what "codesign -d -r-" prints for each app (empty: codesign cannot read that app, or there is none).
     const swap = fs.readFileSync(path.join(deployDirectory, "swap.sh"), "utf8");
     const guard = /^if [^\n]*GATOR_ALLOW_SIGNATURE_CHANGE[\s\S]*?^fi$/m.exec(swap);
     assert.ok(guard, "swap.sh must have the signing guard block");
@@ -110,12 +111,13 @@ test("swap.sh's signing guard refuses another signer or a changed requirement un
     const passed = /^guard passed\n$/;
     const wrongSigner = /^refusing: the staged app is not signed with the owner's Apple Development certificate/;
     const changed = /^refusing: the staged app's designated requirement differs from the installed app's/;
+    const unreadable = /^refusing: cannot read the installed app's designated requirement/;
     const overridden =
         /^warning: GATOR_ALLOW_SIGNATURE_CHANGE=yes, so the signing checks are skipped[^\n]*\nguard passed\n$/;
     const cases = [
         // [what, GATOR_ALLOW_SIGNATURE_CHANGE, staged app passes the team check, installed, staged,
         //  exit status, output]
-        ["fresh install", "", "yes", "", signed, 0, passed],
+        ["installed app missing or unreadable", "", "yes", "", signed, 1, unreadable],
         ["first signed deploy over an ad-hoc app", "", "yes", adhoc, signed, 0, passed],
         ["same requirement", "", "yes", signed, signed, 0, passed],
         ["staged app has another signer", "", "no", signed, signed, 1, wrongSigner],
