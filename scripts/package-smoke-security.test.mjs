@@ -630,6 +630,102 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     assert.match(source, /"npmRebuild": false/);
 });
 
+const BUILDER_CONFIG = fileURLToPath(new URL("../packages/server/scripts/electron-builder-config.js", import.meta.url));
+// A made-up certificate SHA-1 in the exact form GATOR_SIGN_ID must take: 40 capital hex digits.
+const EXAMPLE_CERTIFICATE_SHA1 = "0123456789ABCDEF0123456789ABCDEF01234567";
+const SUMMARIZE_BUILDER_CONFIG = [
+    "const config = require(process.argv[1]);",
+    "const summary = { identity: config.mac.identity, forceCodeSigning: config.forceCodeSigning, dmgSign: config.dmg.sign };",
+    "process.stdout.write(JSON.stringify(summary));"
+].join("\n");
+
+// The config reads the environment when it is loaded, so each case loads it in a fresh Node
+// process that gets only PATH plus that case's variables. Signing variables exported in the shell
+// that runs the tests cannot change the result. A refused case throws the config's own message.
+function loadBuilderConfig(caseEnv) {
+    const result = spawnSync(process.execPath, ["-e", SUMMARIZE_BUILDER_CONFIG, BUILDER_CONFIG], {
+        env: { PATH: process.env.PATH, ...caseEnv },
+        encoding: "utf8"
+    });
+    if (result.status !== 0) throw new Error(result.stderr.match(/^Error: (.*)$/m)?.[1] ?? result.stderr);
+    return JSON.parse(result.stdout);
+}
+
+test("the local-apple-development build profile needs the exact certificate SHA-1 and no other certificate source", () => {
+    const profile = { GATOR_SIGNING_PROFILE: "local-apple-development" };
+    assert.deepEqual(loadBuilderConfig({ ...profile, GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1 }), {
+        identity: EXAMPLE_CERTIFICATE_SHA1,
+        forceCodeSigning: false,
+        dmgSign: false
+    });
+
+    const exactSha1 =
+        /local-apple-development requires GATOR_SIGN_ID to be the exact certificate SHA-1 in capital letters, with no spaces/;
+    assert.throws(() => loadBuilderConfig(profile), exactSha1, "missing");
+    for (const [label, value] of [
+        ["ad-hoc", "-"],
+        ["lower case", EXAMPLE_CERTIFICATE_SHA1.toLowerCase()],
+        ["39 characters", EXAMPLE_CERTIFICATE_SHA1.slice(0, 39)],
+        ["41 characters", `${EXAMPLE_CERTIFICATE_SHA1}0`],
+        ["leading space", ` ${EXAMPLE_CERTIFICATE_SHA1}`],
+        ["trailing space", `${EXAMPLE_CERTIFICATE_SHA1} `]
+    ]) {
+        assert.throws(() => loadBuilderConfig({ ...profile, GATOR_SIGN_ID: value }), exactSha1, label);
+    }
+
+    const exactIdentity = { ...profile, GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1 };
+    for (const name of ["CSC_LINK", "CSC_KEY_PASSWORD", "CSC_KEYCHAIN", "CSC_NAME"]) {
+        assert.throws(
+            () => loadBuilderConfig({ ...exactIdentity, [name]: "example-certificate-source" }),
+            new RegExp(`local-apple-development signs only with GATOR_SIGN_ID; unset ${name}$`),
+            name
+        );
+    }
+    // electron-builder treats even an empty CSC_LINK as a certificate to import into a new keychain.
+    assert.throws(() => loadBuilderConfig({ ...exactIdentity, CSC_LINK: "" }), /unset CSC_LINK$/);
+});
+
+test("the ad-hoc and Developer ID build profiles keep their rules beside the new one", () => {
+    const adhoc = { identity: "-", forceCodeSigning: false, dmgSign: false };
+    assert.deepEqual(loadBuilderConfig({}), adhoc);
+    assert.deepEqual(loadBuilderConfig({ GATOR_SIGNING_PROFILE: "local-compatible", GATOR_SIGN_ID: "-" }), adhoc);
+    assert.throws(
+        () => loadBuilderConfig({ GATOR_SIGNING_PROFILE: "local-compatible", GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1 }),
+        /certificate signing requires GATOR_SIGNING_PROFILE=local-apple-development or developer-id/
+    );
+    assert.throws(
+        () =>
+            loadBuilderConfig({ GATOR_SIGNING_PROFILE: "apple-development", GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1 }),
+        /GATOR_SIGNING_PROFILE must be local-compatible, local-apple-development or developer-id/
+    );
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-builder-config-"));
+    temporaryRoots.push(root);
+    const apiKey = path.join(root, "example-api-key.p8");
+    fs.writeFileSync(apiKey, "not a real key\n");
+    const developerId = {
+        GATOR_SIGNING_PROFILE: "developer-id",
+        APPLE_API_KEY: apiKey,
+        APPLE_API_KEY_ID: "ABCDE12345",
+        APPLE_API_ISSUER: "00000000-0000-4000-8000-000000000000",
+        APPLE_TEAM_ID: "ABCDE12345"
+    };
+    // As before: Developer ID accepts either letter case, and its release job names its own
+    // temporary keychain through CSC_KEYCHAIN (a placeholder path here; nothing reads it).
+    assert.deepEqual(
+        loadBuilderConfig({
+            ...developerId,
+            GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1.toLowerCase(),
+            CSC_KEYCHAIN: path.join(root, "release-keychain-placeholder")
+        }),
+        { identity: EXAMPLE_CERTIFICATE_SHA1.toLowerCase(), forceCodeSigning: true, dmgSign: true }
+    );
+    assert.throws(
+        () => loadBuilderConfig({ ...developerId, GATOR_SIGN_ID: "-" }),
+        /production signing requires GATOR_SIGN_ID to be an exact certificate SHA-1/
+    );
+});
+
 test("Developer-ID signing refuses source drift before re-signing the Messages helper", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-helper-presign-"));
     temporaryRoots.push(root);

@@ -5,16 +5,35 @@ const path = require("node:path");
 const { resolveSignId } = require("./adhoc-sign");
 
 const LOCAL_PROFILE = "local-compatible";
+const APPLE_DEVELOPMENT_PROFILE = "local-apple-development";
 const PRODUCTION_PROFILE = "developer-id";
 const signingProfile = process.env.GATOR_SIGNING_PROFILE?.trim() || LOCAL_PROFILE;
-if (signingProfile !== LOCAL_PROFILE && signingProfile !== PRODUCTION_PROFILE) {
-    throw new Error("GATOR_SIGNING_PROFILE must be local-compatible or developer-id");
+if (![LOCAL_PROFILE, APPLE_DEVELOPMENT_PROFILE, PRODUCTION_PROFILE].includes(signingProfile)) {
+    throw new Error("GATOR_SIGNING_PROFILE must be local-compatible, local-apple-development or developer-id");
 }
 const productionSigning = signingProfile === PRODUCTION_PROFILE;
 const signingIdentity = resolveSignId();
 
-if (!productionSigning && signingIdentity !== "-") {
-    throw new Error("certificate signing requires GATOR_SIGNING_PROFILE=developer-id");
+if (signingProfile === LOCAL_PROFILE && signingIdentity !== "-") {
+    throw new Error("certificate signing requires GATOR_SIGNING_PROFILE=local-apple-development or developer-id");
+}
+if (signingProfile === APPLE_DEVELOPMENT_PROFILE) {
+    // electron-builder finds the identity with a case-sensitive text match, and later checks
+    // compare the raw GATOR_SIGN_ID, so a stray space or lower-case letter must fail here, before
+    // anything is signed.
+    if (!/^[0-9A-F]{40}$/.test(signingIdentity) || process.env.GATOR_SIGN_ID !== signingIdentity) {
+        throw new Error(
+            "local-apple-development requires GATOR_SIGN_ID to be the exact certificate SHA-1 in capital letters, with no spaces"
+        );
+    }
+    // These make electron-builder pick or import a certificate some other way. CSC_LINK even
+    // creates a temporary keychain and changes the keychain search list, and electron-builder
+    // does that for an empty CSC_LINK too, so a variable that is set at all is refused.
+    for (const name of ["CSC_LINK", "CSC_KEY_PASSWORD", "CSC_KEYCHAIN", "CSC_NAME"]) {
+        if (process.env[name] !== undefined) {
+            throw new Error(`local-apple-development signs only with GATOR_SIGN_ID; unset ${name}`);
+        }
+    }
 }
 if (productionSigning) {
     const required = ["APPLE_API_KEY", "APPLE_API_KEY_ID", "APPLE_API_ISSUER", "APPLE_TEAM_ID"];
@@ -159,8 +178,10 @@ module.exports = {
         }
     ],
     "mac": {
-        // Local verification is explicitly ad-hoc. Production requires an exact fingerprint from
-        // the protected temporary release keychain and cannot fall back to ad-hoc signing.
+        // local-compatible (package:smoke) is explicitly ad-hoc. local-apple-development requires the
+        // exact Apple Development certificate SHA-1 from the build Mac's own keychain, and production
+        // requires an exact fingerprint from the protected temporary release keychain. Neither
+        // certificate profile can fall back to ad-hoc signing.
         "identity": signingIdentity,
         "category": "public.app-category.social-networking",
         // Packaging never publishes. The protected workflow verifies and attests fixed files before
@@ -199,8 +220,8 @@ module.exports = {
         "minimumSystemVersion": "15.0",
     },
     "dmg": {
-        // A production image is Developer-ID signed; local smoke images remain unsigned containers
-        // around an explicitly ad-hoc app and are never release assets.
+        // A production image is Developer-ID signed. Local images (around an ad-hoc or an Apple
+        // Development app) remain unsigned containers and are never release assets.
         "sign": productionSigning,
         "writeUpdateInfo": false
     }

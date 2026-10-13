@@ -234,12 +234,18 @@ test("atomic metadata writes do not delete a temporary path they did not create"
 });
 
 test("Electron packaging resolves the metadata hooks and targets only ARM64", () => {
+    // Load the config as the ad-hoc profile, so a GATOR_SIGNING_PROFILE left in the shell that
+    // runs the tests cannot make it throw.
+    const previousProfile = process.env.GATOR_SIGNING_PROFILE;
     const previousSignId = process.env.GATOR_SIGN_ID;
+    process.env.GATOR_SIGNING_PROFILE = "local-compatible";
     process.env.GATOR_SIGN_ID = "-";
     let base;
     try {
         base = require("../packages/server/scripts/electron-builder-config.js");
     } finally {
+        if (previousProfile === undefined) delete process.env.GATOR_SIGNING_PROFILE;
+        else process.env.GATOR_SIGNING_PROFILE = previousProfile;
         if (previousSignId === undefined) delete process.env.GATOR_SIGN_ID;
         else process.env.GATOR_SIGN_ID = previousSignId;
     }
