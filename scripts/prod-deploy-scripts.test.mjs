@@ -160,3 +160,20 @@ test("the deploy routine's command blocks hold no # notes", () => {
     assert.ok(lines.length > 0, "section 0 must have command blocks");
     for (const line of lines) assert.doesNotMatch(line, /(^|\s)#/);
 });
+
+test("the deploy routine builds with the signed profile and never resets privacy grants", () => {
+    // Only section 0's ```bash blocks count, because they are what gets pasted. The text around
+    // them may still name package:smoke for the emergency path and warn against tccutil reset.
+    const prodOps = fs.readFileSync(path.join(repositoryRoot, "docs/PROD_OPS.md"), "utf8");
+    const start = prodOps.indexOf("\n## 0. ");
+    const end = prodOps.indexOf("\n## 1. ", start);
+    const commands = [...prodOps.slice(start, end).matchAll(/^```bash\n([\s\S]*?)^```$/gm)]
+        .map(match => match[1])
+        .join("");
+    // The certificate's SHA-1 is in capital letters with no spaces, set on the build line itself
+    // (never exported), and caffeinate keeps the Mac awake for the whole signed build.
+    assert.match(commands, /^GATOR_SIGN_ID=[0-9A-F]{40} caffeinate -i npm run package:local-signed$/m);
+    for (const forbidden of ["npm run package:smoke", "GATOR_SIGNING_PROFILE=", "tccutil reset"]) {
+        assert.ok(!commands.includes(forbidden), `section 0 command blocks must not contain ${forbidden}`);
+    }
+});

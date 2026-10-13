@@ -25,13 +25,20 @@ you're off the home network. First connect to a new address may need
 
 ## 0. Deploy a new build
 
-**Why it exists:** production runs local ad-hoc builds (signed without a certificate) by the
-owner's choice. The trusted installer in
-[OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md#install-upgrade-and-rollback-boundary) is only for
-notarized Developer ID releases and must never be given a local build, so it does not apply here.
-This routine installed 2.0.16 on 2026-10-10 with about 1 min 50 s offline. The scripts are the ones
-used then, except that the version is now an argument and a few added checks have so far run only
-in tests. Deploy only with the owner's go-ahead.
+**Why it exists:** production runs local builds by the owner's choice. Starting with 2.0.19 they
+are signed with the owner's Apple Development certificate through the `local-apple-development`
+signing profile (`npm run package:local-signed`); earlier builds were ad-hoc (signed without a
+certificate). An ad-hoc app is known to macOS only by a hash of its exact code, so every deploy
+looked like a new app and lost its privacy grants. A certificate-signed app keeps the same identity
+from build to build, so a grant made once keeps working after later deploys. These builds are not
+notarized, and the trusted installer in
+[OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md#install-upgrade-and-rollback-boundary) refuses them: it
+is only for notarized Developer ID releases and must never be given a local build, so it does not
+apply here. The deployed app is also not one of the two `npm run build:equivalence` builds; that
+repeatability proof covers only the ad-hoc path. This routine installed 2.0.16 on 2026-10-10 with
+about 1 min 50 s offline. The scripts are the ones used then, except that the version is now an
+argument and a few added checks, including the signing checks in step 8, have so far run only in
+tests. Deploy only with the owner's go-ahead.
 
 Four small scripts do the work on the production Mac: [stop.sh](ops/deploy/stop.sh),
 [swap.sh](ops/deploy/swap.sh), [verify.sh](ops/deploy/verify.sh) and
@@ -42,9 +49,9 @@ Run the command blocks below in bash too: type `bash` first in each Terminal win
 on both Macs. In zsh, the macOS default shell, a pasted `# note` is not a comment: its words are
 passed to the command.
 
-**1. Build (build Mac).** Use a checkout of master at the release commit (the commit that sets the
-new version in the `package.json` files, like `2f89cfbe` for 2.0.16), with no local changes and
-its dependencies installed (the install lines of the
+**1. Build (build Mac, at its own screen).** Use a checkout of master at the release commit (the
+commit that sets the new version in the `package.json` files, like `2f89cfbe` for 2.0.16), with no
+local changes and its dependencies installed (the install lines of the
 [release checklist](OPERATOR_RUNBOOK.md#release-verification-checklist)). Put Node 24.19.0 and
 npm 11.19.0 first on `PATH`, then check:
 
@@ -53,18 +60,66 @@ VERSION="$(node -p 'require("./package.json").version')"
 COMMIT="$(git rev-parse HEAD)"
 git status --porcelain
 node --version; npm --version
+security find-identity -v -p codesigning | grep -c 250D123DD98D8292B2CB88D9224F9CF88496494D
 ```
 
-`git status --porcelain` must print nothing, and the versions must be `v24.19.0` and `11.19.0`.
-Then build. The first line downloads Electron itself (needed once per checkout), and the last step
-of `package:smoke` checks the packaged app.
+`git status --porcelain` must print nothing, the versions must be `v24.19.0` and `11.19.0`, and the
+last line must print `1`: the owner's Apple Development certificate is in this Mac's keychain and
+valid. If it prints `0`, run `security find-identity -p codesigning | grep 250D123D`, which also
+lists an identity that is not valid, with the reason in brackets. A reason such as
+`CSSMERR_TP_NOT_TRUSTED` means the key is there but its certificate chain is broken: do not create
+a new certificate; the usual fix is Apple's "Worldwide Developer Relations - G3" intermediate
+certificate from apple.com/certificateauthority. If neither line shows the SHA-1, the key is not on
+this Mac: make a new Apple Development certificate in Xcode (Settings → Accounts → Manage
+Certificates), use its SHA-1 wherever this routine says `250D…`, and follow
+[Signing credential rotation](OPERATOR_RUNBOOK.md#signing-credential-rotation-and-legacy-cleanup).
+
+Then build, on the build Mac itself, in its logged-in desktop session (Terminal, or an agent
+session running on that Mac). Never build over SSH: there the login keychain is locked and codesign
+fails with `errSecInternalComponent`. Keep the lid open and the charger in, and stay at the Mac
+until the build ends; it takes several minutes. `caffeinate -i` keeps the Mac from idle-sleeping
+while the build runs, because sleep would cut the network during Apple's timestamp requests and may
+lock the keychain. The first line downloads Electron itself (needed once per checkout).
+`GATOR_SIGN_ID` is the certificate's SHA-1 fingerprint in capital letters with no spaces. It is
+public (every signed Gator carries it); set it on the build line as shown and never `export` it.
 
 ```bash
 node node_modules/electron/install.js
-export GATOR_SIGNING_PROFILE=local-compatible
 export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$COMMIT")"
-npm run package:smoke
+GATOR_SIGN_ID=250D123DD98D8292B2CB88D9224F9CF88496494D caffeinate -i npm run package:local-signed
 ```
+
+The last step of `package:local-signed` checks the packaged app against this exact certificate and
+Team ID, and ends with `verified packaged app: …/Gator.app`. If the build was cut off or the Mac
+slept, run the build line again before using anything in `releases/`. Never deploy a
+`package:smoke` build: it is ad-hoc, so it would lose the grants (the one exception is the
+emergency path in step 8).
+
+codesign uses the certificate's private key for every signed file, about 280 to 300 times per
+build, so macOS may ask for it. Read each dialog's title before you click:
+
+- **"codesign wants to sign using key … in your keychain":** type the Mac's login password and click
+  **Always Allow**. Expect at most one such dialog at the first signed build, and none after that.
+  If the same dialog comes back during the build, "Allow" was clicked instead: press Ctrl-C, run
+  the build line again, and choose Always Allow.
+- **A dialog that names the `gator-signing` keychain** (the retired self-signed identity): click
+  **Cancel**. Never type its old password.
+- **Any other dialog:** do not click anything. Take a photo and ask.
+
+Clicking Deny only makes the build fail. Every certificate-signed file also gets a secure timestamp
+from Apple's timestamp service, so the build needs the internet. When that service fails, the build
+prints `Apple's timestamp service failed (attempt N of 3); signing again in 5 s` and starts the
+signing pass again by itself, for at most 3 attempts in all. If it still ends with
+`The timestamp service is not available.`, wait a few minutes and run the build line again. Other
+failures:
+
+- `local-apple-development requires GATOR_SIGN_ID …`: the SHA-1 on the build line is wrong, in
+  lower case, or has spaces. Fix the build line.
+- `… electron-builder did not find GATOR_SIGN_ID …`: read codesign's own message above it first. If
+  there is none, no valid identity matched and nothing was signed: run the identity check above
+  again.
+- `errSecInternalComponent`: the keychain is locked, or the build ran over SSH or in a sandbox. Run
+  it again in the desktop session, with the Mac unlocked.
 
 **2. Check the build (build Mac).**
 
@@ -72,11 +127,33 @@ npm run package:smoke
 APP=packages/server/releases/mac-arm64/Gator.app
 cat "$APP/Contents/Resources/gator-build-metadata.json"
 codesign --verify --deep --strict "$APP" && echo "signature ok"
+codesign -d --verbose=4 "$APP" 2>&1 | grep -E '^(Authority=Apple Development|TeamIdentifier|Timestamp)'
+codesign --verify -R='identifier "com.gator.server" and anchor apple generic and certificate leaf[subject.OU] = "L7FS2LN3TW"' "$APP" && echo "owner team ok"
+codesign -d -r- "$APP" 2>/dev/null | diff "$HOME/gator-signing-requirement.txt" - && echo "same requirement"
 ```
 
-The metadata must show the new version, the commit in `$COMMIT` and `"sourceDirty": false`. Also
-make sure the build holds this release's daemon: the first line below counts the version stamp that
-every daemon build carries and must not print 0. If
+The metadata must show the new version, the commit in `$COMMIT` and `"sourceDirty": false`. The
+signing lines must show `Authority=Apple Development: … (85Z9TE23F3)`, `TeamIdentifier=L7FS2LN3TW`
+and a `Timestamp=` line, then `owner team ok` and `same requirement`. The last line compares the
+app's designated requirement, the rule macOS stores with each privacy grant, with the copy saved in
+`$HOME/gator-signing-requirement.txt`. If `diff` shows anything, stop: macOS would treat this build
+as a different app, and swap.sh would refuse it in step 8.
+
+That reference file stays on the build Mac (step 13 never deletes it). It is saved once, at the
+first signed build, when the `diff` line cannot work yet: build twice, check that both builds print
+the same requirement, and save it with
+`codesign -d -r- "$APP" 2>/dev/null > "$HOME/gator-signing-requirement.txt"`. Expect a line of this
+form, with the certificate holder's name:
+
+```text
+designated => identifier "com.gator.server" and anchor apple generic and certificate leaf[subject.CN] = "Apple Development: <name> (85Z9TE23F3)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */
+```
+
+An ad-hoc build prints `# designated => cdhash H"…"` instead; never deploy one, except through the
+emergency path in step 8.
+
+Also make sure the build holds this release's daemon: the first line below counts the version stamp
+that every daemon build carries and must not print 0. If
 `git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src` is not empty
 (`git tag -l 'production/*'` lists the deploy tags), also pick a quoted string from it, such as a new
 log message, and count it the same way; an empty diff, as for 2.0.17, means there is no new daemon
@@ -188,11 +265,30 @@ bash swap.sh "$VERSION" <release commit, at least its first 8 characters>
 
 Before anything moves, it checks again that no Gator process runs and nothing listens on ports
 1235 and 8099, and that the staged app's signature and build metadata (version, commit, clean
-source) are right. Then it moves the old app to `rollback/`, moves the new app into
-`/Applications`, checks it again and opens it. Note the UTC time on its `opening at` line. If it
-stops before that line, Gator is still stopped: if `/Applications/Gator.app` is still the old
-version, start it with `open /Applications/Gator.app`; if it is already the new one, roll back
-(step 12).
+source) are right. Two more checks protect Gator's privacy grants:
+
+- `refusing: the staged app is not signed with the owner's Apple Development certificate …`: the
+  staged app is ad-hoc (for example a `package:smoke` build) or signed by someone else.
+- `refusing: the staged app's designated requirement differs from the installed app's, …`: the
+  installed app is certificate-signed, and macOS would treat the new one as a different app and
+  drop its grants. This check is skipped when the installed app is ad-hoc or missing, as at the
+  first signed deploy.
+
+Then it moves the old app to `rollback/`, moves the new app into `/Applications`, checks it again
+and opens it. Note the UTC time on its `opening at` line. If it stops before that line, Gator is
+still stopped: if `/Applications/Gator.app` is still the old version, start it with
+`open /Applications/Gator.app`; if it is already the new one, roll back (step 12).
+
+**Emergency ad-hoc deploy.** Only when no signed build can be made (the build Mac or its key is
+lost, the certificate has expired, or Apple's timestamp service is down on a day a fix must go
+out): build with `npm run package:smoke` in place of the step 1 build line, skip the three signing
+lines of step 2, and swap with
+`GATOR_ALLOW_SIGNATURE_CHANGE=yes bash swap.sh "$VERSION" <release commit>`. The override prints a
+warning and skips only the two checks above. The Contacts and Automation grants then stop working
+until a build signed with the same certificate name is installed again; until then, follow the
+rules in step 12. Use the same override, deliberately, for an intended change of the requirement (a
+renewed certificate with a different name, or a move to Developer ID), and then plan an AMFI-on
+window (step 10) for any grant that is still needed.
 
 **9. Verify (production Mac, then build Mac).** On the production Mac:
 
@@ -221,28 +317,36 @@ network code reaches Google.
 grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed' ~/Library/Logs/Gator/bbd.log | tail -5
 ```
 
-**10. Contacts and a test message (at the Mac's screen).** An ad-hoc signature identifies the app
-by a hash of its exact code, so to macOS every new build is a different app, and privacy grants
-tied to the old one stop applying. Contacts has failed here since the 2026-10-04 install (each
-phone contacts request logs `contacts load failed`). Messages still send and arrive without it;
-only the Mac's contact details, such as names, are missing. This Mac boots with AMFI off
-(`amfi_get_out_of_my_way=1`), and then macOS never shows a privacy prompt for Gator. On 2026-10-11
-**Contacts → Permissions → Request Permission** reached macOS and was refused without a prompt
-(`CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny.`), so `tccutil reset` plus
-Request Permission cannot work here. A grant needs the short AMFI-on window in
-[Grant macOS Contacts permission](OPERATOR_RUNBOOK.md#grant-macos-contacts-permission). Every
-ad-hoc install loses the grant again, so it is best done once a build with a stable signature is
-installed. After a grant, `grep -c 'contacts load failed' ~/Library/Logs/Gator/bbd.log` must not
-grow when the phone loads contacts.
+**10. Look at the privacy grants and send a test message (from a browser or the phone).** Only
+look; change nothing.
 
-Full Disk Access kept working after the 2026-10-10 install, but still check that **Home → Service
-Status** does not show `chat-database` as Unhealthy (see
-[Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
-Then send one test message from the phone and check that it arrives. If it does not, check that
-Gator → Messages is on under System Settings → Privacy & Security → Automation. On this Mac a new
-"Gator wants to control Messages" prompt is refused the same way as the Contacts prompt, so a
-missing entry needs the same AMFI-on window. If the release rebuilt gator-rcs, also send one RCS
-message from the Gator app and one from Google Messages on the phone, and check that each arrives.
+- In the dashboard, choose **Contacts → Permissions → Refresh Permission Status** and note the
+  status. A browser never offers Request Permission, so this cannot change anything.
+- Check that **Home → Service Status** does not show `chat-database` as Unhealthy (see
+  [Service Status rows](OPERATOR_RUNBOOK.md#gator-is-running-but-service-status-shows-degraded-or-unhealthy)).
+  Full Disk Access kept working after the 2026-10-10 install, but check it after every deploy.
+- Send one new short plain-text message from the phone into an existing chat and check that it
+  arrives. If the release rebuilt gator-rcs, also send one RCS message from the Gator app and one
+  from Google Messages on the phone, and check that each arrives.
+
+This Mac boots with `-arm64e_preview_abi amfi_get_out_of_my_way=1`, which turns AMFI (macOS's
+code-signature enforcement) off. Then macOS never shows a privacy prompt for Gator, and System
+Settings may not list Gator under Automation or Full Disk Access at all. On 2026-10-11
+**Contacts → Permissions → Request Permission** reached macOS and was refused without a prompt
+(`CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny.`). So while AMFI is off, never
+press Request Permission, never run `tccutil reset`, and never add, remove or switch Gator's
+Contacts, Automation or Full Disk Access entries: a reset deletes a grant that only an AMFI-on
+window can create again. Make such changes only inside the
+[one-time AMFI-on window](OPERATOR_RUNBOOK.md#one-time-amfi-on-window-for-privacy-grants).
+
+This server does not use the Mac's contacts: the phone shows names from its own address book. So a
+Contacts status other than Authorized, and the `contacts load failed` line that bbd.log gets for
+each phone contacts request (logged since the 2026-10-04 install), are expected and harmless here.
+The AMFI-on window is needed only when a grant that Gator actually uses is missing. For example, if
+the test message does not arrive, Automation ("Gator wants access to control Messages") may be
+missing: note it and plan the window. Grants made for a signed build keep working after later
+signed deploys, because macOS ties each grant to the app's designated requirement, which names the
+certificate rather than one build's code.
 
 **11. Record it (build Mac).**
 
@@ -267,6 +371,13 @@ Do the same if the dashboard misbehaves after going back to an older Electron (f
 2.0.17's Electron 44 to 2.0.16's Electron 42): an older Chromium may not read the browser data a
 newer one wrote. Gator's own databases are not affected by that.
 
+Going back from a signed build to an ad-hoc one (2.0.18 or older) makes macOS treat Gator as a
+different app, so any grant made for the signed build, such as Contacts or Automation, stops
+working until a signed build is installed again. The grant itself stays stored. While the ad-hoc
+build runs, do not press Request Permission and do not run `tccutil reset`, even though the desktop
+app's Contacts page may suggest Request Permission. Going back to an older signed build keeps the
+grants. Never roll back, or swap in any other build, while AMFI is on during an AMFI-on window.
+
 **13. Clean up, once the new version is trusted.** This deletes the kept app and the state copy, so
 there is no quick way back afterwards. A failed backup attempt leaves a folder ending in
 `.incomplete` next to the state copy; it holds the same secrets, so delete it too. On the production
@@ -281,6 +392,9 @@ On the build Mac:
 ```bash
 rm "$HOME/Gator-<version>.zip" "$HOME/Gator-<version>-backup.sh"
 ```
+
+Keep `$HOME/gator-signing-requirement.txt` on the build Mac: it is the reference for step 2 of
+every later deploy, not a leftover.
 
 ---
 
