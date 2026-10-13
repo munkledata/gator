@@ -1436,6 +1436,11 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
                 );
                 assertSecureTimestamp(componentMetadata, `Developer ID packaged component ${relative}`);
             }
+            // In an ad-hoc app every part except the Messages helper must be ad-hoc too. The helper
+            // has its own checks below.
+            if (!developerIdSigned && relative !== MESSAGES_HELPER_PACKAGED_PATH) {
+                assertLocalAdhocSignature(componentMetadata, `local ${description}`);
+            }
             if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
                 assert.match(
                     componentMetadata,

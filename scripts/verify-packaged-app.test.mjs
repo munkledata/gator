@@ -106,6 +106,48 @@ const MESSAGES_HELPER_SIGNATURE_METADATA = [
     "Timestamp=none"
 ].join("\n");
 
+// Parts signed with an Apple Development certificate. The certificate bytes are fake: the verifier
+// only ever hashes an extracted leaf certificate.
+const APPLE_DEVELOPMENT_TEAM_ID = "L7FS2LN3TW";
+const APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE = Buffer.from("apple-development-leaf-certificate-fixture");
+const EXAMPLE_APPLE_DEVELOPMENT_NAME = "Apple Development: Example Person (ABCDE12345)";
+const GATOR_RCS = "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs";
+// The 20 signed parts besides the app itself and the Messages helper, in the order they are checked.
+const SIGNED_PARTS_EXCEPT_MESSAGES_HELPER = [
+    "Contents/Frameworks/Gator Helper.app",
+    "Contents/Frameworks/Gator Helper (Renderer).app",
+    "Contents/Frameworks/Gator Helper (GPU).app",
+    "Contents/Frameworks/Gator Helper (Plugin).app",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib",
+    "Contents/Frameworks/Mantle.framework/Versions/A/Mantle",
+    "Contents/Frameworks/ReactiveObjC.framework/Versions/A/ReactiveObjC",
+    "Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel",
+    "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt",
+    "Contents/Resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/darwin-arm64.node",
+    "Contents/Resources/app.asar.unpacked/node_modules/node-mac-contacts/build/Release/contacts.node",
+    "Contents/Resources/app.asar.unpacked/node_modules/node-mac-permissions/build/Release/permissions.node",
+    "Contents/Resources/bbd/node_modules/better-sqlite3/prebuilds/darwin-arm64.node",
+    "Contents/Resources/bbd/node_modules/node-mac-contacts/build/Release/contacts.node",
+    "Contents/Resources/bbd/node_modules/node-mac-permissions/build/Release/permissions.node",
+    GATOR_RCS,
+    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok"
+];
+// How one part of a fake package is signed. An identity without a certificate is ad-hoc.
+const APPLE_DEVELOPMENT_IDENTITY = {
+    authority: EXAMPLE_APPLE_DEVELOPMENT_NAME,
+    certificate: APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE,
+    teamIdentifier: APPLE_DEVELOPMENT_TEAM_ID,
+    flags: "0x10000(runtime)",
+    timestamp: "Oct 12, 2026 at 1:00:00 PM"
+};
+
+function escapeRegExp(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function successfulSignatureCommand(command, args) {
     if (command === "/bin/sh") {
         return path.basename(String(args.at(-1) ?? "")) === "BlueBubblesHelper.dylib"
@@ -627,6 +669,22 @@ function developerIdRun(
     };
 }
 
+function identityMetadata(identifier, identity) {
+    return [
+        `Identifier=${identifier}`,
+        `CodeDirectory v=20500 size=433 flags=${identity.flags} hashes=3+7 location=embedded`,
+        ...(identity.certificate
+            ? [
+                  `Authority=${identity.authority}`,
+                  "Authority=Apple Worldwide Developer Relations Certification Authority",
+                  "Authority=Apple Root CA"
+              ]
+            : ["Signature=adhoc"]),
+        `Timestamp=${identity.timestamp ?? "none"}`,
+        `TeamIdentifier=${identity.teamIdentifier ?? "not set"}`
+    ].join("\n");
+}
+
 function addProductionDistributionFixture(root, app) {
     fs.writeFileSync(path.join(root, "Gator.dmg"), "signed DMG fixture");
     fs.writeFileSync(
@@ -993,6 +1051,47 @@ test("local packaging requires an actual ad-hoc helper and outer signing profile
             };
             assert.throws(() => verifyPackagedApp(root, { run }), expected, `${target}: ${name}`);
         }
+    }
+});
+
+test("an ad-hoc package must not contain a certificate-signed part", () => {
+    const { root, app } = fakePackage();
+    const withPartMetadata = (part, metadata) => {
+        const fallback = successfulRun(app);
+        return (command, args, options) =>
+            command === "/bin/sh" && path.relative(app, String(args.at(-1) ?? "")) === part
+                ? metadata
+                : fallback(command, args, options);
+    };
+    const gatorRcs = `local packaged component ${escapeRegExp(GATOR_RCS)}`;
+    for (const [name, metadata, expected] of [
+        [
+            "signing certificate",
+            `${SIGNATURE_METADATA}\nAuthority=${EXAMPLE_APPLE_DEVELOPMENT_NAME}`,
+            new RegExp(`${gatorRcs} must not have a signing certificate`)
+        ],
+        [
+            "Team ID",
+            SIGNATURE_METADATA.replace("TeamIdentifier=not set", `TeamIdentifier=${APPLE_DEVELOPMENT_TEAM_ID}`),
+            new RegExp(`${gatorRcs} must not have a Team ID`)
+        ],
+        [
+            "secure timestamp",
+            `${SIGNATURE_METADATA}\nTimestamp=Oct 12, 2026 at 1:00:00 PM`,
+            new RegExp(`${gatorRcs} must not have a secure signing timestamp`)
+        ]
+    ]) {
+        assert.throws(() => verifyPackagedApp(root, { run: withPartMetadata(GATOR_RCS, metadata) }), expected, name);
+    }
+
+    // Every part is held to this, not only gator-rcs. The Messages helper has its own ad-hoc checks.
+    for (const part of SIGNED_PARTS_EXCEPT_MESSAGES_HELPER) {
+        const metadata = identityMetadata(path.basename(part), APPLE_DEVELOPMENT_IDENTITY);
+        assert.throws(
+            () => verifyPackagedApp(root, { run: withPartMetadata(part, metadata) }),
+            new RegExp(`local packaged component ${escapeRegExp(part)} must use an ad-hoc signature`),
+            part
+        );
     }
 });
 
