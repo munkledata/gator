@@ -1921,3 +1921,29 @@ test("package smoke uses the reviewed non-publishing Electron Builder stage exac
     assert.equal(command, expected);
     assert.doesNotMatch(command, /--(?:x64|universal)|electron-builder-config\.x64/);
 });
+
+test("package local-signed uses the reviewed Apple Development stage exactly", () => {
+    const rootPackage = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    const command = rootPackage.scripts["package:local-signed"];
+    const packageStage =
+        "(cd packages/server && " +
+        "CSC_IDENTITY_AUTO_DISCOVERY=false GATOR_SIGNING_PROFILE=local-apple-development " +
+        "../../node_modules/.bin/electron-builder build --dir --mac --arm64 --publish never " +
+        "--config ./scripts/electron-builder-config.js)";
+    const verifyStage =
+        "node scripts/verify-packaged-app.mjs packages/server/releases " +
+        '--local-apple-development --team-id L7FS2LN3TW --certificate-sha1 "$GATOR_SIGN_ID"';
+    const expected = [
+        "npm run build-ui",
+        "npm run build-bbd",
+        "npm run -w @bluebubbles/server rebuild",
+        "npm run -w @bluebubbles/server build",
+        packageStage,
+        verifyStage
+    ].join(" && ");
+
+    // Like package:smoke, this exact snapshot is deliberate. The script sets the signing profile but
+    // never GATOR_SIGN_ID: whoever runs it passes the certificate SHA-1 on the command line, and the
+    // last step verifies the app against that same SHA-1 and the fixed Team ID.
+    assert.equal(command, expected);
+});

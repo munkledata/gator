@@ -395,10 +395,11 @@ test("dirty source or a publishing/version-mutating smoke command prevents both 
 test("root equivalence and ordinary build entry points cannot version or publish", () => {
     const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     assert.equal(pkg.scripts["build:equivalence"], "node ./scripts/build-equivalence.mjs");
-    for (const name of ["build", "build:equivalence", "package:smoke"]) {
+    for (const name of ["build", "build:equivalence", "package:smoke", "package:local-signed"]) {
         const command = pkg.scripts[name];
         assert.doesNotMatch(command, /bump-version\.mjs|npm\s+version|release:version/);
         assert.doesNotMatch(command, /--publish(?:=|\s+)always\b/);
     }
     assert.match(pkg.scripts["package:smoke"], /--publish\s+never/);
+    assert.match(pkg.scripts["package:local-signed"], /--publish\s+never/);
 });
