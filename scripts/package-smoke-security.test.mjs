@@ -13,6 +13,7 @@ const {
     buildDeveloperIdMessagesHelperTransform,
     buildLocalAdhocMessagesHelperTransform,
     inspectCodeSignature,
+    notarizeProductionApp,
     refreshNativeBinaryManifest,
     resolveSignId,
     signPackagedApp
@@ -202,6 +203,131 @@ test("local helper transform rejects mixed profiles and unexpected signing privi
                     run: () => ""
                 }),
             /approved ad-hoc signature/
+        );
+    }
+});
+
+// The outer app as inspectCodeSignature reports it after a local-apple-development build.
+function appleDevelopmentSignature(changes = {}) {
+    return {
+        identity: EXAMPLE_CERTIFICATE_SHA1,
+        identifier: "com.gator.server",
+        signatureKind: "apple-development",
+        teamIdentifier: "L7FS2LN3TW",
+        flags: "0x10000(runtime)",
+        hardenedRuntime: true,
+        runtimeVersion: "26.0.0",
+        entitlementsEmpty: false,
+        entitlementsSha256: "outer-entitlements",
+        requirementsSha256: "outer-requirements",
+        internalRequirementsCount: 1,
+        verification: "valid",
+        secureTimestamp: true,
+        ...changes
+    };
+}
+
+const APPLE_DEVELOPMENT_OUTER_RECORD = Object.freeze({
+    kind: "apple-development",
+    identifier: "com.gator.server",
+    teamIdentifier: "L7FS2LN3TW",
+    certificateSha1: EXAMPLE_CERTIFICATE_SHA1,
+    hardenedRuntime: true,
+    verification: "valid",
+    secureTimestamp: true
+});
+
+test("local-apple-development records the Apple Development outer app around the ad-hoc helper", () => {
+    const { app } = createReviewedMessagesHelperApp();
+    const transform = buildLocalAdhocMessagesHelperTransform(app, appleDevelopmentSignature(), {
+        env: APPLE_DEVELOPMENT_ENV,
+        inspectSignature: () => localSignature("BlueBubblesHelper"),
+        run: () => ""
+    });
+    assert.deepEqual(transform, {
+        kind: "local-adhoc-resign-v1",
+        sourceBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
+        sourceBinarySha256: MESSAGES_HELPER_SOURCE_SHA256,
+        finalBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
+        finalBinarySha256: MESSAGES_HELPER_SOURCE_SHA256,
+        contentProof: {
+            algorithm: MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM,
+            sourceCanonicalSize: MESSAGES_HELPER_SOURCE_SIZE,
+            sourceCanonicalSha256: MESSAGES_HELPER_SOURCE_SHA256,
+            finalCanonicalSize: MESSAGES_HELPER_SOURCE_SIZE,
+            finalCanonicalSha256: MESSAGES_HELPER_SOURCE_SHA256
+        },
+        signature: {
+            kind: "adhoc",
+            identifier: "BlueBubblesHelper",
+            hardenedRuntime: true,
+            entitlements: [],
+            verification: "valid",
+            secureTimestamp: false
+        },
+        outerSignature: { ...APPLE_DEVELOPMENT_OUTER_RECORD }
+    });
+    assert.throws(
+        () =>
+            buildLocalAdhocMessagesHelperTransform(app, appleDevelopmentSignature(), {
+                env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+                inspectSignature: () => localSignature("BlueBubblesHelper"),
+                run: () => ""
+            }),
+        /approved ad-hoc outer signature/,
+        "the ad-hoc profile still refuses an Apple Development outer app"
+    );
+});
+
+test("local-apple-development refuses any other outer app and a certificate-signed or entitled helper", () => {
+    const { app } = createReviewedMessagesHelperApp();
+    const build = (outer, { env = APPLE_DEVELOPMENT_ENV, helper = localSignature("BlueBubblesHelper") } = {}) =>
+        buildLocalAdhocMessagesHelperTransform(app, outer, { env, inspectSignature: () => helper, run: () => "" });
+    const lowerCase = EXAMPLE_CERTIFICATE_SHA1.toLowerCase();
+    for (const [label, outer, env] of [
+        ["ad-hoc outer", localSignature()],
+        ["Developer ID outer", appleDevelopmentSignature({ signatureKind: "developer-id" })],
+        ["another certificate", appleDevelopmentSignature({ identity: "F".repeat(40) })],
+        ["another team", appleDevelopmentSignature({ teamIdentifier: "ABCDE12345" })],
+        ["no secure timestamp", appleDevelopmentSignature({ secureTimestamp: false })],
+        ["another identifier", appleDevelopmentSignature({ identifier: "com.example.other" })],
+        ["ad-hoc flags", appleDevelopmentSignature({ flags: "0x10002(adhoc,runtime)" })],
+        ["an extra flag", appleDevelopmentSignature({ flags: "0x12000(library-validation,runtime)" })],
+        ["no hardened runtime", appleDevelopmentSignature({ hardenedRuntime: false })],
+        ["invalid signature", appleDevelopmentSignature({ verification: "invalid" })],
+        [
+            "space around GATOR_SIGN_ID",
+            appleDevelopmentSignature(),
+            { ...APPLE_DEVELOPMENT_ENV, GATOR_SIGN_ID: `${EXAMPLE_CERTIFICATE_SHA1} ` }
+        ],
+        [
+            "lower case on both sides",
+            appleDevelopmentSignature({ identity: lowerCase }),
+            { ...APPLE_DEVELOPMENT_ENV, GATOR_SIGN_ID: lowerCase }
+        ],
+        [
+            "no identity and no GATOR_SIGN_ID",
+            appleDevelopmentSignature({ identity: undefined }),
+            { GATOR_SIGNING_PROFILE: "local-apple-development" }
+        ]
+    ]) {
+        assert.throws(
+            () => build(outer, { env }),
+            /local helper sealing requires the approved Apple Development outer signature/,
+            label
+        );
+    }
+    for (const [label, helper] of [
+        [
+            "certificate-signed helper",
+            appleDevelopmentSignature({ identifier: "BlueBubblesHelper", entitlementsEmpty: true })
+        ],
+        ["helper with entitlements", { ...localSignature("BlueBubblesHelper"), entitlementsEmpty: false }]
+    ]) {
+        assert.throws(
+            () => build(appleDevelopmentSignature(), { helper }),
+            /local Messages helper does not have the approved ad-hoc signature/,
+            label
         );
     }
 });
@@ -597,6 +723,108 @@ test("final signing fails closed if hardened-runtime, entitlements, or requireme
                           }
             }),
         /protected signature metadata: requirementsSha256/
+    );
+});
+
+test("afterSign seals a local-apple-development app: the record first, then a timestamped reseal", async () => {
+    const { app, helper, resources } = createReviewedMessagesHelperApp("gator-apple-development-seal-");
+    const helperBytes = fs.readFileSync(helper);
+    const calls = [];
+    let recordBeforeReseal;
+    signPackagedApp(app, {
+        env: APPLE_DEVELOPMENT_ENV,
+        run: (command, args) => {
+            calls.push({ command, args: [...args] });
+            if (command === "codesign" && args.includes("--force") && args.at(-1) === app) {
+                const manifest = JSON.parse(
+                    fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8")
+                );
+                recordBeforeReseal = manifest.files[0].packagingTransform?.outerSignature;
+            }
+            return "";
+        },
+        inspectSignature: target => (target === app ? appleDevelopmentSignature() : localSignature("BlueBubblesHelper"))
+    });
+
+    assert.deepEqual(recordBeforeReseal, APPLE_DEVELOPMENT_OUTER_RECORD);
+    assert.deepEqual(
+        calls.filter(call => call.command === "codesign").map(call => call.args),
+        [
+            [
+                "--force",
+                "--sign",
+                EXAMPLE_CERTIFICATE_SHA1,
+                "--preserve-metadata=identifier,entitlements,requirements,flags,runtime",
+                "--timestamp",
+                app
+            ],
+            ["--verify", "--deep", "--strict", "--verbose=2", app]
+        ]
+    );
+    assert.deepEqual(fs.readFileSync(helper), helperBytes, "afterSign never re-signs the ad-hoc helper");
+    // Only Developer ID builds are sent to Apple's notary service.
+    await notarizeProductionApp(app, {
+        env: APPLE_DEVELOPMENT_ENV,
+        notarizeApp: async () => assert.fail("a local-apple-development app must never be notarized"),
+        validateStaple: () => assert.fail("a local-apple-development app has no ticket to validate")
+    });
+
+    // A build signed by another team fails before anything is resealed.
+    const resealed = calls.length;
+    assert.throws(
+        () =>
+            signPackagedApp(app, {
+                env: APPLE_DEVELOPMENT_ENV,
+                run: (command, args) => calls.push({ command, args: [...args] }),
+                signature: appleDevelopmentSignature({ teamIdentifier: "ABCDE12345" }),
+                inspectSignature: () => localSignature("BlueBubblesHelper")
+            }),
+        /approved Apple Development outer signature/
+    );
+    assert.equal(calls.length, resealed);
+});
+
+test("afterSign explains a local-apple-development app that was not signed with GATOR_SIGN_ID", () => {
+    const { app } = createReviewedMessagesHelperApp();
+    const hint =
+        "local-apple-development: if `codesign -dv` on this app shows no `Authority=Apple Development` line, " +
+        "electron-builder did not find GATOR_SIGN_ID. In Terminal on this Mac's own screen, run " +
+        "`security find-identity -p codesigning` and look for that exact SHA-1 in capitals.";
+    const forbidden = () => assert.fail("nothing may be signed");
+    for (const [label, inspected] of [
+        ["unsigned app", null],
+        ["ad-hoc app", localSignature()]
+    ]) {
+        assert.throws(
+            () =>
+                signPackagedApp(app, { env: APPLE_DEVELOPMENT_ENV, run: forbidden, inspectSignature: () => inspected }),
+            error => error.message === hint,
+            label
+        );
+    }
+
+    // codesign's own reason stays on the first line, and the hint follows on the second.
+    const codesignError = new Error("the existing app signature is invalid: a sealed resource is missing or invalid");
+    assert.throws(
+        () =>
+            signPackagedApp(app, {
+                env: APPLE_DEVELOPMENT_ENV,
+                run: forbidden,
+                inspectSignature: () => {
+                    throw codesignError;
+                }
+            }),
+        error => {
+            assert.deepEqual(error.message.split("\n"), [codesignError.message, hint]);
+            assert.equal(error.cause, codesignError);
+            return true;
+        }
+    );
+
+    // The ad-hoc profile keeps its own message and never shows the hint.
+    assert.throws(
+        () => signPackagedApp(app, { env: {}, run: forbidden, inspectSignature: () => null }),
+        error => error.message === "the packaged app must be signed before its integrity manifest is sealed"
     );
 });
 

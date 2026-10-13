@@ -2,9 +2,11 @@
 //
 // Electron Builder resolves the identity through this module and performs the full inside-out
 // signature with the configured hardened runtime and entitlements. Local verification defaults to
-// an explicit ad-hoc identity. A production workflow must supply GATOR_SIGN_ID from its protected,
-// temporary keychain and select the developer-id signing profile; repository code never discovers,
-// unlocks, or retains a machine-local signing identity.
+// an explicit ad-hoc identity. The local-apple-development profile signs with the Apple Development
+// certificate whose exact SHA-1 is in GATOR_SIGN_ID, and keeps the Messages helper ad-hoc. A
+// production workflow must supply GATOR_SIGN_ID from its protected, temporary keychain and select
+// the developer-id signing profile. Repository code never discovers, unlocks, or retains a
+// machine-local signing identity.
 
 const { execFileSync, spawnSync } = require("child_process");
 const { createHash, randomBytes } = require("crypto");
@@ -22,8 +24,9 @@ const {
     withPrivateMessagesHelperCopy
 } = require("./messages-helper-signing-proof");
 
-// No identity discovery is allowed here. This keeps local builds predictably ad-hoc and makes a
-// production job fail unless it deliberately injects the exact imported certificate fingerprint.
+// No identity discovery is allowed here. A build stays ad-hoc unless GATOR_SIGN_ID deliberately
+// names one exact certificate fingerprint, and the build config then requires the
+// local-apple-development or developer-id profile.
 function resolveSignId({ env = process.env } = {}) {
     const explicit = env.GATOR_SIGN_ID?.trim();
     if (!explicit) return "-";
@@ -44,6 +47,16 @@ const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
 const LOCAL_MESSAGES_HELPER_TRANSFORM_KIND = "local-adhoc-resign-v1";
 const MAX_NATIVE_MANIFEST_BYTES = 1024 * 1024;
 const MAX_SIGNING_CERTIFICATE_BYTES = 1024 * 1024;
+// The Apple Developer team of Gator's Apple Development certificate. A local-apple-development
+// build must be signed by it. A team ID does not change when the certificate is renewed, and this
+// one is already public in src/nativeBinaryPolicy.ts.
+const APPLE_DEVELOPMENT_TEAM_ID = "L7FS2LN3TW";
+// electron-builder skips signing without an error when it cannot find the GATOR_SIGN_ID identity.
+// This hint follows codesign's own message, or stands alone when the app is unsigned or ad-hoc.
+const LOCAL_APPLE_DEVELOPMENT_SIGNING_HINT =
+    "local-apple-development: if `codesign -dv` on this app shows no `Authority=Apple Development` line, " +
+    "electron-builder did not find GATOR_SIGN_ID. In Terminal on this Mac's own screen, run " +
+    "`security find-identity -p codesigning` and look for that exact SHA-1 in capitals.";
 
 function sha256(file) {
     return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
@@ -445,17 +458,44 @@ function isLocalAdhocSignature(signature, identifier) {
     );
 }
 
-/** Local packaging changes only the signature; runtime still receives the verified anonymous copy. */
+/** The outer app signature a local-apple-development build must have: exact certificate and team. */
+function isLocalAppleDevelopmentSignature(signature, env) {
+    return (
+        signature?.signatureKind === "apple-development" &&
+        signature.identifier === "com.gator.server" &&
+        /^[0-9A-F]{40}$/u.test(signature.identity ?? "") &&
+        signature.identity === env.GATOR_SIGN_ID &&
+        signature.teamIdentifier === APPLE_DEVELOPMENT_TEAM_ID &&
+        /^0x0*10000\(runtime\)$/u.test(signature.flags ?? "") &&
+        signature.hardenedRuntime === true &&
+        signature.verification === "valid" &&
+        signature.secureTimestamp === true
+    );
+}
+
+/**
+ * Local packaging changes only the helper's signature, which is always ad-hoc; runtime still
+ * receives the verified anonymous copy. The outer app is ad-hoc under local-compatible, or signed
+ * with the exact Apple Development certificate under local-apple-development.
+ */
 function buildLocalAdhocMessagesHelperTransform(
     appPath,
     outerSignature,
     { env = process.env, inspectSignature = inspectCodeSignature, run = execFileSync } = {}
 ) {
-    if ((env.GATOR_SIGNING_PROFILE?.trim() || "local-compatible") !== "local-compatible") {
-        throw new Error("local helper sealing requires the local-compatible profile");
-    }
-    if (!isLocalAdhocSignature(outerSignature, "com.gator.server")) {
-        throw new Error("local helper sealing requires the approved ad-hoc outer signature");
+    const profile = env.GATOR_SIGNING_PROFILE?.trim() || "local-compatible";
+    if (profile === "local-compatible") {
+        if (!isLocalAdhocSignature(outerSignature, "com.gator.server")) {
+            throw new Error("local helper sealing requires the approved ad-hoc outer signature");
+        }
+    } else if (profile === "local-apple-development") {
+        if (!isLocalAppleDevelopmentSignature(outerSignature, env)) {
+            throw new Error("local helper sealing requires the approved Apple Development outer signature");
+        }
+    } else {
+        throw new Error(
+            "local helper sealing requires the local-compatible profile or the local-apple-development profile"
+        );
     }
     const sourceHelper = readStableRegularFileSnapshot(path.resolve(__dirname, ".."), MESSAGES_HELPER_SOURCE_PATH, {
         description: "tracked source Messages helper",
@@ -490,13 +530,24 @@ function buildLocalAdhocMessagesHelperTransform(
             verification: "valid",
             secureTimestamp: false
         },
-        outerSignature: {
-            kind: "adhoc",
-            identifier: outerSignature.identifier,
-            hardenedRuntime: true,
-            verification: "valid",
-            secureTimestamp: false
-        }
+        outerSignature:
+            profile === "local-apple-development"
+                ? {
+                      kind: "apple-development",
+                      identifier: outerSignature.identifier,
+                      teamIdentifier: outerSignature.teamIdentifier,
+                      certificateSha1: outerSignature.identity,
+                      hardenedRuntime: true,
+                      verification: "valid",
+                      secureTimestamp: true
+                  }
+                : {
+                      kind: "adhoc",
+                      identifier: outerSignature.identifier,
+                      hardenedRuntime: true,
+                      verification: "valid",
+                      secureTimestamp: false
+                  }
     };
 }
 
@@ -533,17 +584,39 @@ function assertSealedMessagesHelperTransform(appPath, transform) {
     }
 }
 
+/**
+ * Inspect a local-apple-development app. If codesign fails, its own reason stays on the first line
+ * and the hint follows; an unsigned or ad-hoc app gets the hint alone.
+ */
+function inspectLocalAppleDevelopmentApp(appPath, { signature, env, inspectSignature }) {
+    let existingSignature;
+    try {
+        existingSignature = signature ?? inspectSignature(appPath, { env });
+    } catch (error) {
+        throw new Error(`${error.message}\n${LOCAL_APPLE_DEVELOPMENT_SIGNING_HINT}`, { cause: error });
+    }
+    if (!existingSignature || existingSignature.identity === "-") {
+        throw new Error(LOCAL_APPLE_DEVELOPMENT_SIGNING_HINT);
+    }
+    return existingSignature;
+}
+
 function signPackagedApp(
     appPath,
     { signature, env = process.env, run = execFileSync, inspectSignature = inspectCodeSignature } = {}
 ) {
-    const existingSignature = signature ?? inspectSignature(appPath, { env });
+    const profile = env.GATOR_SIGNING_PROFILE?.trim() || "local-compatible";
+    if (!["local-compatible", "local-apple-development", "developer-id"].includes(profile)) {
+        throw new Error(
+            "manifest sealing requires a local-compatible, local-apple-development or developer-id profile"
+        );
+    }
+    const existingSignature =
+        profile === "local-apple-development"
+            ? inspectLocalAppleDevelopmentApp(appPath, { signature, env, inspectSignature })
+            : (signature ?? inspectSignature(appPath, { env }));
     if (!existingSignature) {
         throw new Error("the packaged app must be signed before its integrity manifest is sealed");
-    }
-    const profile = env.GATOR_SIGNING_PROFILE?.trim() || "local-compatible";
-    if (profile !== "developer-id" && profile !== "local-compatible") {
-        throw new Error("manifest sealing requires a local-compatible or developer-id profile");
     }
     const productionSigning = profile === "developer-id";
     if (productionSigning) {
