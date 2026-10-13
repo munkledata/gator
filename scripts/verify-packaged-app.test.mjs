@@ -1,11 +1,12 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import * as asar from "@electron/asar";
 import { build as buildPlist, parse as parsePlist } from "plist";
 import {
@@ -27,6 +28,8 @@ import {
     REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES,
     TRUSTED_ELECTRON_BINARY,
     UNSUPPORTED_NATIVE_PAYLOADS,
+    appleDevelopmentDesignatedRequirementPattern,
+    appleDevelopmentRequirement,
     verifyPackagedApp as verifyPackagedAppImpl
 } from "./verify-packaged-app.mjs";
 
@@ -110,7 +113,22 @@ const MESSAGES_HELPER_SIGNATURE_METADATA = [
 // only ever hashes an extracted leaf certificate.
 const APPLE_DEVELOPMENT_TEAM_ID = "L7FS2LN3TW";
 const APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE = Buffer.from("apple-development-leaf-certificate-fixture");
+const APPLE_DEVELOPMENT_CERTIFICATE_SHA1 = certificateSha1(APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE);
+const OTHER_APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE = Buffer.from("another-apple-development-leaf-certificate");
 const EXAMPLE_APPLE_DEVELOPMENT_NAME = "Apple Development: Example Person (ABCDE12345)";
+// --local-apple-development options that match these fixtures.
+const APPLE_DEVELOPMENT_OPTIONS = {
+    localAppleDevelopment: true,
+    expectedTeamId: APPLE_DEVELOPMENT_TEAM_ID,
+    expectedCertificateSha1: APPLE_DEVELOPMENT_CERTIFICATE_SHA1
+};
+// What codesign prints for a certificate-signed Gator: the rule names the certificate, not a hash.
+const APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT =
+    'designated => identifier "com.gator.server" and anchor apple generic and certificate leaf[subject.CN] = ' +
+    `"${EXAMPLE_APPLE_DEVELOPMENT_NAME}" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */`;
+// codesign's own words when a -R requirement is not met (it exits with status 3).
+const REQUIREMENT_FAILURE = "test-requirement: code failed to satisfy specified code requirement(s)";
+const REQUIREMENT_FAILURE_PATTERN = escapeRegExp(REQUIREMENT_FAILURE);
 const GATOR_RCS = "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs";
 // The 20 signed parts besides the app itself and the Messages helper, in the order they are checked.
 const SIGNED_PARTS_EXCEPT_MESSAGES_HELPER = [
@@ -143,6 +161,16 @@ const APPLE_DEVELOPMENT_IDENTITY = {
     flags: "0x10000(runtime)",
     timestamp: "Oct 12, 2026 at 1:00:00 PM"
 };
+const ADHOC_IDENTITY = { flags: "0x10002(adhoc,runtime)" };
+const DEVELOPER_ID_IDENTITY = {
+    ...APPLE_DEVELOPMENT_IDENTITY,
+    authority: "Developer ID Application: Example Person (ABCDE12345)",
+    certificate: DEVELOPER_ID_CERTIFICATE_FIXTURE
+};
+
+function certificateSha1(certificate) {
+    return createHash("sha1").update(certificate).digest("hex").toUpperCase();
+}
 
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -669,6 +697,32 @@ function developerIdRun(
     };
 }
 
+// The helper record a local-apple-development build seals: the helper re-sign is the same local
+// ad-hoc one, and the outer signature names the exact certificate and team.
+function addAppleDevelopmentMessagesHelperTransform(app, outerSignatureChanges = {}) {
+    const result = addLocalAdhocMessagesHelperTransform(app);
+    const manifest = JSON.parse(fs.readFileSync(result.manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.packagingTransform.outerSignature = {
+        kind: "apple-development",
+        identifier: "com.gator.server",
+        teamIdentifier: APPLE_DEVELOPMENT_TEAM_ID,
+        certificateSha1: APPLE_DEVELOPMENT_CERTIFICATE_SHA1,
+        hardenedRuntime: true,
+        verification: "valid",
+        secureTimestamp: true,
+        ...outerSignatureChanges
+    };
+    fs.writeFileSync(result.manifestPath, JSON.stringify(manifest));
+    return { ...result, entry };
+}
+
+function appleDevelopmentPackage() {
+    const fixture = fakePackage();
+    addAppleDevelopmentMessagesHelperTransform(fixture.app);
+    return fixture;
+}
+
 function identityMetadata(identifier, identity) {
     return [
         `Identifier=${identifier}`,
@@ -683,6 +737,83 @@ function identityMetadata(identifier, identity) {
         `Timestamp=${identity.timestamp ?? "none"}`,
         `TeamIdentifier=${identity.teamIdentifier ?? "not set"}`
     ].join("\n");
+}
+
+// What codesign -R decides for one fake part. Only the requirement texts the verifier writes are
+// understood; any other text is a test bug, so it throws instead of passing quietly.
+function fakeRequirementIsSatisfied(requirement, identifier, identity) {
+    const identifierOnly = /^identifier "([^"]+)"$/.exec(requirement);
+    if (identifierOnly) return identifier === identifierOnly[1];
+    const certificateRule =
+        /^(?:identifier "([^"]+)" and )?anchor apple generic and certificate leaf = H"([0-9A-F]{40})" and certificate leaf\[subject\.OU\] = "([^"]+)"$/.exec(
+            requirement
+        );
+    if (!certificateRule) throw new Error(`the fake codesign cannot read this requirement: ${requirement}`);
+    const [, requiredIdentifier, requiredCertificateSha1, requiredTeamIdentifier] = certificateRule;
+    return (
+        identity.certificate !== undefined &&
+        (requiredIdentifier === undefined || requiredIdentifier === identifier) &&
+        certificateSha1(identity.certificate) === requiredCertificateSha1 &&
+        identity.teamIdentifier === requiredTeamIdentifier
+    );
+}
+
+// A fake codesign for a local-apple-development package. The app and every part carry `signedWith`,
+// except the Messages helper, which stays ad-hoc. `identities` changes how one part is signed:
+// "Gator.app" for the app itself, otherwise the part's path inside the app. Unlike the ad-hoc fake,
+// it checks each -R requirement against that part's identity and fails the way codesign does, so a
+// wrong certificate or team can never pass by accident.
+function appleDevelopmentRun(
+    app,
+    {
+        signedWith = APPLE_DEVELOPMENT_IDENTITY,
+        identities = {},
+        designatedRequirement = APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT,
+        calls = []
+    } = {}
+) {
+    const fallback = successfulRun(app);
+    const describePart = target => {
+        if (path.basename(target) === "BlueBubblesHelper.dylib") {
+            return {
+                identifier: "BlueBubblesHelper",
+                identity: identities[MESSAGES_HELPER_PACKAGED_PATH] ?? ADHOC_IDENTITY
+            };
+        }
+        if (target === app) {
+            return { identifier: "com.gator.server", identity: identities["Gator.app"] ?? signedWith };
+        }
+        const relative = path.relative(app, target);
+        return { identifier: path.basename(relative), identity: identities[relative] ?? signedWith };
+    };
+    return (command, args, options) => {
+        calls.push({ command, args, options });
+        const target = String(args.at(-1) ?? "");
+        if (command === "/bin/sh") {
+            const { identifier, identity } = describePart(target);
+            return identityMetadata(identifier, identity);
+        }
+        if (command === "/usr/bin/codesign" && !args.includes("--sign") && !args.includes("--entitlements")) {
+            const { identifier, identity } = describePart(target);
+            const requirement = args.find(argument => argument.startsWith("-R="));
+            if (requirement && !fakeRequirementIsSatisfied(requirement.slice("-R=".length), identifier, identity)) {
+                throw Object.assign(new Error(`Command failed: /usr/bin/codesign ${args.join(" ")}`), {
+                    status: 3,
+                    stderr: `${REQUIREMENT_FAILURE}\n`
+                });
+            }
+            const certificateArgument = args.find(argument => argument.startsWith("--extract-certificates="));
+            if (certificateArgument && identity.certificate) {
+                fs.writeFileSync(
+                    `${certificateArgument.slice("--extract-certificates=".length)}0`,
+                    identity.certificate
+                );
+            }
+            if (args.includes("--requirements")) return `${designatedRequirement}\n`;
+            return "";
+        }
+        return fallback(command, args, options);
+    };
 }
 
 function addProductionDistributionFixture(root, app) {
@@ -1436,6 +1567,466 @@ test("packaging rejects Developer-ID helper evidence that does not match the out
         /helper transform certificate does not match the outer signer/
     );
 });
+
+test("package verification refuses mixed or incomplete signing modes before any external command", () => {
+    const { root } = fakePackage();
+    const forbidden = () => {
+        throw new Error("signing modes must be checked before any external command");
+    };
+    const team = APPLE_DEVELOPMENT_TEAM_ID;
+    const sha1 = APPLE_DEVELOPMENT_CERTIFICATE_SHA1;
+    for (const [options, expected] of [
+        [
+            { production: true, localAppleDevelopment: true, expectedTeamId: team, expectedCertificateSha1: sha1 },
+            /production and local Apple Development verification cannot be combined/
+        ],
+        [{ localAppleDevelopment: true, expectedCertificateSha1: sha1 }, /requires an exact Team ID/],
+        [{ localAppleDevelopment: true, expectedTeamId: "OUTERTEAM", expectedCertificateSha1: sha1 }, /exact Team ID/],
+        [{ localAppleDevelopment: true, expectedTeamId: team }, /requires the exact certificate SHA-1/],
+        [
+            { localAppleDevelopment: true, expectedTeamId: team, expectedCertificateSha1: sha1.toLowerCase() },
+            /requires the exact certificate SHA-1/
+        ],
+        [
+            { localAppleDevelopment: true, expectedTeamId: team, expectedCertificateSha1: ` ${sha1}` },
+            /requires the exact certificate SHA-1/
+        ],
+        [
+            { localAppleDevelopment: "yes", expectedTeamId: team, expectedCertificateSha1: sha1 },
+            /localAppleDevelopment must be a boolean/
+        ],
+        [
+            { production: true, expectedTeamId: team, expectedCertificateSha1: sha1 },
+            /--certificate-sha1 is valid only with local Apple Development verification/
+        ],
+        [{ expectedCertificateSha1: sha1 }, /--certificate-sha1 is valid only with local Apple Development/],
+        [{ expectedTeamId: team }, /--team-id is valid only with production or local Apple Development verification/]
+    ]) {
+        assert.throws(() => verifyPackagedApp(root, { run: forbidden, ...options }), expected);
+    }
+});
+
+test("local Apple Development verification accepts the exact certificate on every part but the ad-hoc helper", () => {
+    const { root, app } = appleDevelopmentPackage();
+    const calls = [];
+    assert.equal(
+        verifyPackagedApp(root, { run: appleDevelopmentRun(app, { calls }), ...APPLE_DEVELOPMENT_OPTIONS }),
+        app
+    );
+
+    const certificateRule =
+        `anchor apple generic and certificate leaf = H"${APPLE_DEVELOPMENT_CERTIFICATE_SHA1}" and ` +
+        `certificate leaf[subject.OU] = "${APPLE_DEVELOPMENT_TEAM_ID}"`;
+    const onePass = [
+        ["--verify", "--deep", "--strict", `-R=identifier "com.gator.server" and ${certificateRule}`, app],
+        ...SIGNED_PARTS_EXCEPT_MESSAGES_HELPER.map(relative => [
+            "--verify",
+            "--strict",
+            "--verbose=2",
+            `-R=${certificateRule}`,
+            path.join(app, relative)
+        ])
+    ];
+    // Three signature passes: before, during and after the resource checks.
+    assert.deepEqual(
+        calls
+            .filter(({ args }) => args.some(argument => argument.startsWith("-R=")))
+            .map(({ command, args }) => [command, ...args]),
+        [...onePass, ...onePass, ...onePass].map(args => ["/usr/bin/codesign", ...args])
+    );
+    const helperChecks = calls.filter(
+        ({ command, args }) =>
+            command === "/usr/bin/codesign" &&
+            args[0] === "--verify" &&
+            path.basename(String(args.at(-1))) === "BlueBubblesHelper.dylib"
+    );
+    assert.equal(helperChecks.length, 3);
+    assert.ok(
+        helperChecks.every(({ args }) => !args.some(argument => argument.startsWith("-R="))),
+        "the ad-hoc Messages helper gets no certificate rule"
+    );
+    assert.deepEqual(
+        calls.filter(({ args }) => args.includes("--requirements")).map(({ args }) => args),
+        Array(3).fill(["--display", "--requirements", "-", app])
+    );
+});
+
+test("local Apple Development verification refuses another certificate or team on the app or any part", () => {
+    const { root, app } = appleDevelopmentPackage();
+    const verifyWith =
+        (runOptions, options = APPLE_DEVELOPMENT_OPTIONS) =>
+        () =>
+            verifyPackagedApp(root, { run: appleDevelopmentRun(app, runOptions), ...options });
+    const appFailure = new RegExp(`packaged app identifier verification failed: ${REQUIREMENT_FAILURE_PATTERN}`);
+    const partFailure = part =>
+        new RegExp(
+            `packaged component ${escapeRegExp(part)} signature verification failed: ${REQUIREMENT_FAILURE_PATTERN}`
+        );
+    const otherCertificate = {
+        ...APPLE_DEVELOPMENT_IDENTITY,
+        certificate: OTHER_APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE
+    };
+    const otherTeam = { ...APPLE_DEVELOPMENT_IDENTITY, teamIdentifier: "OTHERTEAM9" };
+
+    for (const identity of [otherCertificate, otherTeam, ADHOC_IDENTITY, DEVELOPER_ID_IDENTITY]) {
+        assert.throws(verifyWith({ identities: { "Gator.app": identity } }), appFailure);
+        assert.throws(verifyWith({ identities: { [GATOR_RCS]: identity } }), partFailure(GATOR_RCS));
+    }
+    for (const part of SIGNED_PARTS_EXCEPT_MESSAGES_HELPER) {
+        assert.throws(verifyWith({ identities: { [part]: otherTeam } }), partFailure(part), part);
+    }
+    // The expected values are used exactly as given.
+    assert.throws(
+        verifyWith({}, { ...APPLE_DEVELOPMENT_OPTIONS, expectedCertificateSha1: "0".repeat(40) }),
+        appFailure
+    );
+    assert.throws(verifyWith({}, { ...APPLE_DEVELOPMENT_OPTIONS, expectedTeamId: "OTHERTEAM9" }), appFailure);
+});
+
+test("local Apple Development verification compares the app's extracted leaf certificate with the expected SHA-1", () => {
+    // Models the app changing between the -R check and the certificate read: -R saw the expected
+    // certificate, the extracted leaf is another one, and the sealed record agrees with that leaf.
+    const { root, app } = fakePackage();
+    addAppleDevelopmentMessagesHelperTransform(app, {
+        certificateSha1: certificateSha1(OTHER_APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE)
+    });
+    const fallback = appleDevelopmentRun(app);
+    const run = (command, args, options) => {
+        const certificateArgument = args.find(argument => argument.startsWith("--extract-certificates="));
+        if (command === "/usr/bin/codesign" && certificateArgument && args.at(-1) === app) {
+            fs.writeFileSync(
+                `${certificateArgument.slice("--extract-certificates=".length)}0`,
+                OTHER_APPLE_DEVELOPMENT_CERTIFICATE_FIXTURE
+            );
+            return "";
+        }
+        return fallback(command, args, options);
+    };
+    assert.throws(
+        () => verifyPackagedApp(root, { run, ...APPLE_DEVELOPMENT_OPTIONS }),
+        /Apple Development packaged app is not signed with the expected certificate/
+    );
+});
+
+test("local Apple Development verification requires the runtime flag only and a secure timestamp", () => {
+    const { root, app } = appleDevelopmentPackage();
+    const verifyWith = (part, identity) => () =>
+        verifyPackagedApp(root, {
+            run: appleDevelopmentRun(app, { identities: { [part]: identity } }),
+            ...APPLE_DEVELOPMENT_OPTIONS
+        });
+    const appDescription = "Apple Development packaged app";
+    const partDescription = `Apple Development packaged component ${escapeRegExp(GATOR_RCS)}`;
+    // Each identity below still satisfies the -R rule, so only the signature details can refuse it.
+    for (const [name, identity, appExpected, partExpected] of [
+        [
+            "no timestamp",
+            { ...APPLE_DEVELOPMENT_IDENTITY, timestamp: undefined },
+            new RegExp(`${appDescription} must have a secure signing timestamp`),
+            new RegExp(`${partDescription} must have a secure signing timestamp`)
+        ],
+        [
+            "no flags",
+            { ...APPLE_DEVELOPMENT_IDENTITY, flags: "0x0(none)" },
+            /packaged app must enable the hardened runtime/,
+            new RegExp(`${partDescription} must use a CodeDirectory with only the runtime flag`)
+        ],
+        [
+            "an extra flag",
+            { ...APPLE_DEVELOPMENT_IDENTITY, flags: "0x10200(kill,runtime)" },
+            new RegExp(`${appDescription} must use a CodeDirectory with only the runtime flag`),
+            new RegExp(`${partDescription} must use a CodeDirectory with only the runtime flag`)
+        ],
+        [
+            "Developer ID details",
+            { ...APPLE_DEVELOPMENT_IDENTITY, authority: "Developer ID Application: Example Person (ABCDE12345)" },
+            new RegExp(`${appDescription} must be signed with an Apple Development certificate`),
+            new RegExp(`${partDescription} must be signed with an Apple Development certificate`)
+        ]
+    ]) {
+        assert.throws(verifyWith("Gator.app", identity), appExpected, `app: ${name}`);
+        assert.throws(verifyWith(GATOR_RCS, identity), partExpected, `gator-rcs: ${name}`);
+    }
+});
+
+test("local Apple Development verification checks the Electron helper bundles again in the runtime loop", () => {
+    // Each pass reads a helper bundle twice: in the parts loop, then in the hardened-runtime loop.
+    // The second read is held to the same team and timestamp.
+    const gpuHelper = "Contents/Frameworks/Gator Helper (GPU).app";
+    for (const [changed, expected] of [
+        [
+            { ...APPLE_DEVELOPMENT_IDENTITY, teamIdentifier: "OTHERTEAM9" },
+            /Apple Development packaged helper must use Team ID L7FS2LN3TW: .*Gator Helper \(GPU\)\.app/
+        ],
+        [
+            { ...APPLE_DEVELOPMENT_IDENTITY, timestamp: undefined },
+            /Apple Development packaged helper .*Gator Helper \(GPU\)\.app must have a secure signing timestamp/
+        ]
+    ]) {
+        const { root, app } = appleDevelopmentPackage();
+        const fallback = appleDevelopmentRun(app);
+        let reads = 0;
+        const run = (command, args, options) => {
+            if (command === "/bin/sh" && args.at(-1) === path.join(app, gpuHelper)) {
+                reads += 1;
+                if (reads === 2) return identityMetadata(path.basename(gpuHelper), changed);
+            }
+            return fallback(command, args, options);
+        };
+        assert.throws(() => verifyPackagedApp(root, { run, ...APPLE_DEVELOPMENT_OPTIONS }), expected);
+        assert.equal(reads, 2);
+    }
+});
+
+test("local Apple Development verification requires the designated requirement that names the certificate", () => {
+    const { root, app } = appleDevelopmentPackage();
+    for (const designatedRequirement of [
+        '# designated => cdhash H"6f1e4a0b9c3d2e5f708192a3b4c5d6e7f8091a2b"',
+        'designated => identifier "com.gator.server"',
+        'designated => anchor apple generic and identifier "com.gator.server" and (certificate ' +
+            "leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] " +
+            "/* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate " +
+            "leaf[subject.OU] = L7FS2LN3TW)",
+        APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT.replace('"com.gator.server"', '"com.example.other"'),
+        `${APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT} or anchor apple`
+    ]) {
+        assert.throws(
+            () =>
+                verifyPackagedApp(root, {
+                    run: appleDevelopmentRun(app, { designatedRequirement }),
+                    ...APPLE_DEVELOPMENT_OPTIONS
+                }),
+            /packaged app designated requirement must name its Apple Development certificate/,
+            designatedRequirement
+        );
+    }
+});
+
+test("local Apple Development verification keeps the reviewed local entitlements", () => {
+    const { root, app } = appleDevelopmentPackage();
+    const withoutLibraryValidation = { ...EXPECTED_ENTITLEMENTS };
+    delete withoutLibraryValidation["com.apple.security.cs.disable-library-validation"];
+    for (const [target, entitlements] of [
+        ["Gator.app", withoutLibraryValidation],
+        ["Gator.app", { ...EXPECTED_ENTITLEMENTS, "com.apple.security.get-task-allow": true }],
+        [
+            "Gator Helper (Renderer).app",
+            { ...EXPECTED_JIT_ENTITLEMENTS, "com.apple.security.cs.disable-library-validation": true }
+        ]
+    ]) {
+        const fallback = appleDevelopmentRun(app);
+        const run = (command, args, options) =>
+            command === "/usr/bin/codesign" &&
+            args.includes("--entitlements") &&
+            path.basename(String(args.at(-1))) === target
+                ? buildPlist(entitlements)
+                : fallback(command, args, options);
+        assert.throws(
+            () => verifyPackagedApp(root, { run, ...APPLE_DEVELOPMENT_OPTIONS }),
+            /entitlements do not match the reviewed policy/,
+            target
+        );
+    }
+});
+
+test("local Apple Development verification keeps the Messages helper ad-hoc", () => {
+    const { root, app } = appleDevelopmentPackage();
+    assert.throws(
+        () =>
+            verifyPackagedApp(root, {
+                run: appleDevelopmentRun(app, {
+                    identities: { [MESSAGES_HELPER_PACKAGED_PATH]: APPLE_DEVELOPMENT_IDENTITY }
+                }),
+                ...APPLE_DEVELOPMENT_OPTIONS
+            }),
+        /local packaged Messages helper must use an ad-hoc signature/
+    );
+});
+
+test("local Apple Development verification binds the sealed helper record to the actual certificate", () => {
+    const outerMismatch = /helper transform does not match the actual outer local ad-hoc signature/;
+    for (const changes of [
+        { certificateSha1: "0".repeat(40) },
+        { teamIdentifier: "OTHERTEAM9" },
+        { secureTimestamp: false },
+        { kind: "adhoc" }
+    ]) {
+        const { root, app } = fakePackage();
+        addAppleDevelopmentMessagesHelperTransform(app, changes);
+        assert.throws(
+            () => verifyPackagedApp(root, { run: appleDevelopmentRun(app), ...APPLE_DEVELOPMENT_OPTIONS }),
+            outerMismatch,
+            JSON.stringify(changes)
+        );
+    }
+
+    // A record sealed for an ad-hoc app (fakePackage's default) does not fit an Apple Development app.
+    const adhocRecord = fakePackage();
+    assert.throws(
+        () =>
+            verifyPackagedApp(adhocRecord.root, {
+                run: appleDevelopmentRun(adhocRecord.app),
+                ...APPLE_DEVELOPMENT_OPTIONS
+            }),
+        outerMismatch
+    );
+
+    // The record kind stays local-adhoc-resign-v1.
+    const developerIdKind = fakePackage();
+    const { manifestPath } = addAppleDevelopmentMessagesHelperTransform(developerIdKind.app);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    manifest.files.find(candidate => candidate.product === "BlueBubblesHelper").packagingTransform.kind =
+        "developer-id-resign-v1";
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    assert.throws(
+        () =>
+            verifyPackagedApp(developerIdKind.root, {
+                run: appleDevelopmentRun(developerIdKind.app),
+                ...APPLE_DEVELOPMENT_OPTIONS
+            }),
+        /local ad-hoc helper transform is missing/
+    );
+});
+
+test("each verifier mode refuses a package signed for another mode", () => {
+    // An Apple Development app is neither an ad-hoc build nor a Developer ID release.
+    const appleDevelopmentBuild = appleDevelopmentPackage();
+    const appleDevelopmentSigned = appleDevelopmentRun(appleDevelopmentBuild.app);
+    assert.throws(
+        () => verifyPackagedApp(appleDevelopmentBuild.root, { run: appleDevelopmentSigned }),
+        /local packaged app must use an ad-hoc signature/
+    );
+    assert.throws(
+        () =>
+            verifyPackagedApp(appleDevelopmentBuild.root, {
+                run: appleDevelopmentSigned,
+                production: true,
+                expectedTeamId: APPLE_DEVELOPMENT_TEAM_ID
+            }),
+        /local packaged app must use an ad-hoc signature/
+    );
+
+    // The new mode refuses an ad-hoc build (what package:smoke makes) and a Developer ID build at
+    // its first check, with codesign's own reason.
+    const appFailure = new RegExp(`packaged app identifier verification failed: ${REQUIREMENT_FAILURE_PATTERN}`);
+    for (const signedWith of [ADHOC_IDENTITY, DEVELOPER_ID_IDENTITY]) {
+        const { root, app } = fakePackage();
+        assert.throws(
+            () =>
+                verifyPackagedApp(root, {
+                    run: appleDevelopmentRun(app, { signedWith }),
+                    ...APPLE_DEVELOPMENT_OPTIONS
+                }),
+            appFailure
+        );
+    }
+});
+
+test("local Apple Development verification checks the identity again in its second pass", () => {
+    for (const changed of [ADHOC_IDENTITY, { ...APPLE_DEVELOPMENT_IDENTITY, teamIdentifier: "OTHERTEAM9" }]) {
+        const { root, app } = appleDevelopmentPackage();
+        const before = appleDevelopmentRun(app);
+        const after = appleDevelopmentRun(app, { identities: { "Gator.app": changed } });
+        let sealChecks = 0;
+        const run = (command, args, options) => {
+            if (
+                command === "/usr/bin/codesign" &&
+                isDeepStrictEqual(args, ["--verify", "--deep", "--strict", "--verbose=2", app])
+            ) {
+                sealChecks += 1;
+            }
+            return (sealChecks > 1 ? after : before)(command, args, options);
+        };
+        assert.throws(
+            () => verifyPackagedApp(root, { run, ...APPLE_DEVELOPMENT_OPTIONS }),
+            new RegExp(`packaged app identifier verification failed: ${REQUIREMENT_FAILURE_PATTERN}`)
+        );
+        assert.equal(sealChecks, 2, "the change is caught at the start of the second pass");
+    }
+});
+
+test("the designated-requirement pattern accepts only the rule that names an Apple Development certificate", () => {
+    const gator = appleDevelopmentDesignatedRequirementPattern("com.gator.server");
+    for (const accepted of [
+        APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT,
+        `# ${APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT}`,
+        APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT.replace('"com.gator.server"', "com.gator.server"),
+        `${APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT}\n`
+    ]) {
+        assert.match(accepted, gator);
+    }
+    for (const rejected of [
+        '# designated => cdhash H"6f1e4a0b9c3d2e5f708192a3b4c5d6e7f8091a2b"',
+        'designated => identifier "com.gator.server"',
+        APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT.replace("Apple Development: ", "Developer ID Application: "),
+        APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT.replace('"com.gator.server"', '"com.example.other"'),
+        // The dots in the identifier are literal dots.
+        APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT.replace('"com.gator.server"', '"comXgatorXserver"'),
+        // Nothing may follow the rule: a trailing "or ..." would widen who the grant belongs to.
+        `${APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT} or anchor apple`
+    ]) {
+        assert.doesNotMatch(rejected, gator);
+    }
+});
+
+test(
+    "real codesign: the part rule accepts the tracked helper's certificate and refuses another one",
+    { skip: process.platform !== "darwin" },
+    () => {
+        // The tracked helper carries the project's Apple Development signature (its team and SHA-1
+        // are already public in nativeBinaryPolicy.ts). This only reads that signature.
+        const tracked = { teamId: "L7FS2LN3TW", certificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D" };
+        const check = requirement =>
+            spawnSync("/usr/bin/codesign", ["--verify", "--strict", `-R=${requirement}`, MESSAGES_HELPER_SOURCE_PATH], {
+                encoding: "utf8"
+            });
+        const passed = check(appleDevelopmentRequirement({ ...tracked, withIdentifier: false }));
+        assert.equal(passed.status, 0, passed.stderr);
+        for (const other of [
+            { ...tracked, withIdentifier: false, certificateSha1: "0".repeat(40) },
+            { ...tracked, withIdentifier: false, teamId: "ABCDE12345" },
+            // The app rule also names Gator's identifier, which the helper does not have.
+            { ...tracked, withIdentifier: true }
+        ]) {
+            const failed = check(appleDevelopmentRequirement(other));
+            assert.equal(failed.status, 3, JSON.stringify(other));
+            assert.match(failed.stderr, new RegExp(REQUIREMENT_FAILURE_PATTERN));
+        }
+    }
+);
+
+test(
+    "real codesign: the designated-requirement pattern matches what codesign and csreq print",
+    { skip: process.platform !== "darwin" },
+    () => {
+        const helperRequirement = execFileSync(
+            "/usr/bin/codesign",
+            ["--display", "--requirements", "-", MESSAGES_HELPER_SOURCE_PATH],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+        );
+        // assert.ok, not assert.match: a failure must not print the certificate holder's name.
+        assert.ok(
+            appleDevelopmentDesignatedRequirementPattern("BlueBubblesHelper").test(helperRequirement),
+            "the tracked helper's designated requirement does not have the Apple Development form"
+        );
+        const gator = appleDevelopmentDesignatedRequirementPattern("com.gator.server");
+        assert.ok(!gator.test(helperRequirement), "another identifier must not match");
+
+        // csreq compiles a sample rule in memory and prints it the way codesign prints Gator's.
+        const compiled = execFileSync(
+            "/usr/bin/csreq",
+            [
+                "-r",
+                `=identifier com.gator.server and anchor apple generic and certificate leaf[subject.CN] = "${EXAMPLE_APPLE_DEVELOPMENT_NAME}" and certificate 1[field.1.2.840.113635.100.6.2.1] exists`,
+                "-t"
+            ],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+        ).trim();
+        assert.match(`designated => ${compiled}`, gator);
+        assert.match(`# designated => ${compiled}`, gator);
+        assert.equal(`designated => ${compiled}`, APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT);
+    }
+);
 
 test("packaging smoke verification rejects an app missing a native runtime", () => {
     const { root, app } = fakePackage();

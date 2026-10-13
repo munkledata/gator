@@ -405,6 +405,8 @@ const EXPECTED_LOCAL_APP_ENTITLEMENTS = {
     ...EXPECTED_DEVELOPER_ID_APP_ENTITLEMENTS,
     "com.apple.security.cs.disable-library-validation": true
 };
+// The Apple Development build (--local-apple-development) keeps exactly the local entitlement set.
+const EXPECTED_LOCAL_APPLE_DEVELOPMENT_APP_ENTITLEMENTS = EXPECTED_LOCAL_APP_ENTITLEMENTS;
 const EXPECTED_JIT_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit": true
 };
@@ -1359,7 +1361,61 @@ function assertLocalAdhocSignature(metadata, description) {
     );
 }
 
-function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedTeamId } = {}) {
+/**
+ * The codesign -R rule for --local-apple-development: Apple's certificate chain, the exact leaf
+ * certificate (by its SHA-1) and that certificate's team. The outer app also pins its identifier.
+ */
+export function appleDevelopmentRequirement({ teamId, certificateSha1, withIdentifier }) {
+    const certificateRule =
+        `anchor apple generic and certificate leaf = H"${certificateSha1}" and ` +
+        `certificate leaf[subject.OU] = "${teamId}"`;
+    return withIdentifier ? `identifier "com.gator.server" and ${certificateRule}` : certificateRule;
+}
+
+// One part of an Apple Development build: an Apple Development certificate of the expected team,
+// only the hardened-runtime flag, and Apple's secure timestamp.
+function assertAppleDevelopmentSignature(metadata, description, teamId) {
+    assert.doesNotMatch(metadata, /^Signature=adhoc$/m, `${description} must not be ad-hoc signed`);
+    const firstAuthority = metadata.match(/^Authority=(.*)$/m)?.[1];
+    assert.ok(
+        firstAuthority?.startsWith("Apple Development:"),
+        `${description} must be signed with an Apple Development certificate`
+    );
+    assert.doesNotMatch(
+        metadata,
+        /^Authority=Developer ID Application:/m,
+        `${description} must not use a Developer ID certificate`
+    );
+    assert.equal(
+        metadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
+        teamId,
+        `${description} must use Team ID ${teamId}`
+    );
+    assert.match(
+        metadata,
+        /^CodeDirectory .*\bflags=0x0*10000\(runtime\)(?: |$)/m,
+        `${description} must use a CodeDirectory with only the runtime flag`
+    );
+    assertSecureTimestamp(metadata, description);
+}
+
+/**
+ * The designated requirement is the rule macOS stores with each privacy grant to recognise "the
+ * same app" later. An Apple Development build must have the rule that names the certificate, so a
+ * grant survives the next build. codesign prints a dotted identifier in quotes and a plain one
+ * without, and adds "# " when it works the rule out instead of reading it from the signature.
+ */
+export function appleDevelopmentDesignatedRequirementPattern(identifier) {
+    const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(
+        String.raw`^(?:# )?designated => identifier (?:"${escaped}"|${escaped}) and anchor apple generic and ` +
+            String.raw`certificate leaf\[subject\.CN\] = "Apple Development: [^"]+" and ` +
+            String.raw`certificate 1\[field\.1\.2\.840\.113635\.100\.6\.2\.1\] \/\* exists \*\/$`,
+        "m"
+    );
+}
+
+function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedTeamId, appleDevelopment } = {}) {
     runChecked(run, "packaged app signature verification failed", CODESIGN, [
         "--verify",
         "--deep",
@@ -1367,11 +1423,16 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
         "--verbose=2",
         app
     ]);
+    // With --deep, codesign tests -R against the outer app only. So in --local-apple-development mode
+    // each part also gets its own -R check below.
+    const appRequirement = appleDevelopment
+        ? appleDevelopmentRequirement({ ...appleDevelopment, withIdentifier: true })
+        : 'identifier "com.gator.server"';
     runChecked(run, "packaged app identifier verification failed", CODESIGN, [
         "--verify",
         "--deep",
         "--strict",
-        '-R=identifier "com.gator.server"',
+        `-R=${appRequirement}`,
         app
     ]);
     const metadata = readCodeSignatureMetadata(run, app, "packaged app");
@@ -1379,14 +1440,37 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
     assertHardenedRuntime(metadata, "packaged app");
 
     const developerIdSigned = /^Authority=Developer ID Application:/m.test(metadata);
-    const expectedAppEntitlements = developerIdSigned
-        ? EXPECTED_DEVELOPER_ID_APP_ENTITLEMENTS
-        : EXPECTED_LOCAL_APP_ENTITLEMENTS;
+    const expectedAppEntitlements = appleDevelopment
+        ? EXPECTED_LOCAL_APPLE_DEVELOPMENT_APP_ENTITLEMENTS
+        : developerIdSigned
+          ? EXPECTED_DEVELOPER_ID_APP_ENTITLEMENTS
+          : EXPECTED_LOCAL_APP_ENTITLEMENTS;
     const outerTeamIdentifier = metadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim();
-    const outerCertificateSha1 = developerIdSigned
-        ? readCodeSigningCertificateSha1(run, app, "Developer ID packaged app")
-        : undefined;
-    if (developerIdSigned) {
+    let outerCertificateSha1;
+    if (appleDevelopment) {
+        // --local-apple-development names the exact certificate; it is never guessed from the app.
+        assertAppleDevelopmentSignature(metadata, "Apple Development packaged app", appleDevelopment.teamId);
+        outerCertificateSha1 = readCodeSigningCertificateSha1(run, app, "Apple Development packaged app");
+        assert.equal(
+            outerCertificateSha1,
+            appleDevelopment.certificateSha1,
+            "Apple Development packaged app is not signed with the expected certificate"
+        );
+        const designatedRequirement = String(
+            runChecked(run, "packaged app designated requirement inspection failed", CODESIGN, [
+                "--display",
+                "--requirements",
+                "-",
+                app
+            ])
+        );
+        assert.match(
+            designatedRequirement,
+            appleDevelopmentDesignatedRequirementPattern("com.gator.server"),
+            "packaged app designated requirement must name its Apple Development certificate"
+        );
+    } else if (developerIdSigned) {
+        outerCertificateSha1 = readCodeSigningCertificateSha1(run, app, "Developer ID packaged app");
         assert.ok(
             outerTeamIdentifier && outerTeamIdentifier !== "not set",
             "Developer ID packaged app signature must expose a Team ID"
@@ -1414,12 +1498,18 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
     let messagesHelperSignature;
     let messagesHelperSha256;
     for (const [relative, policy] of EXPECTED_NESTED_ENTITLEMENT_POLICIES) {
+        // The Messages helper stays ad-hoc in every local build, so it never gets the certificate rule.
+        const requirementArguments =
+            appleDevelopment && relative !== MESSAGES_HELPER_PACKAGED_PATH
+                ? [`-R=${appleDevelopmentRequirement({ ...appleDevelopment, withIdentifier: false })}`]
+                : [];
         const inspectComponent = executable => {
             const description = `packaged component ${relative}`;
             runChecked(run, `${description} signature verification failed`, CODESIGN, [
                 "--verify",
                 "--strict",
                 "--verbose=2",
+                ...requirementArguments,
                 executable
             ]);
             const componentMetadata = readCodeSignatureMetadata(run, executable, description);
@@ -1436,10 +1526,19 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
                 );
                 assertSecureTimestamp(componentMetadata, `Developer ID packaged component ${relative}`);
             }
-            // In an ad-hoc app every part except the Messages helper must be ad-hoc too. The helper
-            // has its own checks below.
-            if (!developerIdSigned && relative !== MESSAGES_HELPER_PACKAGED_PATH) {
-                assertLocalAdhocSignature(componentMetadata, `local ${description}`);
+            // Every part except the Messages helper is signed like the app: Developer ID (checked
+            // just above), the exact Apple Development certificate, or ad-hoc. The helper has its own
+            // checks below.
+            if (relative !== MESSAGES_HELPER_PACKAGED_PATH) {
+                if (appleDevelopment) {
+                    assertAppleDevelopmentSignature(
+                        componentMetadata,
+                        `Apple Development ${description}`,
+                        appleDevelopment.teamId
+                    );
+                } else if (!developerIdSigned) {
+                    assertLocalAdhocSignature(componentMetadata, `local ${description}`);
+                }
             }
             if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
                 assert.match(
@@ -1523,6 +1622,14 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
         if (requireDeveloperId) {
             assertSecureTimestamp(helperMetadata, `production packaged helper ${relative}`);
         }
+        if (appleDevelopment) {
+            assert.equal(
+                helperMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
+                appleDevelopment.teamId,
+                `Apple Development packaged helper must use Team ID ${appleDevelopment.teamId}: ${relative}`
+            );
+            assertSecureTimestamp(helperMetadata, `Apple Development packaged helper ${relative}`);
+        }
     }
     for (const [relativeDirectory, expectedExecutable] of REVIEWED_HELPER_EXECUTABLE_DIRECTORIES) {
         assert.deepEqual(
@@ -1538,6 +1645,23 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
             outerCertificateSha1,
             "Developer ID packaged Messages helper must use the outer app signing certificate"
         );
+    }
+    if (appleDevelopment) {
+        // The same 7-key shape the signer seals into the helper record and the runtime accepts.
+        return {
+            developerIdSigned,
+            outerSignature: {
+                kind: "apple-development",
+                identifier: "com.gator.server",
+                teamIdentifier: outerTeamIdentifier,
+                certificateSha1: outerCertificateSha1,
+                hardenedRuntime: true,
+                verification: "valid",
+                secureTimestamp: true
+            },
+            messagesHelperSignature,
+            messagesHelperSha256
+        };
     }
     return {
         developerIdSigned,
@@ -2171,7 +2295,9 @@ export function verifyPackagedApp(
         hostArchitecture = process.arch,
         notice = console.warn,
         production = false,
-        expectedTeamId
+        localAppleDevelopment = false,
+        expectedTeamId,
+        expectedCertificateSha1
     } = {}
 ) {
     assert.ok(fs.existsSync(releasesDir), `package output directory does not exist: ${releasesDir}`);
@@ -2185,18 +2311,53 @@ export function verifyPackagedApp(
     assert.equal(typeof hostArchitecture, "string", "hostArchitecture must be a Node architecture name");
     assert.equal(typeof notice, "function", "notice must be a function");
     assert.equal(typeof production, "boolean", "production must be a boolean");
+    assert.equal(typeof localAppleDevelopment, "boolean", "localAppleDevelopment must be a boolean");
+    assert.ok(
+        !(production && localAppleDevelopment),
+        "production and local Apple Development verification cannot be combined"
+    );
     if (production) {
         assert.match(expectedTeamId, /^[A-Z0-9]{10}$/, "production verification requires an exact Developer Team ID");
+        assert.equal(
+            expectedCertificateSha1,
+            undefined,
+            "--certificate-sha1 is valid only with local Apple Development verification"
+        );
+    } else if (localAppleDevelopment) {
+        assert.match(
+            expectedTeamId,
+            /^[A-Z0-9]{10}$/,
+            "local Apple Development verification requires an exact Team ID"
+        );
+        assert.match(
+            expectedCertificateSha1,
+            /^[0-9A-F]{40}$/,
+            "local Apple Development verification requires the exact certificate SHA-1 in capital letters"
+        );
     } else {
-        assert.equal(expectedTeamId, undefined, "--team-id is valid only with production verification");
+        assert.equal(
+            expectedTeamId,
+            undefined,
+            "--team-id is valid only with production or local Apple Development verification"
+        );
+        assert.equal(
+            expectedCertificateSha1,
+            undefined,
+            "--certificate-sha1 is valid only with local Apple Development verification"
+        );
     }
+    // All three signature passes below check the same identity.
+    const signatureOptions = {
+        requireDeveloperId: production,
+        expectedTeamId,
+        appleDevelopment: localAppleDevelopment
+            ? { teamId: expectedTeamId, certificateSha1: expectedCertificateSha1 }
+            : undefined
+    };
 
     // Authenticate the sealed bundle before parsing archive-controlled metadata. The same complete
     // policy is checked again after inspection to detect any concurrent mutation.
-    const initialSignaturePolicy = verifySignaturePolicy(run, app, {
-        requireDeveloperId: production,
-        expectedTeamId
-    });
+    const initialSignaturePolicy = verifySignaturePolicy(run, app, signatureOptions);
 
     const appKey = path.resolve(app);
     assert.equal(APP_ARCHIVE_VIEWS.has(appKey), false, "packaged app archive inspection is already active");
@@ -2264,10 +2425,7 @@ export function verifyPackagedApp(
             );
         }
 
-        const signaturePolicy = verifySignaturePolicy(run, app, {
-            requireDeveloperId: production,
-            expectedTeamId
-        });
+        const signaturePolicy = verifySignaturePolicy(run, app, signatureOptions);
         assert.deepEqual(
             signaturePolicy,
             initialSignaturePolicy,
@@ -2388,10 +2546,7 @@ export function verifyPackagedApp(
         // All later checks read signed resources. Authenticate the complete bundle one final time
         // so a concurrent replacement after the earlier policy check cannot be returned as a
         // successfully verified package.
-        const finalSignaturePolicy = verifySignaturePolicy(run, app, {
-            requireDeveloperId: production,
-            expectedTeamId
-        });
+        const finalSignaturePolicy = verifySignaturePolicy(run, app, signatureOptions);
         assert.equal(
             finalSignaturePolicy.messagesHelperSha256,
             verifiedMessagesHelper?.sha256,
