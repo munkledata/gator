@@ -291,7 +291,7 @@ bash swap.sh "$VERSION" <release commit, at least its first 8 characters>
 
 Before anything moves, it checks again that no Gator process runs and nothing listens on ports
 1235 and 8099, and that the staged app's signature and build metadata (version, commit, clean
-source) are right. Two more checks protect Gator's privacy grants:
+source) are right. Two more checks protect Gator's privacy grants, with these refusals:
 
 - `refusing: the staged app is not signed with the owner's Apple Development certificate …`: the
   staged app is ad-hoc (for example a `package:smoke` build) or signed by someone else.
@@ -389,9 +389,17 @@ The AMFI-on window is needed only when a grant that Gator actually uses is missi
 
 If the test message does not arrive, wait a minute and send one more, because Messages may still be
 restarting. If that one does not arrive either, roll back (step 12): a build that cannot send must
-not stay installed. Then find the reason in bbd.log before changing anything. A missing Automation
-grant ("Gator wants access to control Messages") is one possible reason, and only the AMFI-on window
-can add it.
+not stay installed. Then find the reason in bbd.log and get it reviewed before changing anything.
+
+A missing Automation grant ("Gator wants access to control Messages") is one possible reason. Only
+the AMFI-on window can add it, and the window needs a signed build installed. So if that is the
+reason, do the next signed deploy and the window in one visit at the Mac:
+
+- build that deploy as a new version, because swap.sh refuses to reuse a deploy folder that was
+  rolled back;
+- run its steps 1 to 9, and at its step 10 skip the rollback for this one reason;
+- start the window at its step 1 right away. Sending stays down from the swap until the window's
+  step 7.
 
 Grants made for a signed build keep working after later signed deploys, because macOS ties each
 grant to the app's designated requirement, which names the certificate rather than one build's code.

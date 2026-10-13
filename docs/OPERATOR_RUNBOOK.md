@@ -532,14 +532,14 @@ the cause, then quit and reopen Gator (or use **Debug & Logs → Manage → Full
 | `read-path` | `message sync is unavailable` | The message-sync stream for phones is off. Reading and delivering messages still work, and Gator retries on every poll. If it lasts more than a minute, quit and reopen Gator. If the line comes back after that, run `ls -l "$HOME/Library/Application Support/gator-server/message-state-witness/anchor.json"`: it must be one normal file you own, with link count 1, under 1 KB. Only if it is a link, has a link count above 1, belongs to another user, or is larger: quit Gator, move it into a dated backup folder, and reopen. Phones then re-sync their message history once. Do not move it for any other reason (see [Synchronization after an application-state restore](#synchronization-after-an-application-state-restore)). |
 | `read-path` | `read path: cursor.json could not be used` | Gator skipped messages already in `chat.db` instead of sending them again. Messages that arrived while it was off, or in its first few seconds after starting, were not pushed or sent to webhooks (phones still fetch them on their next sync). Nothing to fix unless `read path: cursor.json could not be saved` follows (see the next row). A missing `cursor.json` is handled the same way and logs `read path: no saved cursor.json` instead (normal on a new install), so deleting `cursor.json` never helps. |
 | `read-path` | `read path: cursor.json could not be saved` | Gator cannot save its place in `chat.db`, usually because the disk is full. New messages are still sent once each, but if Gator restarts before this clears, the messages since the last save are sent once more. If `cursor.json` was never saved (for example a new install on a full disk), a restart skips them instead, as for a missing file. Free disk space. Otherwise quit Gator, then in the data folder (`~/Library/Application Support/gator-server`) run `cp cursor.json cursor.json.new && mv cursor.json.new cursor.json` (fixes a second hard link) or `sudo chown "$USER" cursor.json` (fixes another owner), and reopen. Gator retries on every poll and logs `read path: cursor.json saved again` when it clears. |
-| `chat-database` and `read-path` (Unhealthy) | `backend: read path degraded; source=chat-database` | `outcome=unavailable`: Gator could not open `chat.db`. Grant Full Disk Access, then reopen Gator. `outcome=unreadable`: Gator opened `chat.db` but could not read it. Quit and reopen Gator; if it repeats, keep the logs and report it. Never edit `chat.db`. |
+| `chat-database` and `read-path` (Unhealthy) | `backend: read path degraded; source=chat-database` | `outcome=unavailable`: Gator could not open `chat.db`. Grant Full Disk Access, then reopen Gator. On a Mac that boots with `amfi_get_out_of_my_way=1`, do not change Full Disk Access: keep the logs and get it reviewed (see [One-time AMFI-on window for privacy grants](#one-time-amfi-on-window-for-privacy-grants)). `outcome=unreadable`: Gator opened `chat.db` but could not read it. Quit and reopen Gator; if it repeats, keep the logs and report it. Never edit `chat.db`. |
 | `application-database` | `config vault` | Saved credentials are locked, so features that need them (for example push, DDNS, zrok and SMB) and credential changes stop working. Unlock the login Keychain, then quit and reopen Gator. See [macOS Keychain failure](#macos-keychain-failure). |
 | `send-idempotency` | `send history:` | The line names the file; the other file keeps working. `send-idempotency.db`: sends from phones are refused (the phone shows an error) until it is fixed; receiving messages and pushes still work. `scheduled-send-idempotency.db`: scheduled messages wait (they stay pending, and `scheduler: paused because` follows) and all overdue ones send right after the fix, so first check **Scheduled Messages** and delete any that should no longer go out, while Gator still runs. Gator opens these files only when it starts, so quit and reopen Gator after any fix below. Fix anything the step 2 checks of [Gator won't start](#gator-wont-start) found first. Then go by the line's code. `sqlite=SQLITE_BUSY` or `SQLITE_LOCKED`, `SQLITE_FULL` or `code=ENOSPC`, and `SQLITE_READONLY`, `code=EACCES` or `code=EPERM`: the same fixes as the `settings` row of [Gator won't start](#gator-wont-start), for the named file. No code, right after installing an older Gator: reinstall the newer one. Otherwise, in the data folder (`~/Library/Application Support/gator-server`) run `ls -l send-idempotency.db scheduled-send-idempotency.db`. If the link count (the second column) is above 1 for the named file, quit Gator, run `cp send-idempotency.db send-idempotency.db.new && mv send-idempotency.db.new send-idempotency.db` (for the scheduled file, put `scheduled-` in front of each name), and reopen. This keeps the send history. Only if none of this applies, treat it as a damaged file (for example `sqlite=SQLITE_CORRUPT`): quit Gator, move only the named file and its `-journal` file, if there is one, into a new dated folder (do not delete them), leave the other file where it is, and reopen. Gator then forgets which recent sends it already handled, so a phone that retries one could send it twice (for the scheduled file, a scheduled message that was interrupted mid-send could go out twice). Check in Messages before resending anything a phone shows as failed. |
 | `webhook-dispatcher` | `webhooks: startup checks did not finish` | Stored webhooks are unchanged, but webhooks may not send. Unlock the Keychain (or quit other apps that hold `config.db` open), then quit and reopen Gator. |
 | `webhook-dispatcher` | `webhook delivery failed` | At least one webhook's latest delivery failed, usually because its receiver answered with something other than HTTP 2xx (for example 401 after a token change) or could not be reached. A legacy URL that **API & Webhooks** marks as blocked fails every time. Gator does not say which webhook it is: on **API & Webhooks**, look for a row marked as blocked, or one whose **Last delivered** is **Never** or has stopped moving. Fix the receiver or the URL, or delete the webhook. The row recovers by itself: each webhook that accepts a delivery again logs `webhook delivery recovered` (`failing_webhooks=` counts the ones still failing), and a deleted webhook stops counting at the next event. Restarting Gator only hides the problem: Gator forgets which webhooks failed, so the row shows Healthy until the next event sent to a broken webhook fails again. |
 | (none; often with `application-database`) | `webhook store list failed` | Saved webhooks could not be read, so events are not sent to webhooks. Logged once; `webhook store list recovered` follows when it clears. Usually the login Keychain is locked: unlock it, and if the line does not clear, quit and reopen Gator. |
 | `notification-warm-up` | `push: saved device credentials could not be read` or `push: the saved server installation id could not be read` | A row in `config.db` is damaged, so pushes are paused (or V3 encrypted pushes are skipped). Gator checks again on every push and logs a `... can be read again` line when it clears. Until then, **Devices → Send Test Notification** may wrongly say that no devices are registered. If it does not clear, quit Gator and restore the latest offline application-state backup. Never edit `config.db` while Gator runs. |
-| `upload-staging-sweeper` | `upload staging check failed` | Attachment sends may be refused. Usually a staging folder holds an extra item, often a Finder `.DS_Store`. Quit Gator, open `~/Library/Containers/com.apple.MobileSMS/Data/Library/Application Support/bluebubbles-helper/uploads/gator-server`, remove only the extra item from the `gator-upload-*` or `gator-icon-*` folder (each may hold only one file), and reopen. If the folder cannot be created at all, grant Full Disk Access. Gator re-checks every 5 minutes and logs `upload staging check passed` when it clears. |
+| `upload-staging-sweeper` | `upload staging check failed` | Attachment sends may be refused. Usually a staging folder holds an extra item, often a Finder `.DS_Store`. Quit Gator, open `~/Library/Containers/com.apple.MobileSMS/Data/Library/Application Support/bluebubbles-helper/uploads/gator-server`, remove only the extra item from the `gator-upload-*` or `gator-icon-*` folder (each may hold only one file), and reopen. If the folder cannot be created at all, grant Full Disk Access (on a Mac that boots with `amfi_get_out_of_my_way=1`, keep the logs and get it reviewed instead). Gator re-checks every 5 minutes and logs `upload staging check passed` when it clears. |
 | `private-api-helper-injector` | `helper injection paused after repeated crashes` | Messages crashed five times in a row at launch with the helper. Gator tries again after 30 seconds, 2 minutes and 10 minutes. If `helper injection disabled for this run` follows, quit and reopen Gator. If this keeps happening after a macOS update, the helper needs an update. |
 | (stays Healthy) | `scheduler: stored scheduled messages could not be read and are skipped` | Some scheduled messages saved by an older version cannot be read. They are hidden and never sent; the others keep sending. Remove them with **Scheduled Messages → Delete All** (this also removes the valid ones), or leave them. |
 | (stays Healthy) | `scheduler: a due message waits` | Attachment uploads or the send history were busy when a scheduled message came due, so nothing was sent yet. Gator tries again every 15 seconds for up to 15 minutes after its time, then marks it failed. A later scheduled message to the same chat may go out before it. Nothing to do unless it ends up failed; then send it again. |
@@ -1565,7 +1565,9 @@ names the certificate holder rather than one build's code. An ad-hoc build, a ce
 different name, or a move to Developer ID changes the requirement, so the grant stops applying. It
 stays stored, and is expected to apply again when a build with the old requirement returns (not
 yet tested). Every ad-hoc build counts as a new app, so a window spent on one is wasted at the next
-install.
+install. If a signed build was rolled back because it could not send without the Automation grant,
+install the next signed build at the start of the same visit and then begin at step 1; sending stays
+down from that install until step 7.
 
 Run the commands below in bash (type `bash` first in each Terminal window). Before the window:
 
@@ -1633,7 +1635,8 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
    `ps -axww -o pid=,comm= | grep -F /Applications/Gator.app/` must print nothing. Restart from the
    Apple menu, unlock FileVault at the keyboard, and log in.
 5. **Check that AMFI is on.** `sysctl -n kern.bootargs` must not contain `amfi_get_out_of_my_way`.
-   If it does, the change did not take: go to step 10, restore, and stop.
+   If it does, the change did not take: go to step 10 and restore. Then, without restarting (AMFI is
+   still off), run `open /Applications/Gator.app`, do the step 12 checks, and stop.
 6. **Open Gator** with `open /Applications/Gator.app`, then menu bar icon → Open Gator. Expect
    dialogs within seconds, and answer each from the card. For example, about 5 seconds after Gator
    starts Messages, it asks System Events to hide the Messages window. While AMFI is on, the
@@ -1665,8 +1668,11 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
       existing chat. If "Gator wants access to control Messages" appears, click **OK** within 30
       seconds. After 30 seconds Gator gives up and marks that send's outcome as unknown: never
       resend it; write a new one. If the message does not arrive and no dialog appeared, wait a
-      minute (Messages may be restarting) and send one more new message. If that also fails, note
-      it and carry on; step 12 tests sending again.
+      minute (Messages may be restarting) and send one more new message. If that also fails with no
+      dialog, an earlier answer may be stored: run `tccutil reset AppleEvents com.gator.server` (safe
+      now, because AMFI is on; it also clears Gator's System Events answer, so answer that dialog
+      again from the card), send one new message, and click **OK**. If it still fails, note it and
+      carry on; step 12 tests sending again.
     - **Any other dialog:** answer from the card.
 8. **Check before restoring.** If you granted Contacts, **System Settings → Privacy & Security →
    Contacts** shows Gator switched on, and the dashboard says **Authorized**. The tccd log command
@@ -1708,23 +1714,28 @@ title first. Prompts raised inside Messages may also appear as coming from Gator
     Whether a grant made with AMFI on keeps working once AMFI is off again has not been tested yet,
     so this step is that test. If a grant that worked during the window no longer works (Contacts
     was **Authorized** in step 8 but is not now, or a test message arrived in step 7 but a new one
-    does not arrive now), do not press Request Permission, do not run `tccutil`, and do not switch
-    anything in System Settings. Save the evidence, finish the other checks, and get it reviewed
-    before trying anything else:
+    does not arrive now), or `chat-database` is still Unhealthy, do not press Request Permission, do
+    not run `tccutil`, and do not switch anything in System Settings, Full Disk Access included. Save
+    the evidence, finish the other checks, and get it reviewed before trying anything else:
 
     ```bash
     /usr/bin/log show --info --last 15m --style compact --predicate 'process == "tccd"' | grep -E 'AddressBook|AppleEvents|Failed to match|prompt policy' > "$HOME/amfi-window-tccd.txt"
     wc -l "$HOME/amfi-window-tccd.txt"
     ```
 
-    Gator then works as it did before the window, without that grant. Leave AMFI off for now, and
-    treat running the server with AMFI on as its own, separately tested change.
+    If only Contacts stopped working, Gator works as it did before the window, just without the
+    Mac's contact names. Sending is different. If the test message does not arrive (whether or not
+    one arrived in step 7), wait a minute and send one more; if that also fails, quit and reopen
+    Gator once and send another. If it still fails, the server cannot send: treat it as an outage,
+    roll back to the previous build if one is kept, and get help at once. Either way, leave AMFI off
+    for now, and treat running the server with AMFI on as its own, separately tested change.
 
 If macOS itself does not start normally after step 4 or step 11, hold the power button until the
 startup options appear, choose **Options**, and enter the administrator password. Open **Utilities
 → Terminal**, run `nvram boot-args="<the value written on paper in step 1>"` (this is expected to
 work from Recovery on Apple silicon), and restart. Never run `csrutil enable` or `csrutil clear`
-there.
+there. After the restart, unlock FileVault, log in, run `open /Applications/Gator.app`, and do the
+step 12 checks.
 
 ## macOS Keychain failure
 
