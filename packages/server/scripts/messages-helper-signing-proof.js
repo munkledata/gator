@@ -290,6 +290,29 @@ function assertMessagesHelperContentProof(proof) {
     return proof;
 }
 
+/**
+ * Sign one Messages helper file in place with the canonical local ad-hoc signature. The content
+ * proof below uses this same command to normalize signatures, and the local-apple-development
+ * signer uses it to keep the packaged helper ad-hoc.
+ */
+function signMessagesHelperAdhoc(target, { run = execFileSync, env = process.env } = {}) {
+    run(
+        CODESIGN,
+        [
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            "BlueBubblesHelper",
+            "--options",
+            "runtime",
+            "--timestamp=none",
+            target
+        ],
+        { stdio: "pipe", env: minimalChildProcessEnv(env) }
+    );
+}
+
 /** Normalize only signing differences on private copies, then require byte-for-byte canonical parity. */
 function proveMessagesHelperContentEquivalent(sourceBytes, finalBytes, { run = execFileSync, env = process.env } = {}) {
     const source = copyBoundedBuffer(sourceBytes, "source Messages helper");
@@ -306,24 +329,8 @@ function proveMessagesHelperContentEquivalent(sourceBytes, finalBytes, { run = e
         fs.mkdirSync(path.dirname(finalPath), { mode: 0o700 });
         fs.writeFileSync(sourcePath, source, { flag: "wx", mode: 0o700 });
         fs.writeFileSync(finalPath, final, { flag: "wx", mode: 0o700 });
-        const canonicalize = target =>
-            run(
-                CODESIGN,
-                [
-                    "--force",
-                    "--sign",
-                    "-",
-                    "--identifier",
-                    "BlueBubblesHelper",
-                    "--options",
-                    "runtime",
-                    "--timestamp=none",
-                    target
-                ],
-                { stdio: "pipe", env: minimalChildProcessEnv(env) }
-            );
-        canonicalize(sourcePath);
-        canonicalize(finalPath);
+        signMessagesHelperAdhoc(sourcePath, { run, env });
+        signMessagesHelperAdhoc(finalPath, { run, env });
 
         const canonicalSource = readStableRegularFileSnapshot(root, sourceRelative, {
             description: "canonical source Messages helper"
@@ -355,4 +362,5 @@ exports.MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM = MESSAGES_HELPER_CONTENT_PROOF_
 exports.assertMessagesHelperContentProof = assertMessagesHelperContentProof;
 exports.proveMessagesHelperContentEquivalent = proveMessagesHelperContentEquivalent;
 exports.readStableRegularFileSnapshot = readStableRegularFileSnapshot;
+exports.signMessagesHelperAdhoc = signMessagesHelperAdhoc;
 exports.withPrivateMessagesHelperCopy = withPrivateMessagesHelperCopy;

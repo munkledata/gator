@@ -1,6 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import fs, { readFileSync } from "node:fs";
@@ -26,7 +26,8 @@ const {
 const {
     MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM,
     proveMessagesHelperContentEquivalent,
-    readStableRegularFileSnapshot
+    readStableRegularFileSnapshot,
+    signMessagesHelperAdhoc
 } = require("../packages/server/scripts/messages-helper-signing-proof.js");
 const REVIEWED_MESSAGES_HELPER = fileURLToPath(
     new URL("../packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib", import.meta.url)
@@ -34,6 +35,17 @@ const REVIEWED_MESSAGES_HELPER = fileURLToPath(
 const MESSAGES_HELPER_SOURCE_SIZE = 601520;
 const MESSAGES_HELPER_SOURCE_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3";
 const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+// The one canonical ad-hoc command for the Messages helper, without its final file argument.
+const CANONICAL_HELPER_ADHOC_ARGS = [
+    "--force",
+    "--sign",
+    "-",
+    "--identifier",
+    "BlueBubblesHelper",
+    "--options",
+    "runtime",
+    "--timestamp=none"
+];
 const temporaryRoots = [];
 
 afterEach(() => {
@@ -1018,6 +1030,60 @@ test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds ins
     const daemonPackage = JSON.parse(readFileSync(new URL("../packages/bbd/package.json", import.meta.url), "utf8"));
     assert.equal(daemonPackage.dependencies["better-sqlite3"], "13.0.3");
 });
+
+test("the content proof and the helper pre-sign share one ad-hoc codesign command", () => {
+    const env = {
+        PATH: "/usr/bin:/bin",
+        GATOR_SIGN_ID: "must-not-reach-codesign",
+        CSC_LINK: "must-not-reach-codesign"
+    };
+    const record = calls => (command, args, options) => calls.push({ command, args: [...args], options });
+    const proofCalls = [];
+    const helperBytes = fs.readFileSync(REVIEWED_MESSAGES_HELPER);
+    proveMessagesHelperContentEquivalent(helperBytes, helperBytes, { env, run: record(proofCalls) });
+    const presignCalls = [];
+    const target = path.join(os.tmpdir(), "Gator.app/Contents/Resources/BlueBubblesHelper.dylib");
+    signMessagesHelperAdhoc(target, { env, run: record(presignCalls) });
+
+    assert.equal(proofCalls.length, 2, "the proof canonicalizes the source and the final copy");
+    assert.equal(presignCalls.length, 1);
+    assert.equal(presignCalls[0].args.at(-1), target);
+    for (const call of [...proofCalls, ...presignCalls]) {
+        assert.equal(call.command, "/usr/bin/codesign");
+        assert.deepEqual(call.args.slice(0, -1), CANONICAL_HELPER_ADHOC_ARGS);
+        assert.deepEqual(call.options, { stdio: "pipe", env: { PATH: "/usr/bin:/bin" } });
+    }
+});
+
+test(
+    "real macOS: the helper pre-sign gives a copy of the tracked helper the canonical ad-hoc signature",
+    { skip: process.platform !== "darwin" },
+    () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-real-helper-presign-"));
+        temporaryRoots.push(root);
+        const helper = path.join(root, "BlueBubblesHelper.dylib");
+        fs.copyFileSync(REVIEWED_MESSAGES_HELPER, helper);
+        fs.chmodSync(helper, 0o700);
+
+        // Ad-hoc only (--sign -), on a temporary copy. No certificate or keychain is involved.
+        signMessagesHelperAdhoc(helper);
+
+        const display = spawnSync("/usr/bin/codesign", ["-d", "--verbose=4", helper], { encoding: "utf8" });
+        assert.equal(display.status, 0, display.stderr);
+        const details = `${display.stdout}\n${display.stderr}`;
+        assert.match(details, /^Identifier=BlueBubblesHelper$/m);
+        assert.match(details, /^Signature=adhoc$/m);
+        assert.match(details, /^CodeDirectory\b.*\bflags=0x10002\(adhoc,runtime\)\s/m);
+        assert.match(details, /^TeamIdentifier=not set$/m);
+        assert.doesNotMatch(details, /^Authority=/m);
+        assert.doesNotMatch(details, /^Timestamp=/m);
+        const entitlements = spawnSync("/usr/bin/codesign", ["-d", "--entitlements", "-", helper], {
+            encoding: "utf8"
+        });
+        assert.equal(entitlements.status, 0, entitlements.stderr);
+        assert.equal(entitlements.stdout, "", "the ad-hoc helper must carry no entitlements");
+    }
+);
 
 test(
     "real macOS canonical signing proves signature-only equality and rejects a code mutation",
