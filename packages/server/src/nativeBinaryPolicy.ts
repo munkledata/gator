@@ -572,9 +572,13 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         transform.outerSignature.hardenedRuntime === true &&
         transform.outerSignature.verification === "valid" &&
         transform.outerSignature.secureTimestamp === true;
-    // Local packaging may normalize only the signature so AMFI can validate an anonymous snapshot.
-    // The signer and package verifier independently recompute content parity and inspect the actual
-    // ad-hoc outer/helper signatures. This sealed record grants no Developer-ID release admission.
+    // Local packaging changes only the Messages helper's signature, never its code, and that signature
+    // is always ad-hoc so AMFI can validate an anonymous snapshot. The outer app is either ad-hoc (the
+    // local-compatible profile) or signed with an Apple Development certificate (the
+    // local-apple-development profile). Startup never inspects the real signatures, only this sealed
+    // record of them: the signer and package verifier inspect the signatures and recompute content
+    // parity, and the package verifier pins the exact certificate. This sealed record grants no
+    // Developer-ID release admission.
     const localAdhocResigned =
         transform?.kind === PRIVATE_API_HELPER_LOCAL_PACKAGING_TRANSFORM &&
         Object.keys(transform).sort().join(",") ===
@@ -594,14 +598,31 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         emptyPackagedEntitlements &&
         transform.signature.verification === "valid" &&
         transform.signature.secureTimestamp === false &&
-        Object.keys(transform.outerSignature ?? {})
+        // Outer app, local-compatible profile: ad-hoc, so it has no Team ID, certificate or timestamp.
+        ((Object.keys(transform.outerSignature ?? {})
             .sort()
             .join(",") === "hardenedRuntime,identifier,kind,secureTimestamp,verification" &&
-        transform.outerSignature?.kind === "adhoc" &&
-        transform.outerSignature.identifier === PRIVATE_API_HELPER_OUTER_IDENTIFIER &&
-        transform.outerSignature.hardenedRuntime === true &&
-        transform.outerSignature.verification === "valid" &&
-        transform.outerSignature.secureTimestamp === false;
+            transform.outerSignature?.kind === "adhoc" &&
+            transform.outerSignature.identifier === PRIVATE_API_HELPER_OUTER_IDENTIFIER &&
+            transform.outerSignature.hardenedRuntime === true &&
+            transform.outerSignature.verification === "valid" &&
+            transform.outerSignature.secureTimestamp === false) ||
+            // Outer app, local-apple-development profile: certificate-signed and timestamped. Only the
+            // format of the Team ID and certificate SHA-1 is checked here, so renewing the certificate
+            // needs no change to this code.
+            (Object.keys(transform.outerSignature ?? {})
+                .sort()
+                .join(",") ===
+                "certificateSha1,hardenedRuntime,identifier,kind,secureTimestamp,teamIdentifier,verification" &&
+                transform.outerSignature?.kind === "apple-development" &&
+                transform.outerSignature.identifier === PRIVATE_API_HELPER_OUTER_IDENTIFIER &&
+                typeof transform.outerSignature.teamIdentifier === "string" &&
+                /^[A-Z0-9]{10}$/u.test(transform.outerSignature.teamIdentifier) &&
+                typeof transform.outerSignature.certificateSha1 === "string" &&
+                /^[0-9A-F]{40}$/u.test(transform.outerSignature.certificateSha1) &&
+                transform.outerSignature.hardenedRuntime === true &&
+                transform.outerSignature.verification === "valid" &&
+                transform.outerSignature.secureTimestamp === true));
     if (!sourcePreserved && !developerIdResigned && !localAdhocResigned) {
         throw new NativeBinaryIntegrityError(
             "PROVENANCE_UNTRUSTED",

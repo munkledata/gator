@@ -516,6 +516,93 @@ test("local helper admission rejects incomplete proofs, mixed signing profiles, 
     }
 });
 
+// The local-apple-development profile reuses the local-adhoc-resign-v1 record: the Messages helper
+// stays ad-hoc, and only the outer app is signed with an Apple Development certificate.
+const OUTER_TEAM_ID = "L7FS2LN3TW";
+const OUTER_CERTIFICATE_SHA1 = "250D123DD98D8292B2CB88D9224F9CF88496494D";
+
+function localAppleDevelopmentPrivateApiFixture() {
+    const current = localAdhocPrivateApiFixture();
+    current.document.files[0].packagingTransform.outerSignature = {
+        kind: "apple-development",
+        identifier: "com.gator.server",
+        teamIdentifier: OUTER_TEAM_ID,
+        certificateSha1: OUTER_CERTIFICATE_SHA1,
+        hardenedRuntime: true,
+        verification: "valid",
+        secureTimestamp: true
+    };
+    fs.writeFileSync(current.manifest, JSON.stringify(current.document));
+    return current;
+}
+
+test("Private API helper verification accepts an Apple Development outer app around the ad-hoc helper", () => {
+    const current = localAppleDevelopmentPrivateApiFixture();
+    const verified = verifyPrivateApiHelper(current.manifest, current.binary);
+    assert.equal(verified.sha256, sha256(fs.readFileSync(current.binary)));
+    assert.equal(verified.packagingTransform.kind, "local-adhoc-resign-v1", "the local helper record kind is reused");
+    assert.equal(verified.packagingTransform.outerSignature.kind, "apple-development");
+    assert.equal(verified.packagingTransform.signature.kind, "adhoc", "the Messages helper itself stays ad-hoc");
+    assert.equal(verified.sourceSignature.kind, "apple-development", "tracked source provenance remains intact");
+
+    const tampered = fs.readFileSync(current.binary);
+    tampered[64] ^= 1;
+    fs.writeFileSync(current.binary, tampered);
+    expectCode("PAYLOAD_HASH_MISMATCH", () => verifyPrivateApiHelper(current.manifest, current.binary));
+});
+
+test("local helper admission with an Apple Development outer app rejects near-miss records", () => {
+    const mutations = [
+        [
+            "outer without a secure timestamp",
+            entry => (entry.packagingTransform.outerSignature.secureTimestamp = false)
+        ],
+        ["7-key outer of kind adhoc", entry => (entry.packagingTransform.outerSignature.kind = "adhoc")],
+        ["7-key outer of kind developer-id", entry => (entry.packagingTransform.outerSignature.kind = "developer-id")],
+        ["7-key outer of kind certificate", entry => (entry.packagingTransform.outerSignature.kind = "certificate")],
+        ["missing outer Team ID", entry => delete entry.packagingTransform.outerSignature.teamIdentifier],
+        ["null outer Team ID", entry => (entry.packagingTransform.outerSignature.teamIdentifier = null)],
+        [
+            "lower-case outer Team ID",
+            entry => (entry.packagingTransform.outerSignature.teamIdentifier = OUTER_TEAM_ID.toLowerCase())
+        ],
+        [
+            "9-character outer Team ID",
+            entry => (entry.packagingTransform.outerSignature.teamIdentifier = OUTER_TEAM_ID.slice(0, 9))
+        ],
+        ["numeric outer Team ID", entry => (entry.packagingTransform.outerSignature.teamIdentifier = 1234567890)],
+        ["missing outer certificate", entry => delete entry.packagingTransform.outerSignature.certificateSha1],
+        ["null outer certificate", entry => (entry.packagingTransform.outerSignature.certificateSha1 = null)],
+        [
+            "lower-case outer certificate",
+            entry => (entry.packagingTransform.outerSignature.certificateSha1 = OUTER_CERTIFICATE_SHA1.toLowerCase())
+        ],
+        [
+            "39-character outer certificate",
+            entry => (entry.packagingTransform.outerSignature.certificateSha1 = OUTER_CERTIFICATE_SHA1.slice(0, 39))
+        ],
+        [
+            "outer certificate inside a list",
+            entry => (entry.packagingTransform.outerSignature.certificateSha1 = [OUTER_CERTIFICATE_SHA1])
+        ],
+        ["extra outer key", entry => (entry.packagingTransform.outerSignature.requirements = "anchor apple generic")],
+        ["wrong outer identifier", entry => (entry.packagingTransform.outerSignature.identifier = "other.app")],
+        ["missing outer hardening", entry => delete entry.packagingTransform.outerSignature.hardenedRuntime],
+        ["outer hardening off", entry => (entry.packagingTransform.outerSignature.hardenedRuntime = false)],
+        ["invalid outer signature", entry => (entry.packagingTransform.outerSignature.verification = "invalid")],
+        ["certificate-signed helper", entry => (entry.packagingTransform.signature.kind = "apple-development")],
+        ["helper Team ID", entry => (entry.packagingTransform.signature.teamIdentifier = OUTER_TEAM_ID)],
+        ["helper certificate", entry => (entry.packagingTransform.signature.certificateSha1 = OUTER_CERTIFICATE_SHA1)],
+        ["Developer-ID transform kind", entry => (entry.packagingTransform.kind = "developer-id-resign-v1")]
+    ];
+    for (const [label, mutate] of mutations) {
+        const current = localAppleDevelopmentPrivateApiFixture();
+        mutate(current.document.files[0]);
+        fs.writeFileSync(current.manifest, JSON.stringify(current.document));
+        expectCode("PROVENANCE_UNTRUSTED", () => verifyPrivateApiHelper(current.manifest, current.binary), label);
+    }
+});
+
 test("Private API helper verification rejects incomplete or mismatched Developer-ID transforms", () => {
     const mutations = [
         ["missing transform", entry => delete entry.packagingTransform],
