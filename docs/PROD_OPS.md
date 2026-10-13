@@ -103,8 +103,8 @@ GATOR_SIGN_ID=250D123DD98D8292B2CB88D9224F9CF88496494D caffeinate -i npm run pac
 The last step of `package:local-signed` checks the packaged app against this exact certificate and
 Team ID, and ends with `verified packaged app: …/Gator.app`. If the build was cut off or the Mac
 slept, run the build line again before using anything in `releases/`. Never deploy a
-`package:smoke` build: it is ad-hoc, so it would lose the grants (the one exception is the
-emergency path in step 8).
+`package:smoke` build: it is ad-hoc, so it would lose any grant made for the signed build (the one
+exception is the emergency path in step 8).
 
 codesign uses the certificate's private key for every signed file, about 280 to 300 times per
 build, so macOS may ask for it. Read each dialog's title before you click:
