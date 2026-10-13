@@ -45,10 +45,12 @@ acceptance remain pending.
 Local packages are never notarized and are not production evidence. `npm run package:smoke` and
 `npm run build:equivalence` use an explicit ad-hoc identity. `npm run package:local-signed` signs
 with one exact Apple Development certificate, named by its SHA-1 in `GATOR_SIGN_ID` (no identity is
-discovered), so a server owner's macOS privacy grants survive reinstalls. It is not Developer ID
-signing and does not satisfy `REL-02`. The retained manual `Production release candidate` workflow
-is historical optional tooling with its own protections, documented below for anyone who
-deliberately chooses that alternative later. Do not bypass Gatekeeper for installation.
+discovered), so a server owner's macOS privacy grants survive reinstalls. The script and the
+signing hook also pin the project owner's Team ID, so a certificate from another team needs that
+pin changed first. It is not Developer ID signing and does not satisfy `REL-02`. The retained
+manual `Production release candidate` workflow is historical optional tooling with its own
+protections, documented below for anyone who deliberately chooses that alternative later. Do not
+bypass Gatekeeper for installation.
 
 `@bluebubbles/bbd` is bundled as the Electron application's internal daemon resource. The former
 standalone Node SEA prototype and its disabled upload workflow are retired; there is no supported
