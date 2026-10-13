@@ -1,16 +1,24 @@
 const path = require("path");
+const { setTimeout: delay } = require("timers/promises");
 const { signAsync } = require("@electron/osx-sign");
 const {
     MAX_MESSAGES_HELPER_BYTES,
     proveMessagesHelperContentEquivalent,
-    readStableRegularFileSnapshot
+    readStableRegularFileSnapshot,
+    signMessagesHelperAdhoc
 } = require("./messages-helper-signing-proof");
 
 const SIGNING_PROFILE_ENV = "GATOR_SIGNING_PROFILE";
 const SIGNING_PROFILES = Object.freeze({
     localCompatible: "local-compatible",
+    localAppleDevelopment: "local-apple-development",
     developerId: "developer-id"
 });
+// local-apple-development asks Apple's timestamp service once per signed file, and that service
+// sometimes fails for a moment. For that profile only, a timestamp-service failure signs the whole
+// app again: at most 3 attempts in all, 5 s apart.
+const TIMESTAMP_ATTEMPTS = 3;
+const TIMESTAMP_RETRY_DELAY_MS = 5000;
 
 const ENTITLEMENT_FILES = Object.freeze({
     appAndUtility: path.join(__dirname, "entitlements.mac.plist"),
@@ -45,7 +53,7 @@ const normalizedRelativePath = (appPath, filePath) =>
 function resolveSigningProfile(env = process.env) {
     const profile = env[SIGNING_PROFILE_ENV]?.trim() || SIGNING_PROFILES.localCompatible;
     if (!Object.values(SIGNING_PROFILES).includes(profile)) {
-        throw new Error(`${SIGNING_PROFILE_ENV} must be local-compatible or developer-id`);
+        throw new Error(`${SIGNING_PROFILE_ENV} must be local-compatible, local-apple-development or developer-id`);
     }
     return profile;
 }
@@ -62,16 +70,29 @@ function entitlementsForFile(appPath, filePath, profile = SIGNING_PROFILES.local
     return ENTITLEMENT_FILES.none;
 }
 
-/** Sign the admitted local helper while retaining ignore rules for every other component. */
+/**
+ * Keep the builder's ignore rules for every other component, and decide what osx-sign does with
+ * the admitted Messages helper:
+ * - local-compatible: osx-sign gives the helper its local ad-hoc signature, so it is never skipped;
+ * - local-apple-development: the helper is already signed ad-hoc before osx-sign runs, so osx-sign
+ *   must skip it rather than sign it with the certificate;
+ * - developer-id: the builder's rules pass through unchanged.
+ */
 function ignoreForProfile(appPath, existingIgnore, profile = SIGNING_PROFILES.localCompatible) {
-    if (profile !== SIGNING_PROFILES.localCompatible) return existingIgnore;
+    if (profile !== SIGNING_PROFILES.localCompatible && profile !== SIGNING_PROFILES.localAppleDevelopment) {
+        return existingIgnore;
+    }
     const existingRules =
         existingIgnore === undefined ? [] : Array.isArray(existingIgnore) ? [...existingIgnore] : [existingIgnore];
-    // @electron/osx-sign 2.0.1 normalizes a single rule but drops an array in validateOptsIgnore.
-    // Collapse rules into one predicate; the admitted helper must receive its local signature.
-    return filePath =>
-        normalizedRelativePath(appPath, filePath) !== MESSAGES_HELPER_PACKAGED_PATH &&
+    const isMessagesHelper = filePath => normalizedRelativePath(appPath, filePath) === MESSAGES_HELPER_PACKAGED_PATH;
+    const matchesExistingRule = filePath =>
         existingRules.some(rule => (typeof rule === "function" ? rule(filePath) : filePath.match(rule) !== null));
+    // @electron/osx-sign 1.3.3 normalizes a single rule but drops an array in validateOptsIgnore,
+    // so the rules are collapsed into one predicate.
+    if (profile === SIGNING_PROFILES.localAppleDevelopment) {
+        return filePath => isMessagesHelper(filePath) || matchesExistingRule(filePath);
+    }
+    return filePath => !isMessagesHelper(filePath) && matchesExistingRule(filePath);
 }
 
 /** Refuse to sign anything except the exact reviewed Apple-Development helper input. */
@@ -109,14 +130,29 @@ function assertReviewedMessagesHelperInput(appPath) {
     return helper;
 }
 
+// Node's error text begins with the failing codesign command line, which itself contains
+// "--timestamp". So match codesign's own message ("The timestamp service is not available.").
+function isTimestampServiceFailure(error) {
+    return /timestamp service/i.test(`${error?.message ?? ""}\n${error?.stderr ?? ""}`);
+}
+
 /**
  * Preserve electron-builder's signing identity/options while replacing its one-size inherited plist.
+ * Under local-apple-development the Messages helper is signed ad-hoc first and osx-sign skips it,
+ * and only a failure of Apple's timestamp service makes osx-sign sign the app again.
  * Electron Builder owns argument two (MacPackager); tests may inject dependencies only in argument three.
  */
 async function sign(
     configuration,
     _macPackager,
-    { env = process.env, signApp = signAsync, proveContentEquivalent = proveMessagesHelperContentEquivalent, run } = {}
+    {
+        env = process.env,
+        signApp = signAsync,
+        proveContentEquivalent = proveMessagesHelperContentEquivalent,
+        run,
+        wait = delay,
+        log = console.log
+    } = {}
 ) {
     const profile = resolveSigningProfile(env);
     if (profile === SIGNING_PROFILES.developerId && (!configuration.identity || configuration.identity === "-")) {
@@ -125,13 +161,32 @@ async function sign(
     if (profile === SIGNING_PROFILES.localCompatible && configuration.identity !== "-") {
         throw new Error("local-compatible signing profile requires an explicit ad-hoc identity");
     }
+    if (profile === SIGNING_PROFILES.localAppleDevelopment) {
+        if (!/^[0-9A-F]{40}$/.test(configuration.identity ?? "") || configuration.identity !== env.GATOR_SIGN_ID) {
+            throw new Error(
+                "local-apple-development signing profile requires the exact GATOR_SIGN_ID certificate SHA-1"
+            );
+        }
+        if (configuration.keychain) {
+            throw new Error("local-apple-development signing profile must not use a separate keychain");
+        }
+    }
     const reviewedHelper = assertReviewedMessagesHelperInput(configuration.app);
+    if (profile === SIGNING_PROFILES.localAppleDevelopment) {
+        // Keep the helper in the exact ad-hoc form that production already runs. Its reviewed bytes
+        // were captured just above, so the content proof at the end still compares them with the
+        // final bytes.
+        const packagedHelper = path.join(path.resolve(configuration.app), MESSAGES_HELPER_PACKAGED_PATH);
+        signMessagesHelperAdhoc(packagedHelper, { run, env });
+    }
     const builderOptionsForFile = configuration.optionsForFile;
-    await signApp({
+    const options = {
         ...configuration,
-        ...(profile === SIGNING_PROFILES.localCompatible
+        ...(profile === SIGNING_PROFILES.localCompatible || profile === SIGNING_PROFILES.localAppleDevelopment
             ? { ignore: ignoreForProfile(configuration.app, configuration.ignore, profile) }
             : {}),
+        // Never copy a stray *.provisionprofile file from the build folder into the app.
+        preEmbedProvisioningProfile: false,
         optionsForFile(filePath) {
             return {
                 ...(builderOptionsForFile ? builderOptionsForFile(filePath) : {}),
@@ -147,7 +202,20 @@ async function sign(
                     : {})
             };
         }
-    });
+    };
+    const attempts = profile === SIGNING_PROFILES.localAppleDevelopment ? TIMESTAMP_ATTEMPTS : 1;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        try {
+            await signApp(options);
+            break;
+        } catch (error) {
+            if (attempt === attempts || !isTimestampServiceFailure(error)) throw error;
+            log(
+                `  • [sign-scoped-entitlements] Apple's timestamp service failed (attempt ${attempt} of ${attempts}); signing again in 5 s`
+            );
+            await wait(TIMESTAMP_RETRY_DELAY_MS);
+        }
+    }
     const finalHelper = readStableRegularFileSnapshot(path.resolve(configuration.app), MESSAGES_HELPER_PACKAGED_PATH, {
         description: "post-sign Messages helper",
         maxBytes: MAX_MESSAGES_HELPER_BYTES

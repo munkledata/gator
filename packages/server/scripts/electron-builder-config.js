@@ -79,8 +79,9 @@ module.exports = {
         "grantFileProtocolExtraPrivileges": false
     },
     // Electron Builder performs the complete inside-out sign with the selected identity, hardened
-    // runtime and entitlements. The hook then refreshes the native manifest and replaces only the
-    // outer resource seal while preserving that exact signing metadata.
+    // runtime and entitlements. Under local-apple-development the custom signer first signs the
+    // Messages helper ad-hoc and has osx-sign skip it. The hook then refreshes the native manifest
+    // and replaces only the outer resource seal while preserving that exact signing metadata.
     // Embed reviewed source/toolchain metadata while the app is still unsigned. Electron Builder
     // signs afterward, so the metadata is covered by the same outer resource seal as the app.
     "afterPack": "./scripts/build-metadata.js",

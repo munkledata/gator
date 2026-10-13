@@ -35,6 +35,15 @@ const REVIEWED_MESSAGES_HELPER = fileURLToPath(
 const MESSAGES_HELPER_SOURCE_SIZE = 601520;
 const MESSAGES_HELPER_SOURCE_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3";
 const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+const MESSAGES_HELPER_PACKAGED_PATH = "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+// A made-up certificate SHA-1 in the exact form GATOR_SIGN_ID must take: 40 capital hex digits.
+// Every test of the local-apple-development profile uses fake signing functions, so this value
+// never reaches osx-sign, codesign or a keychain.
+const EXAMPLE_CERTIFICATE_SHA1 = "0123456789ABCDEF0123456789ABCDEF01234567";
+const APPLE_DEVELOPMENT_ENV = Object.freeze({
+    GATOR_SIGNING_PROFILE: "local-apple-development",
+    GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1
+});
 // The one canonical ad-hoc command for the Messages helper, without its final file argument.
 const CANONICAL_HELPER_ADHOC_ARGS = [
     "--force",
@@ -631,8 +640,6 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
 });
 
 const BUILDER_CONFIG = fileURLToPath(new URL("../packages/server/scripts/electron-builder-config.js", import.meta.url));
-// A made-up certificate SHA-1 in the exact form GATOR_SIGN_ID must take: 40 capital hex digits.
-const EXAMPLE_CERTIFICATE_SHA1 = "0123456789ABCDEF0123456789ABCDEF01234567";
 const SUMMARIZE_BUILDER_CONFIG = [
     "const config = require(process.argv[1]);",
     "const summary = { identity: config.mac.identity, forceCodeSigning: config.forceCodeSigning, dmgSign: config.dmg.sign };",
@@ -869,6 +876,274 @@ test("local signing fixes the helper identifier and refuses pre-sign drift or po
     );
 });
 
+test("local-apple-development signing refuses an identity other than GATOR_SIGN_ID and a separate keychain", async () => {
+    const { app, helper } = createReviewedMessagesHelperApp();
+    const reviewedBytes = fs.readFileSync(helper);
+    const forbidden = () => assert.fail("a refused configuration must not sign anything");
+    const lowerCase = EXAMPLE_CERTIFICATE_SHA1.toLowerCase();
+    for (const [label, identity, env] of [
+        ["ad-hoc identity", "-", APPLE_DEVELOPMENT_ENV],
+        ["no identity", undefined, APPLE_DEVELOPMENT_ENV],
+        ["another certificate", "F".repeat(40), APPLE_DEVELOPMENT_ENV],
+        ["lower case on both sides", lowerCase, { ...APPLE_DEVELOPMENT_ENV, GATOR_SIGN_ID: lowerCase }],
+        [
+            "space around GATOR_SIGN_ID",
+            EXAMPLE_CERTIFICATE_SHA1,
+            { ...APPLE_DEVELOPMENT_ENV, GATOR_SIGN_ID: ` ${EXAMPLE_CERTIFICATE_SHA1}` }
+        ]
+    ]) {
+        await assert.rejects(
+            signScopedEntitlements({ app, identity }, undefined, { env, run: forbidden, signApp: forbidden }),
+            /local-apple-development signing profile requires the exact GATOR_SIGN_ID certificate SHA-1/,
+            label
+        );
+    }
+    await assert.rejects(
+        signScopedEntitlements(
+            { app, identity: EXAMPLE_CERTIFICATE_SHA1, keychain: path.join(os.tmpdir(), "example-build-keychain") },
+            undefined,
+            { env: APPLE_DEVELOPMENT_ENV, run: forbidden, signApp: forbidden }
+        ),
+        /local-apple-development signing profile must not use a separate keychain/
+    );
+    assert.deepEqual(fs.readFileSync(helper), reviewedBytes);
+});
+
+test("local-apple-development signs the Messages helper ad-hoc once before osx-sign, which then skips it", async () => {
+    const { app, helper } = createReviewedMessagesHelperApp();
+    const steps = [];
+    let options;
+    await signScopedEntitlements(
+        {
+            app,
+            identity: EXAMPLE_CERTIFICATE_SHA1,
+            ignore: filePath => filePath.endsWith(".kext"),
+            // electron-builder's own per-file options, as it builds them for Gator's config.
+            optionsForFile: () => ({
+                entitlements: "builder-default.plist",
+                hardenedRuntime: true,
+                timestamp: undefined,
+                requirements: undefined,
+                additionalArguments: []
+            })
+        },
+        undefined,
+        {
+            env: { ...APPLE_DEVELOPMENT_ENV, PATH: "/usr/bin:/bin" },
+            run: (command, args, runOptions) => {
+                steps.push({
+                    name: args.at(-1) === helper ? "helper pre-sign" : "content proof",
+                    command,
+                    args,
+                    runOptions
+                });
+                return "";
+            },
+            signApp: async signOptions => {
+                steps.push({ name: "osx-sign" });
+                options = signOptions;
+            },
+            wait: () => assert.fail("a successful signing pass must not wait"),
+            log: () => assert.fail("a successful signing pass must not print a retry line")
+        }
+    );
+
+    assert.deepEqual(
+        steps.map(step => step.name),
+        ["helper pre-sign", "osx-sign", "content proof", "content proof"]
+    );
+    assert.equal(steps[0].command, "/usr/bin/codesign");
+    assert.deepEqual(steps[0].args, [...CANONICAL_HELPER_ADHOC_ARGS, helper]);
+    assert.deepEqual(steps[0].runOptions, { stdio: "pipe", env: { PATH: "/usr/bin:/bin" } });
+
+    assert.equal(options.identity, EXAMPLE_CERTIFICATE_SHA1);
+    assert.equal(options.preEmbedProvisioningProfile, false);
+    assert.equal(options.ignore(helper), true, "osx-sign must not re-sign the ad-hoc helper");
+    assert.equal(options.ignore(path.join(app, "Contents/Library/Example.kext")), true, "the builder's rule is kept");
+    assert.equal(options.ignore(path.join(app, "Contents/MacOS/Gator")), false);
+    assert.equal(options.ignore(app), false);
+    // No timestamp override, so osx-sign gives every certificate-signed file a secure timestamp.
+    for (const file of [
+        app,
+        path.join(app, "Contents/MacOS/Gator"),
+        path.join(app, "Contents/Frameworks/Gator Helper.app")
+    ]) {
+        assert.equal(options.optionsForFile(file).timestamp, undefined, file);
+    }
+    // The outer app keeps the same local entitlement set as the ad-hoc build.
+    assert.equal(
+        options.optionsForFile(app).entitlements,
+        fileURLToPath(new URL("../packages/server/scripts/entitlements.mac.local.plist", import.meta.url))
+    );
+});
+
+test("local-apple-development signing still refuses helper drift before signing and content changes after it", async () => {
+    const { app, helper } = createReviewedMessagesHelperApp();
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: EXAMPLE_CERTIFICATE_SHA1 }, undefined, {
+            env: APPLE_DEVELOPMENT_ENV,
+            run: () => "",
+            signApp: async () => {
+                const changed = fs.readFileSync(helper);
+                changed[16 * 1024] ^= 0xff;
+                fs.writeFileSync(helper, changed);
+            }
+        }),
+        /not canonically equivalent/
+    );
+    // The helper on disk now differs from the reviewed input, so nothing may be signed, not even
+    // the helper itself.
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: EXAMPLE_CERTIFICATE_SHA1 }, undefined, {
+            env: APPLE_DEVELOPMENT_ENV,
+            run: () => assert.fail("a changed helper must not be signed"),
+            signApp: async () => assert.fail("a changed helper must not reach osx-sign")
+        }),
+        /signing refused an unreviewed Messages helper input/
+    );
+});
+
+// Shaped like the error osx-sign passes on from Node's execFile: the failing codesign command line
+// (which contains "--timestamp") comes first, then codesign's own message.
+function codesignFailure(reason, { inStderr = false } = {}) {
+    const file = "/tmp/Gator.app/Contents/Frameworks/Example.framework/Versions/A/Example";
+    const command = `Command failed: codesign --sign ${EXAMPLE_CERTIFICATE_SHA1} --force --timestamp --options runtime ${file}`;
+    return inStderr
+        ? Object.assign(new Error(command), { stderr: `${file}: ${reason}` })
+        : new Error(`${command}\n${file}: ${reason}`);
+}
+
+function retryRecorder() {
+    const recorder = { waits: [], lines: [] };
+    recorder.wait = async milliseconds => recorder.waits.push(milliseconds);
+    recorder.log = line => recorder.lines.push(line);
+    return recorder;
+}
+
+test("local-apple-development signs the app again after Apple's timestamp service fails", async () => {
+    for (const inStderr of [false, true]) {
+        const { app, helper } = createReviewedMessagesHelperApp();
+        const recorder = retryRecorder();
+        let helperPresigns = 0;
+        let signCalls = 0;
+        await signScopedEntitlements({ app, identity: EXAMPLE_CERTIFICATE_SHA1 }, undefined, {
+            env: APPLE_DEVELOPMENT_ENV,
+            run: (_command, args) => {
+                if (args.at(-1) === helper) helperPresigns += 1;
+                return "";
+            },
+            signApp: async () => {
+                signCalls += 1;
+                if (signCalls === 1) throw codesignFailure("The timestamp service is not available.", { inStderr });
+            },
+            wait: recorder.wait,
+            log: recorder.log
+        });
+        assert.equal(signCalls, 2);
+        assert.equal(helperPresigns, 1, "the helper pre-sign is not repeated");
+        assert.deepEqual(recorder.waits, [5000]);
+        assert.deepEqual(recorder.lines, [
+            "  • [sign-scoped-entitlements] Apple's timestamp service failed (attempt 1 of 3); signing again in 5 s"
+        ]);
+    }
+});
+
+test("local-apple-development does not retry a codesign failure that is not the timestamp service", async () => {
+    const { app } = createReviewedMessagesHelperApp();
+    const recorder = retryRecorder();
+    // A locked keychain or an SSH session: the command line still contains --timestamp.
+    const failure = codesignFailure("errSecInternalComponent");
+    let signCalls = 0;
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: EXAMPLE_CERTIFICATE_SHA1 }, undefined, {
+            env: APPLE_DEVELOPMENT_ENV,
+            run: () => "",
+            signApp: async () => {
+                signCalls += 1;
+                throw failure;
+            },
+            wait: recorder.wait,
+            log: recorder.log
+        }),
+        error => error === failure
+    );
+    assert.equal(signCalls, 1);
+    assert.deepEqual(recorder.waits, []);
+    assert.deepEqual(recorder.lines, []);
+});
+
+test("local-apple-development gives up after three timestamp-service failures", async () => {
+    const { app } = createReviewedMessagesHelperApp();
+    const recorder = retryRecorder();
+    const failures = [];
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: EXAMPLE_CERTIFICATE_SHA1 }, undefined, {
+            env: APPLE_DEVELOPMENT_ENV,
+            run: () => "",
+            signApp: async () => {
+                failures.push(codesignFailure("The timestamp service is not available."));
+                throw failures.at(-1);
+            },
+            wait: recorder.wait,
+            log: recorder.log
+        }),
+        error => error === failures[2]
+    );
+    assert.equal(failures.length, 3);
+    assert.deepEqual(recorder.waits, [5000, 5000]);
+    assert.deepEqual(
+        recorder.lines.map(line => line.match(/attempt \d of \d/)?.[0]),
+        ["attempt 1 of 3", "attempt 2 of 3"]
+    );
+});
+
+test("the ad-hoc and Developer ID profiles still make exactly one signing attempt", async () => {
+    for (const [profile, identity] of [
+        ["local-compatible", "-"],
+        ["developer-id", "Developer ID Application: Example"]
+    ]) {
+        const { app } = createReviewedMessagesHelperApp();
+        const recorder = retryRecorder();
+        const failure = codesignFailure("The timestamp service is not available.");
+        let signCalls = 0;
+        await assert.rejects(
+            signScopedEntitlements({ app, identity }, undefined, {
+                env: { GATOR_SIGNING_PROFILE: profile },
+                run: () => "",
+                signApp: async () => {
+                    signCalls += 1;
+                    throw failure;
+                },
+                wait: recorder.wait,
+                log: recorder.log
+            }),
+            error => error === failure,
+            profile
+        );
+        assert.equal(signCalls, 1, profile);
+        assert.deepEqual(recorder.waits, [], profile);
+    }
+});
+
+test("osx-sign never looks for a provisioning profile, for every signing profile", async () => {
+    for (const [profile, identity] of [
+        ["local-compatible", "-"],
+        ["local-apple-development", EXAMPLE_CERTIFICATE_SHA1],
+        ["developer-id", "Developer ID Application: Example"]
+    ]) {
+        const { app } = createReviewedMessagesHelperApp();
+        let options;
+        await signScopedEntitlements({ app, identity, preEmbedProvisioningProfile: true }, undefined, {
+            env: { GATOR_SIGNING_PROFILE: profile, GATOR_SIGN_ID: EXAMPLE_CERTIFICATE_SHA1 },
+            run: () => "",
+            signApp: async signOptions => {
+                options = signOptions;
+            }
+        });
+        assert.equal(options.preEmbedProvisioningProfile, false, profile);
+    }
+});
+
 test("local sealing rejects code changes and post-proof substitution before final verification", () => {
     const { app, helper, resources } = createReviewedMessagesHelperApp();
     const original = fs.readFileSync(helper);
@@ -1076,6 +1351,35 @@ test("local packaging signs the reviewed Messages helper and preserves other ign
     );
     assert.equal(ignoreForProfile(app, existingRules, SIGNING_PROFILES.developerId), existingRules);
     assert.equal(ignoreForProfile(app, undefined, SIGNING_PROFILES.developerId), undefined);
+});
+
+test("local-apple-development skips only the pre-signed Messages helper and keeps the builder's ignore rules", () => {
+    const app = path.join(os.tmpdir(), "Gator.app");
+    const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+    const existingPattern = /existing-pattern/u;
+    const existingPredicate = filePath => filePath.endsWith("existing-helper.dylib");
+    const existingRules = [existingPattern, existingPredicate];
+
+    const rule = ignoreForProfile(app, existingRules, SIGNING_PROFILES.localAppleDevelopment);
+    assert.equal(typeof rule, "function");
+    assert.equal(existingRules.length, 2);
+    assert.equal(rule(helper), true);
+    assert.equal(rule(path.join(app, "Contents", "existing-pattern")), true);
+    assert.equal(rule(path.join(app, "Contents", "existing-helper.dylib")), true);
+    for (const signed of [
+        app,
+        path.join(app, "Contents/MacOS/Gator"),
+        `${helper}.backup`,
+        path.join(app, "Contents/Resources/appResources/private-api/macos11/UnreviewedHelper.dylib"),
+        path.join(app, "Contents/Resources/appResources/private-api/macos12/BlueBubblesHelper.dylib"),
+        path.join(path.dirname(app), "Other.app", MESSAGES_HELPER_PACKAGED_PATH)
+    ]) {
+        assert.equal(rule(signed), false, signed);
+    }
+
+    const helperOnly = ignoreForProfile(app, undefined, SIGNING_PROFILES.localAppleDevelopment);
+    assert.equal(helperOnly(helper), true);
+    assert.equal(helperOnly(path.join(app, "Contents/MacOS/Gator")), false);
 });
 
 test("Electron Builder copies only the admitted Messages helper from the excluded Private API tree", () => {
