@@ -1818,7 +1818,7 @@ test("local Apple Development verification compares the app's extracted leaf cer
     );
 });
 
-test("local Apple Development verification requires the runtime flag only and a secure timestamp", () => {
+test("local Apple Development verification checks each signature's certificate kind, flags and timestamp", () => {
     const { root, app } = appleDevelopmentPackage();
     const verifyWith = (part, identity) => () =>
         verifyPackagedApp(root, {

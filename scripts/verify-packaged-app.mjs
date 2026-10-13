@@ -1647,7 +1647,8 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
         );
     }
     if (appleDevelopment) {
-        // The same 7-key shape the signer seals into the helper record and the runtime accepts.
+        // The 7-key outer signature a local-apple-development helper record must carry. The startup
+        // policy (nativeBinaryPolicy.ts) and the afterSign hook (adhoc-sign.js) use the same shape.
         return {
             developerIdSigned,
             outerSignature: {
