@@ -64,25 +64,35 @@ node --version; npm --version
 security find-identity -v -p codesigning | grep -c 250D123DD98D8292B2CB88D9224F9CF88496494D
 ```
 
-`git status --porcelain` must print nothing, the versions must be `v24.19.0` and `11.19.0`, and the
-last line must print `1`: the owner's Apple Development certificate is in this Mac's keychain and
-valid. If it prints `0`, run `security find-identity -p codesigning | grep 250D123D`, which also
-lists an identity that is not valid, with the reason in brackets. A reason such as
-`CSSMERR_TP_NOT_TRUSTED` means the key is there but its certificate chain is broken: do not create
-a new certificate; the usual fix is Apple's "Worldwide Developer Relations - G3" intermediate
-certificate from apple.com/certificateauthority. If neither line shows the SHA-1, the key is not on
-this Mac: make a new Apple Development certificate in Xcode (Settings → Accounts → Manage
-Certificates), use its SHA-1 wherever this routine says `250D…`, and follow
-[Signing credential rotation](OPERATOR_RUNBOOK.md#signing-credential-rotation-and-legacy-cleanup).
+`git status --porcelain` must print nothing, and the versions must be `v24.19.0` and `11.19.0`. The
+last line checks that the owner's Apple Development certificate is in this Mac's keychain and valid:
 
-Then build, on the build Mac itself, in its logged-in desktop session (Terminal, or an agent
-session running on that Mac). Never build over SSH: there the login keychain is locked and codesign
-fails with `errSecInternalComponent`. Keep the lid open and the charger in, and stay at the Mac
-until the build ends; it takes several minutes. `caffeinate -i` keeps the Mac from idle-sleeping
-while the build runs, because sleep would cut the network during Apple's timestamp requests and may
-lock the keychain. The first line downloads Electron itself (needed once per checkout).
-`GATOR_SIGN_ID` is the certificate's SHA-1 fingerprint in capital letters with no spaces. It is
-public (every signed Gator carries it); set it on the build line as shown and never `export` it.
+- `1`: go on.
+- `0`: run `security find-identity -p codesigning | grep 250D123D`. Without `-v`, it also lists an
+  identity that is not valid, with the reason in brackets. Then:
+    - if it shows the SHA-1 with a reason such as `CSSMERR_TP_NOT_TRUSTED`, the key is there but
+      its certificate chain is broken. Do not create a new certificate; the usual fix is Apple's
+      "Worldwide Developer Relations - G3" intermediate certificate from
+      apple.com/certificateauthority;
+    - if it shows no SHA-1, the key is not on this Mac. Make a new Apple Development certificate in
+      Xcode (Settings → Accounts → Manage Certificates), use its SHA-1 wherever this routine says
+      `250D…`, and follow
+      [Signing credential rotation](OPERATOR_RUNBOOK.md#signing-credential-rotation-and-legacy-cleanup).
+
+Then build. Before you start:
+
+- Build on the build Mac itself, in its logged-in desktop session (Terminal, or an agent session
+  running on that Mac).
+- Never build over SSH: there the login keychain is locked and codesign fails with
+  `errSecInternalComponent`.
+- Keep the lid open and the charger in, and stay at the Mac until the build ends; it takes several
+  minutes.
+- `caffeinate -i` keeps the Mac from idle-sleeping while the build runs, because sleep would cut
+  the network during Apple's timestamp requests and may lock the keychain.
+- `GATOR_SIGN_ID` is the certificate's SHA-1 fingerprint in capital letters with no spaces. It is
+  public (every signed Gator carries it); set it on the build line as shown and never `export` it.
+
+The first line downloads Electron itself (needed once per checkout).
 
 ```bash
 node node_modules/electron/install.js
