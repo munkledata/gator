@@ -87,8 +87,8 @@ Then build. Before you start:
   running on that Mac).
 - Never build over SSH: there the login keychain is locked and codesign fails with
   `errSecInternalComponent`.
-- Keep the lid open and the charger in, and stay at the Mac until the build ends; it takes several
-  minutes.
+- Keep the lid open and the charger in, and stay at the Mac until the build ends; it takes about
+  3 minutes.
 - `caffeinate -i` keeps the Mac from idle-sleeping while the build runs, because sleep would cut
   the network during Apple's timestamp requests and may lock the keychain.
 - `GATOR_SIGN_ID` is the certificate's SHA-1 fingerprint in capital letters with no spaces. It is
@@ -112,7 +112,8 @@ codesign uses the certificate's private key for every signed file, about 280 to 
 build, so macOS may ask for it. Read each dialog's title before you click:
 
 - **"codesign wants to sign using key … in your keychain":** type the Mac's login password and click
-  **Always Allow**. Expect at most one such dialog at the first signed build, and none after that.
+  **Always Allow**. Expect at most one such dialog at the first signed build, and none after that;
+  the first signed builds, on 2026-10-13, showed none.
   If the same dialog comes back during the build, "Allow" was clicked instead: press Ctrl-C, run
   the build line again, and choose Always Allow.
 - **A dialog that names the `gator-signing` keychain** (the retired self-signed identity): click
@@ -164,7 +165,8 @@ first signed build, when the `diff` line cannot work yet:
 - Save the reference with
   `codesign -d -r- "$APP" 2>/dev/null > "$HOME/gator-signing-requirement.txt"`.
 
-Expect a line of this form, with the certificate holder's name:
+Expect a line of this form, where `<name>` is the certificate's name: a person's name, or the Apple
+ID email address the certificate was made with.
 
 ```text
 designated => identifier "com.gator.server" and anchor apple generic and certificate leaf[subject.CN] = "Apple Development: <name> (85Z9TE23F3)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */
