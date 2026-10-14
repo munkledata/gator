@@ -26,6 +26,7 @@ import type { ScheduledMessageV1 } from "@bluebubbles/protocol";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
 import type { Logger } from "../../core/logger";
 import { formatSafeErrorMetadata } from "../../core/safeError";
+import { isRcsChatGuid } from "../../rcs/rcsProviderIdentity";
 import {
     SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE,
     ScheduledMessageNotEditableError,
@@ -116,6 +117,13 @@ function badRequest(message: string): Error {
     return Object.assign(new Error(message), { status: 400, type: "invalid_scheduled_message" });
 }
 
+const RCS_CHAT_NOT_SCHEDULABLE = "scheduled messages cannot be sent to RCS chats";
+
+/** The scheduler sends only through Messages on this Mac (AppleScript), which cannot reach an RCS chat. */
+function assertNotRcsChat(chatGuid: string): void {
+    if (isRcsChatGuid(chatGuid)) throw badRequest(RCS_CHAT_NOT_SCHEDULABLE);
+}
+
 function scheduledMessageNotFound(): Error {
     return Object.assign(new Error("no such scheduled message"), {
         status: 404,
@@ -130,6 +138,7 @@ function assertAppleScriptCompatible(fields: FidelityFields<string | null>): voi
 }
 
 function assertScheduledMessageFinalState(message: Readonly<ScheduledMessage>, removingAttachment: boolean): void {
+    assertNotRcsChat(message.chatGuid);
     if (!message.text && !message.attachmentName) {
         throw badRequest(
             removingAttachment
@@ -165,6 +174,7 @@ function normalizeCreate(d: CreateScheduledMessageContractInput, nowMs: number):
     if (d.scheduledFor <= nowMs) {
         throw badRequest("scheduledFor must be strictly in the future");
     }
+    assertNotRcsChat(chatGuid);
     return {
         chatGuid,
         text,
@@ -208,7 +218,8 @@ const INVALID_SCHEDULED_MESSAGE_ERROR = {
         "scheduled attachment must be a JPEG, PNG, or PDF",
         "scheduled attachment data must be canonical base64 no larger than 512 KiB",
         "scheduled attachment exceeds the 512 KiB limit",
-        "scheduled attachment type does not match its file contents"
+        "scheduled attachment type does not match its file contents",
+        RCS_CHAT_NOT_SCHEDULABLE
     ]
 } as const satisfies OperationErrorContract;
 

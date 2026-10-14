@@ -29,6 +29,7 @@ import {
 } from "../src/api/operations/scheduledOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
+import { rcsChatGuid } from "../src/rcs/rcsProviderIdentity";
 import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
 import { InMemoryScheduledMessageStore, type ScheduledMessageStore } from "../src/scheduled/ScheduledMessage";
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
@@ -349,6 +350,64 @@ test("create and scheduledFor patches must be strictly later than the injected c
     );
     assert.equal(futurePatch.status, 200);
     assert.equal((futurePatch.data as { scheduledFor: number }).scheduledFor, 1001);
+});
+
+// A current-shape RCS chat GUID built from a fake provider epoch of the accepted shape.
+const RCS_CHAT = rcsChatGuid("conversation", `gpe1_${"A".repeat(43)}`);
+const REFUSED_RCS_CHAT = {
+    status: 400,
+    message: "Bad Request",
+    error: {
+        message: "scheduled messages cannot be sent to RCS chats",
+        type: "invalid_scheduled_message",
+        retryable: false
+    }
+};
+
+test("create refuses an RCS chat in flat, nested, and lower-case forms and stores nothing", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    for (const input of [
+        { chatGuid: RCS_CHAT, text: "hi", scheduledFor: 5000 },
+        { chatGuid: "rcs;-;legacy", text: "hi", scheduledFor: 5000 },
+        { payload: { chatGuid: RCS_CHAT, message: "hi" }, scheduledFor: 5000 }
+    ]) {
+        const result = await executeNamed(store, "create-scheduled-message", input);
+        assert.deepEqual(result, REFUSED_RCS_CHAT, `expected an RCS refusal: ${JSON.stringify(input)}`);
+    }
+    assert.deepEqual(await store.list(), [], "a refused create stores nothing");
+});
+
+test("an edit cannot move a scheduled message to an RCS chat", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const row = await store.create({ chatGuid: "iMessage;-;+15550000001", text: "existing", scheduledFor: 5000 });
+    for (const patch of [{ chatGuid: RCS_CHAT }, { payload: { chatGuid: RCS_CHAT } }]) {
+        const result = await executeNamed(store, "update-scheduled-message", { id: row.id, ...patch });
+        assert.deepEqual(result, REFUSED_RCS_CHAT, `expected an RCS refusal: ${JSON.stringify(patch)}`);
+    }
+    assert.equal((await store.get(row.id))!.chatGuid, "iMessage;-;+15550000001", "the refused edit changes nothing");
+});
+
+test("an already-stored RCS row cannot be edited in place but can move to another chat or be deleted", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    // Written straight to the store, the way a row saved before the API refused RCS chats would exist.
+    const oldRow = await store.create({ chatGuid: RCS_CHAT, text: "old", scheduledFor: 5000 });
+    const otherOldRow = await store.create({ chatGuid: RCS_CHAT, text: "other", scheduledFor: 6000 });
+
+    for (const patch of [{ text: "edited" }, {}]) {
+        const result = await executeNamed(store, "update-scheduled-message", { id: oldRow.id, ...patch });
+        assert.deepEqual(result, REFUSED_RCS_CHAT, `expected an RCS refusal: ${JSON.stringify(patch)}`);
+    }
+    assert.equal((await store.get(oldRow.id))!.text, "old", "the refused edit changes nothing");
+
+    const moved = await executeNamed(store, "update-scheduled-message", {
+        id: oldRow.id,
+        chatGuid: "iMessage;-;+15550000001"
+    });
+    assert.equal(moved.status, 200, "moving the row to a non-RCS chat is still allowed");
+    assert.equal((await store.get(oldRow.id))!.chatGuid, "iMessage;-;+15550000001");
+
+    assert.equal((await executeNamed(store, "delete-scheduled-message", { id: otherOldRow.id })).status, 200);
+    assert.equal(await store.get(otherOldRow.id), undefined, "an RCS row can still be deleted");
 });
 
 test("update rejects malformed request fields and AppleScript-incompatible merged fidelity", async () => {
