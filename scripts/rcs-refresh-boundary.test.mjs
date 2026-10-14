@@ -137,7 +137,7 @@ test("LaunchAgent uses an argument array and leaves no shared temporary output",
     assert.deepEqual(launchAgent.ProgramArguments, ["/usr/bin/python3", "/Users/bubbles/bin/gator-rcs-refresh.py"]);
     assert.equal(launchAgent.StandardErrorPath, "/dev/null");
     assert.equal(launchAgent.StandardOutPath, "/dev/null");
-    assert.equal(launchAgent.StartInterval, 900);
+    assert.equal(launchAgent.StartInterval, 300);
     assert.doesNotMatch(JSON.stringify(launchAgent), /\/tmp\//);
 });
 

@@ -16,6 +16,6 @@
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
 	<key>StartInterval</key>
-	<integer>900</integer>
+	<integer>300</integer>
 </dict>
 </plist>

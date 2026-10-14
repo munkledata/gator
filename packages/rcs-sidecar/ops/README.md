@@ -1,7 +1,7 @@
 # RCS scheduled refresh artifacts
 
 These files define the optional production-host job that asks Gator to refresh its RCS Google
-session every 15 minutes. They are versioned and tested here, but they are not installed or reloaded
+session every 5 minutes. They are versioned and tested here, but they are not installed or reloaded
 automatically by an application build.
 
 | Repository file | Operator-installed path |

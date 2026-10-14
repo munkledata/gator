@@ -99,12 +99,20 @@ sessions fail without changing the pairing policy.
 
 ### Automated refresh (optional production-host job)
 
-The versioned LaunchAgent (`com.gator.rcs-refresh`, every 15 minutes) runs a
+The versioned LaunchAgent (`com.gator.rcs-refresh`, every 5 minutes) runs a
 credential-blind helper. It sends one fixed request to Gator's owner-only
 `rcs-refresh.sock`; the daemon checks pairing policy, reads Firefox itself, and applies or
 stages the cookies. The helper receives only a fixed result and a `stale` boolean. It never
 reads a process list, admin token, cookie database, HTTP response, or caller argument, and
 there is no fallback to those legacy transports.
+
+It ran every 15 minutes until 2026-10-14. Firefox renews Google's short-lived sign-in cookies
+about every 10 minutes, so Gator's copy sometimes went stale first: from Oct 8 to Oct 14 about
+one run in eight was followed, 10 to 15 minutes later, by a few minutes of 401 errors
+(`RCS cookies expired`, `Fatal listen error`) that the next run cleared. A run whose identity
+cookies are unchanged does not contact Google, so the shorter interval adds no Google traffic.
+If such errors come back, compare their times with the runs in
+`~/Library/Logs/gator-rcs-refresh.log` before changing anything else.
 
 The script, plist, migration order, permission checks, and hermetic tests live under
 [`packages/rcs-sidecar/ops/`](../packages/rcs-sidecar/ops/). They are not installed by an

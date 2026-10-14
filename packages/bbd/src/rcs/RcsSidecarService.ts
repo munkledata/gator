@@ -547,7 +547,7 @@ export class RcsSidecarService implements Service {
      * Fresh Google cookies that arrived while the child was down, waiting to be applied the
      * moment it answers `/status` again. MEMORY ONLY — these are live Google account
      * credentials and must never touch disk here (the child owns the durable session file);
-     * the refresh LaunchAgent re-delivers them every 15 min anyway, so losing them on a
+     * the refresh LaunchAgent re-delivers them every 5 min anyway, so losing them on a
      * daemon restart costs at most one scheduled read.
      */
     #pendingCookies: string | null = null;
@@ -608,7 +608,7 @@ export class RcsSidecarService implements Service {
     /**
      * Hold fresh Google cookies until the child is alive enough to accept them.
      *
-     * The cookie-refresh LaunchAgent fires every 15 minutes regardless of the sidecar's
+     * The cookie-refresh LaunchAgent fires every 5 minutes regardless of the sidecar's
      * state, and live application is gated on the child being up — so during the
      * 2026-07-23 outage 388 perfectly good cookie sets were rejected with a 500 and thrown
      * away. Staging turns each of those into a repair that lands the moment the child
