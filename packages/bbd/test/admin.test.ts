@@ -1233,7 +1233,7 @@ test("admin-update-config publishes one strict, checked sanitized-config example
         false,
         "the shared update input rejects arbitrary future keys"
     );
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 98);
     for (const [name, input] of [
         ["current canonical", { socketPort: 4321 }],
         ["reviewed legacy alias", { socket_port: 4321 }],
@@ -2399,7 +2399,7 @@ test("admin-update-config rejects invalid config metadata and unsafe SMB URLs wi
     }
 });
 
-test("admin-update-config rejects every own retired identity and Zrok spelling without side effects", async () => {
+test("admin-update-config rejects every own retired identity, Zrok and Auto Lock spelling without side effects", async () => {
     const retiredKeys = [
         "computerId",
         "computer_id",
@@ -2408,13 +2408,21 @@ test("admin-update-config rejects every own retired identity and Zrok spelling w
         "zrokReserveTunnel",
         "zrok_reserve_tunnel",
         "zrokReservedName",
-        "zrok_reserved_name"
+        "zrok_reserved_name",
+        "autoLockMac",
+        "auto_lock_mac"
     ] as const;
+    // These were stored as booleans, so `true` is the value an older client would still send.
+    const booleanRetiredKeys: readonly string[] = [
+        "zrokReserveTunnel",
+        "zrok_reserve_tunnel",
+        "autoLockMac",
+        "auto_lock_mac"
+    ];
 
     for (const key of retiredKeys) {
         const privateCanary = `PRIVATE_RETIRED_CONFIG_${key}_CANARY`;
-        const validHistoricalValue =
-            key === "zrokReserveTunnel" || key === "zrok_reserve_tunnel" ? true : privateCanary;
+        const validHistoricalValue = booleanRetiredKeys.includes(key) ? true : privateCanary;
         for (const value of [validHistoricalValue, undefined]) {
             const passwordCanary = `PRIVATE_RETIRED_CONFIG_PASSWORD_${key}_CANARY`;
             const { svc, bus, emitted, byName } = setup({ password: "before-password", autoCaffeinate: false });
@@ -4490,148 +4498,6 @@ test("admin-update-config rejects malformed start-via-terminal writes without an
         assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
         assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
     }
-});
-
-test("admin-update-config keeps Auto Lock response and event shapes for either input spelling", async () => {
-    const fixtures: Array<{ name: string; input: Record<string, unknown>; expected: boolean }> = [
-        { name: "canonical true", input: { autoLockMac: true }, expected: true },
-        { name: "canonical false", input: { autoLockMac: false }, expected: false },
-        { name: "legacy true", input: { auto_lock_mac: true }, expected: true },
-        { name: "legacy false", input: { auto_lock_mac: false }, expected: false }
-    ];
-
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({ auto_lock_mac: !fixture.expected });
-        const response = await executeOperation(
-            byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(svc.get().autoLockMac, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(svc.get(), "auto_lock_mac"),
-            false,
-            `${fixture.name}: the successful write retires the legacy alias`
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.autoLockMac, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "auto_lock_mac"), false, fixture.name);
-        assertConfigPublicationPairs(emitted, 1, fixture.name);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.auto_lock_mac, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(legacyEvent, "autoLockMac"), false, fixture.name);
-    }
-});
-
-test("admin-update-config rejects malformed Auto Lock writes without any side effects", async () => {
-    const privateCanary = "ADMIN_AUTO_LOCK_MAC_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_AUTO_LOCK_MAC_PASSWORD_CANARY";
-    const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
-        {
-            name: "canonical spelling",
-            input: { autoLockMac: privateCanary, password: passwordCanary }
-        },
-        {
-            name: "legacy spelling",
-            input: { auto_lock_mac: { marker: privateCanary }, password: passwordCanary }
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-auto-lock-mac-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore({
-            password: "before-password",
-            autoLockMac: false
-        });
-        let writeAttempts = 0;
-        let committedWrites = 0;
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => emitted.push({ event, data })
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        const before = structuredClone(svc.get());
-
-        const response = await executeOperation(
-            operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(writeAttempts, 1, `${fixture.name}: the typed store boundary checks the new value`);
-        assert.equal(committedWrites, 0, `${fixture.name}: the rejected write never commits`);
-        assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
-        assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
-        assert.deepEqual(logs, [], `${fixture.name}: a reviewed validation failure is not logged`);
-        const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
-        assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
-    }
-});
-
-test("admin-update-config preserves Auto Lock dual-key request-order validation", async () => {
-    const accepted = setup({ autoLockMac: false });
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: { autoLockMac: "malformed-loser", auto_lock_mac: true },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(acceptedResponse.status, 200, "a later valid alias remains the generic write winner");
-    assert.equal(accepted.svc.get().autoLockMac, true);
-    assertConfigPublicationPairs(accepted.emitted, 1);
-
-    const rejected = setup({ autoLockMac: false });
-    const before = structuredClone(rejected.svc.get());
-    const rejectedResponse = await executeOperation(
-        rejected.byName("admin-update-config"),
-        {
-            input: { auto_lock_mac: true, autoLockMac: "malformed-winner" },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(rejectedResponse.status, 400, "a later malformed canonical value remains the winner");
-    assert.deepEqual(rejected.svc.get(), before);
-    assert.deepEqual(rejected.emitted, []);
 });
 
 test("admin-update-config preserves custom-certificate compatibility without changing current TLS settings", async () => {

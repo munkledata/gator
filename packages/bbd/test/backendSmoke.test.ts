@@ -410,10 +410,15 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         zrokReservedName: "canonical-reserved-name",
         zrok_reserved_name: "legacy-reserved-name"
     };
+    const retiredAutoLockConfig = {
+        autoLockMac: true,
+        auto_lock_mac: false
+    };
     seedRawConfigPayload(dir, {
         tutorial_is_done: false,
         ...retiredIdentityConfig,
-        ...retiredZrokConfig
+        ...retiredZrokConfig,
+        ...retiredAutoLockConfig
     });
     const logBuffer = new LogBuffer(10);
     const running = await startBbdBackend({
@@ -719,11 +724,17 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         for (const key of Object.keys(retiredZrokConfig)) {
             assert.equal(Object.hasOwn(cfg.data, key), false, `${key} is absent from public configuration`);
         }
+        for (const key of Object.keys(retiredAutoLockConfig)) {
+            assert.equal(Object.hasOwn(cfg.data, key), false, `${key} is absent from public configuration`);
+        }
         const rawAfterStartup = readRawConfigPayload(dir);
         for (const key of Object.keys(retiredIdentityConfig)) {
             assert.equal(Object.hasOwn(rawAfterStartup, key), false, `${key} is removed from the live config row`);
         }
         for (const key of Object.keys(retiredZrokConfig)) {
+            assert.equal(Object.hasOwn(rawAfterStartup, key), false, `${key} is removed from the live config row`);
+        }
+        for (const key of Object.keys(retiredAutoLockConfig)) {
             assert.equal(Object.hasOwn(rawAfterStartup, key), false, `${key} is removed from the live config row`);
         }
 
@@ -5447,15 +5458,23 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
             headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
             body: JSON.stringify({ auto_lock_mac: true })
         });
-        assert.equal(setAutoLock.status, 200, "the boot-only Auto Lock preference remains writable");
+        assert.equal(setAutoLock.status, 400, "the retired Auto Lock setting can no longer be written");
         assert.deepEqual(
             pushed,
             [
                 { hideDockIcon: true, startMinimized: true },
                 { hideDockIcon: false, startMinimized: true }
             ],
-            "an Auto Lock write does not ask the host to lock an already-running session"
+            "a refused Auto Lock write sends nothing to the host"
         );
+        const afterAutoLock = await fetch(`${base}/api/v1/config`, {
+            headers: { authorization: "Bearer smoke-pass-123" }
+        });
+        assert.equal(afterAutoLock.status, 200);
+        const afterAutoLockConfig = ((await afterAutoLock.json()) as { data: Record<string, unknown> }).data;
+        for (const key of ["autoLockMac", "auto_lock_mac"]) {
+            assert.equal(Object.hasOwn(afterAutoLockConfig, key), false, `${key} is not public configuration`);
+        }
     } finally {
         await running.stop();
         fs.rmSync(dir, { recursive: true, force: true });

@@ -68,7 +68,6 @@ const canonicalConfigFields = [
     ["errorLogIngestionEnabled", "error_log_ingestion_enabled", true],
     ["tutorialIsDone", "tutorial_is_done", true],
     ["proxyService", "proxy_service", "lan-url"],
-    ["autoLockMac", "auto_lock_mac", true],
     ["startMinimized", "start_minimized", true],
     ["startViaTerminal", "start_via_terminal", false],
     ["useCustomCertificate", "use_custom_certificate", true],
@@ -813,7 +812,7 @@ describe("legacy UI config boundary", () => {
         expect("removed_plugin_setting" in parsed.values).toBe(false);
     });
 
-    it("quarantines retired runtime identity and Zrok fields like any other unknown field", () => {
+    it("quarantines retired runtime identity, Zrok and Auto Lock fields like any other unknown field", () => {
         // No shipped daemon returns these any more, so they get no special read path.
         const retired = {
             computerId: "Studio-Mac",
@@ -823,7 +822,9 @@ describe("legacy UI config boundary", () => {
             zrokReserveTunnel: true,
             zrok_reserve_tunnel: false,
             zrokReservedName: "canonical-reservation",
-            zrok_reserved_name: { reflected: "ZROK_RETIRED_CANARY" }
+            zrok_reserved_name: { reflected: "ZROK_RETIRED_CANARY" },
+            autoLockMac: true,
+            auto_lock_mac: false
         };
         const snapshot = parseLegacyConfigSnapshot({ ...validConfigSnapshot(), ...retired });
         const update = parseLegacyConfigUpdate(retired);

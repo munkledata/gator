@@ -911,105 +911,64 @@ test("persisted start-via-terminal corruption is repaired per leaf once and rest
     }
 });
 
-test("persisted Auto Lock rows preserve healthy values and repair malformed leaves once", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-auto-lock-repair-"));
+test("persisted Auto Lock rows are retired on first load", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-auto-lock-retire-"));
     const dbPath = path.join(dir, "config.db");
     const database = new TestApplicationDatabase(dbPath);
     try {
         const canary = "PERSISTED_AUTO_LOCK_MAC_DB_CANARY";
         const base = { ...DEFAULT_CONFIG, setupState: "complete", socketPort: 4321 };
-        const fixtures: Array<{
-            name: string;
-            patch: Record<string, unknown>;
-            expected: Record<string, boolean>;
-        }> = [
+        // Every shape an older build could have saved. Each one must still boot, with the setting gone.
+        const fixtures: Array<{ name: string; patch: Record<string, unknown> }> = [
+            { name: "canonical-only value", patch: { autoLockMac: true } },
+            { name: "legacy-only value", patch: { auto_lock_mac: false } },
+            { name: "duplicate values", patch: { autoLockMac: true, auto_lock_mac: true } },
+            { name: "opposing collision", patch: { autoLockMac: true, auto_lock_mac: false } },
+            { name: "reverse opposing collision", patch: { autoLockMac: false, auto_lock_mac: true } },
             {
-                name: "healthy canonical-only value",
-                patch: { autoLockMac: true },
-                expected: { autoLockMac: true }
+                name: "malformed canonical with legacy sibling",
+                patch: { autoLockMac: { marker: canary }, auto_lock_mac: false }
             },
             {
-                name: "healthy legacy-only value",
-                patch: { auto_lock_mac: false },
-                expected: { auto_lock_mac: false }
+                name: "canonical with malformed legacy sibling",
+                patch: { autoLockMac: true, auto_lock_mac: { marker: canary } }
             },
-            {
-                name: "healthy duplicate values",
-                patch: { autoLockMac: true, auto_lock_mac: true },
-                expected: { autoLockMac: true, auto_lock_mac: true }
-            },
-            {
-                name: "healthy opposing collision",
-                patch: { autoLockMac: true, auto_lock_mac: false },
-                expected: { autoLockMac: true, auto_lock_mac: false }
-            },
-            {
-                name: "healthy reverse opposing collision",
-                patch: { autoLockMac: false, auto_lock_mac: true },
-                expected: { autoLockMac: false, auto_lock_mac: true }
-            },
-            {
-                name: "malformed canonical preserves healthy legacy sibling",
-                patch: { autoLockMac: { marker: canary }, auto_lock_mac: false },
-                expected: { auto_lock_mac: false }
-            },
-            {
-                name: "healthy canonical survives malformed legacy sibling",
-                patch: { autoLockMac: true, auto_lock_mac: { marker: canary } },
-                expected: { autoLockMac: true }
-            },
-            {
-                name: "malformed canonical-only value",
-                patch: { autoLockMac: { marker: canary } },
-                expected: {}
-            },
-            {
-                name: "malformed legacy-only value",
-                patch: { auto_lock_mac: { marker: canary } },
-                expected: {}
-            },
-            {
-                name: "both malformed spellings",
-                patch: { autoLockMac: { marker: canary }, auto_lock_mac: [canary] },
-                expected: {}
-            }
+            { name: "malformed canonical-only value", patch: { autoLockMac: { marker: canary } } },
+            { name: "malformed legacy-only value", patch: { auto_lock_mac: { marker: canary } } },
+            { name: "both malformed spellings", patch: { autoLockMac: { marker: canary }, auto_lock_mac: [canary] } }
         ];
 
         for (const fixture of fixtures) {
-            const raw = JSON.stringify({ ...base, ...fixture.patch });
-            seedConfigRow(database, raw);
-            const beforeRepair = totalChanges(database);
+            seedConfigRow(database, JSON.stringify({ ...base, ...fixture.patch }));
+            const beforeLoad = totalChanges(database);
+            const reports: number[] = [];
 
-            const repaired = new DrizzleConfigStore(database.connection).getConfig() as Record<
-                string,
-                unknown
-            >;
-            assert.equal(repaired.configSchemaVersion, CURRENT_CONFIG_SCHEMA_VERSION, fixture.name);
-            assert.equal(repaired.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-            assert.equal(repaired.setupState, "complete", fixture.name);
-            assert.equal(repaired.socketPort, 4321, `${fixture.name}: unrelated state survives`);
+            const loaded = new DrizzleConfigStore(
+                database.connection,
+                fieldCount => reports.push(fieldCount)
+            ).getConfig() as Record<string, unknown>;
+            assert.equal(loaded.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
+            assert.equal(loaded.setupState, "complete", fixture.name);
+            assert.equal(loaded.socketPort, 4321, `${fixture.name}: unrelated state survives`);
+
+            const loadedRaw = readConfigRow(database)!;
             for (const key of ["autoLockMac", "auto_lock_mac"] as const) {
-                assert.equal(
-                    Object.hasOwn(repaired, key),
-                    Object.hasOwn(fixture.expected, key),
-                    `${fixture.name}: ${key} presence`
-                );
-                if (Object.hasOwn(fixture.expected, key)) assert.equal(repaired[key], fixture.expected[key]);
+                assert.equal(Object.hasOwn(loaded, key), false, `${fixture.name}: ${key} is gone from config`);
+                assert.equal(loadedRaw.includes(key), false, `${fixture.name}: ${key} is gone from the saved row`);
             }
-
-            const repairedRaw = readConfigRow(database)!;
-            assert.notEqual(repairedRaw, raw, `${fixture.name}: the historical row is rewritten`);
-            assert.equal(repairedRaw.includes(canary), false, `${fixture.name}: raw poison is not retained`);
+            assert.equal(loadedRaw.includes(canary), false, `${fixture.name}: the stored value is not kept`);
             assert.equal(
-                totalChanges(database),
-                beforeRepair + 1,
-                `${fixture.name}: first load writes exactly once`
+                readRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY),
+                undefined,
+                `${fixture.name}: nothing is moved to the recovery row`
             );
+            assert.deepEqual(reports, [], `${fixture.name}: no recovery-storage warning is reported`);
+            assert.equal(totalChanges(database), beforeLoad + 1, `${fixture.name}: first load writes exactly once`);
 
             const beforeReopen = totalChanges(database);
             const reopened = new DrizzleConfigStore(database.connection).getConfig();
-            assert.deepEqual(reopened, repaired, `${fixture.name}: restart returns the repaired config`);
-            assert.equal(readConfigRow(database), repairedRaw, `${fixture.name}: restart is byte-stable`);
+            assert.deepEqual(reopened, loaded, `${fixture.name}: restart returns the same config`);
+            assert.equal(readConfigRow(database), loadedRaw, `${fixture.name}: restart is byte-stable`);
             assert.equal(totalChanges(database), beforeReopen, `${fixture.name}: restart performs no rewrite`);
         }
     } finally {

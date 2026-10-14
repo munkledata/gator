@@ -727,137 +727,86 @@ test("persisted start-via-terminal repair is leaf-local and preserves healthy co
     }
 });
 
-test("Auto Lock spellings are optional booleans and tombstones normalize to absence", () => {
-    assert.equal(
-        CURRENT_CONFIG_SCHEMA_VERSION,
-        1,
-        "typing the boot-only shell preference does not bump the payload version"
-    );
+test("fresh and direct parsing rejects both retired Auto Lock spellings including undefined", () => {
+    const privateCanary = "RETIRED_AUTO_LOCK_MAC_VALUE_CANARY";
 
-    const absent = parseConfig({});
     for (const key of ["autoLockMac", "auto_lock_mac"] as const) {
-        assert.equal(Object.hasOwn(absent, key), false, `${key}: absence remains distinct from false`);
-        for (const value of [false, true] as const) {
-            assert.equal(parseConfig({ [key]: value })[key], value, `${key}:${value} round-trips exactly`);
-        }
-    }
-
-    const tombstones = parseConfig({ autoLockMac: undefined, auto_lock_mac: undefined });
-    assert.equal(Object.hasOwn(tombstones, "autoLockMac"), false);
-    assert.equal(Object.hasOwn(tombstones, "auto_lock_mac"), false);
-
-    const canonicalTombstone = parseConfig({ autoLockMac: undefined, auto_lock_mac: false });
-    assert.equal(Object.hasOwn(canonicalTombstone, "autoLockMac"), false);
-    assert.equal(canonicalTombstone.auto_lock_mac, false, "a tombstone does not erase its healthy sibling");
-
-    const aliasTombstone = parseConfig({ autoLockMac: true, auto_lock_mac: undefined });
-    assert.equal(aliasTombstone.autoLockMac, true, "a healthy canonical value survives an alias tombstone");
-    assert.equal(Object.hasOwn(aliasTombstone, "auto_lock_mac"), false);
-
-    const rejected = [null, 0, "true", [true], { enabled: true }] as const;
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
-    for (const key of ["autoLockMac", "auto_lock_mac"] as const) {
-        for (const value of rejected) {
-            assert.equal(
-                parseConfigSafe({ [key]: value }).success,
-                false,
-                `${key}:${JSON.stringify(value)} is rejected by direct parsing`
-            );
-            assert.throws(
-                () => migrateConfigPayload({ ...base, [key]: value }, "fresh"),
-                new RegExp(key),
-                `${key}:${JSON.stringify(value)} is rejected as a new payload rather than repaired`
-            );
+        // true and false are the values older builds stored; no value may be stored any more.
+        for (const value of [true, false, privateCanary, undefined]) {
+            for (const parse of [
+                () => ConfigSchema.parse({ ...DEFAULT_CONFIG, [key]: value }),
+                () => parseConfig({ [key]: value }),
+                () => migrateConfigPayload({ [key]: value }, "fresh")
+            ]) {
+                assert.throws(parse, error => {
+                    assert.equal(error instanceof Error, true, `${key}: direct/fresh rejection is an error`);
+                    const issues = (error as { issues?: Array<{ path: PropertyKey[]; message: string }> }).issues ?? [];
+                    assert.equal(
+                        issues.some(issue =>
+                            issue.path[0] === key &&
+                            issue.message === "Auto Lock Mac is retired and cannot be stored"
+                        ),
+                        true,
+                        `${key}: retirement supplies the fixed issue path and message`
+                    );
+                    assert.equal(JSON.stringify(error).includes(privateCanary), false, `${key}: value is not reflected`);
+                    return true;
+                });
+            }
         }
     }
 });
 
-test("persisted Auto Lock repair is leaf-local and preserves healthy collisions", () => {
+test("persisted retired Auto Lock spellings are removed whatever their value and never quarantined", () => {
+    assert.equal(
+        CURRENT_CONFIG_SCHEMA_VERSION,
+        1,
+        "retiring Auto Lock keeps the payload version, so an older build can still read the row"
+    );
     const canary = "PERSISTED_AUTO_LOCK_MAC_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expected: Record<string, boolean>;
-    }> = [
+    const fixtures: Array<{ name: string; patch: Record<string, unknown> }> = [
+        { name: "canonical-only value", patch: { autoLockMac: true } },
+        { name: "legacy-only value", patch: { auto_lock_mac: false } },
+        { name: "same-value duplicate", patch: { autoLockMac: true, auto_lock_mac: true } },
+        { name: "opposing collision", patch: { autoLockMac: true, auto_lock_mac: false } },
+        { name: "reverse opposing collision", patch: { autoLockMac: false, auto_lock_mac: true } },
         {
-            name: "canonical-only value",
-            patch: { autoLockMac: true },
-            expected: { autoLockMac: true }
+            name: "malformed canonical with legacy sibling",
+            patch: { autoLockMac: { marker: canary }, auto_lock_mac: false }
         },
         {
-            name: "legacy-only value",
-            patch: { auto_lock_mac: false },
-            expected: { auto_lock_mac: false }
+            name: "canonical with malformed legacy sibling",
+            patch: { autoLockMac: true, auto_lock_mac: { marker: canary } }
         },
-        {
-            name: "same-value duplicate",
-            patch: { autoLockMac: true, auto_lock_mac: true },
-            expected: { autoLockMac: true, auto_lock_mac: true }
-        },
-        {
-            name: "opposing healthy collision",
-            patch: { autoLockMac: true, auto_lock_mac: false },
-            expected: { autoLockMac: true, auto_lock_mac: false }
-        },
-        {
-            name: "reverse opposing healthy collision",
-            patch: { autoLockMac: false, auto_lock_mac: true },
-            expected: { autoLockMac: false, auto_lock_mac: true }
-        },
-        {
-            name: "malformed canonical with healthy legacy sibling",
-            patch: { autoLockMac: { marker: canary }, auto_lock_mac: false },
-            expected: { auto_lock_mac: false }
-        },
-        {
-            name: "healthy canonical with malformed legacy sibling",
-            patch: { autoLockMac: true, auto_lock_mac: { marker: canary } },
-            expected: { autoLockMac: true }
-        },
-        {
-            name: "malformed canonical-only value",
-            patch: { autoLockMac: { marker: canary } },
-            expected: {}
-        },
-        {
-            name: "malformed legacy-only value",
-            patch: { auto_lock_mac: { marker: canary } },
-            expected: {}
-        },
-        {
-            name: "both malformed spellings",
-            patch: { autoLockMac: { marker: canary }, auto_lock_mac: [canary] },
-            expected: {}
-        }
+        { name: "malformed canonical-only value", patch: { autoLockMac: { marker: canary } } },
+        { name: "malformed legacy-only value", patch: { auto_lock_mac: { marker: canary } } },
+        { name: "both malformed spellings", patch: { autoLockMac: { marker: canary }, auto_lock_mac: [canary] } }
     ];
 
     for (const fixture of fixtures) {
         const input = { ...base, ...fixture.patch };
         const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
+        const migrated = migrateConfigPayloadWithUnknownFields(input, "persisted");
+        const config = migrated.config as Record<string, unknown>;
 
         assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, fixture.name);
-        assert.equal(migrated.setupState, "complete", fixture.name);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
+        assert.equal(config.configSchemaVersion, 1, fixture.name);
+        assert.equal(config.setupState, "complete", fixture.name);
+        assert.equal(config.socketPort, 4321, `${fixture.name}: unrelated state survives`);
         for (const key of ["autoLockMac", "auto_lock_mac"] as const) {
+            assert.equal(Object.hasOwn(config, key), false, `${fixture.name}: ${key} is removed`);
             assert.equal(
-                Object.hasOwn(migrated, key),
-                Object.hasOwn(fixture.expected, key),
-                `${fixture.name}: ${key} presence`
+                Object.hasOwn(migrated.quarantinedUnknownFields, key),
+                false,
+                `${fixture.name}: ${key} is not moved to the recovery row`
             );
-            if (Object.hasOwn(fixture.expected, key)) assert.equal(migrated[key], fixture.expected[key]);
         }
-        assert.equal(
-            JSON.stringify(migrated).includes(canary),
-            false,
-            `${fixture.name}: raw poison is discarded`
-        );
+        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: the value is discarded`);
         assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
+            migrateConfigPayload(config, "persisted"),
+            config,
+            `${fixture.name}: removal is idempotent`
         );
     }
 });
@@ -7302,7 +7251,7 @@ test("RCS ping cadence admits exactly 1..239 and caps only persisted canonical o
 test("a persisted load drops any malformed optional field, except the two Zrok enablement spellings", () => {
     // Optional fields are the accepted config keys that the fully defaulted config leaves unset.
     const optionalKeys = ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !Object.hasOwn(DEFAULT_CONFIG, key));
-    assert.equal(optionalKeys.length, 58, "the schema's optional fields; update this count when adding one");
+    assert.equal(optionalKeys.length, 56, "the schema's optional fields; update this count when adding one");
 
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
     const expected = migrateConfigPayload(base, "persisted");

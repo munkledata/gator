@@ -53,7 +53,6 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
 test("sanitizeConfig preserves the reviewed current and legacy dashboard fields", () => {
     const passthroughAliases: Array<readonly [string, string, unknown]> = [
         ["proxyService", "proxy_service", "lan-url"],
-        ["autoLockMac", "auto_lock_mac", true],
         ["startMinimized", "start_minimized", true],
         ["startViaTerminal", "start_via_terminal", true],
         ["useCustomCertificate", "use_custom_certificate", true],
@@ -129,7 +128,7 @@ test("sanitizeConfig preserves the reviewed current and legacy dashboard fields"
     }
 });
 
-test("sanitizeConfig never projects retired runtime identity or Zrok config fields", () => {
+test("sanitizeConfig never projects retired runtime identity, Zrok or Auto Lock config fields", () => {
     const retiredFields = {
         computerId: "PRIVATE_RETIRED_COMPUTER_CANARY",
         computer_id: "PRIVATE_RETIRED_COMPUTER_ALIAS_CANARY",
@@ -138,7 +137,9 @@ test("sanitizeConfig never projects retired runtime identity or Zrok config fiel
         zrokReserveTunnel: "PRIVATE_RETIRED_ZROK_RESERVE_CANARY",
         zrok_reserve_tunnel: "PRIVATE_RETIRED_ZROK_RESERVE_ALIAS_CANARY",
         zrokReservedName: "PRIVATE_RETIRED_ZROK_NAME_CANARY",
-        zrok_reserved_name: "PRIVATE_RETIRED_ZROK_NAME_ALIAS_CANARY"
+        zrok_reserved_name: "PRIVATE_RETIRED_ZROK_NAME_ALIAS_CANARY",
+        autoLockMac: "PRIVATE_RETIRED_AUTO_LOCK_CANARY",
+        auto_lock_mac: "PRIVATE_RETIRED_AUTO_LOCK_ALIAS_CANARY"
     };
     const safe = sanitizeConfig({
         ...parseConfig({}),

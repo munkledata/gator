@@ -209,7 +209,9 @@ const retiredConfigValues = {
     zrokReservedName: "PRIVATE_LEGACY_ZROK_NAME_CANARY",
     zrok_reserved_name: "PRIVATE_LEGACY_ZROK_NAME_ALIAS_CANARY",
     zrokToken: "PRIVATE_LEGACY_ZROK_TOKEN_CANARY",
-    zrok_token: "PRIVATE_LEGACY_ZROK_TOKEN_ALIAS_CANARY"
+    zrok_token: "PRIVATE_LEGACY_ZROK_TOKEN_ALIAS_CANARY",
+    autoLockMac: true,
+    auto_lock_mac: false
 } as const;
 type RetiredConfigKey = keyof typeof retiredConfigValues;
 const retiredConfigKeys = Object.keys(retiredConfigValues) as RetiredConfigKey[];
@@ -1172,11 +1174,11 @@ test("admin single-device removal is strict and the client binds the result to t
 });
 
 test("config patch key families explicitly and uniquely cover the frozen update surface", () => {
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 51);
+    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 50);
 
     const pairedFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias !== null);
     const spellingIndependentFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias === null);
-    assert.equal(pairedFamilies.length, 49);
+    assert.equal(pairedFamilies.length, 48);
     assert.deepEqual(spellingIndependentFamilies, [
         { canonical: "notifications", alias: null },
         { canonical: "password", alias: null }
@@ -1197,7 +1199,7 @@ test("config patch key families explicitly and uniquely cover the frozen update 
     const physicalKeys = CONFIG_PATCH_KEY_FAMILIES.flatMap(family =>
         family.alias === null ? [family.canonical] : [family.canonical, family.alias]
     );
-    assert.equal(physicalKeys.length, 100);
+    assert.equal(physicalKeys.length, 98);
     assert.equal(new Set(physicalKeys).size, physicalKeys.length, "every physical key appears once");
     assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
 
@@ -1225,8 +1227,8 @@ test("config patch key families explicitly and uniquely cover the frozen update 
 
 test("config schemas expose the exact finite update surface while keeping legacy reads open", async () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
-    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 92);
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
+    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 90);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 98);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(configPatchTypeIsCoveredByTable, true);
     assert.deepEqual(unadvertisedRuntimeOnlyConfigPatchKeys, runtimeOnlyConfigPatchKeys);
@@ -1709,7 +1711,6 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         error_log_ingestion_enabled: true,
         tutorial_is_done: true,
         proxy_service: "Dynamic DNS",
-        auto_lock_mac: true,
         start_minimized: true,
         start_via_terminal: true,
         use_custom_certificate: true,
@@ -1722,7 +1723,7 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         }
     } satisfies ConfigPatch;
 
-    assert.equal(Object.keys(dashboardPatch).length, 50);
+    assert.equal(Object.keys(dashboardPatch).length, 49);
     assert.equal(dashboardPatch.config_schema_version, 1);
     assert.equal(dashboardPatch.setup_state, "complete");
 });

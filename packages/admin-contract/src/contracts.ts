@@ -40,6 +40,7 @@ import {
     MESSAGE_BACKUP_DESTINATION_TYPE_VALUES,
     MESSAGE_BACKUP_INTERVAL_VALUES,
     RCS_PING_MINUTES_MAX,
+    RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS,
     RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     RETIRED_ZROK_CONFIG_KEYS,
     RETIRED_ZROK_TOKEN_CONFIG_KEYS,
@@ -142,7 +143,8 @@ export type GetConfigInput = z.infer<typeof GetConfigInputSchema>;
 const RETIRED_CONFIG_KEYS = [
     ...RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     ...RETIRED_ZROK_CONFIG_KEYS,
-    ...RETIRED_ZROK_TOKEN_CONFIG_KEYS
+    ...RETIRED_ZROK_TOKEN_CONFIG_KEYS,
+    ...RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS
 ] as const;
 
 const UpdateConfigOwnPropertyGuardSchema = z.unknown().superRefine((value, context) => {
@@ -298,7 +300,6 @@ export const SanitizedConfigResultSchema = z
         errorLogIngestionEnabled: z.boolean(),
 
         proxyService: z.string().nullable().optional(),
-        autoLockMac: z.boolean().optional(),
         startMinimized: z.boolean().optional(),
         startViaTerminal: z.boolean().optional(),
         useCustomCertificate: z.boolean().optional(),
@@ -345,7 +346,6 @@ export const SanitizedConfigResultSchema = z
         error_log_ingestion_enabled: z.boolean().optional(),
 
         proxy_service: z.string().nullable().optional(),
-        auto_lock_mac: z.boolean().optional(),
         start_minimized: z.boolean().optional(),
         start_via_terminal: z.boolean().optional(),
         use_custom_certificate: z.boolean().optional(),

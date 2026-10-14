@@ -498,12 +498,6 @@ interface ClearedFieldCase {
  */
 const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
     {
-        name: "autoLockMac and auto_lock_mac",
-        seed: { autoLockMac: true, auto_lock_mac: false },
-        patch: { autoLockMac: undefined, auto_lock_mac: undefined },
-        expected: {}
-    },
-    {
         name: "useCustomCertificate and use_custom_certificate",
         seed: { useCustomCertificate: true, use_custom_certificate: false },
         patch: { useCustomCertificate: undefined, use_custom_certificate: undefined },
@@ -899,11 +893,6 @@ interface RejectedWriteCase {
 
 /** One row per invalid value. Object values carry REJECTED_VALUE_CANARY. */
 const REJECTED_WRITE_CASES: RejectedWriteCase[] = [
-    {
-        name: "autoLockMac as an object",
-        seed: { password: "before-password", autoLockMac: false },
-        patch: { autoLockMac: { marker: REJECTED_VALUE_CANARY } }
-    },
     {
         name: "useCustomCertificate as an object",
         seed: { password: "before-password", useCustomCertificate: false },

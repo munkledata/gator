@@ -2018,56 +2018,6 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards both Auto Lock tombstones",
-    withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            autoLockMac: true,
-            auto_lock_mac: false
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        const updated = await vaulted.setConfig({
-            autoLockMac: undefined,
-            auto_lock_mac: undefined
-        });
-
-        for (const key of ["autoLockMac", "auto_lock_mac"] as const) {
-            assert.equal(Object.hasOwn(updated, key), false, `${key}: removed from the vaulted view`);
-            assert.equal(Object.hasOwn(inner.getConfig(), key), false, `${key}: removed from the inner cache`);
-        }
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(Object.hasOwn(durable, "autoLockMac"), false);
-        assert.equal(Object.hasOwn(durable, "auto_lock_mac"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(Object.hasOwn(restarted.getConfig(), "autoLockMac"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_lock_mac"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves both tombstones byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
     "the real Drizzle-backed vault durably forwards both custom-certificate tombstones",
     withDb(async (dbPath, database) => {
         const inner = new DrizzleConfigStore(database.connection);
@@ -3050,8 +3000,6 @@ test(
                 socket_port: 6543,
                 server_address: historicalServerAddress,
                 proxy_service: "lan-url",
-                autoLockMac: true,
-                auto_lock_mac: false,
                 start_via_terminal: false,
                 useCustomCertificate: true,
                 use_custom_certificate: false,
@@ -3122,8 +3070,6 @@ test(
         assert.equal(inner.getConfig().server_address, historicalServerAddress);
         assert.equal(Object.hasOwn(vaulted.getConfig(), "proxyService"), false);
         assert.equal(vaulted.getConfig().proxy_service, "lan-url");
-        assert.equal(vaulted.getConfig().autoLockMac, true);
-        assert.equal(vaulted.getConfig().auto_lock_mac, false);
         assert.equal(vaulted.getConfig().start_via_terminal, false);
         assert.equal(vaulted.getConfig().useCustomCertificate, true);
         assert.equal(vaulted.getConfig().use_custom_certificate, false);
@@ -3217,8 +3163,6 @@ test(
             socket_port: undefined,
             server_address: undefined,
             proxy_service: undefined,
-            autoLockMac: undefined,
-            auto_lock_mac: undefined,
             startViaTerminal: true,
             start_via_terminal: undefined,
             useCustomCertificate: undefined,
@@ -3269,8 +3213,6 @@ test(
         assert.equal(Object.hasOwn(updated, "server_address"), false);
         assert.equal(Object.hasOwn(updated, "proxyService"), false);
         assert.equal(Object.hasOwn(updated, "proxy_service"), false);
-        assert.equal(Object.hasOwn(updated, "autoLockMac"), false);
-        assert.equal(Object.hasOwn(updated, "auto_lock_mac"), false);
         assert.equal(updated.startViaTerminal, true);
         assert.equal(Object.hasOwn(updated, "start_via_terminal"), false);
         assert.equal(Object.hasOwn(updated, "useCustomCertificate"), false);
@@ -3338,8 +3280,6 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "socket_port"), false);
         assert.equal(inner.getConfig().serverAddress, "");
         assert.equal(Object.hasOwn(inner.getConfig(), "server_address"), false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "autoLockMac"), false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "auto_lock_mac"), false);
         assert.equal(inner.getConfig().startViaTerminal, true);
         assert.equal(Object.hasOwn(inner.getConfig(), "start_via_terminal"), false);
         assert.equal(Object.hasOwn(inner.getConfig(), "useCustomCertificate"), false);
@@ -3421,8 +3361,6 @@ test(
         assert.equal(Object.hasOwn(durable, "server_address"), false);
         assert.equal(Object.hasOwn(durable, "proxyService"), false);
         assert.equal(Object.hasOwn(durable, "proxy_service"), false, "the inner row retires the alias too");
-        assert.equal(Object.hasOwn(durable, "autoLockMac"), false);
-        assert.equal(Object.hasOwn(durable, "auto_lock_mac"), false);
         assert.equal(durable.startViaTerminal, true);
         assert.equal(Object.hasOwn(durable, "start_via_terminal"), false);
         assert.equal(Object.hasOwn(durable, "useCustomCertificate"), false);
@@ -3498,8 +3436,6 @@ test(
         assert.equal(Object.hasOwn(restarted.getConfig(), "server_address"), false);
         assert.equal(Object.hasOwn(restarted.getConfig(), "proxyService"), false);
         assert.equal(Object.hasOwn(restarted.getConfig(), "proxy_service"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "autoLockMac"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_lock_mac"), false);
         assert.equal(restarted.getConfig().startViaTerminal, true);
         assert.equal(Object.hasOwn(restarted.getConfig(), "start_via_terminal"), false);
         assert.equal(Object.hasOwn(restarted.getConfig(), "useCustomCertificate"), false);

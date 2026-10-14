@@ -192,7 +192,6 @@ type UnknownGuard = (value: unknown) => boolean;
 
 const OPTIONAL_CANONICAL_CONFIG_KEYS: ReadonlySet<string> = new Set([
     "proxyService",
-    "autoLockMac",
     "startMinimized",
     "startViaTerminal",
     "useCustomCertificate",

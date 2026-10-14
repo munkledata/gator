@@ -27,7 +27,7 @@ test("the explicit key-family inventory exactly covers the finite config patch s
         family.alias === null ? [family.canonical] : [family.canonical, family.alias]
     );
 
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 51, "49 paired families plus two singletons");
+    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 50, "48 paired families plus two singletons");
     assert.equal(physicalKeys.length, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(new Set(physicalKeys).size, physicalKeys.length, "each physical key belongs to one family");
     assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
@@ -125,7 +125,7 @@ test("every ordinary explicit family preserves order, tombstones, and projection
         }
     }
 
-    assert.equal(ordinaryFamilies, 46, "49 paired families minus the three separately tested bespoke families");
+    assert.equal(ordinaryFamilies, 45, "48 paired families minus the three separately tested bespoke families");
 });
 
 test("password and notifications are exact singleton families in both directions", () => {
@@ -269,24 +269,6 @@ test("healthy FaceTime-calling dual-key patches retain generic request-order pre
     for (const canonical of [legacyLast, canonicalLast]) {
         assert.equal(own(canonical, "facetime_calling"), true);
         assert.equal(canonical.facetime_calling, undefined, "the successful patch retires the snake alias");
-    }
-});
-
-test("healthy Auto Lock dual-key patches retain generic request-order precedence", () => {
-    const legacyLast = canonicalizeConfigPatch({
-        autoLockMac: true,
-        auto_lock_mac: false
-    });
-    const canonicalLast = canonicalizeConfigPatch({
-        auto_lock_mac: false,
-        autoLockMac: true
-    });
-
-    assert.equal(legacyLast.autoLockMac, false, "the last submitted spelling keeps winning");
-    assert.equal(canonicalLast.autoLockMac, true, "reversing property order keeps changing the winner");
-    for (const canonical of [legacyLast, canonicalLast]) {
-        assert.equal(own(canonical, "auto_lock_mac"), true);
-        assert.equal(canonical.auto_lock_mac, undefined, "the successful patch retires the snake alias");
     }
 });
 
@@ -1960,14 +1942,6 @@ test("toLegacyConfigResponse keeps the Hide Dock alias winner in either property
 
     assert.deepEqual({ ...canonicalFirst }, { hide_dock_icon: false });
     assert.deepEqual({ ...legacyFirst }, { hide_dock_icon: false });
-});
-
-test("toLegacyConfigResponse keeps the Auto Lock alias winner in either property order", () => {
-    const canonicalFirst = toLegacyConfigResponse({ autoLockMac: true, auto_lock_mac: false });
-    const legacyFirst = toLegacyConfigResponse({ auto_lock_mac: false, autoLockMac: true });
-
-    assert.deepEqual({ ...canonicalFirst }, { auto_lock_mac: false });
-    assert.deepEqual({ ...legacyFirst }, { auto_lock_mac: false });
 });
 
 test("toLegacyConfigResponse keeps the custom-certificate alias winner in either property order", () => {

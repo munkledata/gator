@@ -103,13 +103,12 @@ test("each probe value the daemon accepts for a setting keeps the config respons
 });
 
 test("sanitizeConfig sends every field of the config response contract and no other field", () => {
-    // Start from the defaults, add the seven public settings that have no default, then copy each
+    // Start from the defaults, add the six public settings that have no default, then copy each
     // value to its legacy snake_case spelling. config_schema_version and setup_state are stored but
     // never sent, so the field comparison below also checks that sanitizeConfig leaves them out.
     const everySetting: Record<string, unknown> = {
         ...DEFAULT_CONFIG,
         proxyService: "lan-url",
-        autoLockMac: true,
         startMinimized: true,
         startViaTerminal: true,
         useCustomCertificate: true,

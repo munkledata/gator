@@ -45,6 +45,8 @@ export const RETIRED_ZROK_CONFIG_KEYS = Object.freeze([
 ] as const);
 /** Retired enrollment credentials; externally enrolled public shares need no daemon token. */
 export const RETIRED_ZROK_TOKEN_CONFIG_KEYS = Object.freeze(["zrokToken", "zrok_token"] as const);
+/** Retired "Lock Mac When Gator Starts" switch; macOS no longer ships the lock tool it used. */
+export const RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS = Object.freeze(["autoLockMac", "auto_lock_mac"] as const);
 
 export type ConfigValueGuard = (value: unknown) => boolean;
 type UnknownGuard = ConfigValueGuard;
@@ -148,7 +150,6 @@ export const CONFIG_READ_FIELDS = Object.freeze({
     persistLogs: readWrite("persist_logs", isConfigBoolean),
     errorLogIngestionEnabled: readWrite("error_log_ingestion_enabled", isConfigBoolean),
     proxyService: readWrite("proxy_service", isConfigString),
-    autoLockMac: readWrite("auto_lock_mac", isConfigBoolean),
     startMinimized: readWrite("start_minimized", isConfigBoolean),
     startViaTerminal: readWrite("start_via_terminal", isConfigBoolean),
     useCustomCertificate: readWrite("use_custom_certificate", isConfigBoolean),

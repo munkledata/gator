@@ -9,6 +9,7 @@ import {
     MESSAGE_BACKUP_DESTINATION_TYPE_VALUES,
     MESSAGE_BACKUP_INTERVAL_VALUES,
     RCS_PING_MINUTES_MAX,
+    RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS,
     RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     RETIRED_ZROK_CONFIG_KEYS,
     RETIRED_ZROK_TOKEN_CONFIG_KEYS,
@@ -47,9 +48,6 @@ export const ProxyServiceSchema = z.string().nullable();
 
 /** Legacy UI preference; absence remains distinct and the dashboard defaults it to false. */
 const StartViaTerminalSchema = z.boolean();
-
-/** Boot-only shell preference; absence remains distinct and every consumer defaults it to false. */
-const AutoLockMacSchema = z.boolean();
 
 /** Retired pre-daemon HTTPS toggle; retained only as a typed compatibility leaf. */
 const UseCustomCertificateSchema = z.boolean();
@@ -340,10 +338,6 @@ const ConfigSchemaCore = z
         // Do not narrow this to an enum: older builds persisted several provider display labels.
         proxyService: ProxyServiceSchema.optional(),
         proxy_service: ProxyServiceSchema.optional(),
-        // Preserve the shell's canonical-only boot read and the dashboard's legacy alias projection;
-        // this slice types storage without changing when or how the Electron shell attempts a lock.
-        autoLockMac: AutoLockMacSchema.optional(),
-        auto_lock_mac: AutoLockMacSchema.optional(),
         // The current dashboard still reads and writes the snake_case spelling. Type both leaves
         // without inventing a daemon/shell effect or changing healthy legacy collision behavior.
         startViaTerminal: StartViaTerminalSchema.optional(),
@@ -511,7 +505,8 @@ const UNKNOWN_CONFIG_FIELDS_MESSAGE = "Unknown configuration fields are not allo
 const RETIRED_CONFIG_KEY_SET: ReadonlySet<string> = new Set([
     ...RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     ...RETIRED_ZROK_CONFIG_KEYS,
-    ...RETIRED_ZROK_TOKEN_CONFIG_KEYS
+    ...RETIRED_ZROK_TOKEN_CONFIG_KEYS,
+    ...RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS
 ]);
 
 function isRetiredConfigKey(key: PropertyKey): key is string {
@@ -649,11 +644,27 @@ function retiredZrokTokenConfigIssues(record: Readonly<Record<string, unknown>>)
     return issues;
 }
 
+/** Reject the retired Auto Lock switch without reflecting its submitted value. */
+function retiredAutoLockMacConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
+    const issues: z.ZodIssue[] = [];
+    for (const key of RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(record, key)) {
+            issues.push({
+                code: z.ZodIssueCode.custom,
+                path: [key],
+                message: "Auto Lock Mac is retired and cannot be stored"
+            });
+        }
+    }
+    return issues;
+}
+
 function retiredConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
     return [
         ...retiredRuntimeIdentityConfigIssues(record),
         ...retiredZrokConfigIssues(record),
-        ...retiredZrokTokenConfigIssues(record)
+        ...retiredZrokTokenConfigIssues(record),
+        ...retiredAutoLockMacConfigIssues(record)
     ];
 }
 
@@ -692,9 +703,9 @@ function unknownConfigFieldsError(): z.ZodError {
 
 /**
  * Split a raw payload before any compatibility repair. Persisted JSON may contain historical
- * top-level fields that this build does not understand; direct/fresh callers may not. The ten
- * retired identity/Zrok inputs remain in the migration half so their established safety cleanup
- * still runs instead of quietly archiving them.
+ * top-level fields that this build does not understand; direct/fresh callers may not. The twelve
+ * retired identity, Zrok and Auto Lock inputs remain in the migration half so their established
+ * safety cleanup still runs instead of quietly archiving them.
  */
 function prepareConfigPayload(
     input: unknown,
@@ -889,6 +900,17 @@ function withoutRetiredZrokTokenConfigFields(payload: Record<string, unknown>): 
 }
 
 /**
+ * Remove the retired Auto Lock switch, whatever its stored value, from an established row. Without
+ * this, a row that still holds it would fail the retired-field check below and the daemon would not
+ * start. It is deleted rather than moved to the recovery row because it no longer controls anything.
+ */
+function withoutRetiredAutoLockMacConfigFields(payload: Record<string, unknown>): Record<string, unknown> {
+    const migrated = { ...payload };
+    for (const key of RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS) delete migrated[key];
+    return migrated;
+}
+
+/**
  * Remove only malformed historical proxy leaves before a persisted row reaches the strict schema.
  *
  * Healthy single-spelling values remain untouched. After both spellings validate, ConfigSchema
@@ -928,9 +950,9 @@ function withBoundedPersistedRcsPingMinutes(payload: Record<string, unknown>): R
 
 /**
  * Optional fields that a persisted load repairs one field at a time, each paired with the same schema
- * its ConfigSchemaCore field uses. Most are legacy snake_case dashboard aliases; six settings whose
- * camelCase field is optional too (startViaTerminal, autoLockMac, useCustomCertificate, hideDockIcon,
- * startMinimized and facetimeCalling) list both spellings.
+ * its ConfigSchemaCore field uses. Most are legacy snake_case dashboard aliases; five settings whose
+ * camelCase field is optional too (startViaTerminal, useCustomCertificate, hideDockIcon, startMinimized
+ * and facetimeCalling) list both spellings.
  *
  * Optional fields left out on purpose: config_schema_version, setup_state and the two secret aliases
  * (withoutPersistedNonAuthorityCompatibilityFields), the tutorial booleans (withoutLegacyTutorialFields),
@@ -960,8 +982,6 @@ const PersistedLeafRepairSchemas: Readonly<Record<string, z.ZodTypeAny>> = {
     message_backup_enabled: MessageBackupEnabledSchema,
     startViaTerminal: StartViaTerminalSchema,
     start_via_terminal: StartViaTerminalSchema,
-    autoLockMac: AutoLockMacSchema,
-    auto_lock_mac: AutoLockMacSchema,
     useCustomCertificate: UseCustomCertificateSchema,
     use_custom_certificate: UseCustomCertificateSchema,
     hideDockIcon: HideDockIconSchema,
@@ -1019,6 +1039,7 @@ function migrateConfigPayloadInternal(
         repaired = withoutRetiredZrokTokenConfigFields(repaired);
         repaired = withoutRetiredZrokConfigFields(repaired);
         repaired = withoutRetiredRuntimeIdentityConfigFields(repaired);
+        repaired = withoutRetiredAutoLockMacConfigFields(repaired);
         repaired = withBoundedPersistedRcsPingMinutes(repaired);
         repaired = withoutMalformedPersistedProxyFields(repaired);
         repaired = withoutMalformedPersistedLeafFields(repaired);

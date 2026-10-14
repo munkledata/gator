@@ -53,7 +53,6 @@ async function resetSettingsConfig(request: APIRequestContext, setupComplete: bo
         autoStartMethod: "unset",
         openFindmyOnStartup: false,
         startMinimized: false,
-        autoLockMac: false,
         hideDockIcon: false,
         messageBackupEnabled: false,
         messageBackupDestinationType: "folder",
