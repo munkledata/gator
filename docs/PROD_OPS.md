@@ -251,9 +251,11 @@ The four lines show, in order:
 - the size of `startup-error.log`: note it for step 9;
 - the Gator main PID: expect exactly one.
 
-Also note what the dashboard's Google Messages (RCS) page shows now, Paired and Connected or not, so
-that step 9 can tell a deploy problem from an RCS outage that was already there (such as one of
-Google's 401 bursts).
+Also note what the dashboard's Google Messages (RCS) page shows now, Paired and Connected or not,
+and run the RCS log command from step 9, so that step 9 can tell a deploy problem from RCS trouble
+that was already there. The log's times are UTC (`date -u` prints the time now in UTC). A line
+from the last few minutes means RCS is already having trouble, such as one of Google's 401 bursts,
+which log repeated `RCS cookies expired` lines.
 
 If the watchdog is loaded, boot it out first (section 1), because it could reopen Gator during the
 swap.
@@ -336,17 +338,18 @@ curl -s -o /dev/null -w '%{http_code}\n' https://gator.munkledata.com/api/v1/pin
 Good looks like: one Gator main process, `gator-rcs`, `caffeinate -i -m -s -w <daemon PID>` when
 **Keep macOS Awake** is on, local ping `HTTP 200`, at least one `chat.db` handle,
 `startup-error.log` no bigger than in step 5, and no new `[error]` or `[fatal]` lines in bbd.log
-other than `contacts load failed`, which is expected on this server (see step 10).
+other than `contacts load failed`, which is expected on this server (see step 10), and RCS lines
+like those step 5 already found.
 
 About a minute after opening, check RCS too, because a sidecar that cannot reach Google passes every
-check above: the dashboard's Google Messages page shows Paired and Connected (unless it was already
-down in step 5), and the command below prints no line from after the opening time. Most of these
-lines are `[warn]` lines, which the rule above does not catch. For a release that rebuilds gator-rcs
-(2.0.17 does, with a new Go), this and the RCS messages in step 10 are the only checks that its
-network code reaches Google.
+check above. Unless step 5 found RCS already having trouble, the dashboard's Google Messages page
+shows Paired and Connected, and the command below prints no line from after the opening time. Some
+of these lines are `[warn]` lines, which the rule above does not catch. For a release that rebuilds
+gator-rcs (2.0.17 does, with a new Go), this and the RCS messages in step 10 are the only checks
+that its network code reaches Google.
 
 ```bash
-grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed' ~/Library/Logs/Gator/bbd.log | tail -5
+grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed|RCS cookies expired' ~/Library/Logs/Gator/bbd.log | tail -5
 ```
 
 **10. Look at the privacy grants and send a test message (Gator window, then the phone).** Only
