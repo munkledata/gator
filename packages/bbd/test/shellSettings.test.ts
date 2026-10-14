@@ -5,25 +5,23 @@ import { readShellSettings } from "../src/host-platform/shellSettings";
 const readUntypedShellSettings = (config: Record<string, unknown>) =>
     readShellSettings(config as Parameters<typeof readShellSettings>[0]);
 
-test("readShellSettings reads the three shell flags, defaulting each to false", () => {
+test("readShellSettings reads the two shell flags, defaulting each to false", () => {
     assert.deepEqual(readShellSettings({}), {
         hideDockIcon: false,
-        startMinimized: false,
-        autoLockMac: false
+        startMinimized: false
     });
     assert.deepEqual(
-        readShellSettings({ hideDockIcon: true, startMinimized: true, autoLockMac: true }),
-        { hideDockIcon: true, startMinimized: true, autoLockMac: true }
+        readShellSettings({ hideDockIcon: true, startMinimized: true }),
+        { hideDockIcon: true, startMinimized: true }
     );
 });
 
 test("readShellSettings only treats a strict boolean true as on (not truthy junk)", () => {
     // Exercise the runtime boundary through an explicit untyped adapter: a stray "true" string
     // or 1 must NOT flip shell behavior on even if a caller bypasses the typed config store.
-    const s = readUntypedShellSettings({ hideDockIcon: "true", startMinimized: 1, autoLockMac: {} });
+    const s = readUntypedShellSettings({ hideDockIcon: "true", startMinimized: 1 });
     assert.equal(s.hideDockIcon, false);
     assert.equal(s.startMinimized, false);
-    assert.equal(s.autoLockMac, false);
 });
 
 test("readShellSettings preserves canonical-only Hide Dock behavior for boot and live reads", () => {
@@ -62,25 +60,15 @@ test("readShellSettings preserves the canonical-only start-minimized boot behavi
     );
 });
 
-test("readShellSettings preserves the canonical-only Auto Lock boot behavior", () => {
-    assert.equal(
-        readUntypedShellSettings({ auto_lock_mac: true }).autoLockMac,
-        false,
-        "a persisted legacy alias remains dashboard compatibility data, not a shell fallback"
-    );
-    assert.equal(
-        readUntypedShellSettings({ autoLockMac: true, auto_lock_mac: false }).autoLockMac,
-        true,
-        "the shell keeps reading canonical even when the dashboard projects an opposing alias"
-    );
-    assert.equal(
-        readUntypedShellSettings({ autoLockMac: false, auto_lock_mac: true }).autoLockMac,
-        false,
-        "the canonical false remains authoritative for the shell"
-    );
+test("readShellSettings no longer reports the removed Auto Lock setting", () => {
+    // The shell ignores Auto Lock (macOS no longer ships the lock tool it used), so the daemon
+    // stops sending it, whichever spelling an old config still holds.
+    const s = readUntypedShellSettings({ autoLockMac: true, auto_lock_mac: true });
+    assert.equal(Object.hasOwn(s, "autoLockMac"), false);
+    assert.deepEqual(s, { hideDockIcon: false, startMinimized: false });
 });
 
 test("readShellSettings ignores unrelated config keys", () => {
     const s = readUntypedShellSettings({ password: "secret", socketPort: 1234, hideDockIcon: true });
-    assert.deepEqual(s, { hideDockIcon: true, startMinimized: false, autoLockMac: false });
+    assert.deepEqual(s, { hideDockIcon: true, startMinimized: false });
 });

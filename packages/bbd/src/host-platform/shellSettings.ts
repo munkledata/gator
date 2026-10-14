@@ -13,20 +13,14 @@ export interface ShellSettings {
     hideDockIcon: boolean;
     /** Start with the window minimized instead of shown. */
     startMinimized: boolean;
-    /**
-     * Kept for compatibility only: the shell ignores it, because macOS no longer ships the lock tool
-     * Gator used, so the dashboard no longer offers the switch.
-     */
-    autoLockMac: boolean;
 }
 
 /** Read the shell-relevant flags from a config record, defaulting each to false. */
 export function readShellSettings(
-    config: Pick<Config, "hideDockIcon" | "startMinimized" | "autoLockMac">
+    config: Pick<Config, "hideDockIcon" | "startMinimized">
 ): ShellSettings {
     return {
         hideDockIcon: config.hideDockIcon === true,
-        startMinimized: config.startMinimized === true,
-        autoLockMac: config.autoLockMac === true
+        startMinimized: config.startMinimized === true
     };
 }

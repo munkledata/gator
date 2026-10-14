@@ -1688,7 +1688,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
 
         // The daemon surfaces the shell-only settings it reports to the Electron host in its
         // `ready` message (dock/window/OS behaviors the shell applies). Default config → all false.
-        assert.deepEqual(running.shellSettings, { hideDockIcon: false, startMinimized: false, autoLockMac: false });
+        assert.deepEqual(running.shellSettings, { hideDockIcon: false, startMinimized: false });
     } finally {
         rendererSocket?.close();
         await running.stop();
@@ -5382,7 +5382,7 @@ test(
 
 test("toggling Hide Dock Icon at runtime pushes updated shell settings to the host (#105)", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-dock-"));
-    const pushed: Array<{ hideDockIcon: boolean; startMinimized: boolean; autoLockMac: boolean }> = [];
+    const pushed: Array<{ hideDockIcon: boolean; startMinimized: boolean }> = [];
     const running = await startBbdBackend({
         userDataPath: dir,
         messagesDir: path.join(dir, "no-messages"),
@@ -5429,7 +5429,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
         });
         assert.equal(setHidden.status, 200, "set-config accepted on the local-trusted channel");
         // The daemon pushed the new shell settings so the shell hides the Dock live — no relaunch.
-        assert.deepEqual(pushed, [{ hideDockIcon: true, startMinimized: true, autoLockMac: false }]);
+        assert.deepEqual(pushed, [{ hideDockIcon: true, startMinimized: true }]);
 
         // Flipping it back pushes hideDockIcon:false so the shell un-hides the Dock.
         await fetch(`${base}/api/v1/admin/config`, {
@@ -5438,8 +5438,8 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
             body: JSON.stringify({ hide_dock_icon: false })
         });
         assert.deepEqual(pushed, [
-            { hideDockIcon: true, startMinimized: true, autoLockMac: false },
-            { hideDockIcon: false, startMinimized: true, autoLockMac: false }
+            { hideDockIcon: true, startMinimized: true },
+            { hideDockIcon: false, startMinimized: true }
         ]);
 
         const setAutoLock = await fetch(`${base}/api/v1/admin/config`, {
@@ -5448,12 +5448,11 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
             body: JSON.stringify({ auto_lock_mac: true })
         });
         assert.equal(setAutoLock.status, 200, "the boot-only Auto Lock preference remains writable");
-        assert.equal(running.shellSettings.autoLockMac, false, "the captured boot setting does not change live");
         assert.deepEqual(
             pushed,
             [
-                { hideDockIcon: true, startMinimized: true, autoLockMac: false },
-                { hideDockIcon: false, startMinimized: true, autoLockMac: false }
+                { hideDockIcon: true, startMinimized: true },
+                { hideDockIcon: false, startMinimized: true }
             ],
             "an Auto Lock write does not ask the host to lock an already-running session"
         );

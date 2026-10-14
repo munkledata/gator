@@ -223,7 +223,6 @@ test("daemon entry reports ready details only to the parent seam", () => {
     const shellSettings = {
         hideDockIcon: true,
         startMinimized: false,
-        autoLockMac: false,
         privateAddress,
         privatePath
     };

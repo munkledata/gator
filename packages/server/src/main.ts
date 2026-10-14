@@ -196,8 +196,6 @@ function forwardDaemonLog(entry: RendererLogEntry): void {
 // shell doesn't read). Applied at launch; `hideDockIcon` is ALSO applied live — the daemon pushes
 // a `shell-settings` message when the toggle flips so the Dock updates without a relaunch (#105).
 // `startMinimized` remains boot-only (re-applying it at runtime makes no sense).
-// The daemon still reports `autoLockMac` too, but the shell ignores it: macOS no longer ships the
-// screen-lock tool Gator used, so the dashboard no longer offers that setting.
 interface ShellSettings {
     hideDockIcon?: boolean;
     startMinimized?: boolean;
