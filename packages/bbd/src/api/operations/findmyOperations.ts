@@ -22,7 +22,8 @@ const DeviceSchema = z.object({
     deviceModel: z.string().nullable(),
     batteryLevel: z.number().finite().nullable(),
     coordinates: CoordinatesSchema.nullable(),
-    address: z.unknown(),
+    // Optional as it always was: Zod 4 requires a bare z.unknown() key to be present.
+    address: z.unknown().optional(),
     id: z.string().nullable(),
     batteryStatus: z.string().nullable(),
     locationTimestamp: z.number().finite().nullable(),

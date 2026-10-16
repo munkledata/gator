@@ -151,13 +151,19 @@ export interface Backup {
     updatedAt: number;
 }
 
-/** Preserve historical JSON values on the wire while leaving non-JSON strings opaque. */
+/**
+ * Preserve historical JSON values on the wire while leaving non-JSON strings opaque. A number too
+ * large for JSON (such as `1e999`, which JSON.parse turns into Infinity) also stays the stored text:
+ * the response check refuses Infinity, and JSON would send it as null.
+ */
 export function backupDataForWire(data: string): unknown {
+    let parsed: unknown;
     try {
-        return JSON.parse(data);
+        parsed = JSON.parse(data);
     } catch {
         return data;
     }
+    return typeof parsed === "number" && !Number.isFinite(parsed) ? data : parsed;
 }
 
 /**

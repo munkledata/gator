@@ -250,6 +250,34 @@ test("listing returns saved backups; deleting emits deleted (and is scoped by ki
     assert.equal((settingsList.data as { backups: unknown[] }).backups.length, 1);
 });
 
+test("backup text that parses to a number too large for JSON comes back as the stored text", async () => {
+    // JSON.parse("1e999") is Infinity, which the response check refuses (Zod 4) and JSON cannot carry.
+    const { by } = setup();
+    const cases: [data: string, wire: unknown][] = [
+        ["1e999", "1e999"],
+        ["-1e999", "-1e999"],
+        ["42", 42],
+        ["[1e999]", [null]]
+    ];
+    for (const [data, wire] of cases) {
+        const saved = await executeOperation(
+            by("create-settings-backup"),
+            { input: { name: `Backup ${data}`, data }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(saved.status, 200, `saving ${data} succeeds`);
+        assert.deepEqual(JSON.parse(JSON.stringify(saved.data)).data, wire, `saving ${data} answers its wire value`);
+    }
+    const listed = await executeOperation(by("get-settings-backups"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.equal(listed.status, 200, "one such backup cannot break the list");
+    const backups: { name: string; data: unknown }[] = JSON.parse(JSON.stringify(listed.data)).backups;
+    assert.deepEqual(
+        Object.fromEntries(backups.map(backup => [backup.name, backup.data])),
+        Object.fromEntries(cases.map(([data, wire]) => [`Backup ${data}`, wire]))
+    );
+});
+
 test("deleting an unknown backup returns removed:false and emits NOTHING", async () => {
     const { events, by } = setup();
     const del = await executeOperation(

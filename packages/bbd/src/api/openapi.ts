@@ -411,13 +411,15 @@ function toOpenApiSchema(schema: z.core.$ZodType): JsonObject {
 }
 
 /**
- * Keep four shapes this document has always published, where Zod 4's converter would drop
+ * Keep three shapes this document has always published, where Zod 4's converter would drop
  * information or write something invalid:
  * - an object that drops unknown keys says `additionalProperties: false` and one that keeps them
  *   says `true` (Zod 4 leaves the first open, which would also give body-less POSTs a request body);
- * - a `z.unknown()` or `z.any()` property is not required, because a missing key passes;
  * - an explicit `a.pipe(b)` lists both sides in `allOf` (Zod 4 writes `a` alone);
  * - an empty tuple gets `items: {}` (Zod 4 writes `anyOf: []`, which is not valid JSON Schema).
+ * `required` is left to Zod: it lists every key the server really requires. That includes a bare
+ * `z.unknown()` or `z.any()` key, which Zod 4 (unlike Zod 3) rejects when it is missing, so a key
+ * that may be left out must say `.optional()`.
  */
 function keepPublishedShape({
     zodSchema,
@@ -430,11 +432,6 @@ function keepPublishedShape({
     if (def.type === "object") {
         if (!def.catchall) jsonSchema.additionalProperties = false;
         else if (def.catchall._zod.def.type === "unknown") jsonSchema.additionalProperties = true;
-        if (Array.isArray(jsonSchema.required)) {
-            const required = jsonSchema.required.filter(key => !acceptsMissingKey(def.shape[key]));
-            if (required.length > 0) jsonSchema.required = required;
-            else delete jsonSchema.required;
-        }
     } else if (def.type === "pipe" && !isTransform(def.in) && !isTransform(def.out)) {
         const accepted = { ...jsonSchema };
         for (const key of Object.keys(jsonSchema)) delete jsonSchema[key];
@@ -442,11 +439,6 @@ function keepPublishedShape({
     } else if (def.type === "tuple" && def.items.length === 0 && !def.rest) {
         jsonSchema.items = {};
     }
-}
-
-function acceptsMissingKey(schema: z.core.$ZodType | undefined): boolean {
-    const type = schema?._zod.def.type;
-    return type === "unknown" || type === "any";
 }
 
 function isTransform(schema: z.core.$ZodType): boolean {

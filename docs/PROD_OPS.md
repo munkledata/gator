@@ -53,8 +53,11 @@ passed to the command.
 **1. Build (build Mac, at its own screen).** Use a checkout of master at the release commit (the
 commit that sets the new version in the `package.json` files, like `2f89cfbe` for 2.0.16), with no
 local changes and its dependencies installed (the install lines of the
-[release checklist](OPERATOR_RUNBOOK.md#release-verification-checklist)). Put Node 24.19.0 and
-npm 11.19.0 first on `PATH`, then check:
+[release checklist](OPERATOR_RUNBOOK.md#release-verification-checklist)). Run those install lines
+again after any pull that changes `package-lock.json`: `npm ci` starts from an empty
+`node_modules`, while an older install can keep a package copy the new lockfile removed (such as
+the Zod 3 copies under `packages/bbd/node_modules`), and the build would bundle that old copy.
+Put Node 24.19.0 and npm 11.19.0 first on `PATH`, then check:
 
 ```bash
 VERSION="$(node -p 'require("./package.json").version')"

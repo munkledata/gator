@@ -15,7 +15,9 @@ test("exactUrl parses the value exactly as given and never rewrites it", () => {
         assert.equal(parsed.data, value, `${JSON.stringify(value)} comes back unchanged`);
     }
 
-    for (const value of ["", "x", "//example.com", "﻿https://example.com/", " https://example.com/"]) {
+    // The last two start with U+FEFF (byte order mark) and U+00A0 (no-break space), which
+    // JavaScript's trim() removes but the URL parser does not accept.
+    for (const value of ["", "x", "//example.com", "\uFEFFhttps://example.com/", "\u00A0https://example.com/"]) {
         const parsed = schema.safeParse(value);
         assert.equal(parsed.success, false, `${JSON.stringify(value)} is not a URL as given`);
         assert.deepEqual(

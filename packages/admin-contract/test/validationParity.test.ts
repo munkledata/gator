@@ -25,6 +25,8 @@ const credential = {
 };
 const input = { name: "Phone", scopes: ["messages:read"] };
 const output = { revoked: true, deviceId: credential.deviceId, deviceRemoved: false };
+/** One code point but two UTF-16 units: both sides limit credential names in UTF-16 units. */
+const EMOJI = String.fromCodePoint(0x1f600);
 const mutations = (valid: Record<string, unknown>): unknown[] => [
     valid,
     null,
@@ -48,6 +50,8 @@ test("credential issue inputs normalize and validate equivalently in browser and
         { ...input, name: ` ${"x".repeat(256)} ` },
         { ...input, name: " " },
         { ...input, name: "x".repeat(257) },
+        { ...input, name: EMOJI.repeat(128) },
+        { ...input, name: EMOJI.repeat(129) },
         { ...input, scopes: [] },
         { ...input, scopes: ["messages:read", "messages:read"] },
         { ...input, scopes: ["admin:everything"] },
@@ -107,7 +111,9 @@ test("nested credential inventories agree on missing fields, nulls, numeric boun
         { ...credential, scopes: ["unreviewed"] },
         { ...credential, name: "" },
         { ...credential, name: "x".repeat(256) },
-        { ...credential, name: "x".repeat(257) }
+        { ...credential, name: "x".repeat(257) },
+        { ...credential, name: EMOJI.repeat(128) },
+        { ...credential, name: EMOJI.repeat(129) }
     ];
     const cases = [
         ...mutations({ credentials: [credential] }),

@@ -603,8 +603,8 @@ const BOUNDED_SEARCH_MESSAGES_LIMIT = 50;
 const BOUNDED_SEARCH_MAX_TEXT_CODE_POINTS = 128;
 const BoundedSearchText = z
     .string()
-    // A supplementary-plane character uses two UTF-16 code units. This cheap pre-transform bound
-    // still permits 128 of them while preventing normalization work over a near-1 MiB body.
+    // A cheap pre-transform bound that prevents normalization work over a near-1 MiB body. Zod 4
+    // counts it in code points; the 128-character limit itself is the refine below.
     .max(256)
     .transform(value => value.normalize("NFC").trim())
     .refine(value => Array.from(value).length >= 2, "text must contain at least 2 characters")

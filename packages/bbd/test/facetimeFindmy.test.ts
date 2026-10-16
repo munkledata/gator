@@ -718,6 +718,46 @@ test("Find My cached GETs remain available while unwired manual refreshes return
     }
 });
 
+test("a Find My device or item response may leave out address, as it always could", () => {
+    // Zod 4 rejects a missing key whose schema is a bare z.unknown(); `address` says .optional().
+    const operations = buildFindMyOperations({
+        findmy: new FindMyService(new FakeTransport(), silent, false),
+        devices: new FindMyDevicesReader("/nonexistent/Devices.data", false),
+        items: new FindMyItemsReader("/nonexistent/Items.data", false),
+        itemGroups: new FindMyItemGroupsReader("/nonexistent/ItemGroups.data", false)
+    });
+    const withoutAddress = {
+        name: "iPhone",
+        deviceModel: null,
+        batteryLevel: null,
+        coordinates: null,
+        id: null,
+        batteryStatus: null,
+        locationTimestamp: null,
+        horizontalAccuracy: null,
+        isInaccurate: null,
+        isOld: null
+    };
+    for (const [name, key] of [
+        ["get-findmy-devices", "devices"],
+        ["refresh-findmy-devices", "devices"],
+        ["get-findmy-items", "items"],
+        ["refresh-findmy-items", "items"]
+    ] as const) {
+        const outputSchema = operations.find(operation => operation.name === name)!.outputSchema!;
+        const values = [
+            withoutAddress,
+            { ...withoutAddress, address: null },
+            { ...withoutAddress, address: { label: "Home" } }
+        ];
+        for (const value of values) {
+            const parsed = outputSchema.safeParse({ [key]: [value] });
+            assert.equal(parsed.success, true, `${name} accepts ${JSON.stringify(value)}`);
+            assert.deepEqual(parsed.data, { [key]: [value] }, `${name} returns the value unchanged`);
+        }
+    }
+});
+
 test("Find My manual refresh hides private launch failures behind the fixed retryable 503", async () => {
     const privateCanary = "PRIVATE_FINDMY_REFRESH_TOKEN_9c72";
     const privatePath = "/Users/private-person/Applications/FindMy.app";

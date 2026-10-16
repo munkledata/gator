@@ -974,13 +974,25 @@ test("register-device accepts compatible field ceilings and rejects one-over bef
     assert.equal(store.upsertCalls, 2, "exact boundaries reach persistence");
     const before = structuredClone(await store.listDevices());
 
+    // One code point but two UTF-16 units. The device store re-reads tokens and endpoints counting
+    // UTF-16 units, so the request check counts them that way too (Zod 4's .max() counts code points).
+    const emoji = String.fromCodePoint(0x1f600);
     const invalid = [
         { name: "n".repeat(257), provider: "fcm", token: "valid" },
         { name: "Phone", provider: "fcm", token: "t".repeat(4097) },
+        { name: "Phone", provider: "fcm", token: emoji.repeat(2049) },
         {
             name: "Browser",
             provider: "webpush",
             subscription: { endpoint: endpointAt(4097), keys: RFC8291_WEB_PUSH_KEYS }
+        },
+        {
+            name: "Browser",
+            provider: "webpush",
+            subscription: {
+                endpoint: `https://fcm.googleapis.com/wp/${emoji.repeat(2034)}`,
+                keys: RFC8291_WEB_PUSH_KEYS
+            }
         },
         {
             name: "Browser",

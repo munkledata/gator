@@ -338,7 +338,7 @@ and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
 | `jpeg-js` + `pngjs`                          | 0.4.4 / 7.0.0       | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits.                                                                                                                                                                                                                                                                   |
 | `plist`                                      | 5.0.0               | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
 | Socket.IO server + client                    | 4.8.3 / 4.8.3       | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions.                                                                                                                                                                                                                                                                          |
-| Zod                                          | 4.5.4               | One copy shared by bbd and admin-contract (moved from 3.25.76 on 2026-10-15). bbd builds its OpenAPI document with Zod's own `z.toJSONSchema`, so the archived `zod-to-json-schema` converter is removed; the validation corpus and OpenAPI document were diffed before and after the move.                                                                                    |
+| Zod                                          | 4.5.4               | One copy shared by bbd and admin-contract (moved from 3.25.76 on 2026-10-15). bbd builds its OpenAPI document with Zod's own `z.toJSONSchema`, so the archived `zod-to-json-schema` converter is removed. The move is not identical; the validation corpus and OpenAPI document were diffed before and after it, and each difference was reviewed: `.int()` fields refuse whole numbers of 2^53 or more, numbers refuse Infinity and -Infinity, string length limits count code points (an emoji counts once) except on three saved fields the server re-checks in UTF-16 units, 400 messages use Zod 4's issue codes and wording, and the document gained format patterns and safe-integer bounds. |
 | React + React DOM                            | 19.2.8 / 19.2.8     | Current stable patch; keep aligned.                                                                                                                                                                                                                                                                                                                                            |
 | Redux Toolkit + React Redux                  | 2.12.0 / 9.3.0      | Current supported releases; migration is complete.                                                                                                                                                                                                                                                                                                                             |
 | Mantine core/hooks/notifications             | 7.17.8              | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence.                                                                                                                                                                                                        |
@@ -349,6 +349,11 @@ static symbols in `packages/ui/index.html`: 36 rendered through one small local 
 by navigation. Exact source families and license attribution are retained in
 `docs/UI_ICON_PROVENANCE.md`, and the complete notices ship in
 `packages/server/appResources/THIRD_PARTY_NOTICES.txt`.
+
+The lock holds a single Zod, 4.5.4, at the root. bbd and admin-contract require `^4.5.4`, and the
+development-only ESLint React plugin accepts Zod 3 or 4, so all three share that copy. It is a
+production dependency, not a development-only one: bbd bundles it into the daemon build
+(`packages/bbd/scripts/build.mjs`).
 
 ### Direct developer/build matrix
 
@@ -378,11 +383,6 @@ direct dependencies nor vulnerability exceptions, and overriding CommonJS consum
 ASAR 4 release would be unsafe. The direct verifier nevertheless uses ASAR 4.3.0. Revisit the residue
 when Electron Builder adopts ASAR 4, and then update the verifier's archive-range policy if the new
 packer emits multiple identical files at one deduplicated offset.
-
-The lock holds a single Zod, 4.5.4, at the root. bbd and admin-contract require `^4.5.4`, and the
-development-only ESLint React plugin accepts Zod 3 or 4, so all three share that copy. It is a
-production dependency, not a development-only one: bbd bundles it into the daemon build
-(`packages/bbd/scripts/build.mjs`).
 
 ### Direct Go module matrix
 

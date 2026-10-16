@@ -17,6 +17,7 @@ import {
     ENVIRONMENT_INFO_FIXTURE,
     FCM_STATUS_CONFIGURED_FIXTURE,
     LIST_DEVICES_SUCCESS_FIXTURE,
+    maxUtf16Units,
     PURGE_DEVICES_SUCCESS_FIXTURE,
     SanitizedConfigResultSchema,
     SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE,
@@ -341,12 +342,14 @@ function rotationResult(rotation: { id: string; previousKeyVersion: number }, no
 }
 
 /** Device registration — the pluggable-provider model surfaces here as a
- *  discriminated union, so validation enforces the right field per provider. */
+ *  discriminated union, so validation enforces the right field per provider. The FCM token and
+ *  the Web Push endpoint also keep their limit in UTF-16 units, because the device store checks
+ *  them again that way each time it reads a device back. */
 const RegisterDeviceInput = z.discriminatedUnion("provider", [
     z.object({
         name: z.string().min(1).max(256),
         provider: z.literal("fcm"),
-        token: z.string().min(1).max(4096),
+        token: z.string().min(1).max(4096).check(maxUtf16Units(4096)),
         pushEncryption: z
             .discriminatedUnion("type", [
                 z
@@ -391,6 +394,7 @@ const RegisterDeviceInput = z.discriminatedUnion("provider", [
             endpoint: z
                 .string()
                 .max(4096)
+                .check(maxUtf16Units(4096))
                 .check(exactUrl())
                 .refine(isPublicHttpsUrl, { message: "endpoint must be a public HTTPS host" }),
             keys: z.object({

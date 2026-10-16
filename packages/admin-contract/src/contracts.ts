@@ -146,6 +146,18 @@ export const WholeNumberSchema = z
     .refine(Number.isInteger, "Expected integer, received float")
     .meta({ type: "integer" });
 
+/**
+ * A string check: at most `maximum` UTF-16 code units, which is what `value.length` and Zod 3's
+ * `.max()` count. Zod 4's `.max()` counts code points instead, so an emoji (one code point, two
+ * units) counts once there. Add it after `.max(maximum)`, which keeps `maxLength` in the API
+ * document, on a field whose saved value the server checks again with `value.length`.
+ */
+export const maxUtf16Units = (maximum: number) =>
+    z.refine<string>(
+        value => value.length <= maximum,
+        `Too big: expected string to have <=${maximum} UTF-16 code units`
+    );
+
 /** Legacy config reads retain their open query surface for older local-admin callers. */
 export const GetConfigInputSchema = z.object({}).passthrough();
 export type GetConfigInput = z.infer<typeof GetConfigInputSchema>;
@@ -795,7 +807,8 @@ export const DeviceCredentialSummarySchema = z
     .object({
         id: z.guid(),
         deviceId: z.guid(),
-        name: z.string().min(1).max(256),
+        // The credential store and the dashboard both count the name in UTF-16 units.
+        name: z.string().min(1).max(256).check(maxUtf16Units(256)),
         scopes: DeviceCredentialScopesSchema,
         createdAt: UnixTimeMillisecondsSchema,
         lastUsedAt: UnixTimeMillisecondsSchema.nullable(),
@@ -811,7 +824,7 @@ export type ListDeviceCredentialsResult = z.infer<typeof ListDeviceCredentialsRe
 
 export const IssueDeviceCredentialInputSchema = z
     .object({
-        name: z.string().trim().min(1).max(256),
+        name: z.string().trim().min(1).max(256).check(maxUtf16Units(256)),
         scopes: DeviceCredentialScopesSchema
     })
     .strict();

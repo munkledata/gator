@@ -13,10 +13,11 @@ import { TestBackendHost } from "./support/TestBackendHost";
 // Every operation's input schema gets three whole inputs: {}, null and []. Each declared example's
 // input and output are then checked as declared, and again with one place in them changed at a time:
 // removed, set to null, replaced by each probe from probesFor(), and, for a string, padded to find
-// the longest length the schema accepts. The seven routes in MESSAGE_ROUTE_SEEDS, whose responses
-// carry full message objects, also check the fixed seed message below the same way. An operation
-// with no declared example and no seed gets only the three whole-input rows, and a place that no
-// example or seed contains is not covered.
+// the longest length the schema accepts, once with "x" and once with U+1F600 (an emoji: one code
+// point, two UTF-16 units), so the table also shows which unit each length limit counts. The seven
+// routes in MESSAGE_ROUTE_SEEDS, whose responses carry full message objects, also check the fixed
+// seed message below the same way. An operation with no declared example and no seed gets only the
+// three whole-input rows, and a place that no example or seed contains is not covered.
 //
 // One change at a time cannot reach a value that a cross-field rule ties to another place (formatted
 // text and its style runs; an attachment GUID and the part topology), so those values' own string
@@ -32,6 +33,8 @@ const MISSING = Symbol("missing");
 const GUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The padded-length search stops here, so a string with no limit stays quick to check. */
 const LONGEST_LENGTH_CHECKED = 1_048_576;
+/** U+1F600: one code point, written in UTF-16 as two units (a surrogate pair). */
+const ASTRAL_PAD = String.fromCodePoint(0x1f600);
 
 // The declared examples leave out most optional message fields (formatted text, edit history, part
 // topology, attachments, link previews), so the seven message routes also check this message.
@@ -160,6 +163,9 @@ function probesFor(value: unknown): [label: string, replacement: unknown][] {
             ["0", 0],
             ["1.5", 1.5],
             ["2**53", 2 ** 53],
+            // JSON.parse turns an overflowing literal such as 1e999 into Infinity.
+            ["Infinity", Number.POSITIVE_INFINITY],
+            ["-Infinity", Number.NEGATIVE_INFINITY],
             ['string "1"', "1"],
             ['string "Infinity"', "Infinity"]
         ];
@@ -231,17 +237,19 @@ async function verdict(check: Check, value: unknown): Promise<string> {
 }
 
 /**
- * The longest string the schema accepts at this place when the string there is padded with "x":
- * double the length until a rejection, then halve the gap. The steps are fixed, so the answer is
- * the same on every run. Where acceptance does not simply stop at one length (a GUID or another
- * fixed format, for example) the number is still a stable fingerprint, just not a limit.
+ * The longest string the schema accepts at this place when the string there is padded with `pad`,
+ * counted in code points (so each U+1F600 counts once): double the length until a rejection, then
+ * halve the gap. The steps are fixed, so the answer is the same on every run. Where acceptance does
+ * not simply stop at one length (a GUID or another fixed format, for example) the number is still a
+ * stable fingerprint, just not a limit.
  */
-async function longestPadded(check: Check, root: unknown, path: Path, text: string): Promise<string> {
+async function longestPadded(check: Check, root: unknown, path: Path, text: string, pad: string): Promise<string> {
+    const textLength = [...text].length;
     const accepts = async (length: number): Promise<boolean> => {
-        const result = await parse(check, replacedAt(root, path, text.padEnd(length, "x")));
+        const result = await parse(check, replacedAt(root, path, text + pad.repeat(length - textLength)));
         return result !== "throws" && result.success;
     };
-    let good = text.length;
+    let good = textLength;
     let bad: number | undefined;
     while (bad === undefined) {
         if (good >= LONGEST_LENGTH_CHECKED) return `${LONGEST_LENGTH_CHECKED} or more`;
@@ -271,7 +279,10 @@ async function valueRows(check: Check, root: unknown): Promise<string[]> {
             rows.push(`${where}\t${label}\t${await verdict(check, replacedAt(root, path, replacement))}`);
         }
         if (typeof value === "string") {
-            rows.push(`${where}\tlongest "x"-padded length\t${await longestPadded(check, root, path, value)}`);
+            rows.push(`${where}\tlongest "x"-padded length\t${await longestPadded(check, root, path, value, "x")}`);
+            rows.push(
+                `${where}\tlongest U+1F600-padded length\t${await longestPadded(check, root, path, value, ASTRAL_PAD)}`
+            );
         }
     }
     return rows;
@@ -326,7 +337,7 @@ test("every operation's validation answers for a fixed corpus match the reviewed
     const digest = createHash("sha256").update(table).digest("hex");
     assert.equal(
         digest,
-        "5dd52d82ed04663b3053126954e6b58e966b6a7df2d8c5e965df57d9bac6da00",
+        "eab0bbeddd024b392c93f722338edef0dfad7b85cb74d25d1f1c2c90db5fb25e",
         `the validation corpus answers changed (digest ${digest}); review a BBD_CONTRACT_CORPUS_DUMP diff before updating it`
     );
 });
