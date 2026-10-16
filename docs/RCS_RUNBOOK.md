@@ -97,6 +97,9 @@ daemon then reads its own normal Firefox profile; no Google credential crosses t
 This is a trigger, not a pairing bypass: disabled, explicitly unpaired, and incomplete Firefox
 sessions fail without changing the pairing policy.
 
+Gator reads only the cookies of normal Firefox tabs, not container tabs or private windows, so
+the server's messages.google.com tab must be a normal tab.
+
 ### Automated refresh (optional production-host job)
 
 The versioned LaunchAgent (`com.gator.rcs-refresh`, every 5 minutes) runs a
@@ -105,9 +108,6 @@ credential-blind helper. It sends one fixed request to Gator's owner-only
 stages the cookies. The helper receives only a fixed result and a `stale` boolean. It never
 reads a process list, admin token, cookie database, HTTP response, or caller argument, and
 there is no fallback to those legacy transports.
-
-Gator reads only the cookies of normal Firefox tabs, not container tabs or private windows, so
-the server's messages.google.com tab must be a normal tab.
 
 It ran every 15 minutes until 2026-10-14. Firefox renews Google's short-lived sign-in cookies
 about every 10 minutes, so Gator's copy sometimes went stale first: from Oct 8 to Oct 14 about
@@ -128,7 +128,7 @@ application build: deploy/reload and live-host verification remain explicit oper
 | `paired:true, connected:false`, auth-expired alert                        | Google cookies expired (most common)                                                                      | Cookie re-auth (above)                                                                                                              |
 | Refresh log says `result=unavailable`                                     | Gator is stopped, the new socket is unavailable, or the helper/daemon versions were migrated out of order | Start/restart the upgraded app, verify `~/Library/Application Support/gator-server` is owner-only, then run the helper once by hand |
 | Refresh log says `result=unpaired`, `disabled`, or `missing-cookies`      | The daemon intentionally refused a credential read or Firefox is not fully signed in                      | Enable/pair RCS as appropriate; keep a normal Firefox profile signed in to messages.google.com                                      |
-| bbd.log warns `Firefox's Google sign-in changed since the last refresh`   | Firefox's Google sign-in changed: you signed in again, or another Google account is now signed in         | Nothing if you just signed in again yourself. If RCS stops or shows the wrong account, re-pair Google Messages on the dashboard     |
+| bbd.log warns `Firefox's Google sign-in changed since the last refresh`   | Firefox's Google sign-in changed: you signed in again, or another Google account is now signed in         | Nothing if you just signed in again yourself. Otherwise open messages.google.com in the server's normal Firefox window, sign the other account out, and sign in to the Google account RCS is paired with; the next refresh (every 5 minutes with the scheduled job) applies it. Re-pairing alone won't hold, because every refresh reads that window, so re-pair only if RCS still fails after that |
 | `connected:false` right after pairing, HTTP 401 on start                  | Cookies were stale/Chrome-DBSC-bound at capture                                                           | Re-capture in Firefox private, don't log out                                                                                        |
 | `ErrNoDevicesFound` during pairing                                        | Phone not in "Google Account pairing" mode                                                                | Switch the phone's Device pairing mode, retry                                                                                       |
 | `ErrHadMultipleDevices`                                                   | Multiple phones on the Google account                                                                     | Known libgm edge case; ensure the intended phone is the primary paired device                                                       |

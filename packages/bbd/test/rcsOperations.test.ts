@@ -26,6 +26,7 @@ import {
 } from "../src/api/operations/rcsOperations";
 import { executeOperation } from "../src/api/execute";
 import type { Logger } from "../src/core/logger";
+import { IDENTITY_COOKIES } from "../src/rcs/firefoxCookies";
 
 const auth = { password: "pw" };
 const RCS_UNAVAILABLE_MESSAGE = "The RCS bridge is temporarily unavailable. Try again in a moment.";
@@ -990,6 +991,20 @@ test("Google's routine cookie renewals never count as a sign-in change", async (
     assert.deepEqual(signInWarnings(t.lines), []);
 });
 
+test("a change in any one identity cookie is a sign-in change, and a change in OSID alone is not", async () => {
+    // Exactly what makes the sidecar reconnect: any of its identity cookies, and nothing else.
+    for (const name of [...IDENTITY_COOKIES, "OSID"]) {
+        let jar = firefoxSignInJar("account-a");
+        const t = setup({ readCookies: () => jar, responders: { "/reauth-cookies": ACCEPTED_REAUTH } });
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+
+        jar = firefoxSignInJar("account-a");
+        jar.cookies[name] = `fake-${name}-changed`;
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+        assert.equal(signInWarnings(t.lines).length, name === "OSID" ? 0 : 1, `only ${name} changed`);
+    }
+});
+
 test("after pairing, unpairing, or pasted cookies the next refresh learns the sign-in again without a warning", async () => {
     for (const ownerActions of [["rcs-reauth-cookies"], ["rcs-pair-start"], ["rcs-unpair", "rcs-pair-start"]]) {
         let jar = firefoxSignInJar("account-a");
@@ -1006,6 +1021,39 @@ test("after pairing, unpairing, or pasted cookies the next refresh learns the si
         assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
         assert.deepEqual(signInWarnings(t.lines), [], `${ownerActions.join(" then ")} must not cause a warning`);
     }
+});
+
+test("a pair forgets the remembered sign-in when its turn in the queue comes, not when it arrives", async () => {
+    let releaseHandOver!: () => void;
+    const handOverHeld = new Promise<void>(resolve => {
+        releaseHandOver = resolve;
+    });
+    const responders: Record<string, { body?: unknown; bodyWait?: Promise<void> }> = {
+        "/reauth-cookies": ACCEPTED_REAUTH
+    };
+    let jar = firefoxSignInJar("account-a");
+    const t = setup({ readCookies: () => jar, responders });
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    const handOvers = (): number => t.calls.filter(call => call.url.endsWith("/reauth-cookies")).length;
+
+    // Hold the next hand-over of account A inside the shared FIFO, and queue a pair behind it.
+    responders["/reauth-cookies"] = { ...ACCEPTED_REAUTH, bodyWait: handOverHeld };
+    const heldRefresh = t.triggerFirefoxRefresh();
+    await settleTasks();
+    assert.equal(handOvers(), 2, "the second refresh is waiting for the sidecar's answer");
+    const pair = executeOperation(t.by("rcs-pair-start"), trustedReq({ cookies: "SID=owner-pasted" }), t.ctx, auth);
+    await settleTasks();
+    assert.ok(!t.calls.some(call => call.url.endsWith("/pair/start")), "the pair waits behind the held refresh");
+
+    releaseHandOver();
+    assert.deepEqual(await heldRefresh, { result: "applied", stale: false });
+    assert.equal((await pair).status, 200);
+
+    // The pair forgot the sign-in only when its turn came, after the held refresh had stored account A
+    // again. Forgetting it on arrival instead would let that refresh put A back, and B would then warn.
+    jar = firefoxSignInJar("account-b");
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    assert.deepEqual(signInWarnings(t.lines), []);
 });
 
 test("only a hand-over the sidecar accepted changes the remembered sign-in", async () => {
@@ -1053,7 +1101,16 @@ test("the sign-in warning names no cookie and carries no cookie value or fingerp
     const [warning, ...others] = signInWarnings(t.lines);
     assert.ok(warning, "expected the sign-in warning");
     assert.deepEqual(others, []);
-    assert.match(warning, /re-pair Google Messages on the dashboard/);
+    // The whole line, word for word: nothing may be added to it (not even a short fingerprint prefix or
+    // a profile name), and the words the runbook quotes for searching bbd.log stay as they are. The
+    // recording logger ends a line that has no extra arguments with a space, hence trimEnd.
+    assert.equal(
+        warning.trimEnd(),
+        "warn rcs-reauth-now: Firefox's Google sign-in changed since the last refresh (a new sign-in or a " +
+            "different account); if you did not sign in again yourself, open messages.google.com in the " +
+            "server's normal Firefox window, sign the other account out, and sign in to the Google account " +
+            "RCS is paired with; the next refresh applies it; re-pair only if RCS still fails after that"
+    );
     for (const name of Object.keys(after.cookies)) {
         assert.ok(!warning.includes(name), `the warning names the ${name} cookie`);
     }

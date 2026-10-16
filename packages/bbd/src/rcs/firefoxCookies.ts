@@ -53,7 +53,7 @@ export const ROTATING_COOKIE = "__Secure-1PSIDTS";
 /**
  * How stale {@link ROTATING_COOKIE} may get before we call the Firefox session wedged. Firefox
  * re-sets it about every 10 minutes; 45 gives several missed rotations of slack so a laptop that
- * merely slept doesn't trip it.
+ * merely slept doesn't trip it. The profile tie-break ({@link isBetterProfile}) uses the same margin.
  */
 export const STALE_AFTER_MS = 45 * 60_000;
 
@@ -168,13 +168,22 @@ export interface ProfileRank {
  * testable without a Firefox install.
  *
  * The profile holding more required cookies wins. When two hold the same number (say an old profile
- * that is still signed in next to the one the server uses), the one whose rotating cookie moved most
- * recently wins: Firefox renews and sends that cookie only while Google pages are in use in that
- * profile. If that ties too, the profile found first is kept, as before.
+ * that is still signed in next to the one the server uses), the candidate wins only when its rotating
+ * cookie moved more than {@link STALE_AFTER_MS} later than the other's. Firefox renews and sends that
+ * cookie only while Google pages are in use in that profile, so once a profile has been idle that
+ * long, one in use is that far ahead of it. A rotating cookie of any age beats none. Otherwise the
+ * profile found first is kept, as before.
+ *
+ * WHY NOT SIMPLY THE NEWEST. Two profiles in use at the same time both move their rotating cookie
+ * every few minutes, so "newest" could pick a different one on each refresh. Two sign-ins never share
+ * identity cookies, so every switch would make the sidecar reconnect and bbd log a sign-in warning.
  */
 export function isBetterProfile(candidate: ProfileRank, best: ProfileRank): boolean {
     if (candidate.score !== best.score) return candidate.score > best.score;
-    return (candidate.rotatingUs ?? -Infinity) > (best.rotatingUs ?? -Infinity);
+    if (candidate.rotatingUs === null) return false;
+    if (best.rotatingUs === null) return true;
+    // rotatingUs is in microseconds and STALE_AFTER_MS in milliseconds.
+    return candidate.rotatingUs - best.rotatingUs > STALE_AFTER_MS * 1000;
 }
 
 /**

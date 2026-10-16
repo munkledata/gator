@@ -591,16 +591,24 @@ function identityFingerprint(cookies: Record<string, string>): string {
  * would not help: the old ones go stale within 10 to 15 minutes, the bridge drops, and the new
  * sign-in gets applied anyway. So the refresh goes ahead, and the log says what happened and what
  * to do. Telling WHICH account the cookies belong to needs the Go sidecar; that is separate work.
+ *
+ * WHY THE ADVICE IS TO FIX FIREFOX, NOT TO RE-PAIR. Every refresh reads the server's normal Firefox
+ * window, but pairing uses cookies pasted from a private window. So re-pairing cannot change what
+ * the next refresh hands over: within minutes the other account would be back, and this time with
+ * no warning, because pairing makes the control plane forget the sign-in it last saw.
  */
 function rememberAcceptedSignIn(deps: RcsOperationDeps, memory: FirefoxSignInMemory, jar: CookieJar): void {
     const fingerprint = identityFingerprint(jar.cookies);
     const changed = memory.fingerprint !== null && memory.fingerprint !== fingerprint;
     memory.fingerprint = fingerprint;
     if (changed) {
-        // Fixed words only: no cookie names, values, or fingerprint.
+        // Fixed words only: no cookie names, values, or fingerprint. The runbook quotes the words up
+        // to "since the last refresh", so the owner can search bbd.log for them; keep those as they are.
         deps.logger.warn(
             "rcs-reauth-now: Firefox's Google sign-in changed since the last refresh (a new sign-in or a different " +
-                "account); if RCS stops working or shows the wrong account, re-pair Google Messages on the dashboard"
+                "account); if you did not sign in again yourself, open messages.google.com in the server's normal " +
+                "Firefox window, sign the other account out, and sign in to the Google account RCS is paired with; " +
+                "the next refresh applies it; re-pair only if RCS still fails after that"
         );
     }
 }

@@ -185,18 +185,26 @@ test("foldCookies keeps one value per name: messages.google.com's copy first, th
     assert.deepEqual(foldCookies([]), {});
 });
 
-test("isBetterProfile: more required cookies first, then the newest rotating cookie, then the profile found first", () => {
+test("isBetterProfile: more required cookies wins, then a clearly newer rotating cookie, else the first found", () => {
     const rank = (score: number, rotatingAgeMs: number | null) => ({
         score,
         rotatingUs: rotatingAgeMs === null ? null : usAgo(rotatingAgeMs)
     });
+    const idleMs = 2 * 60 * 60_000; // a profile nobody has used for two hours
     // More required cookies always wins, however fresh the other profile looks.
     assert.equal(isBetterProfile(rank(6, null), rank(5, 0)), true);
     assert.equal(isBetterProfile(rank(5, 0), rank(6, null)), false);
-    // Equal scores: the profile whose rotating cookie moved most recently wins.
-    assert.equal(isBetterProfile(rank(6, 60_000), rank(6, 30 * 60_000)), true);
-    assert.equal(isBetterProfile(rank(6, 30 * 60_000), rank(6, 60_000)), false);
-    assert.equal(isBetterProfile(rank(6, 30 * 60_000), rank(6, null)), true, "any rotating cookie beats none");
+    // Equal scores: a profile in use beats an idle one, whichever was found first.
+    assert.equal(isBetterProfile(rank(6, 60_000), rank(6, idleMs)), true);
+    assert.equal(isBetterProfile(rank(6, idleMs), rank(6, 60_000)), false);
+    assert.equal(isBetterProfile(rank(6, idleMs), rank(6, null)), true, "any rotating cookie beats none");
+    // Two profiles both in use, a minute apart: the one found first stays, in either order, so the pick
+    // cannot flip from one refresh to the next.
+    assert.equal(isBetterProfile(rank(6, 60_000), rank(6, 2 * 60_000)), false);
+    assert.equal(isBetterProfile(rank(6, 2 * 60_000), rank(6, 60_000)), false);
+    // The candidate must be MORE than STALE_AFTER_MS ahead.
+    assert.equal(isBetterProfile(rank(6, 0), rank(6, STALE_AFTER_MS)), false);
+    assert.equal(isBetterProfile(rank(6, 0), rank(6, STALE_AFTER_MS + 1)), true);
     // A full tie keeps the profile found first.
     assert.equal(isBetterProfile(rank(6, 60_000), rank(6, 60_000)), false);
     assert.equal(isBetterProfile(rank(6, null), rank(6, null)), false);
@@ -312,10 +320,10 @@ test("readFirefoxGoogleCookies prefers messages.google.com's OSID over another G
     }
 });
 
-test("readFirefoxGoogleCookies picks the equally complete profile whose rotating cookie moved last", () => {
+test("readFirefoxGoogleCookies picks the equally complete profile in use over an idle one", () => {
     // Both profiles hold every required cookie, so the score cannot choose, and the first directory
     // entry used to win. Firefox keeps renewing the rotating cookie only where a Google tab is open,
-    // so the profile in use is the one whose rotating cookie is newest.
+    // so the idle profile's rotating cookie is hours behind the one in use.
     for (const liveProfile of ["alpha.default", "beta.default"]) {
         withProfilesRoot(root => {
             // Written in the same order both times, so only the live profile's directory position changes.
@@ -327,7 +335,7 @@ test("readFirefoxGoogleCookies picks the equally complete profile whose rotating
                         name: ROTATING_COOKIE,
                         value: `fake-rotating-${label}`,
                         host: ".google.com",
-                        ageMs: label === "live" ? 60_000 : 30 * 60_000
+                        ageMs: label === "live" ? 60_000 : 2 * 60 * 60_000
                     }
                 ]);
             }
@@ -336,6 +344,38 @@ test("readFirefoxGoogleCookies picks the equally complete profile whose rotating
             assert.equal(jar.profile, liveProfile);
             assert.equal(jar.cookies.SID, "fake-SID-live");
             assert.equal(jar.rotatingAgeMs, 60_000);
+        });
+    }
+});
+
+test("readFirefoxGoogleCookies scores each profile on the cookies its jar would keep", () => {
+    // The score must use the same fold as the jar. In the "partial" profile, messages.google.com's OSID
+    // is empty and is read before mail.google.com's copy. The fold keeps the messages.google.com copy,
+    // so that profile has no usable OSID. Scoring on the row read last would count mail.google.com's
+    // OSID instead, and the partial profile's newer rotating cookie would then win and send a jar
+    // missing OSID.
+    for (const partialProfile of ["alpha.default", "beta.default"]) {
+        withProfilesRoot(root => {
+            const partial: FixtureCookie[] = [
+                ...signedIn(
+                    "partial",
+                    REQUIRED_COOKIES.filter(name => name !== "OSID")
+                ),
+                { name: "OSID", value: "", host: "messages.google.com" },
+                { name: "OSID", value: "fake-OSID-mail", host: "mail.google.com" },
+                { name: ROTATING_COOKIE, value: "fake-rotating-partial", host: ".google.com", ageMs: 60_000 }
+            ];
+            const complete: FixtureCookie[] = [
+                ...signedIn("complete"),
+                { name: ROTATING_COOKIE, value: "fake-rotating-complete", host: ".google.com", ageMs: 2 * 60 * 60_000 }
+            ];
+            for (const profile of ["alpha.default", "beta.default"]) {
+                writeProfile(root, profile, profile === partialProfile ? partial : complete);
+            }
+
+            const jar = readFirefoxGoogleCookies({ profilesDir: root, nowMs: NOW });
+            assert.equal(jar.cookies.SID, "fake-SID-complete");
+            assert.deepEqual(jar.missing, []);
         });
     }
 });
