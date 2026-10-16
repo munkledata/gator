@@ -210,6 +210,8 @@ module rebuild, packaged runtime checks and the existing release pause remain se
 (The migration to Electron 44.7.0 was made on 2026-10-11; see "Electron 44 upgrade" below.)
 The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
 no dated historical clean scan is evidence that a present dependency is unaffected.
+(The move to Zod 4.5.4, which retired `zod-to-json-schema`, was made on 2026-10-15; see the direct
+npm runtime matrix below.)
 
 ### Retired build-tool exception — NPM-DEV-01 (2026-10-11)
 
@@ -336,7 +338,7 @@ and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
 | `jpeg-js` + `pngjs`                          | 0.4.4 / 7.0.0       | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits.                                                                                                                                                                                                                                                                   |
 | `plist`                                      | 5.0.0               | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
 | Socket.IO server + client                    | 4.8.3 / 4.8.3       | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions.                                                                                                                                                                                                                                                                          |
-| Zod + `zod-to-json-schema`                   | 3.25.76 / 3.25.2    | Coordinated hold. Move to Zod 4 native JSON Schema generation and remove the archived converter only after operation validation, OpenAPI examples, errors, and generated documents prove equivalent.                                                                                                                                                                           |
+| Zod                                          | 4.5.4               | One copy shared by bbd and admin-contract (moved from 3.25.76 on 2026-10-15). bbd builds its OpenAPI document with Zod's own `z.toJSONSchema`, so the archived `zod-to-json-schema` converter is removed; the validation corpus and OpenAPI document were diffed before and after the move.                                                                                    |
 | React + React DOM                            | 19.2.8 / 19.2.8     | Current stable patch; keep aligned.                                                                                                                                                                                                                                                                                                                                            |
 | Redux Toolkit + React Redux                  | 2.12.0 / 9.3.0      | Current supported releases; migration is complete.                                                                                                                                                                                                                                                                                                                             |
 | Mantine core/hooks/notifications             | 7.17.8              | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence.                                                                                                                                                                                                        |
@@ -377,10 +379,10 @@ ASAR 4 release would be unsafe. The direct verifier nevertheless uses ASAR 4.3.0
 when Electron Builder adopts ASAR 4, and then update the verifier's archive-range policy if the new
 packer emits multiple identical files at one deduplicated offset.
 
-The development-only ESLint React closure permits either Zod 3 or 4, so the root lock location now
-contains Zod 4.5.4. The admin-contract and bbd production workspaces retain their own Zod 3.25.76
-copies under their existing `^3.23.0` ranges. This valid hoist is not a product schema migration;
-the coordinated Zod 4 application change remains the explicit hold above.
+The lock holds a single Zod, 4.5.4, at the root. bbd and admin-contract require `^4.5.4`, and the
+development-only ESLint React plugin accepts Zod 3 or 4, so all three share that copy. It is a
+production dependency, not a development-only one: bbd bundles it into the daemon build
+(`packages/bbd/scripts/build.mjs`).
 
 ### Direct Go module matrix
 
@@ -397,12 +399,6 @@ the coordinated Zod 4 application change remains the explicit hold above.
 These are support decisions, not vulnerability waivers. A newly affected version is upgraded or
 removed immediately under the zero-exception security policy above.
 
-- **`zod-to-json-schema` 3.25.2 (archived upstream):** retained only as the current Zod 3/OpenAPI
-  bridge. Owner: release owner. Expiry: **2027-01-15**, renewed on 2026-10-11 from 2026-10-15
-  because no advisory affects it, the runtime audit is clean, and bbd uses it only to build its
-  OpenAPI description (`packages/bbd/src/api/openapi.ts`). Follow-up: migrate the shared contract
-  model to Zod 4 native JSON Schema and remove the converter. No further dependency may be added to
-  it.
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
   "Electron 44 upgrade" above). Electron 44 support ends on **2027-03-02**; do not release an
   unsupported Electron line.
