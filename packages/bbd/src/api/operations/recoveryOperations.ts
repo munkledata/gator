@@ -21,7 +21,7 @@ import {
 
 export { REPAIR_SNAPSHOT_HEADER };
 
-const Token = z.string().uuid();
+const Token = z.guid();
 const LegacyRepairSnapshotInput = z.discriminatedUnion("action", [
     z.object({ action: z.literal("begin") }).strict(),
     z.object({ action: z.literal("finish"), token: Token }).strict(),
@@ -43,7 +43,7 @@ const LegacyRepairSnapshotResult = z.discriminatedUnion("action", [
 const ProviderRequestIdentity = { version: z.literal(2), provider: z.literal("imessage") };
 const ProviderResultIdentity = {
     ...ProviderRequestIdentity,
-    providerEpoch: z.string().uuid(), ledgerEpoch: z.string().uuid(),
+    providerEpoch: z.guid(), ledgerEpoch: z.guid(),
     checkpoint: z.string().min(1).max(MESSAGE_STATE_CURSOR_MAX_LENGTH),
     sequence: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/)
 };

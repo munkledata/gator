@@ -38,7 +38,7 @@ export function buildMessageStateOperations(deps: MessageStateOperationDeps): Op
             auth: true, restOnly: true, rejectHttpQuery: true, deviceScopes: ["messages:read"],
             input: z.object({ ...Context, cursor: z.string().min(1).max(MESSAGE_STATE_CURSOR_MAX_LENGTH).optional() }).strict(),
             outputSchema: z.object({
-                ...Context, providerEpoch: z.string().uuid(), ledgerEpoch: z.string().uuid(),
+                ...Context, providerEpoch: z.guid(), ledgerEpoch: z.guid(),
                 events: z.array(Event).max(MESSAGE_STATE_PAGE_LIMIT),
                 cursor: z.string().min(1).max(MESSAGE_STATE_CURSOR_MAX_LENGTH), hasMore: z.boolean(),
                 sequence: MessageStateSequence, boundary: MessageStateSequence, prunedThrough: MessageStateSequence
@@ -54,7 +54,7 @@ export function buildMessageStateOperations(deps: MessageStateOperationDeps): Op
             name: "prune-message-state", method: "POST", path: "/api/v1/admin/sync/message-state/prune",
             auth: true, adminOnly: true, restOnly: true, rejectHttpQuery: true,
             input: z.object({
-                ...Context, ledgerEpoch: z.string().uuid(), providerEpoch: z.string().uuid(),
+                ...Context, ledgerEpoch: z.guid(), providerEpoch: z.guid(),
                 expectedHead: MessageStateSequence, through: MessageStateSequence, maxRows: z.number().int().min(1).max(500).default(500)
             }).strict(),
             outputSchema: z.object({ prunedThrough: MessageStateSequence, removed: z.number().int().min(0).max(500) }).strict(),

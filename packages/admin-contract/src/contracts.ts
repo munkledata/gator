@@ -136,6 +136,16 @@ export type UnixTimeMilliseconds = z.infer<typeof UnixTimeMillisecondsSchema>;
 
 export const NonNegativeSafeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
+/**
+ * Any whole number, however large. Zod 4's `.int()` also rejects whole numbers beyond 2^53 - 1, but
+ * the fields that use this have always accepted any whole number (Zod 3's `.int()`), and stored
+ * settings must keep loading. The metadata keeps them `type: "integer"` in the API document.
+ */
+export const WholeNumberSchema = z
+    .number()
+    .refine(Number.isInteger, "Expected integer, received float")
+    .meta({ type: "integer" });
+
 /** Legacy config reads retain their open query surface for older local-admin callers. */
 export const GetConfigInputSchema = z.object({}).passthrough();
 export type GetConfigInput = z.infer<typeof GetConfigInputSchema>;
@@ -207,11 +217,8 @@ const FiniteUpdateConfigInputSchema = z
 // parsing. The raw guard runs before order metadata is attached; the finite strict object closes the
 // key set and documents it in OpenAPI. The daemon remains authoritative for opaque values and nested
 // notification data.
-export const UpdateConfigInputSchema: z.ZodType<
-    Record<string, unknown>,
-    z.ZodTypeDef,
-    unknown
-> = UpdateConfigOwnPropertyGuardSchema.pipe(FiniteUpdateConfigInputSchema);
+export const UpdateConfigInputSchema: z.ZodType<Record<string, unknown>, unknown> =
+    UpdateConfigOwnPropertyGuardSchema.pipe(FiniteUpdateConfigInputSchema);
 export type UpdateConfigInput = z.infer<typeof UpdateConfigInputSchema>;
 
 const ConfigPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
@@ -221,7 +228,7 @@ const CloudflareDdnsIntervalSecondsSchema = z
     .int()
     .min(CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS)
     .max(CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS);
-const PositiveConfigIntegerSchema = z.number().int().min(1);
+const PositiveConfigIntegerSchema = WholeNumberSchema.min(1);
 const RcsPingMinutesSchema = z.number().int().min(1).max(RCS_PING_MINUTES_MAX);
 const AutoStartMethodSchema = z.enum(AUTO_START_METHOD_VALUES);
 const LegacyAutoStartMethodAliasSchema = z.enum(LEGACY_AUTO_START_METHOD_VALUES);
@@ -361,7 +368,7 @@ export type SanitizedConfigResult = z.infer<typeof SanitizedConfigResultSchema>;
 /** Identifies one daemon boot and the ordered configuration commit within that boot. */
 export const ConfigAuthoritySchema = z
     .object({
-        generation: z.string().uuid(),
+        generation: z.guid(),
         revision: NonNegativeSafeIntegerSchema
     })
     .strict();
@@ -766,7 +773,7 @@ export type AdminRemoveDeviceInput = z.infer<typeof AdminRemoveDeviceInputSchema
 export const AdminRemoveDeviceResultSchema = z.object({ removed: z.string().min(1).max(256) }).strict();
 export type AdminRemoveDeviceResult = z.infer<typeof AdminRemoveDeviceResultSchema>;
 
-export const PurgeDevicesResultSchema = z.object({ removed: z.number().int().nonnegative() }).strict();
+export const PurgeDevicesResultSchema = z.object({ removed: WholeNumberSchema.nonnegative() }).strict();
 export type PurgeDevicesResult = z.infer<typeof PurgeDevicesResultSchema>;
 
 export const DeviceCredentialScopeSchema = z.enum(DEVICE_CREDENTIAL_SCOPE_VALUES);
@@ -786,8 +793,8 @@ export const DeviceCredentialScopesSchema = z
 
 export const DeviceCredentialSummarySchema = z
     .object({
-        id: z.string().uuid(),
-        deviceId: z.string().uuid(),
+        id: z.guid(),
+        deviceId: z.guid(),
         name: z.string().min(1).max(256),
         scopes: DeviceCredentialScopesSchema,
         createdAt: UnixTimeMillisecondsSchema,
@@ -819,13 +826,13 @@ export const IssueDeviceCredentialResultSchema = z
     .strict();
 export type IssueDeviceCredentialResult = z.infer<typeof IssueDeviceCredentialResultSchema>;
 
-export const RevokeDeviceCredentialInputSchema = z.object({ id: z.string().uuid() }).strict();
+export const RevokeDeviceCredentialInputSchema = z.object({ id: z.guid() }).strict();
 export type RevokeDeviceCredentialInput = z.infer<typeof RevokeDeviceCredentialInputSchema>;
 
 export const RevokeDeviceCredentialResultSchema = z
     .object({
         revoked: z.boolean(),
-        deviceId: z.string().uuid(),
+        deviceId: z.guid(),
         deviceRemoved: z.boolean()
     })
     .strict();
@@ -862,7 +869,7 @@ const FCM_SERVICE_ACCOUNT_VALIDATION_MESSAGE = "FCM service account is invalid";
 const FCM_OAUTH_CLIENT_VALIDATION_MESSAGE = "FCM OAuth client is invalid";
 
 const boundedSecretString = (maximum: number, message: string) =>
-    z.string({ invalid_type_error: message, required_error: message }).min(1, message).max(maximum, message);
+    z.string({ error: message }).min(1, message).max(maximum, message);
 
 export const SetFcmServiceAccountInputSchema = z
     .object({
@@ -888,13 +895,13 @@ export type FcmMutationResult = z.infer<typeof FcmMutationResultSchema>;
 
 const optionalTrimmedCredential = (maximum: number) =>
     z
-        .string({ invalid_type_error: FCM_OAUTH_CLIENT_VALIDATION_MESSAGE })
+        .string({ error: FCM_OAUTH_CLIENT_VALIDATION_MESSAGE })
         .max(maximum, FCM_OAUTH_CLIENT_VALIDATION_MESSAGE)
         .transform(value => value.trim() || undefined)
         .optional();
 
 const FcmOAuthClientIdSchema = z
-    .string({ invalid_type_error: FCM_OAUTH_CLIENT_VALIDATION_MESSAGE })
+    .string({ error: FCM_OAUTH_CLIENT_VALIDATION_MESSAGE })
     .max(2_048, FCM_OAUTH_CLIENT_VALIDATION_MESSAGE)
     .transform(value => value.trim() || undefined)
     .refine(
@@ -2034,7 +2041,7 @@ const QueryChatsLastMessageSchema = z
         guid: z.string(),
         providerEpoch: QueryChatsRcsProviderEpochSchema.optional(),
         tempGuid: QueryChatsRcsTempGuidSchema.optional(),
-        attemptGuid: z.string().uuid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
+        attemptGuid: z.guid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
         clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
         originalROWID: QueryChatsNullableFiniteNumberSchema,
         text: z.string().nullable(),
@@ -2202,7 +2209,7 @@ const SchedulingChatSchema = QueryChatSchema.omit({ participants: true, lastMess
 export const SchedulingChatsResultSchema = z.object({ chats: z.array(SchedulingChatSchema) }).strict();
 export type SchedulingChatsResult = z.infer<typeof SchedulingChatsResultSchema>;
 
-export const ScheduledMessageUuidSchema = z.string().uuid();
+export const ScheduledMessageUuidSchema = z.guid();
 export const ScheduledUnixMillisecondsSchema = z.number().int().nonnegative();
 export const ScheduledMessageMethodSchema = z.enum(["private-api", "apple-script", "narrow-attachment"]);
 export const ScheduledMessageIntervalTypeSchema = z.enum(["hourly", "daily", "weekly", "monthly", "yearly"]);

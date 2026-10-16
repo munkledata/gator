@@ -19,8 +19,7 @@ import { IMessageGroupParticipantAddressSchema } from "../../private-api/IMessag
 const RCS_EXAMPLE_CHAT_GUID = rcsChatGuid("example-conversation", "gpe1_oq4Zrrbl60VkrmcObJKGOtMbuSqgKNbjr7K1M-sdcs4");
 
 const RcsAttemptGuidSchema = z
-    .string()
-    .uuid()
+    .guid()
     .max(RCS_ATTEMPT_GUID_MAX_CHARS)
     .describe("Server-owned UUID for the admitted RCS physical send attempt; omitted for iMessage results.");
 const RcsClientAttemptGenerationSchema = z

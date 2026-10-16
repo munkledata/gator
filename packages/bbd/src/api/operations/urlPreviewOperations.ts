@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
+import { exactUrl } from "./exactUrl";
 import {
     URL_PREVIEW_MAX_DESCRIPTION_CODE_POINTS,
     URL_PREVIEW_MAX_IMAGE_BYTES,
@@ -33,7 +34,7 @@ const PreviewUrlSchema = z
     .string()
     .min(1)
     .max(URL_PREVIEW_MAX_URL_LENGTH)
-    .url()
+    .check(exactUrl())
     .refine(value => value.trim() === value, { message: "must not contain surrounding whitespace" })
     .refine(isStandardHttpUrl, { message: "must use HTTP(S), no credentials, and the scheme's standard port" });
 

@@ -310,5 +310,7 @@ export function withDeviceScopes(
 export function defineContractOperation<InputSchema extends ZodTypeAny, OutputSchema extends ZodTypeAny>(
     op: ContractOperation<InputSchema, OutputSchema>
 ): Operation {
-    return defineOperation(op);
+    // ContractOperation already types every field against its schemas. Zod 4's ZodTypeAny is
+    // ZodType<unknown>, so TypeScript cannot match a generic schema to its own output here.
+    return defineOperation(op as unknown as Operation);
 }

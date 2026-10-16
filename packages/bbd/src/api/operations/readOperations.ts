@@ -436,7 +436,7 @@ const ChatMessageBaseSchema = z
         guid: z.string(),
         providerEpoch: z.string().refine(isRcsProviderEpoch).optional(),
         tempGuid: RcsTempGuidSchema.optional(),
-        attemptGuid: z.string().uuid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
+        attemptGuid: z.guid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
         clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
         originalROWID: NullableFiniteNumber,
         text: z.string().nullable(),
@@ -796,13 +796,13 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             name: "get-message-state-presence", method: "POST", path: "/api/v1/sync/message-state/presence",
             auth: true, restOnly: true, rejectHttpQuery: true,
             input: z.object({
-                version: z.literal(1), provider: z.literal("imessage"), providerEpoch: z.string().uuid(),
+                version: z.literal(1), provider: z.literal("imessage"), providerEpoch: z.guid(),
                 guids: z.array(MessageStateIdentity).min(1).max(MESSAGE_STATE_PRESENCE_LIMIT)
                     .refine(guids => new Set(guids).size === guids.length, "message GUIDs must be distinct")
             }).strict(),
             outputSchema: z.object({
                 version: z.literal(1), provider: z.literal("imessage"),
-                providerEpoch: z.string().uuid(), ledgerEpoch: z.string().uuid(), sequence: MessageStateSequence,
+                providerEpoch: z.guid(), ledgerEpoch: z.guid(), sequence: MessageStateSequence,
                 results: z.array(z.discriminatedUnion("state", [
                     z.object({ guid: MessageStateIdentity, state: z.literal("active"), chatGuid: MessageStateIdentity }).strict(),
                     z.object({ guid: MessageStateIdentity, state: z.literal("absent") }).strict(),
@@ -835,7 +835,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             name: "get-message-state-message", method: "POST", path: "/api/v1/sync/message-state/message",
             auth: true, restOnly: true, rejectHttpQuery: true,
             input: z.object({
-                version: z.literal(1), provider: z.literal("imessage"), providerEpoch: z.string().uuid(),
+                version: z.literal(1), provider: z.literal("imessage"), providerEpoch: z.guid(),
                 guid: z.string().min(1).max(8192).refine(value => Buffer.byteLength(value, "utf8") <= 8192)
             }).strict(),
             outputSchema: z.object({ message: HydratedMessageSchema }).strict(),

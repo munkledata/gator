@@ -43,7 +43,8 @@ const UNSUPPORTED_CONFIG_PATCH_MESSAGE = "Unsupported fields cannot be updated t
 const CONFIG_REVISION_EXHAUSTED_MESSAGE = "Configuration revision space is exhausted";
 
 function unsupportedConfigPatchError(): z.ZodError {
-    return new z.ZodError([{
+    // ZodRealError is Zod 4's ZodError that is also a real Error, like the ones `.parse()` throws.
+    return new z.ZodRealError([{
         code: z.ZodIssueCode.custom,
         path: [],
         message: UNSUPPORTED_CONFIG_PATCH_MESSAGE

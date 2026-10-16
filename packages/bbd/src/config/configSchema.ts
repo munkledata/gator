@@ -15,7 +15,8 @@ import {
     RETIRED_ZROK_TOKEN_CONFIG_KEYS,
     SETUP_STATE_VALUES,
     TLS_MODE_VALUES,
-    TUNNEL_PROVIDER_VALUES
+    TUNNEL_PROVIDER_VALUES,
+    WholeNumberSchema
 } from "@bluebubbles/admin-contract";
 import {
     CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS,
@@ -129,7 +130,7 @@ const MessageBackupSmbPasswordSchema = z.string();
 const MessageBackupIntervalSchema = z.enum(MESSAGE_BACKUP_INTERVAL_VALUES);
 
 /** Message Backup snapshot retention shared by canonical runtime config and its dashboard alias. */
-const MessageBackupRetainSnapshotsSchema = z.number().int().min(1);
+const MessageBackupRetainSnapshotsSchema = WholeNumberSchema.min(1);
 
 /** ACME account email shared by canonical runtime config and its legacy dashboard alias. */
 const AcmeEmailSchema = z.string();
@@ -167,7 +168,7 @@ const RcsReconcileEnabledSchema = z.boolean();
 const EncryptComsSchema = z.boolean();
 
 /** RCS discovery cadence shared by canonical runtime config and its legacy dashboard alias. */
-const RcsDiscoveryMinutesSchema = z.number().int().min(1);
+const RcsDiscoveryMinutesSchema = WholeNumberSchema.min(1);
 
 /**
  * libgm accepts whole-minute liveness pings in [1 minute, 4 hours). Keep the user-visible
@@ -176,7 +177,7 @@ const RcsDiscoveryMinutesSchema = z.number().int().min(1);
 const RcsPingMinutesSchema = z.number().int().min(1).max(RCS_PING_MINUTES_MAX);
 
 /** The exact pre-range policy, used only to recognize values an older build validly persisted. */
-const PreviouslyAcceptedRcsPingMinutesSchema = z.number().int().min(1);
+const PreviouslyAcceptedRcsPingMinutesSchema = WholeNumberSchema.min(1);
 
 /**
  * Remaining product-independent dashboard aliases and the exact schemas shared with their
@@ -247,7 +248,7 @@ const NotificationsConfigShape = z
                 /** Only needed if the OAuth client is a "Web application" type. */
                 oauthClientSecret: z.string().optional()
             })
-            .default({}),
+            .prefault({}),
         webpush: z
             .object({
                 enabled: z.boolean().default(false),
@@ -255,9 +256,9 @@ const NotificationsConfigShape = z
                 vapidPrivateKey: z.string().optional(),
                 vapidSubject: z.string().optional()
             })
-            .default({})
+            .prefault({})
     })
-    .default({});
+    .prefault({});
 
 /**
  * Tolerate config persisted by an earlier build: a stored `defaultProvider` of
@@ -499,7 +500,7 @@ const ConfigSchemaCore = z
         if (hasDefinedCanonicalProxyService) delete normalized.proxy_service;
         return normalized;
     })
-    .default({ configSchemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, setupState: "required" });
+    .prefault({ configSchemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, setupState: "required" });
 
 const UNKNOWN_CONFIG_FIELDS_MESSAGE = "Unknown configuration fields are not allowed";
 const RETIRED_CONFIG_KEY_SET: ReadonlySet<string> = new Set([
@@ -590,7 +591,7 @@ function coerceLegacy(input: unknown): unknown {
     return input;
 }
 
-const ConfigPayloadRecordSchema = z.record(z.unknown());
+const ConfigPayloadRecordSchema = z.record(z.string(), z.unknown());
 const ConfigSchemaVersionSchema = z.number().finite().int().min(0);
 const CurrentSetupStateSchema = z.object({ setupState: SetupStateSchema });
 const LEGACY_TUTORIAL_KEYS = ["tutorialIsDone", "tutorial_is_done"] as const;
@@ -599,9 +600,12 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
     return Object.prototype.hasOwnProperty.call(record, key);
 }
 
+/** A fixed, value-free issue for one retired key; both `context.addIssue` and `new z.ZodRealError` take it. */
+type RetiredConfigIssue = { code: "custom"; path: PropertyKey[]; message: string };
+
 /** Reject retired identity leaves without reflecting their submitted values. */
-function retiredRuntimeIdentityConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
-    const issues: z.ZodIssue[] = [];
+function retiredRuntimeIdentityConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
+    const issues: RetiredConfigIssue[] = [];
     for (const key of RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS) {
         if (Object.prototype.hasOwnProperty.call(record, key)) {
             issues.push({
@@ -615,8 +619,8 @@ function retiredRuntimeIdentityConfigIssues(record: Readonly<Record<string, unkn
 }
 
 /** Reject retired reserved-share leaves without reflecting their submitted values. */
-function retiredZrokConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
-    const issues: z.ZodIssue[] = [];
+function retiredZrokConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
+    const issues: RetiredConfigIssue[] = [];
     for (const key of RETIRED_ZROK_CONFIG_KEYS) {
         if (Object.prototype.hasOwnProperty.call(record, key)) {
             issues.push({
@@ -630,8 +634,8 @@ function retiredZrokConfigIssues(record: Readonly<Record<string, unknown>>): z.Z
 }
 
 /** Reject retired Zrok enrollment credentials without reflecting their submitted values. */
-function retiredZrokTokenConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
-    const issues: z.ZodIssue[] = [];
+function retiredZrokTokenConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
+    const issues: RetiredConfigIssue[] = [];
     for (const key of RETIRED_ZROK_TOKEN_CONFIG_KEYS) {
         if (Object.prototype.hasOwnProperty.call(record, key)) {
             issues.push({
@@ -645,8 +649,8 @@ function retiredZrokTokenConfigIssues(record: Readonly<Record<string, unknown>>)
 }
 
 /** Reject the retired Auto Lock switch without reflecting its submitted value. */
-function retiredAutoLockMacConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
-    const issues: z.ZodIssue[] = [];
+function retiredAutoLockMacConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
+    const issues: RetiredConfigIssue[] = [];
     for (const key of RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS) {
         if (Object.prototype.hasOwnProperty.call(record, key)) {
             issues.push({
@@ -659,7 +663,7 @@ function retiredAutoLockMacConfigIssues(record: Readonly<Record<string, unknown>
     return issues;
 }
 
-function retiredConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
+function retiredConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
     return [
         ...retiredRuntimeIdentityConfigIssues(record),
         ...retiredZrokConfigIssues(record),
@@ -671,13 +675,14 @@ function retiredConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIs
 /** Reject retired identity leaves without reflecting their submitted values. */
 export function assertNoRetiredRuntimeIdentityConfigFields(record: Readonly<Record<string, unknown>>): void {
     const issues = retiredRuntimeIdentityConfigIssues(record);
-    if (issues.length > 0) throw new z.ZodError(issues);
+    // ZodRealError is Zod 4's ZodError that is also a real Error, like the ones `.parse()` throws.
+    if (issues.length > 0) throw new z.ZodRealError(issues);
 }
 
 /** Reject every retired config leaf at direct mutation boundaries. */
 export function assertNoRetiredConfigFields(record: Readonly<Record<string, unknown>>): void {
     const issues = retiredConfigIssues(record);
-    if (issues.length > 0) throw new z.ZodError(issues);
+    if (issues.length > 0) throw new z.ZodRealError(issues);
 }
 
 function copyConfigPayload(input: unknown): Record<string, unknown> {
@@ -692,7 +697,7 @@ export interface ConfigPayloadMigrationResult {
 }
 
 function unknownConfigFieldsError(): z.ZodError {
-    return new z.ZodError([
+    return new z.ZodRealError([
         {
             code: z.ZodIssueCode.custom,
             path: [],
@@ -766,7 +771,7 @@ function configPayloadVersion(payload: Record<string, unknown>): 0 | typeof CURR
 
     const version = ConfigSchemaVersionSchema.parse(payload.configSchemaVersion);
     if (version > CURRENT_CONFIG_SCHEMA_VERSION) {
-        throw new z.ZodError([
+        throw new z.ZodRealError([
             {
                 code: z.ZodIssueCode.custom,
                 path: ["configSchemaVersion"],
@@ -1132,11 +1137,11 @@ export function parseConfig(input: unknown): Config {
     return ConfigSchema.parse({ ...migrated, ...legacyTutorialFields });
 }
 
-export function parseConfigSafe(input: unknown): z.SafeParseReturnType<unknown, Config> {
+export function parseConfigSafe(input: unknown): z.ZodSafeParseResult<Config> {
     try {
         return { success: true, data: parseConfig(input) };
     } catch (error) {
-        if (error instanceof z.ZodError) return { success: false, error };
+        if (error instanceof z.ZodError) return { success: false, error: error as z.ZodError<Config> };
         throw error;
     }
 }

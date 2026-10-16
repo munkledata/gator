@@ -24,6 +24,7 @@ import {
 } from "@bluebubbles/admin-contract";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
 import { SECRET_STORAGE_UNAVAILABLE_ERROR } from "../operationErrors";
+import { exactUrl } from "./exactUrl";
 import type { ConfigStore } from "../../data/config-db/ConfigStore";
 import type { DeviceCredentialStore } from "../../data/config-db/DeviceCredentialStore";
 import { toDeviceSummary, type Device } from "../../notifications/types";
@@ -94,7 +95,7 @@ const ServerInfoResultSchema = z
         supports_repair_snapshot: z.boolean(),
         supports_message_state_sync: z.boolean().optional(),
         message_state_sync_version: z.literal(1).optional(),
-        imessage_provider_epoch: z.string().uuid().nullable().optional(),
+        imessage_provider_epoch: z.guid().nullable().optional(),
         supports_provider_repair_snapshot: z.boolean().optional(),
         supports_message_state_presence: z.boolean().optional(),
         supports_rcs_send_attempt_ownership: z.boolean(),
@@ -390,7 +391,7 @@ const RegisterDeviceInput = z.discriminatedUnion("provider", [
             endpoint: z
                 .string()
                 .max(4096)
-                .url()
+                .check(exactUrl())
                 .refine(isPublicHttpsUrl, { message: "endpoint must be a public HTTPS host" }),
             keys: z.object({
                 p256dh: z

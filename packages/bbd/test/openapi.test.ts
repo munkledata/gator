@@ -137,16 +137,18 @@ test("repair page contracts publish the optional request token and successful ec
         const requestHeader = contract.parameters?.find(
             parameter => parameter["name"] === REPAIR_SNAPSHOT_HEADER && parameter["in"] === "header"
         );
+        // Zod 4 also publishes the exact GUID pattern the token is checked against.
+        const tokenSchema = { type: "string", format: "uuid", pattern: z.regexes.guid.source };
         assert.deepEqual(requestHeader, {
             name: REPAIR_SNAPSHOT_HEADER,
             in: "header",
             required: false,
             description: "Opaque repair snapshot UUID binding this page to an unchanged crawl.",
-            schema: { type: "string", format: "uuid" }
+            schema: tokenSchema
         });
         assert.deepEqual(contract.responses["200"]?.headers?.[REPAIR_SNAPSHOT_HEADER], {
             description: "Exact repair snapshot UUID echoed only when a token-bound page succeeds.",
-            schema: { type: "string", format: "uuid" }
+            schema: tokenSchema
         });
     }
 });
@@ -502,7 +504,7 @@ test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
         version: "1.0.0"
     });
     const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
-    assert.equal(digest, "1b3c2e2f628a3d3ba016bdae0eaa33e14b97571791e28db45123c17130b36df0");
+    assert.equal(digest, "ee92caeaed2b9dbeb307b459dc4b96a2523f179cbb9d5419c1570d0ae8417607");
 });
 
 test("the complete production OpenAPI document has a reviewed deterministic snapshot", async () => {
@@ -524,7 +526,7 @@ test("the complete production OpenAPI document has a reviewed deterministic snap
         const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
         assert.equal(
             digest,
-            "c75743bcdb8b24d395ae59152023e91be583ebc0229e2a3880c546ba232d0d58",
+            "d3506f605f0685e8406758bfd987b31a3432bac64c2975cf52ce88bdd855e1b4",
             `the published API document changed (digest ${digest}); review a BBD_OPENAPI_DUMP diff before updating it`
         );
     } finally {

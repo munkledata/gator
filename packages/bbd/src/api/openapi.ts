@@ -1,6 +1,5 @@
 import { ResponseMessage, type ValidStatus } from "@bluebubbles/protocol";
-import type { ZodType } from "zod";
-import { zodToJsonSchema } from "zod-to-json-schema";
+import { z, type ZodType } from "zod";
 import {
     assertOperationErrorContracts,
     assertOperationHeaderContracts,
@@ -91,9 +90,9 @@ function generate(registry: OperationRegistry, info: OpenApiInfo, options: Gener
     }
 
     return {
-        // zod-to-json-schema's `openApi3` target emits OpenAPI 3.0 Schema Objects (`nullable`,
-        // boolean exclusiveMinimum, etc.). Claiming 3.1 would give those keywords different JSON
-        // Schema semantics, so stay honest about the dialect until the converter supports 3.1.
+        // Zod's `openapi-3.0` target emits OpenAPI 3.0 Schema Objects (`nullable`, boolean
+        // exclusiveMinimum, etc.). Claiming 3.1 would give those keywords different JSON Schema
+        // semantics, so stay honest about the dialect until the document moves to 3.1.
         openapi: "3.0.3",
         info,
         ...(options.strict ? {} : { "x-gator-partial-contract": true }),
@@ -395,41 +394,63 @@ function errorResponse(
 
 /** Convert a runtime Zod contract into the OpenAPI 3.0 Schema Object used by this document. */
 export function schemaForOpenApi(schema: ZodType): JsonObject {
-    // BBD and the converter can resolve separate supported Zod installations. Their runtime
-    // schema contract is compatible, but TypeScript recursively compares their declarations.
-    const converted = zodToJsonSchema(
-        schema as unknown as Parameters<typeof zodToJsonSchema>[0],
-        { target: "openApi3", $refStrategy: "none" }
-    );
-    if (!isObject(converted)) return {};
-    const result = normalizeOpenApiSchema(converted) as JsonObject;
-    // `$schema` is useful for standalone JSON Schema but not inside an OpenAPI Schema Object.
-    delete result["$schema"];
-    return result;
+    return toOpenApiSchema(schema);
+}
+
+function toOpenApiSchema(schema: z.core.$ZodType): JsonObject {
+    // "input" describes what a caller sends, before any transform or preprocess step runs.
+    // "inline" writes every shared schema out in full instead of linking to a definition.
+    // "any" turns a type JSON Schema cannot express into an open schema instead of throwing.
+    return z.toJSONSchema(schema, {
+        target: "openapi-3.0",
+        io: "input",
+        reused: "inline",
+        unrepresentable: "any",
+        override: keepPublishedShape
+    }) as JsonObject;
 }
 
 /**
- * zod-to-json-schema represents a bare `z.null()` as the string enum `"null"` plus `nullable`,
- * but OpenAPI 3.0 applies `nullable` only when the same Schema Object declares a type. Normalize
- * that converter edge case recursively so the published contract describes JSON null alone.
+ * Keep four shapes this document has always published, where Zod 4's converter would drop
+ * information or write something invalid:
+ * - an object that drops unknown keys says `additionalProperties: false` and one that keeps them
+ *   says `true` (Zod 4 leaves the first open, which would also give body-less POSTs a request body);
+ * - a `z.unknown()` or `z.any()` property is not required, because a missing key passes;
+ * - an explicit `a.pipe(b)` lists both sides in `allOf` (Zod 4 writes `a` alone);
+ * - an empty tuple gets `items: {}` (Zod 4 writes `anyOf: []`, which is not valid JSON Schema).
  */
-function normalizeOpenApiSchema(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(normalizeOpenApiSchema);
-    if (!isObject(value)) return value;
-
-    const normalized = Object.fromEntries(
-        Object.entries(value).map(([key, nestedValue]) => [key, normalizeOpenApiSchema(nestedValue)])
-    );
-    if (
-        !("type" in normalized) &&
-        normalized.nullable === true &&
-        Array.isArray(normalized.enum) &&
-        normalized.enum.length === 1 &&
-        normalized.enum[0] === "null"
-    ) {
-        return { ...normalized, type: "string", enum: [null] };
+function keepPublishedShape({
+    zodSchema,
+    jsonSchema
+}: {
+    zodSchema: z.core.$ZodTypes;
+    jsonSchema: z.core.JSONSchema.BaseSchema;
+}): void {
+    const def = zodSchema._zod.def;
+    if (def.type === "object") {
+        if (!def.catchall) jsonSchema.additionalProperties = false;
+        else if (def.catchall._zod.def.type === "unknown") jsonSchema.additionalProperties = true;
+        if (Array.isArray(jsonSchema.required)) {
+            const required = jsonSchema.required.filter(key => !acceptsMissingKey(def.shape[key]));
+            if (required.length > 0) jsonSchema.required = required;
+            else delete jsonSchema.required;
+        }
+    } else if (def.type === "pipe" && !isTransform(def.in) && !isTransform(def.out)) {
+        const accepted = { ...jsonSchema };
+        for (const key of Object.keys(jsonSchema)) delete jsonSchema[key];
+        jsonSchema.allOf = [accepted, toOpenApiSchema(def.out)];
+    } else if (def.type === "tuple" && def.items.length === 0 && !def.rest) {
+        jsonSchema.items = {};
     }
-    return normalized;
+}
+
+function acceptsMissingKey(schema: z.core.$ZodType | undefined): boolean {
+    const type = schema?._zod.def.type;
+    return type === "unknown" || type === "any";
+}
+
+function isTransform(schema: z.core.$ZodType): boolean {
+    return schema._zod.traits.has("$ZodTransform");
 }
 
 function isObject(value: unknown): value is JsonObject {

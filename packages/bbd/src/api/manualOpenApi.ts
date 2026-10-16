@@ -110,7 +110,7 @@ const FailureErrorSchema = z
         type: z.string().optional(),
         message: z.string(),
         retryable: z.boolean().optional(),
-        requestId: z.string().uuid().optional()
+        requestId: z.guid().optional()
     })
     .strict();
 
@@ -188,8 +188,7 @@ const SendResultEnvelopeSchema = successEnvelope(
                 guid: z.string().min(1),
                 viaPrivateApi: z.literal(false),
                 attemptGuid: z
-                    .string()
-                    .uuid()
+                    .guid()
                     .max(RCS_ATTEMPT_GUID_MAX_CHARS)
                     .describe("Server-owned UUID for the admitted RCS physical send attempt."),
                 clientAttemptGeneration: z
