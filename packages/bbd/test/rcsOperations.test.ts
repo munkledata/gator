@@ -607,9 +607,10 @@ test("rcs-reauth-cookies requires an exact true staging acknowledgement", async 
 });
 
 test("rcs-reauth-cookies STAGES the cookies when the sidecar is down instead of discarding them", async () => {
-    // The refresh LaunchAgent fires every 15 min regardless of the child's state. Rejecting its
-    // delivery threw away the exact credential that would have repaired the bridge — 388 times
-    // over four days. It must be held for replay instead.
+    // The refresh LaunchAgent once posted its cookies here every 15 minutes, whatever the child's
+    // state (it now runs every 5 minutes through the refresh socket instead). Rejecting its delivery
+    // threw away the exact credential that would have repaired the bridge — 388 times over four
+    // days. Cookies that arrive while the child is down must be held for replay instead.
     const t = setup({ enabled: true, running: false });
     const r = await executeOperation(
         t.by("rcs-reauth-cookies"),
@@ -926,6 +927,142 @@ test("the local refresh trigger shares the FIFO and waits behind explicit unpair
     assert.equal((await unpair).status, 200);
     assert.deepEqual(await refresh, { result: "unpaired", stale: false });
     assert.equal(cookieReads, 0, "the completed unpair must remain a pre-read credential boundary");
+});
+
+// ---- Firefox sign-in change warning ----
+//
+// The sidecar treats a change in any of its identity cookies (cookies.go materialCookies) as a
+// different Google session. A refresh never refuses such a change: the old cookies would go stale
+// within minutes and the new sign-in would get applied anyway. It logs one warning instead.
+
+/** Cookies tied to one Google sign-in: the sidecar's identity cookies, plus OSID. */
+const SIGN_IN_COOKIE_NAMES = ["SID", "HSID", "SSID", "OSID", "APISID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"];
+/** Cookies Google renews by itself every few minutes while a Google tab is open. */
+const RENEWED_COOKIE_NAMES = ["__Secure-1PSIDTS", "__Secure-3PSIDTS", "SIDCC"];
+const ACCEPTED_REAUTH = { body: { ok: true, connected: true } };
+
+/** A complete Firefox jar for one Google sign-in. Every value is fake and built here at run time. */
+function firefoxSignInJar(account: string, renewal = "first") {
+    const cookies: Record<string, string> = {};
+    for (const name of SIGN_IN_COOKIE_NAMES) cookies[name] = `fake-${name}-${account}`;
+    for (const name of RENEWED_COOKIE_NAMES) cookies[name] = `fake-${name}-${renewal}`;
+    return { cookies, missing: [] as string[], rotatingAgeMs: 1_000, stale: false, profile: "primary.default" };
+}
+
+/** The sign-in warnings logged so far. */
+const signInWarnings = (lines: readonly string[]): string[] =>
+    lines.filter(line => line.startsWith("warn ") && line.includes("Firefox's Google sign-in changed"));
+
+test("a Firefox refresh warns once when Firefox's Google sign-in changes, and never on the first refresh", async () => {
+    let jar = firefoxSignInJar("account-a");
+    const t = setup({ readCookies: () => jar, responders: { "/reauth-cookies": ACCEPTED_REAUTH } });
+
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    assert.deepEqual(signInWarnings(t.lines), [], "the first refresh after start only learns the sign-in");
+
+    // The warning never blocks the hand-over, and the public result keeps its exact shape and words.
+    jar = firefoxSignInJar("account-b");
+    const changed = await executeOperation(t.by("rcs-reauth-now"), { input: {}, credential: "pw" }, t.ctx, auth);
+    assert.equal(changed.status, 200);
+    assert.deepEqual(changed.data, {
+        reauthed: true,
+        ok: true,
+        connected: true,
+        stale: false,
+        message: "Re-authenticated."
+    });
+    assert.equal(signInWarnings(t.lines).length, 1);
+
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    assert.equal(signInWarnings(t.lines).length, 1, "the same new sign-in does not warn again");
+    const handOvers = t.calls.filter(call => call.url.endsWith("/reauth-cookies")).length;
+    assert.equal(handOvers, 3, "every refresh was still handed over");
+});
+
+test("Google's routine cookie renewals never count as a sign-in change", async () => {
+    let jar = firefoxSignInJar("account-a", "first");
+    const t = setup({ readCookies: () => jar, responders: { "/reauth-cookies": ACCEPTED_REAUTH } });
+
+    for (const renewal of ["first", "second", "third"]) {
+        jar = firefoxSignInJar("account-a", renewal);
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    }
+    assert.deepEqual(signInWarnings(t.lines), []);
+});
+
+test("after pairing, unpairing, or pasted cookies the next refresh learns the sign-in again without a warning", async () => {
+    for (const ownerActions of [["rcs-reauth-cookies"], ["rcs-pair-start"], ["rcs-unpair", "rcs-pair-start"]]) {
+        let jar = firefoxSignInJar("account-a");
+        const t = setup({ readCookies: () => jar, responders: { "/reauth-cookies": ACCEPTED_REAUTH } });
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+
+        for (const action of ownerActions) {
+            const input = action === "rcs-unpair" ? {} : { cookies: "SID=owner-pasted" };
+            const response = await executeOperation(t.by(action), trustedReq(input), t.ctx, auth);
+            assert.equal(response.status, 200, action);
+        }
+
+        jar = firefoxSignInJar("account-b");
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+        assert.deepEqual(signInWarnings(t.lines), [], `${ownerActions.join(" then ")} must not cause a warning`);
+    }
+});
+
+test("only a hand-over the sidecar accepted changes the remembered sign-in", async () => {
+    let jar = firefoxSignInJar("account-a");
+    let running = true;
+    const responders: Record<string, { status?: number; body?: unknown }> = { "/reauth-cookies": ACCEPTED_REAUTH };
+    const t = setup({ readCookies: () => jar, isRunning: () => running, responders });
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+
+    // Firefox now holds another sign-in, but none of these refreshes gets it accepted.
+    jar = firefoxSignInJar("account-b");
+    running = false;
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "staged", stale: false });
+    running = true;
+    for (const [failure, result] of [
+        [{ status: 500 }, "unavailable"],
+        [{ status: 409 }, "unpaired"],
+        [{ body: { ok: true } }, "unavailable"]
+    ] as const) {
+        responders["/reauth-cookies"] = failure;
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result, stale: false });
+    }
+    const incomplete = firefoxSignInJar("account-b");
+    delete incomplete.cookies.OSID;
+    jar = { ...incomplete, missing: ["OSID"] };
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "missing-cookies", stale: false });
+    assert.deepEqual(signInWarnings(t.lines), []);
+
+    // So the first ACCEPTED hand-over of the new sign-in is still compared with account A's.
+    jar = firefoxSignInJar("account-b");
+    responders["/reauth-cookies"] = ACCEPTED_REAUTH;
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    assert.equal(signInWarnings(t.lines).length, 1);
+});
+
+test("the sign-in warning names no cookie and carries no cookie value or fingerprint", async () => {
+    const before = firefoxSignInJar("account-a");
+    const after = firefoxSignInJar("account-b");
+    let jar = before;
+    const t = setup({ readCookies: () => jar, responders: { "/reauth-cookies": ACCEPTED_REAUTH } });
+    await t.triggerFirefoxRefresh();
+    jar = after;
+    await t.triggerFirefoxRefresh();
+
+    const [warning, ...others] = signInWarnings(t.lines);
+    assert.ok(warning, "expected the sign-in warning");
+    assert.deepEqual(others, []);
+    assert.match(warning, /re-pair Google Messages on the dashboard/);
+    for (const name of Object.keys(after.cookies)) {
+        assert.ok(!warning.includes(name), `the warning names the ${name} cookie`);
+    }
+    const allLines = t.lines.join("\n");
+    for (const value of [...Object.values(before.cookies), ...Object.values(after.cookies)]) {
+        assert.ok(!allLines.includes(value), "a cookie value reached a log line");
+    }
+    // Even a one-way fingerprint identifies a live sign-in, so no line may carry a long hex or base64 run.
+    assert.doesNotMatch(allLines, /[A-Za-z0-9+/=_-]{32,}/);
 });
 
 test("rcs-reauth-cookies still 503s when the supervisor cannot stage (older handle)", async () => {
@@ -1795,7 +1932,7 @@ test("rcs-unpair denies password-only callers before every destructive effect", 
  * `sidecarFetch` had NO AbortSignal, and `fetch` waits forever.
  *
  * This is the CONTROL PLANE: these calls back the phone's "Reconnect" button, the dashboard
- * pairing flow, and the 15-minute cookie-refresh LaunchAgent — every route by which a wedged
+ * pairing flow, and the 5-minute cookie-refresh LaunchAgent — every route by which a wedged
  * bridge gets REPAIRED. A repair path that can hang forever inside the failure domain it repairs
  * is the exact shape of the 2026-07-23 outage, one layer up. `/reauth-cookies` in particular
  * drives a libgm `Connect()`, which the sidecar's own `rpcTimeout` does NOT cover (that wraps

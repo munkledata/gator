@@ -8,6 +8,7 @@ import {
     assessJar,
     buildCookieHeader,
     foldCookies,
+    IDENTITY_COOKIES,
     isBetterProfile,
     scoreJar,
     readFirefoxGoogleCookies as readFirefoxGoogleCookiesFromDisk,
@@ -199,6 +200,18 @@ test("isBetterProfile: more required cookies first, then the newest rotating coo
     // A full tie keeps the profile found first.
     assert.equal(isBetterProfile(rank(6, 60_000), rank(6, 60_000)), false);
     assert.equal(isBetterProfile(rank(6, null), rank(6, null)), false);
+});
+
+test("IDENTITY_COOKIES matches materialCookies in the sidecar's cookies.go", () => {
+    // The sidecar reconnects as a different Google session when any of these change, so the
+    // daemon's sign-in warning must watch exactly the same cookies.
+    const cookiesGo = fs.readFileSync(new URL("../../rcs-sidecar/cookies.go", import.meta.url), "utf8");
+    const declared = /var materialCookies = \[\]string\{([^}]*)\}/.exec(cookiesGo)?.[1];
+    assert.ok(declared, "materialCookies was not found in cookies.go");
+    assert.deepEqual(
+        [...IDENTITY_COOKIES],
+        [...declared.matchAll(/"([^"]+)"/g)].map(match => match[1])
+    );
 });
 
 test("readFirefoxGoogleCookies degrades quietly when there is no Firefox at all", () => {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { types as utilTypes } from "node:util";
 import { z } from "zod";
 import {
@@ -30,7 +31,7 @@ import type { Logger } from "../../core/logger";
 import type { Service } from "../../core/lifecycle";
 import { formatSafeErrorMetadata } from "../../core/safeError";
 import { readBoundedResponseText } from "../../networking/outboundRequest";
-import { buildCookieHeader, type CookieJar } from "../../rcs/firefoxCookies";
+import { buildCookieHeader, IDENTITY_COOKIES, type CookieJar } from "../../rcs/firefoxCookies";
 import type { RcsRefreshActionResult, RcsRefreshOutcome } from "../../rcs/rcsRefreshProtocol";
 
 const SidecarStateSchema = z.enum(RCS_SIDECAR_STATES);
@@ -242,7 +243,7 @@ function ensureUp(deps: RcsOperationDeps): void {
  * `rpcTimeout`, which only wraps libgm RPCs. So nothing on the Go side bounds it; this does.
  *
  * Why it matters more than the paging guards shipped alongside it: these calls back the phone's
- * "Reconnect" button, the dashboard pairing flow, and the 15-minute cookie-refresh LaunchAgent —
+ * "Reconnect" button, the dashboard pairing flow, and the 5-minute cookie-refresh LaunchAgent —
  * i.e. every route by which a wedged bridge gets REPAIRED. A repair path that can hang forever
  * inside the failure domain it repairs is exactly the shape of the 2026-07-23 outage, one layer
  * up. Generous, because cutting a real reconnect short would be its own kind of failure.
@@ -565,12 +566,53 @@ function createExclusiveRunner(): ExclusiveRunner {
 type ReauthNowResult = z.infer<typeof ReauthNowResultSchema>;
 
 /**
+ * What the control plane remembers between Firefox refreshes, in memory only: a SHA-256
+ * fingerprint of the identity cookies ({@link IDENTITY_COOKIES}) the sidecar last accepted from
+ * Firefox. It is null after start and after any explicit pair, unpair, or pasted-cookie reauth.
+ * Never log, persist, return, or expose it: even a one-way hash identifies a live Google sign-in.
+ */
+interface FirefoxSignInMemory {
+    fingerprint: string | null;
+}
+
+/** Hash only the identity cookies, so Google's routine cookie renewals never change the result. */
+function identityFingerprint(cookies: Record<string, string>): string {
+    return createHash("sha256")
+        .update(JSON.stringify(IDENTITY_COOKIES.map(name => [name, cookies[name] ?? null])))
+        .digest("hex");
+}
+
+/**
+ * Remember the sign-in the sidecar just accepted, and log one warning when it differs from the
+ * one it accepted last time.
+ *
+ * WHY ONLY A WARNING. Firefox's sign-in can change for a good reason (the owner signed in again)
+ * or a bad one (a different Google account is now signed in on the server). Refusing the cookies
+ * would not help: the old ones go stale within 10 to 15 minutes, the bridge drops, and the new
+ * sign-in gets applied anyway. So the refresh goes ahead, and the log says what happened and what
+ * to do. Telling WHICH account the cookies belong to needs the Go sidecar; that is separate work.
+ */
+function rememberAcceptedSignIn(deps: RcsOperationDeps, memory: FirefoxSignInMemory, jar: CookieJar): void {
+    const fingerprint = identityFingerprint(jar.cookies);
+    const changed = memory.fingerprint !== null && memory.fingerprint !== fingerprint;
+    memory.fingerprint = fingerprint;
+    if (changed) {
+        // Fixed words only: no cookie names, values, or fingerprint.
+        deps.logger.warn(
+            "rcs-reauth-now: Firefox's Google sign-in changed since the last refresh (a new sign-in or a different " +
+                "account); if RCS stops working or shows the wrong account, re-pair Google Messages on the dashboard"
+        );
+    }
+}
+
+/**
  * Perform the server-owned Firefox refresh. This is deliberately transport-free: both the
  * password-authenticated phone operation and the owner-only local Unix socket call this exact
  * action, so the scheduled helper never needs an administrator token or caller-supplied cookies.
- * The caller must hold the shared RCS control FIFO while this runs.
+ * The caller must hold the shared RCS control FIFO while this runs. `signIn` is the control
+ * plane's memory of the last sign-in the sidecar accepted (see {@link FirefoxSignInMemory}).
  */
-async function refreshFromFirefox(deps: RcsOperationDeps): Promise<ReauthNowResult> {
+async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInMemory): Promise<ReauthNowResult> {
     if (!deps.enabled()) {
         throw new RcsUnavailableError(
             "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first.",
@@ -637,17 +679,12 @@ async function refreshFromFirefox(deps: RcsOperationDeps): Promise<ReauthNowResu
         );
     }
 
+    let connected: boolean;
     try {
         const rawResult = await sidecarFetch(deps, "POST", "/reauth-cookies", { cookies: header });
         const result = SidecarReauthResultSchema.safeParse(rawResult);
         if (!result.success) throw new Error("invalid sidecar re-authentication acknowledgement");
-        return {
-            reauthed: true,
-            ok: true,
-            connected: result.data.connected,
-            stale: jar.stale,
-            message: `Re-authenticated.${staleNote}`
-        };
+        connected = result.data.connected;
     } catch (error) {
         if (isSidecarControlHttpStatus(error, 409)) {
             deps.invalidateInFlightReconciliation();
@@ -666,6 +703,16 @@ async function refreshFromFirefox(deps: RcsOperationDeps): Promise<ReauthNowResu
             jar.stale
         );
     }
+    // Only an accepted hand-over is remembered. The missing-cookie, staged, and failed paths above
+    // all leave the remembered sign-in as it was.
+    rememberAcceptedSignIn(deps, signIn, jar);
+    return {
+        reauthed: true,
+        ok: true,
+        connected,
+        stale: jar.stale,
+        message: `Re-authenticated.${staleNote}`
+    };
 }
 
 export interface RcsControlPlane {
@@ -699,6 +746,8 @@ interface RcsControlGeneration {
  */
 export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     const runExclusive = createExclusiveRunner();
+    // The last sign-in a Firefox refresh handed over successfully. Memory only; never exposed.
+    const firefoxSignIn: FirefoxSignInMemory = { fingerprint: null };
     let controlMutationRevision = 0;
     const newGeneration = (): RcsControlGeneration => ({
         pending: new Set(),
@@ -759,6 +808,10 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                 // Work admitted before stop but still queued has not begun a side effect. Do not
                 // let it extend teardown or run against a later generation's dependencies.
                 assertOwned(owned);
+                // The owner is changing the session on purpose, so the next Firefox refresh learns
+                // the sign-in afresh instead of warning that it changed. Forgetting it inside the
+                // FIFO means a refresh queued ahead of this cannot bring the old sign-in back.
+                firefoxSignIn.fingerprint = null;
                 return await work();
             });
         });
@@ -841,7 +894,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                 runExclusive.run(async () => {
                     assertOwned(owned);
                     beforeRefresh?.();
-                    return await refreshFromFirefox(deps);
+                    return await refreshFromFirefox(deps, firefoxSignIn);
                 })
             )
         );
@@ -1188,10 +1241,12 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                             "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first."
                         );
                     }
-                    // STAGE, don't discard. The refresh LaunchAgent fires every 15 min regardless of
-                    // the child's state; rejecting its delivery threw away the exact credential that
-                    // would have repaired the bridge (388 times over four days). Hold it and apply it
-                    // the moment the child answers /status again.
+                    // STAGE, don't discard. Cookies can arrive while the child is down. The refresh
+                    // LaunchAgent once posted its cookies here every 15 minutes, whatever the child's
+                    // state (it now runs every 5 minutes through the refresh socket instead), and
+                    // rejecting them threw away the exact credential that would have repaired the
+                    // bridge (388 times over four days). Hold them and apply them the moment the
+                    // child answers /status again.
                     if (!deps.rcs.isRunning()) {
                         if (deps.rcs.stageCookies) {
                             const staged = deps.rcs.stageCookies(input.cookies);

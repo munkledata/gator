@@ -28,6 +28,22 @@ import { ensureOwnerOnlyDirectory, ownerOnlyFileStats } from "../core/ownerOnlyF
 export const REQUIRED_COOKIES = ["SID", "HSID", "SSID", "OSID", "APISID", "SAPISID"] as const;
 
 /**
+ * The cookies that say WHICH Google sign-in a jar belongs to. Mirrors `materialCookies` in the
+ * sidecar's cookies.go, in the same order (a test keeps the two lists equal). When any of these
+ * changes, the sidecar treats the jar as a different Google session and reconnects. Cookies Google
+ * renews by itself every few minutes, such as __Secure-1PSIDTS and SIDCC, are deliberately absent.
+ */
+export const IDENTITY_COOKIES = [
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID"
+] as const;
+
+/**
  * The one cookie whose staleness actually breaks the bridge. Firefox rotates it roughly every
  * 10 minutes while a Google tab is live; libgm has NO code to rotate it itself, so if the tab
  * wedges, the jar stops moving and every scrape after that ships a superseded value.
