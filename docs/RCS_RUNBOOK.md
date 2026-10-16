@@ -106,6 +106,9 @@ stages the cookies. The helper receives only a fixed result and a `stale` boolea
 reads a process list, admin token, cookie database, HTTP response, or caller argument, and
 there is no fallback to those legacy transports.
 
+Gator reads only the cookies of normal Firefox tabs, not container tabs or private windows, so
+the server's messages.google.com tab must be a normal tab.
+
 It ran every 15 minutes until 2026-10-14. Firefox renews Google's short-lived sign-in cookies
 about every 10 minutes, so Gator's copy sometimes went stale first: from Oct 8 to Oct 14 about
 one run in eight was followed, 10 to 15 minutes later, by a few minutes of 401 errors

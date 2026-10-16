@@ -44,6 +44,12 @@ export const STALE_AFTER_MS = 45 * 60_000;
 export interface CookieRow {
     name: string;
     value: string;
+    /**
+     * The Firefox host the cookie belongs to, such as ".google.com" or "messages.google.com".
+     * Optional so hand-built rows still work; a row without one counts as "another Google host"
+     * when copies of the same name are folded (see {@link foldCookies}).
+     */
+    host?: string;
     /** Firefox stores these in MICROseconds since epoch. */
     lastAccessedUs: number;
     creationTimeUs: number;
@@ -83,21 +89,86 @@ export function buildCookieHeader(cookies: Record<string, string>): string {
         .join("; ");
 }
 
+/** messages.google.com is the site the RCS bridge stands in for, so its copy of a cookie counts most. */
+function isMessagesHost(host: string | undefined): boolean {
+    return host === "messages.google.com" || host === ".messages.google.com";
+}
+
+/** True when `candidate` should replace `current` as the copy kept for their shared name. */
+function outranks(candidate: CookieRow, current: CookieRow): boolean {
+    const candidateIsMessages = isMessagesHost(candidate.host);
+    if (candidateIsMessages !== isMessagesHost(current.host)) return candidateIsMessages;
+    return candidate.creationTimeUs > current.creationTimeUs;
+}
+
+/**
+ * Keep ONE value per cookie name. Pure, and the only fold: the profile score and the final jar both
+ * use it, so a profile is judged on exactly the cookies that would be sent.
+ *
+ * WHY A RULE IS NEEDED. Google gives some cookies a separate copy per site: mail.google.com,
+ * myaccount.google.com and messages.google.com can each hold their own OSID. The old fold kept
+ * whichever row SQLite happened to return last, so another site's copy could replace the one
+ * messages.google.com uses. Now:
+ *  1. a copy from messages.google.com beats a copy from any other google.com host;
+ *  2. between copies of equal standing, the newest (latest creationTime) wins;
+ *  3. on a full tie, the row read first is kept.
+ * Copies from other hosts still count when messages.google.com has none, so this never loses a
+ * cookie the old fold would have found.
+ */
+export function foldCookies(rows: readonly CookieRow[]): Record<string, string> {
+    const kept = new Map<string, CookieRow>();
+    for (const row of rows) {
+        const current = kept.get(row.name);
+        if (current === undefined || outranks(row, current)) kept.set(row.name, row);
+    }
+    const cookies: Record<string, string> = {};
+    for (const [name, row] of kept) cookies[name] = row.value;
+    return cookies;
+}
+
+/**
+ * The latest time Firefox set or used {@link ROTATING_COOKIE} in these rows, in microseconds, or
+ * null when there is none. The staleness check and the profile tie-break share it, so both judge
+ * "is this sign-in still alive" the same way.
+ */
+function newestRotatingUs(rows: readonly CookieRow[]): number | null {
+    const rotating = rows.filter(r => r.name === ROTATING_COOKIE);
+    if (rotating.length === 0) return null;
+    // Use the most recent of lastAccessed/creationTime: a re-set cookie gets a new creationTime,
+    // while lastAccessed also moves on plain reads, so the max is the truest "Firefox is alive".
+    return Math.max(...rotating.map(r => Math.max(r.lastAccessedUs, r.creationTimeUs)));
+}
+
+/** What the profile sweep compares between Firefox profiles. */
+export interface ProfileRank {
+    /** How many REQUIRED cookies the profile holds (see {@link scoreJar}). */
+    score: number;
+    /** When its {@link ROTATING_COOKIE} was last set or used, in microseconds; null when it has none. */
+    rotatingUs: number | null;
+}
+
+/**
+ * True when `candidate` should replace `best` as the profile to read. Pure, so the rule is
+ * testable without a Firefox install.
+ *
+ * The profile holding more required cookies wins. When two hold the same number (say an old profile
+ * that is still signed in next to the one the server uses), the one whose rotating cookie moved most
+ * recently wins: Firefox renews and sends that cookie only while Google pages are in use in that
+ * profile. If that ties too, the profile found first is kept, as before.
+ */
+export function isBetterProfile(candidate: ProfileRank, best: ProfileRank): boolean {
+    if (candidate.score !== best.score) return candidate.score > best.score;
+    return (candidate.rotatingUs ?? -Infinity) > (best.rotatingUs ?? -Infinity);
+}
+
 /**
  * Turn raw rows into a {@link CookieJar}, including the freshness verdict. Pure — this is the
  * half worth testing, since the staleness rule is what decides whether we nudge Firefox.
  */
 export function assessJar(rows: readonly CookieRow[], nowMs: number, profile: string | null): CookieJar {
-    const cookies: Record<string, string> = {};
-    for (const r of rows) cookies[r.name] = r.value; // last write wins per name
-    const rotating = rows.filter(r => r.name === ROTATING_COOKIE);
-    // Use the most recent of lastAccessed/creationTime: a re-set cookie gets a new creationTime,
-    // while lastAccessed also moves on plain reads, so the max is the truest "Firefox is alive".
-    let rotatingAgeMs: number | null = null;
-    if (rotating.length > 0) {
-        const newestUs = Math.max(...rotating.map(r => Math.max(r.lastAccessedUs, r.creationTimeUs)));
-        rotatingAgeMs = Math.max(0, nowMs - Math.floor(newestUs / 1000));
-    }
+    const cookies = foldCookies(rows);
+    const newestUs = newestRotatingUs(rows);
+    const rotatingAgeMs = newestUs === null ? null : Math.max(0, nowMs - Math.floor(newestUs / 1000));
     return {
         cookies,
         missing: REQUIRED_COOKIES.filter(c => !cookies[c]),
@@ -107,6 +178,15 @@ export function assessJar(rows: readonly CookieRow[], nowMs: number, profile: st
         stale: rotatingAgeMs != null && rotatingAgeMs > STALE_AFTER_MS,
         profile
     };
+}
+
+/** One row of Firefox's moz_cookies table, as {@link readFirefoxGoogleCookies} selects it. */
+interface MozCookieRow {
+    name: string;
+    value: string;
+    host: string;
+    lastAccessed: number;
+    creationTime: number;
 }
 
 /**
@@ -122,7 +202,7 @@ export function readFirefoxGoogleCookies(opts: {
     const dir = opts.profilesDir ?? firefoxProfilesDir();
     const nowMs = opts.nowMs ?? Date.now();
     const privateTemporaryDirectory = opts.privateTemporaryDirectory;
-    type ScoredCookieJar = { rows: CookieRow[]; score: number; profile: string };
+    type ScoredCookieJar = ProfileRank & { rows: CookieRow[]; profile: string };
     let best: ScoredCookieJar | null = null;
 
     const inspectProfile = (entry: string): ScoredCookieJar | null => {
@@ -157,22 +237,31 @@ export function readFirefoxGoogleCookies(opts: {
             }
             const sqlite = new Database(dst, { readonly: true });
             try {
+                // Only Firefox's DEFAULT cookie store, where originAttributes is ''. Container tabs,
+                // partitioned third-party copies and private windows each keep their own separate
+                // cookies (the first two are marked there, e.g. '^userContextId=1'; private ones never
+                // reach this file), and those can hold a different Google sign-in. So the server's
+                // messages.google.com tab must be a normal tab.
+                // The parentheses matter: without them, AND would apply to the first host test only.
                 const rows = sqlite
                     .prepare(
-                        "SELECT name, value, lastAccessed, creationTime FROM moz_cookies " +
-                            "WHERE host = 'google.com' OR host LIKE '%.google.com'"
+                        "SELECT name, value, host, lastAccessed, creationTime FROM moz_cookies " +
+                            "WHERE originAttributes = '' AND (host = 'google.com' OR host LIKE '%.google.com')"
                     )
-                    .all() as { name: string; value: string; lastAccessed: number; creationTime: number }[];
+                    .all() as MozCookieRow[];
                 const mapped: CookieRow[] = rows.map(r => ({
                     name: r.name,
                     value: r.value,
+                    host: r.host,
                     lastAccessedUs: Number(r.lastAccessed) || 0,
                     creationTimeUs: Number(r.creationTime) || 0
                 }));
-                const cookies: Record<string, string> = {};
-                for (const r of mapped) cookies[r.name] = r.value;
-                const score = scoreJar(cookies);
-                candidate = { rows: mapped, score, profile: entry };
+                candidate = {
+                    rows: mapped,
+                    score: scoreJar(foldCookies(mapped)),
+                    rotatingUs: newestRotatingUs(mapped),
+                    profile: entry
+                };
             } finally {
                 sqlite.close();
             }
@@ -207,7 +296,7 @@ export function readFirefoxGoogleCookies(opts: {
             }
             if (!profile) break;
             const candidate = inspectProfile(profile.name);
-            if (candidate && (!best || candidate.score > best.score)) best = candidate;
+            if (candidate && (!best || isBetterProfile(candidate, best))) best = candidate;
         }
     } catch (error) {
         scanFailure = error;

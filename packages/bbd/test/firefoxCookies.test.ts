@@ -7,6 +7,8 @@ import Database from "better-sqlite3";
 import {
     assessJar,
     buildCookieHeader,
+    foldCookies,
+    isBetterProfile,
     scoreJar,
     readFirefoxGoogleCookies as readFirefoxGoogleCookiesFromDisk,
     REQUIRED_COOKIES,
@@ -44,6 +46,59 @@ const fullJar = (rotatingAgeMs: number): CookieRow[] => [
     ...REQUIRED_COOKIES.map(c => row(c)),
     row(ROTATING_COOKIE, "rot", rotatingAgeMs)
 ];
+
+/**
+ * The moz_cookies columns the reader uses, shaped like Firefox's own table. originAttributes is ''
+ * for Firefox's default cookie store; container tabs and partitioned copies put a marker there.
+ */
+const MOZ_COOKIES_TABLE =
+    "CREATE TABLE moz_cookies (" +
+    "id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, " +
+    "lastAccessed INTEGER, creationTime INTEGER)";
+
+interface FixtureCookie {
+    name: string;
+    value: string;
+    host: string;
+    /** '' (the default store) unless the row belongs to a container tab or a partitioned copy. */
+    originAttributes?: string;
+    /** How long ago Firefox created and last used the cookie. Defaults to now. */
+    ageMs?: number;
+}
+
+/** Write one Firefox profile's cookies.sqlite under `root`. Every value is a fake test string. */
+function writeProfile(root: string, profile: string, cookies: readonly FixtureCookie[]): void {
+    const directory = path.join(root, profile);
+    fs.mkdirSync(directory);
+    const db = new Database(path.join(directory, "cookies.sqlite"));
+    try {
+        db.exec(MOZ_COOKIES_TABLE);
+        const insert = db.prepare(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, lastAccessed, creationTime) " +
+                "VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        for (const cookie of cookies) {
+            const timeUs = usAgo(cookie.ageMs ?? 0);
+            insert.run(cookie.originAttributes ?? "", cookie.name, cookie.value, cookie.host, timeUs, timeUs);
+        }
+    } finally {
+        db.close();
+    }
+}
+
+/** Default-store `.google.com` rows for `names`, each value marked with `label`. */
+const signedIn = (label: string, names: readonly string[] = REQUIRED_COOKIES): FixtureCookie[] =>
+    names.map(name => ({ name, value: `fake-${name}-${label}`, host: ".google.com" }));
+
+/** Run `body` against a fresh temporary profiles folder, and always remove it afterwards. */
+function withProfilesRoot(body: (root: string) => void): void {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-firefox-profiles-test-"));
+    try {
+        body(root);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
 
 test("scoreJar picks the profile that actually holds the auth cookies", () => {
     // A user with several Firefox profiles must not have an empty/logged-out one win.
@@ -101,6 +156,51 @@ test("assessJar names every missing required cookie (names only — never values
     assert.deepEqual(jar.missing, ["SSID", "OSID", "APISID", "SAPISID"]);
 });
 
+test("foldCookies keeps one value per name: messages.google.com's copy first, then the newest copy", () => {
+    const copy = (name: string, value: string, host: string | undefined, createdMsAgo: number): CookieRow => ({
+        name,
+        value,
+        host,
+        lastAccessedUs: usAgo(0),
+        creationTimeUs: usAgo(createdMsAgo)
+    });
+    const rows = [
+        // mail.google.com's OSID is the newest, but a messages.google.com copy (either spelling) wins.
+        copy("OSID", "fake-OSID-mail", "mail.google.com", 0),
+        copy("OSID", "fake-OSID-messages-older", "messages.google.com", 120_000),
+        copy("OSID", "fake-OSID-messages", ".messages.google.com", 60_000),
+        // With no messages.google.com copy, the newest copy from any Google host is kept.
+        copy("NID", "fake-NID-older", ".google.com", 120_000),
+        copy("NID", "fake-NID-newer", "accounts.google.com", 60_000),
+        copy("SID", "fake-SID", ".google.com", 0)
+    ];
+    const expected = { OSID: "fake-OSID-messages", NID: "fake-NID-newer", SID: "fake-SID" };
+    assert.deepEqual(foldCookies(rows), expected);
+    assert.deepEqual(foldCookies([...rows].reverse()), expected, "row order must not change the result");
+
+    // Rows built without a host count as another Google host; a full tie keeps the row read first.
+    const fullTie = [copy("HSID", "fake-first", undefined, 0), copy("HSID", "fake-second", undefined, 0)];
+    assert.deepEqual(foldCookies(fullTie), { HSID: "fake-first" });
+    assert.deepEqual(foldCookies([]), {});
+});
+
+test("isBetterProfile: more required cookies first, then the newest rotating cookie, then the profile found first", () => {
+    const rank = (score: number, rotatingAgeMs: number | null) => ({
+        score,
+        rotatingUs: rotatingAgeMs === null ? null : usAgo(rotatingAgeMs)
+    });
+    // More required cookies always wins, however fresh the other profile looks.
+    assert.equal(isBetterProfile(rank(6, null), rank(5, 0)), true);
+    assert.equal(isBetterProfile(rank(5, 0), rank(6, null)), false);
+    // Equal scores: the profile whose rotating cookie moved most recently wins.
+    assert.equal(isBetterProfile(rank(6, 60_000), rank(6, 30 * 60_000)), true);
+    assert.equal(isBetterProfile(rank(6, 30 * 60_000), rank(6, 60_000)), false);
+    assert.equal(isBetterProfile(rank(6, 30 * 60_000), rank(6, null)), true, "any rotating cookie beats none");
+    // A full tie keeps the profile found first.
+    assert.equal(isBetterProfile(rank(6, 60_000), rank(6, 60_000)), false);
+    assert.equal(isBetterProfile(rank(6, null), rank(6, null)), false);
+});
+
 test("readFirefoxGoogleCookies degrades quietly when there is no Firefox at all", () => {
     // Runs on a user-triggered path (the phone button), so "Firefox isn't installed/open" must be
     // an empty jar with a clear `missing` list, never a throw.
@@ -117,11 +217,7 @@ test("readFirefoxGoogleCookies accepts only google.com and its real subdomains",
     fs.mkdirSync(profile);
     const db = new Database(path.join(profile, "cookies.sqlite"));
     try {
-        db.exec(
-            "CREATE TABLE moz_cookies (" +
-                "id INTEGER PRIMARY KEY, name TEXT, value TEXT, host TEXT, " +
-                "lastAccessed INTEGER, creationTime INTEGER)"
-        );
+        db.exec(MOZ_COOKIES_TABLE);
         const insert = db.prepare(
             "INSERT INTO moz_cookies (name, value, host, lastAccessed, creationTime) VALUES (?, ?, ?, ?, ?)"
         );
@@ -142,6 +238,92 @@ test("readFirefoxGoogleCookies accepts only google.com and its real subdomains",
     } finally {
         if (db.open) db.close();
         fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+for (const [store, originAttributes] of [
+    ["a container tab", "^userContextId=1"],
+    ["a partitioned third-party copy", "^partitionKey=(https,example.com)"]
+] as const) {
+    test(`readFirefoxGoogleCookies ignores cookies kept for ${store}`, () => {
+        // Container tabs and partitioned copies are separate cookie stores and can hold a different
+        // Google sign-in. Only Firefox's default store may reach the RCS bridge.
+        withProfilesRoot(root => {
+            writeProfile(root, "primary.default", [
+                ...signedIn(
+                    "default",
+                    REQUIRED_COOKIES.filter(name => name !== "SAPISID")
+                ),
+                { name: "SAPISID", value: "fake-SAPISID-other-store", host: ".google.com", originAttributes },
+                // Read last, so the old last-row-wins fold would have let it replace the real SID.
+                { name: "SID", value: "fake-SID-other-store", host: ".google.com", originAttributes }
+            ]);
+
+            const jar = readFirefoxGoogleCookies({ profilesDir: root, nowMs: NOW });
+            assert.equal(jar.cookies.SID, "fake-SID-default");
+            assert.equal(jar.cookies.SAPISID, undefined, "a cookie found only in another store stays missing");
+            assert.deepEqual(jar.missing, ["SAPISID"]);
+        });
+    });
+}
+
+test("readFirefoxGoogleCookies prefers messages.google.com's OSID over another Google site's, in either row order", () => {
+    // Each Google site gets its own OSID. With last-row-wins, mail.google.com's copy replaced the
+    // messages.google.com one whenever SQLite happened to return it last.
+    const messages: FixtureCookie = {
+        name: "OSID",
+        value: "fake-OSID-messages",
+        host: "messages.google.com",
+        ageMs: 60 * 60_000
+    };
+    // Newer than the messages.google.com copy, so only the host rule can pick the right one.
+    const mail: FixtureCookie = { name: "OSID", value: "fake-OSID-mail", host: "mail.google.com", ageMs: 60_000 };
+
+    for (const osidRows of [
+        [messages, mail],
+        [mail, messages]
+    ]) {
+        withProfilesRoot(root => {
+            writeProfile(root, "primary.default", [
+                ...signedIn(
+                    "default",
+                    REQUIRED_COOKIES.filter(name => name !== "OSID")
+                ),
+                ...osidRows
+            ]);
+
+            const jar = readFirefoxGoogleCookies({ profilesDir: root, nowMs: NOW });
+            assert.equal(jar.cookies.OSID, "fake-OSID-messages");
+            assert.deepEqual(jar.missing, []);
+        });
+    }
+});
+
+test("readFirefoxGoogleCookies picks the equally complete profile whose rotating cookie moved last", () => {
+    // Both profiles hold every required cookie, so the score cannot choose, and the first directory
+    // entry used to win. Firefox keeps renewing the rotating cookie only where a Google tab is open,
+    // so the profile in use is the one whose rotating cookie is newest.
+    for (const liveProfile of ["alpha.default", "beta.default"]) {
+        withProfilesRoot(root => {
+            // Written in the same order both times, so only the live profile's directory position changes.
+            for (const profile of ["alpha.default", "beta.default"]) {
+                const label = profile === liveProfile ? "live" : "idle";
+                writeProfile(root, profile, [
+                    ...signedIn(label),
+                    {
+                        name: ROTATING_COOKIE,
+                        value: `fake-rotating-${label}`,
+                        host: ".google.com",
+                        ageMs: label === "live" ? 60_000 : 30 * 60_000
+                    }
+                ]);
+            }
+
+            const jar = readFirefoxGoogleCookies({ profilesDir: root, nowMs: NOW });
+            assert.equal(jar.profile, liveProfile);
+            assert.equal(jar.cookies.SID, "fake-SID-live");
+            assert.equal(jar.rotatingAgeMs, 60_000);
+        });
     }
 });
 
@@ -166,11 +348,7 @@ test("Firefox snapshots are owner-only and cleaned after corrupt and successful 
     try {
         healthyDb.pragma("journal_mode = WAL");
         healthyDb.pragma("wal_autocheckpoint = 0");
-        healthyDb.exec(
-            "CREATE TABLE moz_cookies (" +
-                "id INTEGER PRIMARY KEY, name TEXT, value TEXT, host TEXT, " +
-                "lastAccessed INTEGER, creationTime INTEGER)"
-        );
+        healthyDb.exec(MOZ_COOKIES_TABLE);
         const insert = healthyDb.prepare(
             "INSERT INTO moz_cookies (name, value, host, lastAccessed, creationTime) VALUES (?, ?, ?, ?, ?)"
         );
