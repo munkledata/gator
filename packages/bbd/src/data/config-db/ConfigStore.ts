@@ -76,11 +76,11 @@ export interface ConfigStore {
      * compatibility input.
      */
     getKeychainNamespaceMigrationState?(): KeychainNamespaceMigrationState;
-    /** Whether DB purge and the separately coordinated Keychain cleanup were durably completed. */
+    /** Whether the retired token's config.db strip and physical purge were durably completed. */
     isRetiredZrokTokenCleanupComplete?(): boolean;
     /** Atomically strip both retired token spellings from every config.db representation. */
     stripRetiredZrokTokenStorage?(): Promise<RetiredZrokTokenStorageStripResult>;
-    /** Persist completion only after physical purge and strict Keychain deletion/readback succeed. */
+    /** Persist completion only after the physical purge succeeds. */
     markRetiredZrokTokenCleanupComplete?(): Promise<void>;
     /** The current, fully-parsed config (all defaults applied). */
     getConfig(): Config;

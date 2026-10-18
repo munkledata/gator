@@ -50,7 +50,11 @@ export const GATOR_LEGACY_KEYCHAIN_READ_ONLY_SERVICE = "bluebubbles-server" as c
 export const GATOR_KEYCHAIN_PROBE_ACCOUNT = "__bbd_probe__" as const;
 export const GATOR_KEYCHAIN_DATA_KEY_ACCOUNT = "__bbd_secrets_data_key__" as const;
 
-/** Historical per-secret account spellings that are owned only inside Gator's new service. */
+/**
+ * Account names of the retired one-item-per-credential Keychain layout. Gator only ever wrote that
+ * layout in the pre-namespace service, never in its own. The privacy erase still lists these names
+ * for Gator's own service.
+ */
 export const GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES = Object.freeze([
     "password",
     "notifications.fcm.serviceAccount",

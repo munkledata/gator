@@ -33,10 +33,6 @@ import {
 /** Durable marker committed with redaction and removed only after SQLite byte purging succeeds. */
 const PLAINTEXT_PURGE_PENDING_KEY = "__bbd_plaintext_purge_pending_v1__";
 const PLAINTEXT_PURGE_PENDING_VALUE = "1";
-const RETIRED_ZROK_TOKEN_KEYCHAIN_ACCOUNTS = [
-    "zrokToken",
-    "zrok_token"
-] as const satisfies readonly (typeof GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES)[number][];
 const DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES = maximumSecretEnvelopeStorageBytes(
     FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES
 );
@@ -545,6 +541,22 @@ export class VaultedConfigStore implements ConfigStore {
             ? await this.#retryPendingPlaintextPurge()
             : true;
 
+        // Gator never kept a Zrok token in its own Keychain service, so the retired token's cleanup
+        // is finished once config.db no longer holds it and the purge has run. A locked Keychain
+        // cannot delay it.
+        if (retiredZrokTokenCleanupPending && retiredStoragePurgeComplete) {
+            try {
+                await this.#inner.markRetiredZrokTokenCleanupComplete!.call(this.#inner);
+                this.#logger.info("retired Zrok credential storage cleanup completed");
+            } catch (error) {
+                this.#logger.warn(
+                    `retired Zrok credential cleanup completion deferred; ${formatSafeErrorMetadata(error)}`
+                );
+            }
+        } else if (retiredZrokTokenCleanupPending) {
+            this.#logger.warn("retired Zrok credential cleanup deferred; plaintext purge remains pending");
+        }
+
         const namespaceState = this.#inner.getKeychainNamespaceMigrationState?.() ?? {
             // A store without the durable capability is never allowed to consult cross-application
             // compatibility input. This preserves the old injectable/test boundary fail-closed.
@@ -574,12 +586,6 @@ export class VaultedConfigStore implements ConfigStore {
         if (!available) {
             this.#vaulting = false;
             this.#markEnvelopedSecretsUnavailable();
-            if (retiredZrokTokenCleanupPending) {
-                this.#logger.warn("retired Zrok credential Keychain cleanup deferred; Keychain unavailable");
-            }
-            if (this.#sharedPasswordVerifier !== null) {
-                this.#logger.warn("shared password legacy Keychain cleanup deferred; Keychain unavailable");
-            }
             // If disk secrets are already blank, they were likely vaulted by a prior run and are
             // now UNREADABLE (locked/inaccessible keychain) rather than simply unset — say so
             // loudly so an operator isn't left with a silently half-broken server.
@@ -590,27 +596,6 @@ export class VaultedConfigStore implements ConfigStore {
                     : "config vault unavailable; plaintext credential migration deferred"
             );
             return;
-        }
-
-        if (retiredZrokTokenCleanupPending && retiredStoragePurgeComplete) {
-            const keychainCleanupComplete = await this.#discardRetiredZrokTokenLegacyItems();
-            if (keychainCleanupComplete) {
-                try {
-                    await this.#inner.markRetiredZrokTokenCleanupComplete!.call(this.#inner);
-                    retiredZrokTokenCleanupPending = false;
-                    this.#logger.info("retired Zrok credential storage cleanup completed");
-                } catch (error) {
-                    this.#logger.warn(
-                        `retired Zrok credential cleanup completion deferred; ${formatSafeErrorMetadata(error)}`
-                    );
-                }
-            }
-        } else if (retiredZrokTokenCleanupPending) {
-            this.#logger.warn("retired Zrok credential cleanup deferred; plaintext purge remains pending");
-        }
-
-        if (this.#sharedPasswordVerifier !== null) {
-            await this.#discardRetiredPasswordLegacyItem();
         }
 
         let legacyCandidates = new Map<string, string>();
@@ -719,9 +704,9 @@ export class VaultedConfigStore implements ConfigStore {
             if (purgeRequired) {
                 this.#envelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
             }
-            // The ciphertext and its redacted public config are one durable unit. Only after that
-            // transaction commits may an obsolete item in Gator's OWN namespace be discarded. The
-            // pre-namespace BlueBubbles-compatible service remains read-only forever.
+            // The ciphertext and its redacted public config are one durable unit. A legacy source is
+            // only ever read: the pre-namespace BlueBubbles-compatible service remains read-only
+            // forever, and Gator's own service never held per-secret items.
             await this.#persistRedactedAndSecrets(
                 this.#config,
                 redactKeys,
@@ -742,23 +727,13 @@ export class VaultedConfigStore implements ConfigStore {
                     }
                 }
             }
-            await Promise.all(
-                results.map(async result => {
-                    if (
-                        result.spec.key === LEGACY_PASSWORD_SECRET_SPEC.key &&
-                        migratedSharedPasswordVerifier !== null
-                    ) {
-                        await this.#discardRetiredPasswordLegacyItem();
-                    } else {
-                        await this.#discardLegacyItem(result.spec);
-                    }
-                    if (result.legacySource) {
-                        this.#logger.info(
-                            `config vault legacy credential migrated; kind=${reviewedSecretLabel(result.spec)}`
-                        );
-                    }
-                })
-            );
+            for (const result of results) {
+                if (result.legacySource) {
+                    this.#logger.info(
+                        `config vault legacy credential migrated; kind=${reviewedSecretLabel(result.spec)}`
+                    );
+                }
+            }
             if (namespaceEvaluationPending) {
                 this.#logger.info(
                     `config vault legacy Keychain namespace evaluated; imported=${String(
@@ -862,33 +837,6 @@ export class VaultedConfigStore implements ConfigStore {
         return true;
     }
 
-    /** Migrate-or-hydrate one secret during init. Returns its migration work when ciphertext and
-     *  redaction must be committed together, else null. Mutates this.#config to hold the value. */
-    /**
-     * Remove a keychain item we wrote but could NOT verify, so a later run can never trust it.
-     *
-     * Closes a silent data-loss trap. A failed vault used to leave the bad item in place, and a
-     * truncated write (see `MacKeychainSecretStore`'s getpass ceiling) produces a prefix that
-     * round-trips *cleanly*. So if the plaintext were ever cleared from config.db — reasonably,
-     * believing the keychain held the real value — the next boot would hydrate the fragment, vault
-     * it successfully, redact disk, and destroy the credential for good. An unverified secret is
-     * worse than no secret: delete it and keep the plaintext, which the caller has already decided
-     * to preserve.
-     *
-     * Best-effort by design: this runs on an error path and must never mask the original failure.
-     */
-    async #discardUnverifiedSecret(spec: SecretSpec): Promise<void> {
-        try {
-            await this.#secrets.delete(spec.account);
-        } catch (e) {
-            this.#logger.warn(
-                `config vault unverified-item cleanup failed; kind=${reviewedSecretLabel(spec)}; ${formatSafeErrorMetadata(
-                    e
-                )}`
-            );
-        }
-    }
-
     /**
      * Fetch the Gator-namespaced data key, minting one only when no ciphertext depends on an older
      * key. A legacy-service key may be copied only after it proves it can authenticate every
@@ -987,6 +935,8 @@ export class VaultedConfigStore implements ConfigStore {
         return envelope;
     }
 
+    /** Migrate-or-hydrate one secret during init. Returns its migration work when ciphertext and
+     *  redaction must be committed together, else null. Mutates this.#config to hold the value. */
     async #initSpec(
         disk: Config,
         spec: SecretSpec,
@@ -1016,7 +966,6 @@ export class VaultedConfigStore implements ConfigStore {
                 );
                 if (previousEnvelope === undefined) delete this.#envelopes[spec.key];
                 else this.#envelopes[spec.key] = previousEnvelope;
-                await this.#discardUnverifiedSecret(spec);
                 return null; // plaintext preserved on disk + in memory — no loss
             }
         }
@@ -1045,82 +994,6 @@ export class VaultedConfigStore implements ConfigStore {
             return { spec, legacySource: true };
         }
         return null;
-    }
-
-    /**
-     * Drop a historical per-secret item in Gator's OWN namespace once its value lives in an
-     * envelope. The pre-namespace compatibility service is intentionally inaccessible here.
-     */
-    async #discardLegacyItem(spec: SecretSpec): Promise<void> {
-        try {
-            await this.#secrets.delete(spec.account);
-        } catch {
-            /* leaving a stale item is harmless — envelopes take priority on every later boot */
-        }
-    }
-
-    /** A durable verifier wins forever, so an obsolete Gator-owned plaintext copy can be retried. */
-    async #discardRetiredPasswordLegacyItem(): Promise<boolean> {
-        try {
-            const existing = await this.#secrets.get(LEGACY_PASSWORD_SECRET_SPEC.account);
-            if (existing == null || existing.length === 0) return true;
-            await this.#secrets.delete(LEGACY_PASSWORD_SECRET_SPEC.account);
-            const readback = await this.#secrets.get(LEGACY_PASSWORD_SECRET_SPEC.account);
-            if (readback != null && readback.length > 0) throw new Error("legacy item remained after deletion");
-            this.#logger.info("shared password legacy Keychain copy retired");
-            return true;
-        } catch (error) {
-            this.#logger.warn(`shared password legacy Keychain cleanup deferred; ${formatSafeErrorMetadata(error)}`);
-            return false;
-        }
-    }
-
-    /**
-     * Delete only the two obsolete copies in Gator's own Keychain service. The separately injected
-     * shared-service reader remains read-only because a coexisting BlueBubbles app may own it.
-     */
-    async #discardRetiredZrokTokenLegacyItems(): Promise<boolean> {
-        let complete = true;
-        for (const account of RETIRED_ZROK_TOKEN_KEYCHAIN_ACCOUNTS) {
-            try {
-                const existing = await this.#secrets.get(account);
-                if (existing !== null) await this.#secrets.delete(account);
-                const readback = await this.#secrets.get(account);
-                if (readback !== null) {
-                    throw new Error("retired item remained after deletion");
-                }
-            } catch (error) {
-                complete = false;
-                this.#logger.warn(
-                    `retired Zrok credential Keychain cleanup deferred; ${formatSafeErrorMetadata(error)}`
-                );
-            }
-        }
-        return complete;
-    }
-
-    /**
-     * Remove a stale Gator-owned per-secret copy before an explicit credential mutation can
-     * supersede the current envelope. A thrown delete and a silent no-op both fail closed.
-     */
-    async #discardLegacyItemStrict(spec: SecretSpec): Promise<void> {
-        try {
-            const existing = await this.#secrets.get(spec.account);
-            if (existing == null || existing.length === 0) return;
-            await this.#secrets.delete(spec.account);
-            const readback = await this.#secrets.get(spec.account);
-            if (readback != null && readback.length > 0) throw new Error("legacy item remained after deletion");
-        } catch (e) {
-            this.#logger.error(
-                `config vault legacy-item cleanup failed; kind=${reviewedSecretLabel(spec)}; ${formatSafeErrorMetadata(
-                    e
-                )}`
-            );
-            throw new SecretStorageUnavailableError(
-                "An obsolete credential copy could not be removed safely. No configuration changes were saved; verify Keychain access and try again.",
-                e
-            );
-        }
     }
 
     /** Persist a copy of `hydrated` with the `redactKeys` secret leaves blanked (others kept). */
@@ -1176,22 +1049,19 @@ export class VaultedConfigStore implements ConfigStore {
      */
     #scheduleCommittedPasswordMaintenance(options: {
         submittedPassword?: string;
-        discardLegacyItem: boolean;
         purgeRecoverableStorage: boolean;
     }): void {
-        if (options.submittedPassword !== undefined || options.discardLegacyItem) {
+        const submittedPassword = options.submittedPassword;
+        if (submittedPassword !== undefined) {
             const credentialMaintenance = new Promise<void>(resolve => setImmediate(resolve))
                 .then(async () => {
-                    if (options.submittedPassword !== undefined) {
-                        try {
-                            await this.#sharedPasswordAuthority.prime(options.submittedPassword);
-                        } catch (error) {
-                            this.#logger.warn(
-                                `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
-                            );
-                        }
+                    try {
+                        await this.#sharedPasswordAuthority.prime(submittedPassword);
+                    } catch (error) {
+                        this.#logger.warn(
+                            `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
+                        );
                     }
-                    if (options.discardLegacyItem) await this.#discardRetiredPasswordLegacyItem();
                 })
                 .catch(error => {
                     this.#logger.warn(
@@ -1359,15 +1229,11 @@ export class VaultedConfigStore implements ConfigStore {
             }
             this.#scheduleCommittedPasswordMaintenance({
                 submittedPassword,
-                discardLegacyItem: passwordPatched,
                 purgeRecoverableStorage: retiredRecoverablePassword
             });
             return merged;
         }
 
-        const explicitlyMutatedSpecs = SECRET_SPECS.filter(
-            spec => spec.hasOwnPatch(normalizedPatch) || secretValueChanged(this.#config, merged, spec)
-        );
         for (const spec of SECRET_SPECS) {
             if (this.#unavailableSecrets.has(spec.key)) {
                 if (spec.hasOwnPatch(normalizedPatch)) throw new SecretStorageUnavailableError();
@@ -1409,8 +1275,7 @@ export class VaultedConfigStore implements ConfigStore {
                     );
                 }
             } else {
-                // Cleared → drop the envelope. Strict cleanup below also removes any historical
-                // per-secret copy from Gator's own service; the shared legacy service is untouched.
+                // Cleared → drop the envelope, which was the credential's only stored copy.
                 if (nextEnvelopes[spec.key] !== undefined) {
                     delete nextEnvelopes[spec.key];
                     envelopesChanged = true;
@@ -1419,10 +1284,6 @@ export class VaultedConfigStore implements ConfigStore {
             }
         }
 
-        // This is intentionally before the DB commit. The current envelope remains authoritative
-        // if cleanup or the later transaction fails, while a stale Gator-owned per-secret item can
-        // no longer resurrect after a successful clear.
-        for (const spec of explicitlyMutatedSpecs) await this.#discardLegacyItemStrict(spec);
         if (passwordPatched) {
             await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, true, {
                 verifier: nextSharedPasswordVerifier
@@ -1443,7 +1304,6 @@ export class VaultedConfigStore implements ConfigStore {
         }
         this.#scheduleCommittedPasswordMaintenance({
             submittedPassword,
-            discardLegacyItem: passwordPatched,
             purgeRecoverableStorage: retiredRecoverablePassword
         });
         return merged;

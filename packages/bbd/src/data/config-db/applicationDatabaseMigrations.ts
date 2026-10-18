@@ -6,7 +6,7 @@ import { migrateMessageState, verifyMessageStateSchema } from "./messageStateSch
 
 export const APPLICATION_DATABASE_MIGRATION_TABLE = "bbd_schema_migrations";
 export const LEGACY_BACKUP_PURGE_PENDING_KEY = "__bbd_internal_legacy_backup_purge_pending_v1__";
-/** Storage-private state; `complete` is written only after DB purge and Keychain cleanup succeed. */
+/** Storage-private state; `complete` is written only after the DB strip and physical purge succeed. */
 export const RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY = "__bbd_internal_retired_zrok_token_cleanup_v1__";
 export const RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE = "pending";
 export const RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE = "complete";
@@ -817,7 +817,7 @@ function readConfigValueRow(sqlite: Database.Database, key: string): ConfigValue
  * Remove every database representation of the two retired Zrok token names in one transaction.
  * The existing vault purge marker commits with the redaction, so a crash can delay physical
  * compaction but can never make it optional. The overall cleanup remains pending until the vault
- * separately verifies compaction and both Gator-owned Keychain deletions.
+ * has run that compaction.
  */
 export function stripRetiredZrokTokenStorage(
     sqlite: Database.Database,

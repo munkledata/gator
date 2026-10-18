@@ -1467,6 +1467,11 @@ test("retired Zrok token envelopes are stripped and purged before any data-key r
             );
             return super.setConfigAndSecrets(...args);
         }
+
+        override async markRetiredZrokTokenCleanupComplete(): Promise<void> {
+            timeline.push("store:mark-complete");
+            return super.markRetiredZrokTokenCleanupComplete();
+        }
     }
     class UnavailableTrackingSecrets extends InMemorySecretStore {
         readonly reads: string[] = [];
@@ -1496,150 +1501,80 @@ test("retired Zrok token envelopes are stripped and purged before any data-key r
     await VaultedConfigStore.create(inner, secrets, silent);
 
     assert.deepEqual(inner.getSecretsBlob(), {}, "both envelopes and the completed purge marker are absent");
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), false, "Keychain cleanup remains pending");
-    assert.equal(secrets.reads.includes("__bbd_secrets_data_key__"), false, "cleanup needs no data key");
+    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "completion waits only for the purge");
+    assert.deepEqual(secrets.reads, [], "cleanup reads no Keychain item, not even the data key");
     assert.equal(await secrets.peek("__bbd_secrets_data_key__"), null, "cleanup does not mint a data key");
-    assert.deepEqual(timeline.slice(0, 3), ["store:strip", "store:compact", "store:marker-cleared"]);
+    assert.deepEqual(timeline.slice(0, 4), [
+        "store:strip",
+        "store:compact",
+        "store:marker-cleared",
+        "store:mark-complete"
+    ]);
 });
 
-test("retired Zrok Gator-Keychain cleanup retries throw, no-op, and partial failures", async t => {
-    type FailureMode = "throw" | "noop";
-    class CleanupSecrets extends InMemorySecretStore {
-        readonly events: string[];
-        readonly failures = new Map<string, FailureMode>();
-
-        constructor(events: string[]) {
-            super();
-            this.events = events;
-        }
-
-        async seed(account: string, value: string): Promise<void> {
-            await super.set(account, value);
-        }
-
-        override async available(): Promise<boolean> {
-            this.events.push("secret:available");
-            return super.available();
+test("retired Zrok cleanup completes after the purge without reading or deleting Keychain items", async () => {
+    const events: string[] = [];
+    class RecordingSecrets extends InMemorySecretStore {
+        async peek(account: string): Promise<string | null> {
+            return super.get(account);
         }
 
         override async get(account: string): Promise<string | null> {
-            this.events.push(`secret:get:${account}`);
+            events.push(`secret:get:${account}`);
             return super.get(account);
         }
 
         override async delete(account: string): Promise<void> {
-            this.events.push(`secret:delete:${account}`);
-            const mode = this.failures.get(account);
-            if (mode === "throw") throw new Error("simulated retired-token deletion failure");
-            if (mode === "noop") return;
+            events.push(`secret:delete:${account}`);
             return super.delete(account);
         }
     }
     class CleanupStore extends InMemoryConfigStore {
-        readonly events: string[];
-
-        constructor(events: string[]) {
+        constructor() {
             super({}, { retiredZrokTokenCleanupComplete: false });
-            this.events = events;
-        }
-
-        override async stripRetiredZrokTokenStorage() {
-            this.events.push("store:strip");
-            return super.stripRetiredZrokTokenStorage();
         }
 
         override async markRetiredZrokTokenCleanupComplete(): Promise<void> {
-            this.events.push("store:mark-complete");
+            events.push("store:mark-complete");
             return super.markRetiredZrokTokenCleanupComplete();
         }
     }
 
-    const fixtures = [
-        { name: "throw", failedAccount: "zrokToken", mode: "throw" },
-        { name: "no-op", failedAccount: "zrokToken", mode: "noop" },
-        { name: "partial second-account failure", failedAccount: "zrok_token", mode: "throw" }
-    ] as const;
-    for (const fixture of fixtures) {
-        await t.test(fixture.name, async () => {
-            const events: string[] = [];
-            const inner = new CleanupStore(events);
-            const secrets = new CleanupSecrets(events);
-            await secrets.seed("zrokToken", "RETIRED_CANONICAL_KEYCHAIN_CANARY");
-            await secrets.seed("zrok_token", "RETIRED_ALIAS_KEYCHAIN_CANARY");
-            secrets.failures.set(fixture.failedAccount, fixture.mode);
+    const inner = new CleanupStore();
+    const secrets = new RecordingSecrets();
+    // No Gator build ever wrote these accounts in its own service. If such items appeared anyway,
+    // startup leaves them alone; the privacy erase still lists them.
+    await secrets.set("zrokToken", "RETIRED_CANONICAL_KEYCHAIN_CANARY");
+    await secrets.set("zrok_token", "");
 
-            await VaultedConfigStore.create(inner, secrets, silent);
+    await VaultedConfigStore.create(inner, secrets, silent);
 
-            assert.equal(inner.isRetiredZrokTokenCleanupComplete(), false, "partial cleanup is not acknowledged");
-            assert.notEqual(await secrets.get(fixture.failedAccount), null, "the failed item remains for retry");
-            const successfulAccount = fixture.failedAccount === "zrokToken" ? "zrok_token" : "zrokToken";
-            assert.equal(await secrets.get(successfulAccount), null, "the independent account still cleans up");
-            assert.equal(events.includes("store:mark-complete"), false, "completion is never written early");
+    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "nothing pending in config.db means complete");
+    assert.equal(events.filter(event => event === "store:mark-complete").length, 1, "completion is written once");
+    assert.deepEqual(
+        events.filter(event => event.includes("zrokToken") || event.includes("zrok_token")),
+        [],
+        "no Keychain call names a retired Zrok account"
+    );
+    assert.equal(
+        events.some(event => event.startsWith("secret:delete:")),
+        false,
+        "startup deletes no Keychain item"
+    );
+    assert.equal(await secrets.peek("zrokToken"), "RETIRED_CANONICAL_KEYCHAIN_CANARY", "the item is left alone");
+    assert.equal(await secrets.peek("zrok_token"), "", "the empty item is left alone");
 
-            secrets.failures.clear();
-            events.length = 0;
-            await VaultedConfigStore.create(inner, secrets, silent);
-            const retryStartupEvents = [...events];
-            assert.equal(await secrets.get("zrokToken"), null);
-            assert.equal(await secrets.get("zrok_token"), null);
-            assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true);
-            const markIndex = retryStartupEvents.indexOf("store:mark-complete");
-            const lastReadbackIndex = Math.max(
-                retryStartupEvents.lastIndexOf("secret:get:zrokToken"),
-                retryStartupEvents.lastIndexOf("secret:get:zrok_token")
-            );
-            assert.ok(markIndex > lastReadbackIndex, "completion is written only after both readbacks");
-
-            events.length = 0;
-            await VaultedConfigStore.create(inner, secrets, silent);
-            assert.deepEqual(
-                events.filter(event => event.includes("zrokToken") || event.includes("zrok_token")),
-                [],
-                "a completed restart does not repeat Keychain cleanup"
-            );
-            assert.equal(events.includes("store:mark-complete"), false, "a completed restart is idempotent");
-        });
-    }
+    events.length = 0;
+    await VaultedConfigStore.create(inner, secrets, silent);
+    assert.equal(events.includes("store:mark-complete"), false, "a completed restart writes nothing again");
+    assert.deepEqual(
+        events.filter(event => event.includes("zrokToken") || event.includes("zrok_token")),
+        [],
+        "a completed restart makes no Zrok Keychain call either"
+    );
 });
 
-test("retired Zrok cleanup deletes present empty Keychain items and detects an empty no-op", async t => {
-    class EmptyItemSecrets extends InMemorySecretStore {
-        blockedAccount: string | null = null;
-
-        override async delete(account: string): Promise<void> {
-            if (account === this.blockedAccount) return;
-            return super.delete(account);
-        }
-    }
-
-    for (const blockedAccount of ["zrokToken", "zrok_token"] as const) {
-        await t.test(blockedAccount, async () => {
-            const inner = new InMemoryConfigStore({}, { retiredZrokTokenCleanupComplete: false });
-            const secrets = new EmptyItemSecrets();
-            await secrets.set("zrokToken", "");
-            await secrets.set("zrok_token", "");
-            secrets.blockedAccount = blockedAccount;
-
-            await VaultedConfigStore.create(inner, secrets, silent);
-
-            assert.equal(await secrets.get(blockedAccount), "", "a present empty item remains detectable");
-            assert.equal(
-                await secrets.get(blockedAccount === "zrokToken" ? "zrok_token" : "zrokToken"),
-                null,
-                "the other present empty item is deleted"
-            );
-            assert.equal(inner.isRetiredZrokTokenCleanupComplete(), false, "a silent no-op stays pending");
-
-            secrets.blockedAccount = null;
-            await VaultedConfigStore.create(inner, secrets, silent);
-            assert.equal(await secrets.get("zrokToken"), null);
-            assert.equal(await secrets.get("zrok_token"), null);
-            assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true);
-        });
-    }
-});
-
-test("retired Zrok cleanup defers while Keychain is unavailable and completes after unlock", async () => {
+test("retired Zrok cleanup completes while the Keychain is locked and unlocking adds no Zrok call", async () => {
     class TrackingSecrets extends InMemorySecretStore {
         readonly reads: string[] = [];
 
@@ -1659,16 +1594,18 @@ test("retired Zrok cleanup defers while Keychain is unavailable and completes af
     await secrets.set("zrok_token", "RETIRED_UNAVAILABLE_ALIAS_CANARY");
 
     await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), false);
-    assert.equal(secrets.reads.includes("zrokToken"), false, "locked Keychain items are not probed");
-    assert.equal(secrets.reads.includes("zrok_token"), false, "locked Keychain items are not probed");
-    assert.notEqual(await secrets.peek("zrokToken"), null, "canonical item remains for the retry");
-    assert.notEqual(await secrets.peek("zrok_token"), null, "alias item remains for the retry");
+    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "a locked Keychain does not delay completion");
+    assert.deepEqual(secrets.reads, [], "the locked Keychain is not read");
 
     secrets.setAvailable(true);
     await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(await secrets.get("zrokToken"), null);
-    assert.equal(await secrets.get("zrok_token"), null);
+    assert.equal(
+        secrets.reads.some(account => account === "zrokToken" || account === "zrok_token"),
+        false,
+        "an unlocked restart reads no retired Zrok account"
+    );
+    assert.equal(await secrets.peek("zrokToken"), "RETIRED_UNAVAILABLE_CANONICAL_CANARY", "the item is left alone");
+    assert.equal(await secrets.peek("zrok_token"), "RETIRED_UNAVAILABLE_ALIAS_CANARY", "the item is left alone");
     assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true);
 });
 
@@ -1687,14 +1624,19 @@ test("retired Zrok completion retries after a final-marker failure and remains i
             return super.markRetiredZrokTokenCleanupComplete();
         }
     }
+    const keychainCalls: string[] = [];
     class TrackingSecrets extends InMemorySecretStore {
+        async peek(account: string): Promise<string | null> {
+            return super.get(account);
+        }
+
         override async get(account: string): Promise<string | null> {
-            events.push(`secret:get:${account}`);
+            keychainCalls.push(`secret:get:${account}`);
             return super.get(account);
         }
 
         override async delete(account: string): Promise<void> {
-            events.push(`secret:delete:${account}`);
+            keychainCalls.push(`secret:delete:${account}`);
             return super.delete(account);
         }
     }
@@ -1705,16 +1647,8 @@ test("retired Zrok completion retries after a final-marker failure and remains i
     await secrets.set("zrok_token", "RETIRED_MARKER_ALIAS_CANARY");
     events.length = 0;
     await VaultedConfigStore.create(inner, secrets, silent);
-    const failedMarkerStartupEvents = [...events];
-    assert.equal(await secrets.get("zrokToken"), null, "Keychain cleanup commits before the marker attempt");
-    assert.equal(await secrets.get("zrok_token"), null, "both items are already absent");
     assert.equal(inner.isRetiredZrokTokenCleanupComplete(), false, "failed final marker remains pending");
-    const firstMark = failedMarkerStartupEvents.indexOf("store:mark-complete");
-    const lastReadback = Math.max(
-        failedMarkerStartupEvents.lastIndexOf("secret:get:zrokToken"),
-        failedMarkerStartupEvents.lastIndexOf("secret:get:zrok_token")
-    );
-    assert.ok(firstMark > lastReadback, "the marker is attempted only after both deletion readbacks");
+    assert.deepEqual(events, ["store:mark-complete"], "the marker is attempted once");
 
     inner.failCompletion = false;
     events.length = 0;
@@ -1723,12 +1657,14 @@ test("retired Zrok completion retries after a final-marker failure and remains i
 
     events.length = 0;
     await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(events.includes("store:mark-complete"), false);
+    assert.equal(events.includes("store:mark-complete"), false, "completed cleanup remains a no-op on later boots");
     assert.deepEqual(
-        events.filter(event => event.includes("zrokToken") || event.includes("zrok_token")),
+        keychainCalls.filter(call => call.includes("zrokToken") || call.includes("zrok_token")),
         [],
-        "completed cleanup remains a no-op on later boots"
+        "no boot makes a Keychain call for a retired Zrok account"
     );
+    assert.equal(await secrets.peek("zrokToken"), "RETIRED_MARKER_CANONICAL_CANARY", "the item is left alone");
+    assert.equal(await secrets.peek("zrok_token"), "RETIRED_MARKER_ALIAS_CANARY", "the item is left alone");
 });
 
 test("shared legacy Keychain compatibility never reads retired Zrok token accounts", async () => {
@@ -2130,9 +2066,12 @@ test("clearing a secret drops its envelope so it is NOT resurrected on restart",
     assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "");
 });
 
-test("clearing works when delete is broken but no stale legacy item exists", async () => {
+test("migrating and clearing a secret never ask the Keychain to delete anything", async () => {
     class NoDeleteSecrets extends InMemorySecretStore {
+        deleteAttempts = 0;
+
         override async delete(): Promise<void> {
+            this.deleteAttempts += 1;
             throw new Error("delete unsupported");
         }
     }
@@ -2142,8 +2081,8 @@ test("clearing works when delete is broken but no stale legacy item exists", asy
 
     await store.setConfig({ cloudflareDdnsApiToken: "" } as never);
 
-    // This fixture began with plaintext config and never had a per-secret legacy Keychain item,
-    // so strict cleanup observes there is nothing to delete and can safely commit the clear.
+    // The envelope was the credential's only stored copy, so dropping it completes the clear.
+    assert.equal(secrets.deleteAttempts, 0, "neither the migration nor the clear deletes a Keychain item");
     assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), null);
     const restarted = await VaultedConfigStore.create(inner, secrets, silent);
     assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "");
@@ -2151,7 +2090,7 @@ test("clearing works when delete is broken but no stale legacy item exists", asy
 
 // The migration path off the old keychain layout, and the guard that stops a value truncated by
 // the old 96-byte ceiling from overwriting a good credential.
-test("migrates a legacy keychain secret into an envelope and removes the keychain item", async () => {
+test("migrates a legacy keychain secret into an envelope and leaves the read-only source alone", async () => {
     const secrets = new InMemorySecretStore();
     await secrets.set("cloudflareDdnsApiToken", "legacy-token");
     const inner = new InMemoryConfigStore({}); // disk blank — the value only exists in the keychain
@@ -2159,7 +2098,9 @@ test("migrates a legacy keychain secret into an envelope and removes the keychai
 
     assert.equal(store.getConfig().cloudflareDdnsApiToken, "legacy-token", "hydrated from the keychain");
     assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), "legacy-token", "now an envelope");
-    assert.equal(await secrets.get("cloudflareDdnsApiToken"), null, "legacy keychain item removed");
+    // With no separate reader, the vault reads this store's per-secret items through a read-only
+    // view, the same way production reads the old shared service. A source is never deleted.
+    assert.equal(await secrets.get("cloudflareDdnsApiToken"), "legacy-token", "the read-only source is untouched");
 });
 
 test("a failed plaintext purge is durably retried on restart", async () => {
@@ -2253,52 +2194,42 @@ test("a failed legacy migration keeps the only Keychain copy recoverable", async
     const retried = await VaultedConfigStore.create(inner, secrets, silent);
     assert.equal(retried.getConfig().cloudflareDdnsApiToken, "LEGACY_PERSIST_FAILURE_CANARY");
     assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), "LEGACY_PERSIST_FAILURE_CANARY");
-    assert.equal(await secrets.get("cloudflareDdnsApiToken"), null, "successful retry performs cleanup");
+    assert.equal(
+        await secrets.get("cloudflareDdnsApiToken"),
+        "LEGACY_PERSIST_FAILURE_CANARY",
+        "a successful retry leaves the read-only source in place"
+    );
 });
 
-test("clear fails closed when stale legacy cleanup throws or silently does nothing", async t => {
-    for (const mode of ["throw", "noop"] as const) {
-        await t.test(mode, async () => {
-            class StickyLegacySecretStore extends InMemorySecretStore {
-                allowDelete = false;
+test("clearing a migrated secret neither deletes nor resurrects its read-only legacy source", async () => {
+    class NoDeleteSecrets extends InMemorySecretStore {
+        deleteAttempts = 0;
 
-                override async delete(account: string): Promise<void> {
-                    if (!this.allowDelete && account === "cloudflareDdnsApiToken") {
-                        if (mode === "throw") throw new Error("legacy cleanup unavailable");
-                        return;
-                    }
-                    return super.delete(account);
-                }
-            }
-
-            const secrets = new StickyLegacySecretStore();
-            await secrets.set("cloudflareDdnsApiToken", `legacy-${mode}`);
-            const inner = new InMemoryConfigStore({});
-            const store = await VaultedConfigStore.create(inner, secrets, silent);
-            const envelopeBefore = inner.getSecretsBlob()["cloudflareDdnsApiToken"];
-            assert.ok(envelopeBefore, "legacy migration committed an authoritative envelope");
-            assert.equal(await secrets.get("cloudflareDdnsApiToken"), `legacy-${mode}`, "stale copy remains");
-
-            await assert.rejects(
-                store.setConfig({ cloudflareDdnsApiToken: "" } as never),
-                error => error instanceof SecretStorageUnavailableError && error.status === 503
-            );
-            assert.equal(store.getConfig().cloudflareDdnsApiToken, `legacy-${mode}`);
-            assert.equal(inner.getSecretsBlob()["cloudflareDdnsApiToken"], envelopeBefore);
-            const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-            assert.equal(restarted.getConfig().cloudflareDdnsApiToken, `legacy-${mode}`);
-
-            secrets.allowDelete = true;
-            await restarted.setConfig({ cloudflareDdnsApiToken: "" } as never);
-            assert.equal(await secrets.get("cloudflareDdnsApiToken"), null);
-            assert.equal(inner.getSecretsBlob()["cloudflareDdnsApiToken"], undefined);
-            const cleared = await VaultedConfigStore.create(inner, secrets, silent);
-            assert.equal(cleared.getConfig().cloudflareDdnsApiToken, "");
-        });
+        override async delete(): Promise<void> {
+            this.deleteAttempts += 1;
+            throw new Error("legacy cleanup unavailable");
+        }
     }
+
+    const secrets = new NoDeleteSecrets();
+    await secrets.set("cloudflareDdnsApiToken", "legacy-token");
+    const inner = new InMemoryConfigStore({});
+    const store = await VaultedConfigStore.create(inner, secrets, silent);
+    assert.ok(inner.getSecretsBlob()["cloudflareDdnsApiToken"], "legacy migration committed an authoritative envelope");
+
+    await store.setConfig({ cloudflareDdnsApiToken: "" } as never);
+
+    assert.equal(store.getConfig().cloudflareDdnsApiToken, "");
+    assert.equal(inner.getSecretsBlob()["cloudflareDdnsApiToken"], undefined, "the clear drops the envelope");
+    assert.equal(await secrets.get("cloudflareDdnsApiToken"), "legacy-token", "the source item is untouched");
+    assert.equal(secrets.deleteAttempts, 0, "no Keychain delete is attempted");
+    // The one-time legacy inventory already ran on the first boot, so a restart cannot import the
+    // untouched source again.
+    const restarted = await VaultedConfigStore.create(inner, secrets, silent);
+    assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "", "the cleared credential stays cleared");
 });
 
-test("an explicit blank removes a stale legacy item even when the live secret is already blank", async () => {
+test("an explicit blank leaves a stale per-secret Keychain item alone", async () => {
     const secrets = new InMemorySecretStore();
     const inner = new InMemoryConfigStore({});
     const store = await VaultedConfigStore.create(inner, secrets, silent);
@@ -2306,10 +2237,163 @@ test("an explicit blank removes a stale legacy item even when the live secret is
 
     await store.setConfig({ cloudflareDdnsApiToken: "" } as never);
 
-    assert.equal(await secrets.get("cloudflareDdnsApiToken"), null);
+    assert.equal(await secrets.get("cloudflareDdnsApiToken"), "STALE_BLANK_CLEAR_CANARY", "the item is not deleted");
     assert.deepEqual(inner.getSecretsBlob(), {});
     const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "");
+    assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "", "the item is never read back in");
+});
+
+/**
+ * Records every call the vault makes to Gator's own Keychain service. Production passes a separate
+ * read-only reader for the old shared service, so a test that does the same sees only Gator's items.
+ */
+class RecordingGatorKeychain extends InMemorySecretStore {
+    readonly calls: string[] = [];
+
+    override async available(): Promise<boolean> {
+        this.calls.push("available");
+        return super.available();
+    }
+
+    override async get(account: string): Promise<string | null> {
+        this.calls.push(`get:${account}`);
+        return super.get(account);
+    }
+
+    override async set(account: string, secret: string): Promise<void> {
+        this.calls.push(`set:${account}`);
+        return super.set(account, secret);
+    }
+
+    override async delete(account: string): Promise<void> {
+        this.calls.push(`delete:${account}`);
+        return super.delete(account);
+    }
+
+    /** Return the calls recorded since the last take and start a new list. */
+    take(): string[] {
+        return this.calls.splice(0);
+    }
+}
+
+/**
+ * Let a password save's post-commit work finish. It starts on the next setImmediate and, for a new
+ * password, first warms the verifier cache; verifying that password waits for the same derivation.
+ */
+async function settlePasswordMaintenance(store: VaultedConfigStore, password?: string): Promise<void> {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (password !== undefined) assert.equal(await store.verifySharedPassword(password), "ok");
+    await new Promise<void>(resolve => setImmediate(resolve));
+}
+
+test("a credential save succeeds when the Keychain stops answering after startup", async () => {
+    class KeychainFailingAfterStartup extends InMemorySecretStore {
+        failing = false;
+        readonly callsWhileFailing: string[] = [];
+
+        override async get(account: string): Promise<string | null> {
+            if (this.failing) {
+                this.callsWhileFailing.push(`get:${account}`);
+                throw new Error("simulated Keychain read failure after startup");
+            }
+            return super.get(account);
+        }
+
+        override async set(account: string, secret: string): Promise<void> {
+            if (this.failing) {
+                this.callsWhileFailing.push(`set:${account}`);
+                throw new Error("simulated Keychain write failure after startup");
+            }
+            return super.set(account, secret);
+        }
+
+        override async delete(account: string): Promise<void> {
+            if (this.failing) {
+                this.callsWhileFailing.push(`delete:${account}`);
+                throw new Error("simulated Keychain delete failure after startup");
+            }
+            return super.delete(account);
+        }
+    }
+
+    const keychain = new KeychainFailingAfterStartup();
+    const inner = new InMemoryConfigStore({
+        password: SHARED_PASSWORD,
+        cloudflareDdnsApiToken: "LATER_LOCK_OLD_CANARY"
+    });
+    const store = await VaultedConfigStore.create(inner, keychain, silent);
+    // Startup already holds the data key in memory, which is all a later save needs.
+    keychain.failing = true;
+
+    await store.setConfig({ cloudflareDdnsApiToken: "LATER_LOCK_NEW_CANARY" } as never);
+    await store.setConfig({ messageBackupSmbPassword: "LATER_LOCK_SMB_CANARY" } as never);
+    await store.setConfig({ messageBackupSmbPassword: "" } as never);
+    await store.setConfig({ password: "LATER_LOCK_PASSWORD_CANARY" });
+    await settlePasswordMaintenance(store, "LATER_LOCK_PASSWORD_CANARY");
+
+    assert.deepEqual(keychain.callsWhileFailing, [], "no save reads, writes, or deletes a Keychain item");
+    assert.equal(store.getConfig().cloudflareDdnsApiToken, "LATER_LOCK_NEW_CANARY");
+    assert.equal(inner.getSecretsBlob().messageBackupSmbPassword, undefined, "the clear committed");
+    for (const canary of ["LATER_LOCK_OLD_CANARY", "LATER_LOCK_NEW_CANARY", "LATER_LOCK_SMB_CANARY"]) {
+        assert.ok(!rawPersisted(inner).includes(canary), `${canary} is never stored as plaintext`);
+    }
+
+    keychain.failing = false;
+    assert.equal(await storedSecret(inner, keychain, "cloudflareDdnsApiToken"), "LATER_LOCK_NEW_CANARY");
+    const restarted = await VaultedConfigStore.create(inner, keychain, silent);
+    assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "LATER_LOCK_NEW_CANARY");
+    assert.equal(restarted.getConfig().messageBackupSmbPassword, "");
+    await assertSharedPasswordProtected(restarted, inner, "LATER_LOCK_PASSWORD_CANARY");
+});
+
+test("startup and saves touch only the data key in Gator's own Keychain service", async () => {
+    const dataKey = "__bbd_secrets_data_key__";
+    const keychain = new RecordingGatorKeychain();
+    const oldServiceReader = { get: async (): Promise<string | null> => null };
+    const inner = new InMemoryConfigStore(
+        {
+            password: SHARED_PASSWORD,
+            cloudflareDdnsApiToken: "CALL_LOG_CLOUDFLARE_CANARY",
+            messageBackupSmbPassword: "CALL_LOG_SMB_CANARY",
+            notifications: {
+                fcm: { serviceAccount: SA, oauthClientSecret: "CALL_LOG_OAUTH_CANARY" },
+                webpush: { vapidPrivateKey: "CALL_LOG_VAPID_CANARY" }
+            }
+        },
+        { retiredZrokTokenCleanupComplete: false }
+    );
+
+    // The upgrade boot encrypts five plaintext credentials, turns the password into a verifier, and
+    // finishes the retired Zrok cleanup. Only the probe and the new data key reach the Keychain.
+    await VaultedConfigStore.create(inner, keychain, silent, oldServiceReader);
+    assert.deepEqual(keychain.take(), ["available", `get:${dataKey}`, `set:${dataKey}`, `get:${dataKey}`]);
+    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true);
+
+    const store = await VaultedConfigStore.create(inner, keychain, silent, oldServiceReader);
+    assert.deepEqual(keychain.take(), ["available", `get:${dataKey}`], "an ordinary restart reads only the data key");
+
+    await store.setConfig({ cloudflareDdnsApiToken: "CALL_LOG_CLOUDFLARE_REPLACEMENT" } as never);
+    const notifications = store.getConfig().notifications;
+    await store.setConfig({
+        notifications: {
+            ...notifications,
+            fcm: { ...notifications.fcm, oauthClientSecret: "CALL_LOG_OAUTH_REPLACEMENT" }
+        }
+    });
+    await store.setConfig({ messageBackupSmbPassword: "" } as never);
+    await store.setConfig({ password: "CALL_LOG_PASSWORD_REPLACEMENT" });
+    await settlePasswordMaintenance(store, "CALL_LOG_PASSWORD_REPLACEMENT");
+    await store.setConfig({ password: "" });
+    await settlePasswordMaintenance(store);
+    assert.deepEqual(keychain.take(), [], "credential and password saves make no Keychain call");
+
+    const restarted = await VaultedConfigStore.create(inner, keychain, silent, oldServiceReader);
+    assert.deepEqual(keychain.take(), ["available", `get:${dataKey}`]);
+    assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "CALL_LOG_CLOUDFLARE_REPLACEMENT");
+    assert.equal(restarted.getConfig().notifications.fcm.oauthClientSecret, "CALL_LOG_OAUTH_REPLACEMENT");
+    assert.deepEqual(restarted.getConfig().notifications.fcm.serviceAccount, SA);
+    assert.equal(restarted.getConfig().messageBackupSmbPassword, "");
+    assert.equal(restarted.sharedPasswordConfigured(), false);
 });
 
 test("REFUSES a legacy keychain value that was truncated by the old 96-byte limit", async () => {
@@ -2766,10 +2850,13 @@ test("vault logging accepts only reviewed strings and never private error or cre
         assert.doesNotMatch(lines, /config vault migration completed/);
     });
 
-    await t.test("migration encryption and cleanup failures retain plaintext without logging it", async () => {
+    await t.test("a migration encryption failure retains plaintext and attempts no Keychain cleanup", async () => {
         const cleanupFailure = hostileError("EPERM", "migration-cleanup-family-canary");
         class ThrowingCleanupStore extends InMemorySecretStore {
+            deleteAttempts = 0;
+
             override async delete(account: string): Promise<void> {
+                this.deleteAttempts += 1;
                 if (account === "notifications.fcm.serviceAccount") throw cleanupFailure;
                 return super.delete(account);
             }
@@ -2783,16 +2870,19 @@ test("vault logging accepts only reviewed strings and never private error or cre
         };
         const { logger, calls } = recordingLogger();
         const inner = new InMemoryConfigStore({ notifications: { fcm: { serviceAccount } } });
-        const store = await VaultedConfigStore.create(inner, new ThrowingCleanupStore(), logger);
+        const secrets = new ThrowingCleanupStore();
+        const store = await VaultedConfigStore.create(inner, secrets, logger);
 
         assert.equal(
             (store.getConfig().notifications.fcm.serviceAccount as typeof serviceAccount).private_key,
             PRIVATE_LOG_CANARIES[0],
             "failed migration must preserve its plaintext source"
         );
+        // The credential never had a Keychain item of its own, so there is nothing to clean up.
+        assert.equal(secrets.deleteAttempts, 0, "no Keychain delete is attempted");
         const lines = assertVaultLoggerSafe(calls, ["migration-cleanup-family-canary"]);
         assert.match(lines, /config vault migration encryption failed; kind=fcm_service_account; details=omitted/);
-        assert.match(lines, /config vault unverified-item cleanup failed; kind=fcm_service_account; code=EPERM/);
+        assert.doesNotMatch(lines, /cleanup failed/);
     });
 
     await t.test("update encryption preserves the hostile cause for callers but not loggers", async () => {
