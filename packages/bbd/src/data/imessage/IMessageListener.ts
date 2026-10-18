@@ -273,7 +273,8 @@ export class IMessageListener {
         // then returns the rows newer than the mark, oldest first, and the mark moves to the newest.
         // So each deletion is sent once, and again only if the message is recovered and deleted again
         // (a later delete_date). On first run or upgrade the mark is seeded to the newest deletion
-        // already in chat.db, so history never replays. A row that first appears at or below the mark
+        // already in chat.db, so history does not replay (if that seed read fails, the mark falls back
+        // to 0 and history replays once). A row that first appears at or below the mark
         // is not sent here (`>`, like the message dates), but the ledger keeps it for the catch-up
         // route (GET /api/v1/message/deleted with ledger=1). A failed read leaves the mark unchanged,
         // so the next poll retries.

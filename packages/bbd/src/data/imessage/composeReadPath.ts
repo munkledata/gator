@@ -15,7 +15,8 @@ export interface ReadPathCompositionOptions {
     readonly messagesDirectory: string;
     readonly messageReader: MessageReader;
     readonly deletedMessageReader: DeletedMessageReader;
-    readonly readObservedDeletions?: IMessageListenerOptions["readObservedDeletions"];
+    /** Required here, unlike on the listener: without it, no live `message-deleted` event is sent. */
+    readonly readObservedDeletions: NonNullable<IMessageListenerOptions["readObservedDeletions"]>;
     readonly observeMessageState?: IMessageListenerOptions["observeMessageState"];
     readonly bus: EventBus<DomainEvents>;
     readonly logger: Logger;

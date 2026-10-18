@@ -302,6 +302,7 @@ test("read-path shutdown drains an accepted cursor save before reporting a watch
         messagesDirectory: dir,
         messageReader: new MessageReader(db, introspectTable(db, "message")),
         deletedMessageReader: new DeletedMessageReader(db),
+        readObservedDeletions: cursor => ({ rows: [], maxDeleteDate: cursor.maxDeleteDate }),
         bus,
         logger: silent
     });
@@ -584,6 +585,7 @@ test("the read path warns once and skips the history when cursor.json cannot be 
         messagesDirectory: dir,
         messageReader: new MessageReader(db, introspectTable(db, "message")),
         deletedMessageReader: new DeletedMessageReader(db),
+        readObservedDeletions: cursor => ({ rows: [], maxDeleteDate: cursor.maxDeleteDate }),
         bus,
         logger
     });
@@ -626,6 +628,7 @@ test("the read path skips the history once when there is no cursor.json", async 
         messagesDirectory: dir,
         messageReader: new MessageReader(db, introspectTable(db, "message")),
         deletedMessageReader: new DeletedMessageReader(db),
+        readObservedDeletions: cursor => ({ rows: [], maxDeleteDate: cursor.maxDeleteDate }),
         bus,
         logger
     });
@@ -1312,7 +1315,9 @@ test("message events still flow when the deletion read throws (independent curso
     // message events must still emit, the deletion mark must stay unchanged (maxDeleteDate 0), and the
     // message marks must still advance and persist (invariant 5 / audit F19: no propagate out of poll).
     const db = seed(); // one message (g1, ROWID 1); no deletion needed — the ledger read throws before any read
+    let deletionReads = 0;
     const readObservedDeletions = (): never => {
+        deletionReads += 1;
         throw new Error("simulated persistent deletion-read failure");
     };
     const store = new FakeCursorStore();
@@ -1327,6 +1332,8 @@ test("message events still flow when the deletion read throws (independent curso
     await listener.init();
     const n = await listener.poll(); // deletion read throws; message read succeeds
 
+    assert.equal(deletionReads, 1, "the deletion read ran once and threw");
+    assert.equal(listener.status().deletionReadFailed, true, "read-path health reports the failed deletion read");
     assert.equal(news.length, 1, "message events still flow despite the deletion-read failure");
     assert.equal(deleted.length, 0, "no deletion events — the deletion read faulted");
     assert.equal(store.saved.maxDeleteDate, 0, "deletion mark unchanged (cursor left at previous)");

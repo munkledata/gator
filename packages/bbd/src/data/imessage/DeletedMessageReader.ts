@@ -78,7 +78,9 @@ function hasRecoverableDeleteDate(db: DatabaseType.Database): boolean {
  * Detects message deletions by watching `chat_recoverable_message_join` (macOS 13+ "Recently
  * Deleted"). The insert/update cursor ({@link MessageReader}) only ever sees rows appear or change
  * in the `message` table — a delete produces no such change — so a client would show deleted
- * content forever. This reader closes that gap with its own high-water mark.
+ * content forever. To close that gap, the listener keeps a separate deletion mark
+ * (`cursor.maxDeleteDate`), and the shared deletion ledger read (DeletionObservationCoordinator)
+ * returns only the rows whose `delete_date` is past it.
  *
  * OUT OF SCOPE (v1): a "hard" delete that skips Recently Deleted — deleting a whole chat, or a
  * message on a device syncing an already-emptied trash — leaves NO row here; it surfaces only in
@@ -122,8 +124,8 @@ export class DeletedMessageReader {
      * This SEEDS `cursor.maxDeleteDate` on first run / upgrade (see FileCursorStore). Seeding to
      * the current max — not 0 — is load-bearing: the recoverable table already holds up to 30 days
      * of pre-existing deletions, and a 0 seed would replay every one of them as `message-deleted`
-     * the first time a P6 server polls. With the seed, the first poll's `delete_date > @seed`
-     * clause matches nothing (nothing exceeds the max), so historical deletions never emit.
+     * the first time a P6 server polls. With the seed, the first poll finds no deletion newer than
+     * the mark, so historical deletions are not sent.
      */
     currentMaxDeleteDate(): number {
         if (!this.#enabled) return 0;

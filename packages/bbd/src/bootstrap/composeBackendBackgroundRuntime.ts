@@ -49,7 +49,7 @@ export interface BackendBackgroundRuntimeOptions {
     messagesDirectory: ReadPathCompositionOptions["messagesDirectory"];
     messageReader: ReadPathCompositionOptions["messageReader"];
     deletedMessageReader: ReadPathCompositionOptions["deletedMessageReader"];
-    readObservedDeletions?: ReadPathCompositionOptions["readObservedDeletions"];
+    readObservedDeletions: ReadPathCompositionOptions["readObservedDeletions"];
     observeMessageState?: ReadPathCompositionOptions["observeMessageState"];
     domainBus: ReadPathCompositionOptions["bus"];
 }
