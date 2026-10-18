@@ -11,7 +11,11 @@ import {
     MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES,
     RCS_ATTEMPT_GUID_MAX_CHARS,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX,
-    RCS_TEMP_GUID_MAX_BYTES
+    RCS_TEMP_GUID_MAX_BYTES,
+    type AttachmentV1,
+    type ChatV1,
+    type HandleV1,
+    type MessageV1
 } from "@bluebubbles/protocol";
 import { isCanonicalRcsProviderEpoch } from "./routes";
 
@@ -481,3 +485,24 @@ export const ChatSchema = z
         lastReadMessageTimestamp: NullableFiniteNumber.optional()
     })
     .strict();
+
+// Compile-time checks against the frozen protocol types that bbd's serializers return: `tsc` fails
+// when a field is added, removed, retyped or made optional on one side only. Exact compares the two
+// types themselves, so even an extra optional field fails; assignability in both directions would
+// let one through. Two differences are by design: the message schema has no `chats` key (the bbd
+// routes that hydrate it add it), and it lists MessageV1's two RCS attempt cases as one object with
+// three optional fields, whose pairing validateRcsAttemptCorrelation checks at run time.
+type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Assert<Condition extends true> = Condition;
+type Flatten<T> = { [Key in keyof T]: T[Key] };
+/** MessageV1 as the chat message schema models it. */
+type ChatMessageV1 = Omit<MessageV1, "chats">;
+type _HandleMatchesProtocol = Assert<Exact<z.output<typeof HandleSchema>, HandleV1>>;
+type _AttachmentMatchesProtocol = Assert<Exact<z.output<typeof AttachmentSchema>, AttachmentV1>>;
+type _ChatMessageMatchesProtocol = Assert<Exact<z.output<typeof ChatMessageSchema>, ChatMessageV1>>;
+type _ChatMatchesProtocol = Assert<
+    Exact<z.output<typeof ChatSchema>, Flatten<Omit<ChatV1, "lastMessage"> & { lastMessage?: ChatMessageV1 | null }>>
+>;
+// The two protocol keys rewritten above still have the shape these checks assume.
+type _LastMessageAsAssumed = Assert<Exact<Pick<ChatV1, "lastMessage">, { lastMessage?: MessageV1 | null }>>;
+type _ChatsAsAssumed = Assert<Exact<Pick<MessageV1, "chats">, { chats?: ChatV1[] }>>;
