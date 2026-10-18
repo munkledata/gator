@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { introspectTable } from "../src/data/imessage/schema";
 import { MessageReader } from "../src/data/imessage/MessageReader";
 import { DeletedMessageReader, type DeletedMessageRow } from "../src/data/imessage/DeletedMessageReader";
+import { DeletionObservationCoordinator } from "../src/data/imessage/DeletionObservationCoordinator";
 import {
     IMessageListener,
     type CursorStore,
@@ -965,6 +966,25 @@ function deletionListenerFor(db: Database.Database, store: CursorStore) {
     return { listener: new IMessageListener(reader, store, bus, silent, deletedReader), deleted, deletedReader };
 }
 
+/**
+ * The deletion wiring backend.ts uses: the shared deletion ledger (a DeletionObservationCoordinator
+ * over this chat.db's DeletedMessageReader and a config.db ledger, here in memory).
+ */
+function deletionLedgerFor(db: Database.Database) {
+    const ledgerDb = new Database(":memory:");
+    migrateApplicationDatabase(ledgerDb);
+    const deletedReader = new DeletedMessageReader(db);
+    const ledger = new DeletionObservationStore({ sqlite: ledgerDb });
+    ledger.startRuntimeEpoch();
+    const coordinator = new DeletionObservationCoordinator(deletedReader, ledger);
+    return {
+        deletedReader,
+        ledger,
+        ledgerDb,
+        readObservedDeletions: (cursor: Cursor) => coordinator.readSince(cursor)
+    };
+}
+
 test("a failed cursor save keeps the sent marks in memory and saves them on the next poll", async () => {
     const db = seedForDeletions();
     try {
@@ -1018,6 +1038,52 @@ test("poll emits message-deleted for a Recently-Deleted row, exactly once across
 
     await listener.poll(); // no new deletion -> no re-emit
     assert.equal(deleted.length, 1);
+});
+
+test("the read path delivers a deletion through the shared deletion ledger, after the poll's messages", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-deletions-"));
+    const cursorFile = path.join(dir, "cursor.json");
+    // A cursor saved by an earlier run, so the first poll sends what is new (a missing file would skip it).
+    fs.writeFileSync(cursorFile, JSON.stringify(INITIAL_CURSOR), { mode: 0o600 });
+    const db = seedForDeletions();
+    recover(db, 1, 1, 100);
+    const listeners: IMessageListener[] = [];
+    const originalInit = IMessageListener.prototype.init;
+    t.mock.method(IMessageListener.prototype, "init", function (this: IMessageListener) {
+        listeners.push(this);
+        return originalInit.call(this);
+    });
+    const { deletedReader, ledger, ledgerDb, readObservedDeletions } = deletionLedgerFor(db);
+    const bus = new EventBus<DomainEvents>();
+    const delivered: string[] = [];
+    bus.on("new-message", message => delivered.push(`new-message:${String(message["guid"])}`));
+    bus.on("message-deleted", row => delivered.push(`message-deleted:${row.guid}`));
+    const { service } = composeReadPath({
+        chatDatabaseUnavailable: false,
+        cursorFilePath: cursorFile,
+        messagesDirectory: dir,
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: deletedReader,
+        readObservedDeletions,
+        bus,
+        logger: silent
+    });
+    try {
+        await service.start();
+        assert.equal(await listeners[0]!.poll(), 3);
+        assert.deepEqual(
+            delivered,
+            ["new-message:m2", "new-message:m3", "message-deleted:m1"],
+            "the deletion is sent after the poll's messages, and m1 is not sent as a message"
+        );
+        assert.deepEqual(ledger.readPage(null, 10).rows.map(row => row.guid), ["m1"], "the ledger saved the deletion");
+        assert.equal((await new FileCursorStore(cursorFile).load()).maxDeleteDate, 100, "the deletion mark is saved");
+    } finally {
+        await service.stop?.();
+        db.close();
+        ledgerDb.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("poll durably journals the exact full deletion source before realtime fanout", async () => {
