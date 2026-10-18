@@ -26,7 +26,7 @@ import {
     rcsHandle
 } from "./rcsMapping";
 import { diffReactions, emojiToAssociatedType, emojiToTapback } from "./rcsReactions";
-import { isRcsProviderEpoch } from "./rcsProviderIdentity";
+import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 
 /** The subset of {@link RcsSidecarService} the listener needs (narrow, so it's fakeable in tests). */
 export interface RcsEventSource {
@@ -278,9 +278,8 @@ function classifyTypingFrame(record: Record<string, unknown>): RcsTypingFrame | 
         const isTyping = ownDataValue(record, "isTyping");
         const providerEpoch = ownDataValue(record, "providerEpoch");
         if (!kind?.present || kind.value !== "typing") return undefined;
-        if (!conversationID?.present || typeof conversationID.value !== "string" || conversationID.value.length === 0) {
-            return undefined;
-        }
+        // The relay mints the chat guid with rcsChatGuid, which throws for any id isRcsSourceId refuses.
+        if (!conversationID?.present || !isRcsSourceId(conversationID.value)) return undefined;
         if (!isTyping?.present || typeof isTyping.value !== "boolean") return undefined;
         if (!providerEpoch?.present || !isRcsProviderEpoch(providerEpoch.value)) return undefined;
         return {

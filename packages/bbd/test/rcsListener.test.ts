@@ -1141,16 +1141,20 @@ test("RcsListener rejects missing and stale alert epochs before relay or push", 
 
 test("RcsListener: a typing line relays as the iMessage-shaped typing-indicator event", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-typing-"));
+    // An id of exactly 1,024 characters, the longest isRcsSourceId accepts, still relays.
+    const longestId = "a".repeat(1_024);
     const lines = [
         JSON.stringify({ kind: "typing", conversationID: "conv1", isTyping: true, sender: "+15551234567" }),
-        JSON.stringify({ kind: "typing", conversationID: "conv1", isTyping: false, sender: "+15551234567" })
+        JSON.stringify({ kind: "typing", conversationID: "conv1", isTyping: false, sender: "+15551234567" }),
+        JSON.stringify({ kind: "typing", conversationID: longestId, isTyping: true, sender: "+15551234567" })
     ];
     const h = runFixture(lines, dir);
     try {
-        await waitFor(() => h.relayed.length >= 2);
+        await waitFor(() => h.relayed.length >= 3);
         assert.equal(h.relayed[0]!.event, "typing-indicator");
         assert.deepEqual(h.relayed[0]!.data, { guid: rcsChatGuid("conv1", PROVIDER_EPOCH), display: true });
         assert.deepEqual(h.relayed[1]!.data, { guid: rcsChatGuid("conv1", PROVIDER_EPOCH), display: false });
+        assert.deepEqual(h.relayed[2]!.data, { guid: rcsChatGuid(longestId, PROVIDER_EPOCH), display: true });
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -1167,10 +1171,18 @@ test("RcsListener classifies alert and typing frames before public side effects"
         { kind: "alert", alertType: 7 },
         { kind: "alert", alertType: { privateCanary } }
     ];
+    const char = (code: number): string => String.fromCharCode(code);
     const malformedTyping = [
         { kind: "typing", isTyping: true },
         { kind: "typing", conversationID: "", isTyping: true },
         { kind: "typing", conversationID: 7, isTyping: true },
+        // Ids isRcsSourceId refuses: 1,025 characters, 1,026 UTF-8 bytes in 513 characters, a tab,
+        // a NUL character and a lone surrogate.
+        { kind: "typing", conversationID: "a".repeat(1_025), isTyping: true },
+        { kind: "typing", conversationID: char(0xe9).repeat(513), isTyping: true },
+        { kind: "typing", conversationID: `conv${char(0x09)}1`, isTyping: true },
+        { kind: "typing", conversationID: `conv${char(0x00)}1`, isTyping: true },
+        { kind: "typing", conversationID: `conv${char(0xd800)}`, isTyping: true },
         { kind: "typing", conversationID: "conv1" },
         { kind: "typing", conversationID: "conv1", isTyping: null },
         { kind: "typing", conversationID: "conv1", isTyping: "true" },
@@ -1225,6 +1237,11 @@ test("RcsListener classifies alert and typing frames before public side effects"
         assert.deepEqual(h.notifyCalls, []);
         assert.equal(h.cache.countMessages(), 0);
 
+        assert.deepEqual(
+            capture.entries.filter(entry => entry.message.includes("classification=handler-error")),
+            [],
+            "a malformed frame is skipped, not logged as a handler error"
+        );
         assert.equal(
             capture.entries.filter(
                 entry => entry.message === "rcs-listener: stream frame skipped; classification=invalid-alert"
