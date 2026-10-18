@@ -17,7 +17,7 @@ import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 // service "iMessage", and the right style as a number. actionOperations.ts makes that check with
 // isExactIMessageChat (src/data/imessage/exactIMessageChat.ts), at 13 places that each keep their
 // own errors and order of checks. This table pins what the 15 operations answer when that check
-// fails or chat.db cannot be read (typing's chat.db case is left out; see TYPING).
+// fails or chat.db cannot be read.
 
 const logger = createConsoleLogger("exact-chat-preflight-test", { level: "fatal" });
 
@@ -63,14 +63,10 @@ interface ExactChatRow {
     helper: string;
     /** The answer when the chat row is not exactly right. */
     invalidTarget: Answer;
-    /** The answer when chat.db cannot be read. Only the typing rows leave it out (see TYPING). */
-    chatDbFailure?: Answer;
+    /** The answer when chat.db cannot be read. */
+    chatDbFailure: Answer;
 }
 
-// Typing reads chat.db without catching a failed read, unlike the other operations here (which use
-// readChatRowOrThrow or their own try/catch), so today a failed read becomes a generic 500
-// internal_error that is logged as an error. That is a known gap with its own planned fix, so the
-// typing rows leave the chat.db case out instead of locking the 500 in.
 const TYPING = {
     input: () => ({ guid: ONE_TO_ONE_CHAT }),
     chatGuid: ONE_TO_ONE_CHAT,
@@ -80,7 +76,8 @@ const TYPING = {
     invalidTarget: invalidTarget(
         "imessage_typing_invalid_target",
         "The iMessage typing target is invalid or unavailable"
-    )
+    ),
+    chatDbFailure: unavailable("imessage_typing_unavailable", "iMessage typing is temporarily unavailable")
 };
 
 const READ_STATE = {
@@ -295,7 +292,7 @@ interface FailureKind {
     name: string;
     /** What the fake chat.db returns (or throws) for the requested chat. */
     readChat: (row: ExactChatRow) => Record<string, unknown> | undefined;
-    expected: (row: ExactChatRow) => Answer | undefined;
+    expected: (row: ExactChatRow) => Answer;
 }
 
 const FAILURE_KINDS: FailureKind[] = [
@@ -476,7 +473,6 @@ for (const row of ROWS) {
 
         for (const kind of FAILURE_KINDS) {
             const expected = kind.expected(row);
-            if (expected === undefined) continue; // Typing's chat.db case; see TYPING.
             await t.test(kind.name, async () => {
                 const sent = await sendOnce(row, ledger, kind.name, () => kind.readChat(row));
                 assert.deepEqual(sent.response, expected);

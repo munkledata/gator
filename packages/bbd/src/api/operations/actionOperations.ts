@@ -456,10 +456,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         if (!typing?.isConnected()) throw new IMessageTypingUnavailableError();
         // The read-only chat.db preflight avoids dispatching to unknown, SMS, or group chats.
         // The native helper must repeat exact-existing-chat validation at dispatch time.
-        // Unlike the other exact-chat checks in this file, a failed read is not caught here, so it
-        // still answers a generic 500. Answering 503 would change a public answer, so that is left
-        // for its own change.
-        const chat = deps.chatReader.getChatByGuid(chatGuid);
+        const chat = readChatRowOrThrow(deps.chatReader, chatGuid, () => new IMessageTypingUnavailableError());
         if (!isExactIMessageChat(chat, chatGuid, "direct")) throw new IMessageTypingInvalidTargetError();
         await typing.setTyping(chatGuid, active);
     };
