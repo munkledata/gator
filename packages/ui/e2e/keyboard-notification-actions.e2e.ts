@@ -87,6 +87,8 @@ async function setSetupComplete(request: APIRequestContext, complete: boolean): 
 }
 
 async function activate(target: Locator, key: "Enter" | "Space" = "Enter"): Promise<void> {
+    // A disabled button ignores focus(); Retry stays disabled until both Firebase status reads finish.
+    await expect(target).toBeEnabled();
     await target.focus();
     await expect(target).toBeFocused();
     await target.press(key);
