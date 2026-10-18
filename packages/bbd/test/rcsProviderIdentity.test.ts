@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { QueryChatsResultSchema } from "@bluebubbles/admin-contract";
 import {
     isRcsChatGuid,
     isRcsMessageTargetGuid,
@@ -106,4 +108,72 @@ test("source identities have an inclusive UTF-8 byte bound and canonical wire le
             assert.equal(parseRcsAttachmentGuid(`rcs-media-g1.${EPOCH_A}.YQ.${encoded}`), undefined);
         }
     }
+});
+
+test("isRcsProviderEpoch accepts exactly the provider epochs admin-contract's chat schema accepts", () => {
+    // bbd decides with isRcsProviderEpoch (Node's base64url decoder) whether cached RCS rows are
+    // current. The response schemas check the same field with admin-contract's browser-safe rule
+    // instead: a pattern plus a canonical last character. If the two disagreed, a page of current RCS
+    // rows would fail its response check (a 500 for the whole page), or a malformed epoch would reach
+    // phones.
+    const chat = {
+        guid: "RCS;-;chat",
+        chatIdentifier: null,
+        displayName: null,
+        style: null,
+        isArchived: false,
+        groupId: null
+    };
+    const schemaAccepts = (value: unknown) =>
+        QueryChatsResultSchema.safeParse({ chats: [{ ...chat, providerEpoch: value }] }).success;
+    const digestBody = (seed: string) => createHash("sha256").update(seed).digest("base64url");
+    const base = digestBody("provider-epoch-base");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    // Characters outside base64url: standard base64 and padding, punctuation, whitespace and control
+    // characters; then, written as codes, look-alikes (e with an acute accent, fullwidth A,
+    // Arabic-Indic three), invisible characters (zero-width space, combining acute accent, byte order
+    // mark), both lone surrogate halves and an emoji.
+    const others = ["+", "/", "=", ".", "~", " ", "\t", "\n", "\0"];
+    for (const code of [0xe9, 0xff21, 0x663, 0x200b, 0x301, 0xfeff, 0xd800, 0xdc00]) {
+        others.push(String.fromCharCode(code));
+    }
+    others.push(String.fromCodePoint(0x1f600));
+
+    const candidates: unknown[] = [];
+    // Valid epochs: "gpe1_" and the 43 unpadded base64url characters of a 32-byte digest.
+    for (let index = 0; index < 64; index += 1) candidates.push(`gpe1_${digestBody(`digest ${index}`)}`);
+    for (const fill of [0x00, 0xff]) candidates.push(`gpe1_${Buffer.alloc(32, fill).toString("base64url")}`);
+    // Every other body length from 0 to 90 characters.
+    for (let length = 0; length <= 90; length += 1) {
+        if (length !== base.length) candidates.push(`gpe1_${base.repeat(3).slice(0, length)}`);
+    }
+    // Wrong prefixes, the last one with a Cyrillic letter that looks like the Latin "e".
+    const prefixes = ["", "gpe1", "gpe2_", "gpe0_", "GPE1_", "Gpe1_", "gpe1-", "gpe1.", "gpe1__", " gpe1_", "xgpe1_"];
+    for (const prefix of [...prefixes, `gp${String.fromCharCode(0x435)}1_`]) candidates.push(`${prefix}${base}`);
+    // Each character at each position. In the last position only 16 of the 64 base64url characters
+    // are canonical, because that character's two low bits are padding and must be zero.
+    for (let position = 0; position < base.length; position += 1) {
+        for (const character of [...alphabet, ...others]) {
+            if (character === base[position]) continue;
+            candidates.push(`gpe1_${base.slice(0, position)}${character}${base.slice(position + 1)}`);
+        }
+    }
+    // Padding, surrounding whitespace and line breaks, and values that are not strings. `undefined`
+    // is left out because it stands for an absent key, which the optional field allows.
+    for (const suffix of ["=", "==", "\n", "\r\n", " ", String.fromCharCode(0x2028)]) {
+        candidates.push(`gpe1_${base}${suffix}`);
+    }
+    candidates.push(`gpe1_${base.slice(0, 42)}=`, `gpe1_${base.slice(0, 41)}==`, `\ngpe1_${base}`, ` gpe1_${base}`);
+    candidates.push(null, 1, true, {}, [], [`gpe1_${base}`], new String(`gpe1_${base}`));
+
+    let accepted = 0;
+    for (const candidate of candidates) {
+        const expected = isRcsProviderEpoch(candidate);
+        assert.equal(schemaAccepts(candidate), expected, JSON.stringify(candidate));
+        if (expected) accepted += 1;
+    }
+    // Both answers really occur: the 66 digests and the 2,661 one-character changes that leave a
+    // canonical epoch (63 at each of the first 42 positions, 15 at the last) are accepted, and the
+    // other 941 values are refused.
+    assert.deepEqual({ accepted, refused: candidates.length - accepted }, { accepted: 2_727, refused: 941 });
 });
