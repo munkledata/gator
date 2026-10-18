@@ -1787,12 +1787,13 @@ a separately running zrok agent, mutate profile names, or reuse retired reserved
 provider assigns a non-reserved URL, which may change whenever the share stops or Gator restarts.
 
 On upgrade, Gator removes obsolete `zrokToken`/`zrok_token` fields and encrypted envelopes from the
-active configuration database, physically compacts that database, and removes matching entries from
-Gator's own Keychain service. Interrupted cleanup retries on startup. Gator intentionally neither
-reads nor deletes matching entries in the older shared `bluebubbles-server` Keychain service because
-a coexisting BlueBubbles installation may own them. Existing external backups are not rewritten; age
-them out through the normal backup-retention process. The supported public-share workflow does not
-depend on any of these retired locations.
+active configuration database and physically compacts that database. Interrupted cleanup retries on
+startup. Gator never stored these tokens in its own Keychain service, so this cleanup changes
+nothing there (a privacy erase still deletes any entries with those account names). Gator
+intentionally neither reads nor deletes matching entries in the older shared `bluebubbles-server`
+Keychain service because a coexisting BlueBubbles installation may own them. Existing external
+backups are not rewritten; age them out through the normal backup-retention process. The supported
+public-share workflow does not depend on any of these retired locations.
 
 ## Migrate legacy zrok state or remove zrok
 

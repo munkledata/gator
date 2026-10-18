@@ -51,9 +51,9 @@ export const GATOR_KEYCHAIN_PROBE_ACCOUNT = "__bbd_probe__" as const;
 export const GATOR_KEYCHAIN_DATA_KEY_ACCOUNT = "__bbd_secrets_data_key__" as const;
 
 /**
- * Account names of the retired one-item-per-credential Keychain layout. Gator only ever wrote that
- * layout in the pre-namespace service, never in its own. The privacy erase still lists these names
- * for Gator's own service.
+ * Account names that a privacy erase deletes from Gator's own service as a precaution. Gator never
+ * wrote them there: the old one-item-per-credential layout only ever lived in the pre-namespace
+ * service.
  */
 export const GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES = Object.freeze([
     "password",

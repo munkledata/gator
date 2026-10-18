@@ -7,6 +7,7 @@ import { z } from "zod";
 import { defineOperation } from "../src/api/Operation";
 import { executeOperation } from "../src/api/execute";
 import { buildAdminOperations } from "../src/api/operations/adminOperations";
+import { SharedPasswordAuthority } from "../src/api/sharedPasswordAuthority";
 import { ConfigService, type ConfigEvents } from "../src/config/ConfigService";
 import { sanitizeConfig } from "../src/config/sanitize";
 import { EventBus } from "../src/core/bus";
@@ -2185,7 +2186,7 @@ test("a failed legacy migration keeps the only Keychain copy recoverable", async
     assert.equal(
         await secrets.get("cloudflareDdnsApiToken"),
         "LEGACY_PERSIST_FAILURE_CANARY",
-        "the legacy source is deleted only after ciphertext commits"
+        "a failed migration leaves the read-only source in place"
     );
     assert.deepEqual(inner.getSecretsBlob(), {});
     assert.ok(!rawPersisted(inner).includes("LEGACY_PERSIST_FAILURE_CANARY"));
@@ -2394,6 +2395,25 @@ test("startup and saves touch only the data key in Gator's own Keychain service"
     assert.deepEqual(restarted.getConfig().notifications.fcm.serviceAccount, SA);
     assert.equal(restarted.getConfig().messageBackupSmbPassword, "");
     assert.equal(restarted.sharedPasswordConfigured(), false);
+});
+
+test("a password save still succeeds when warming the verifier cache fails, with one warning", async t => {
+    const { logger, calls } = recordingLogger();
+    const inner = new InMemoryConfigStore({});
+    const store = await VaultedConfigStore.create(inner, new InMemorySecretStore(), logger);
+    t.mock.method(SharedPasswordAuthority.prototype, "prime", async () => {
+        throw hostileError("EIO");
+    });
+    calls.length = 0;
+
+    await store.setConfig({ password: "PRIMING_FAILURE_PASSWORD_CANARY" });
+    await settlePasswordMaintenance(store);
+
+    assert.deepEqual(
+        calls.filter(call => call.level === "warn").map(call => call.message),
+        ["shared password verifier cache priming deferred; code=EIO"]
+    );
+    await assertSharedPasswordProtected(store, inner, "PRIMING_FAILURE_PASSWORD_CANARY");
 });
 
 test("REFUSES a legacy keychain value that was truncated by the old 96-byte limit", async () => {

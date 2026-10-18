@@ -1055,17 +1055,11 @@ export class VaultedConfigStore implements ConfigStore {
         if (submittedPassword !== undefined) {
             const credentialMaintenance = new Promise<void>(resolve => setImmediate(resolve))
                 .then(async () => {
-                    try {
-                        await this.#sharedPasswordAuthority.prime(submittedPassword);
-                    } catch (error) {
-                        this.#logger.warn(
-                            `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
-                        );
-                    }
+                    await this.#sharedPasswordAuthority.prime(submittedPassword);
                 })
                 .catch(error => {
                     this.#logger.warn(
-                        `shared password post-commit cleanup deferred; ${formatSafeErrorMetadata(error)}`
+                        `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
                     );
                 });
             this.#trackBackgroundMaintenance(credentialMaintenance);
@@ -1094,7 +1088,8 @@ export class VaultedConfigStore implements ConfigStore {
 
     async setConfig(patch: ConfigPersistencePatch): Promise<Config> {
         // Run writes one at a time. Each waits for the previous to commit, then reads the latest
-        // this.#config — so the keychain awaits in #doSetConfig can't interleave a lost update.
+        // this.#config — so the awaits in #doSetConfig (password derivation and database writes)
+        // can't interleave a lost update.
         const task = this.#writeChain.then(() => this.#doSetConfig(patch));
         this.#writeChain = task.then(
             () => undefined,
