@@ -124,7 +124,7 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     bus.on("new-message", handler("new-message"));
     bus.on("updated-message", handler("updated-message"));
 
-    // Deletion fanout (schema-gaps P6): the DeletedMessageReader emits `message-deleted` with a
+    // Deletion fanout (schema-gaps P6): IMessageListener emits `message-deleted` with a
     // raw DeletedMessageRow (delete_date in Apple nanos). Project it to the MessageDeletedV1 wire
     // DTO (dateDeleted in Unix ms) and deliver to the SAME three sinks, following the exact
     // socket/webhook/push registration pattern above. The push is a data-only sync — the app

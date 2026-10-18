@@ -5,7 +5,7 @@ import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { DomainEvents } from "../../events";
 import type { DeletedMessageReader } from "./DeletedMessageReader";
 import { FileCursorStore } from "./FileCursorStore";
-import { IMessageListener, type DeletionObservationWriter, type IMessageListenerOptions } from "./IMessageListener";
+import { IMessageListener, type IMessageListenerOptions } from "./IMessageListener";
 import type { MessageReader } from "./MessageReader";
 import { ChatDbWatcher } from "./watcher";
 
@@ -15,7 +15,6 @@ export interface ReadPathCompositionOptions {
     readonly messagesDirectory: string;
     readonly messageReader: MessageReader;
     readonly deletedMessageReader: DeletedMessageReader;
-    readonly observeDeletedMessages?: DeletionObservationWriter;
     readonly readObservedDeletions?: IMessageListenerOptions["readObservedDeletions"];
     readonly observeMessageState?: IMessageListenerOptions["observeMessageState"];
     readonly bus: EventBus<DomainEvents>;
@@ -32,15 +31,10 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
     const cursorStore = new FileCursorStore(options.cursorFilePath, {
         seedMaxDeleteDate: () => options.deletedMessageReader.currentMaxDeleteDate()
     });
-    const listener = new IMessageListener(
-        options.messageReader,
-        cursorStore,
-        options.bus,
-        options.logger,
-        options.deletedMessageReader,
-        options.observeDeletedMessages,
-        { readObservedDeletions: options.readObservedDeletions, observeMessageState: options.observeMessageState }
-    );
+    const listener = new IMessageListener(options.messageReader, cursorStore, options.bus, options.logger, {
+        readObservedDeletions: options.readObservedDeletions,
+        observeMessageState: options.observeMessageState
+    });
     const watcher = new ChatDbWatcher(
         options.messagesDirectory,
         () => {

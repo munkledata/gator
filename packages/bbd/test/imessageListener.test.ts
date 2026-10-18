@@ -146,7 +146,7 @@ function listenerFor(db: Database.Database, store: CursorStore, options?: IMessa
     bus.on("new-message", m => news.push(m));
     bus.on("updated-message", m => updates.push(m));
     return {
-        listener: new IMessageListener(reader, store, bus, silent, undefined, undefined, options),
+        listener: new IMessageListener(reader, store, bus, silent, options),
         reader,
         news,
         updates
@@ -657,8 +657,6 @@ test("message sync failures are logged once when they start and once when they s
         new FakeCursorStore(),
         new EventBus<DomainEvents>(),
         logger,
-        undefined,
-        undefined,
         {
             observeMessageState: () => {
                 attempts++;
@@ -959,11 +957,14 @@ const recover = (db: Database.Database, chatId: number, messageId: number, delet
 
 function deletionListenerFor(db: Database.Database, store: CursorStore) {
     const reader = new MessageReader(db, introspectTable(db, "message"));
-    const deletedReader = new DeletedMessageReader(db);
+    const deletions = deletionLedgerFor(db);
     const bus = new EventBus<DomainEvents>();
     const deleted: DeletedMessageRow[] = [];
     bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
-    return { listener: new IMessageListener(reader, store, bus, silent, deletedReader), deleted, deletedReader };
+    const listener = new IMessageListener(reader, store, bus, silent, {
+        readObservedDeletions: deletions.readObservedDeletions
+    });
+    return { listener, deleted, ...deletions };
 }
 
 /**
@@ -991,13 +992,13 @@ test("a failed cursor save keeps the sent marks in memory and saves them on the 
         recover(db, 1, 1, 100);
         const store = new FailOnceCursorStore();
         const reader = new MessageReader(db, introspectTable(db, "message"));
-        const deletedReader = new DeletedMessageReader(db);
+        const { readObservedDeletions } = deletionLedgerFor(db);
         const bus = new EventBus<DomainEvents>();
         const news: unknown[] = [];
         const deleted: DeletedMessageRow[] = [];
         bus.on("new-message", message => news.push(message));
         bus.on("message-deleted", message => deleted.push(message as DeletedMessageRow));
-        const listener = new IMessageListener(reader, store, bus, silent, deletedReader);
+        const listener = new IMessageListener(reader, store, bus, silent, { readObservedDeletions });
 
         await listener.init();
         assert.equal(await listener.poll(), 3, "a failed save does not reject the poll");
@@ -1088,28 +1089,20 @@ test("the read path delivers a deletion through the shared deletion ledger, afte
 
 test("poll durably journals the exact full deletion source before realtime fanout", async () => {
     const db = seedForDeletions();
-    const ledgerDb = new Database(":memory:");
-    migrateApplicationDatabase(ledgerDb);
     const exactDeleteDate = 9_007_199_254_740_993n;
     recover(db, 1, 1, exactDeleteDate);
     const store = new FakeCursorStore();
     const bus = new EventBus<DomainEvents>();
-    const ledger = new DeletionObservationStore({ sqlite: ledgerDb }, { now: () => 1234 });
-    const deletedReader = new DeletedMessageReader(db);
+    const { ledger, ledgerDb, readObservedDeletions } = deletionLedgerFor(db);
     let durableRowsAtFanout = 0;
     bus.on("message-deleted", () => {
         durableRowsAtFanout = Number(
             ledgerDb.prepare("SELECT COUNT(*) FROM deletion_observations").pluck().get()
         );
     });
-    const listener = new IMessageListener(
-        new MessageReader(db, introspectTable(db, "message")),
-        store,
-        bus,
-        silent,
-        deletedReader,
-        rows => ledger.observe(rows)
-    );
+    const listener = new IMessageListener(new MessageReader(db, introspectTable(db, "message")), store, bus, silent, {
+        readObservedDeletions
+    });
 
     try {
         await listener.init();
@@ -1136,32 +1129,27 @@ test("a failed ledger write leaves the deletion cursor unchanged for a later pol
     const db = seedForDeletions();
     recover(db, 1, 1, 100);
     const store = new FakeCursorStore();
-    const bus = new EventBus<DomainEvents>();
-    const deleted: DeletedMessageRow[] = [];
-    bus.on("message-deleted", row => deleted.push(row));
+    const { listener, deleted, ledger } = deletionListenerFor(db, store);
+    const observe = ledger.observe.bind(ledger);
     let observationAttempts = 0;
-    const listener = new IMessageListener(
-        new MessageReader(db, introspectTable(db, "message")),
-        store,
-        bus,
-        silent,
-        new DeletedMessageReader(db),
-        () => {
-            observationAttempts += 1;
-            if (observationAttempts === 1) throw new Error("simulated ledger write failure");
-        }
-    );
+    ledger.observe = rows => {
+        observationAttempts += 1;
+        if (observationAttempts === 1) throw new Error("simulated ledger write failure");
+        return observe(rows);
+    };
 
     try {
         await listener.init();
         assert.equal(await listener.poll(), 2, "active message rows still flow when deletion journaling fails");
         assert.equal(store.saved.maxDeleteDate, 0);
         assert.equal(deleted.length, 0);
+        assert.equal(listener.status().deletionReadFailed, true, "read-path health reports the failed ledger write");
 
         assert.equal(await listener.poll(), 1);
         assert.equal(store.saved.maxDeleteDate, 100);
         assert.equal(deleted.length, 1);
         assert.equal(observationAttempts, 2);
+        assert.equal(listener.status().deletionReadFailed, false, "read-path health recovers");
     } finally {
         db.close();
     }
@@ -1177,6 +1165,7 @@ test("deletion detection is silently disabled when the Recently-Deleted table is
     const n = await listener.poll(); // the seed message emits as new-message; no deletions, no throw
     assert.equal(deleted.length, 0);
     assert.equal(n, 1, "message event still flows; deletion path is a no-op");
+    assert.equal(listener.status().deletionReadFailed, false, "an absent table is not a failed deletion read");
 });
 
 test("first-run/upgrade seeding does not replay pre-existing deletions; a new one emits exactly once", async () => {
@@ -1187,7 +1176,7 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
 
     const file = path.join(os.tmpdir(), `bbd-del-cursor-${process.pid}-${Date.now()}.json`);
     const reader = new MessageReader(db, introspectTable(db, "message"));
-    const deletedReader = new DeletedMessageReader(db);
+    const { deletedReader, readObservedDeletions } = deletionLedgerFor(db);
     // The production seeding wiring: a MISSING cursor file seeds maxDeleteDate to the current max.
     const store = new FileCursorStore(file, { seedMaxDeleteDate: () => deletedReader.currentMaxDeleteDate() });
     const bus = new EventBus<DomainEvents>();
@@ -1195,7 +1184,7 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
     const deleted: DeletedMessageRow[] = [];
     bus.on("new-message", message => news.push(message as Record<string, unknown>));
     bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
-    const listener = new IMessageListener(reader, store, bus, silent, deletedReader);
+    const listener = new IMessageListener(reader, store, bus, silent, { readObservedDeletions });
 
     try {
         await listener.init();
@@ -1215,6 +1204,16 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
         assert.equal(deleted.length, 1, "the new deletion emits exactly once");
         assert.equal(deleted[0]!.guid, "m3");
         assert.equal(deleted[0]!.deleteDate, 500);
+
+        // After a restart a new ledger reader sees all three rows again; the saved mark still keeps
+        // them from being sent.
+        const restarted = new IMessageListener(reader, new FileCursorStore(file), bus, silent, {
+            readObservedDeletions: deletionLedgerFor(db).readObservedDeletions
+        });
+        await restarted.init();
+        await restarted.poll();
+        assert.equal(deleted.length, 1, "a restart sends no deletion again");
+        assert.equal(news.length, 0);
     } finally {
         fs.rmSync(file, { force: true });
     }
@@ -1287,14 +1286,14 @@ test("deletion detection still runs when the message read throws (independent cu
             throw new Error("simulated persistent message-read failure");
         }
     } as unknown as MessageReader;
-    const deletedReader = new DeletedMessageReader(db);
+    const { readObservedDeletions } = deletionLedgerFor(db);
     const store = new FakeCursorStore();
     const bus = new EventBus<DomainEvents>();
     const deleted: DeletedMessageRow[] = [];
     const news: unknown[] = [];
     bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
     bus.on("new-message", m => news.push(m));
-    const listener = new IMessageListener(throwingReader, store, bus, silent, deletedReader);
+    const listener = new IMessageListener(throwingReader, store, bus, silent, { readObservedDeletions });
 
     await listener.init();
     const n = await listener.poll();
@@ -1308,16 +1307,14 @@ test("deletion detection still runs when the message read throws (independent cu
 });
 
 test("message events still flow when the deletion read throws (independent cursor — no propagate out of poll)", async () => {
-    // The symmetric partner of the message-read-throws case above: here the DELETION reader is the one
-    // that faults (a transient chat.db busy on the recoverable-join table). poll() must NOT reject, the
+    // The symmetric partner of the message-read-throws case above: here the DELETION ledger read is the
+    // one that faults (a transient chat.db busy on the recoverable-join table). poll() must NOT reject, the
     // message events must still emit, the deletion mark must stay unchanged (maxDeleteDate 0), and the
     // message marks must still advance and persist (invariant 5 / audit F19: no propagate out of poll).
-    const db = seed(); // one message (g1, ROWID 1); no deletion needed — the reader throws before any read
-    const throwingDeletedReader = {
-        readSince() {
-            throw new Error("simulated persistent deletion-read failure");
-        }
-    } as unknown as DeletedMessageReader;
+    const db = seed(); // one message (g1, ROWID 1); no deletion needed — the ledger read throws before any read
+    const readObservedDeletions = (): never => {
+        throw new Error("simulated persistent deletion-read failure");
+    };
     const store = new FakeCursorStore();
     const bus = new EventBus<DomainEvents>();
     const deleted: DeletedMessageRow[] = [];
@@ -1325,7 +1322,7 @@ test("message events still flow when the deletion read throws (independent curso
     bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
     bus.on("new-message", m => news.push(m));
     const reader = new MessageReader(db, introspectTable(db, "message"));
-    const listener = new IMessageListener(reader, store, bus, silent, throwingDeletedReader);
+    const listener = new IMessageListener(reader, store, bus, silent, { readObservedDeletions });
 
     await listener.init();
     const n = await listener.poll(); // deletion read throws; message read succeeds
@@ -1351,18 +1348,12 @@ test("iMessage poll logs safe failure metadata and aggregate success counts only
             throw messageError;
         }
     } as unknown as MessageReader;
-    const throwingDeletedReader = {
-        readSince() {
-            throw deletionError;
-        }
-    } as unknown as DeletedMessageReader;
-    const failed = new IMessageListener(
-        throwingReader,
-        new FakeCursorStore(),
-        new EventBus<DomainEvents>(),
-        logger,
-        throwingDeletedReader
-    );
+    const throwingDeletionRead = (): never => {
+        throw deletionError;
+    };
+    const failed = new IMessageListener(throwingReader, new FakeCursorStore(), new EventBus<DomainEvents>(), logger, {
+        readObservedDeletions: throwingDeletionRead
+    });
 
     await failed.init();
     assert.equal(await failed.poll(), 0);

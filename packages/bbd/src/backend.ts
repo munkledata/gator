@@ -575,7 +575,6 @@ async function composeAndStartBackend(
             messagesDirectory: messagesDir,
             messageReader,
             deletedMessageReader,
-            observeDeletedMessages: rows => deletionObservationStore.observe(rows),
             readObservedDeletions: cursor => deletionObservationCoordinator.readSince(cursor),
             observeMessageState: messageState.supported ? messageState.observe : undefined,
             domainBus

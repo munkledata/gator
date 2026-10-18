@@ -36,8 +36,9 @@ export interface Cursor {
      *
      * This mark is NOT part of {@link DATE_FIELDS}/{@link advanceCursor} — those track the
      * `message` table (inserts/edits/receipts). Deletions live in a separate table with no
-     * monotonic ROWID cursor, so {@link DeletedMessageReader} owns the delta query and advances
-     * this field independently on each poll.
+     * monotonic ROWID cursor, so IMessageListener advances this field independently on each poll,
+     * from the rows newer than it that the shared deletion ledger (DeletionObservationCoordinator)
+     * returns.
      *
      * CRITICAL: on first run/upgrade it is SEEDED to the DB's current max delete_date (see
      * FileCursorStore), never 0 — a 0 default would replay every historical deletion once.

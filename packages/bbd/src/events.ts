@@ -17,8 +17,8 @@ export interface DomainEvents {
     "new-message": MessageEventRow;
     "updated-message": MessageEventRow;
     // A message moved to "Recently Deleted" (chat_recoverable_message_join, macOS 13+). Emitted by
-    // the DeletedMessageReader poll in IMessageListener; carries a DeletedMessageRow, fanned out as
-    // the MessageDeletedV1 wire DTO (schema-gaps P6). Additive.
+    // IMessageListener's poll from the shared deletion ledger; carries a DeletedMessageRow, fanned out
+    // as the MessageDeletedV1 wire DTO (schema-gaps P6). Additive.
     "message-deleted": DeletedMessageRow;
     "message-send-error": unknown;
     "group-name-change": unknown;

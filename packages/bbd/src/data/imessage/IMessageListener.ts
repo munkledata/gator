@@ -3,7 +3,7 @@ import type { Logger } from "../../core/logger";
 import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { DomainEvents } from "../../events";
 import type { MessageReader } from "./MessageReader";
-import type { DeletedMessageReader, DeletedReadResult, ExactDeletedMessageRow } from "./DeletedMessageReader";
+import type { DeletedReadResult } from "./DeletedMessageReader";
 import { type Cursor, INITIAL_CURSOR } from "./cursor";
 import { isPendingScheduled } from "./appleConstants";
 
@@ -24,8 +24,6 @@ export interface CursorStore {
     readonly missingCursorFile?: boolean;
 }
 
-export type DeletionObservationWriter = (rows: readonly ExactDeletedMessageRow[]) => void;
-
 export interface IMessageListenerStatus {
     messageReadFailed: boolean;
     deletionReadFailed: boolean;
@@ -37,7 +35,10 @@ export interface IMessageListenerStatus {
 export interface IMessageListenerOptions {
     /** Injectable monotonic clock for deterministic poll-age health checks. */
     now?: () => number;
-    /** Shared durable observation owner; returns only after every observed deletion is persisted. */
+    /**
+     * Shared durable observation owner; returns only after every observed deletion is persisted.
+     * Without it, the listener reads no deletions.
+     */
     readObservedDeletions?: (cursor: Cursor) => DeletedReadResult;
     /** Independent versioned transition observation; failures never suppress legacy delivery. */
     observeMessageState?: () => void;
@@ -58,17 +59,16 @@ const IMESSAGE_POLL_OVERDUE_MS = 15_000;
  * the same event surface the legacy `IMessageListener` exposed, so downstream
  * (the serializer, sinks) is unaffected.
  *
- * When a {@link DeletedMessageReader} is supplied (macOS 13+), the SAME tick also detects
- * "Recently Deleted" rows and emits `message-deleted` — deletions leave no trace in the
- * insert/update cursor, so this is the only way clients learn a message was removed (P6).
+ * When `readObservedDeletions` is supplied, the SAME tick also asks the shared deletion ledger
+ * for the "Recently Deleted" rows (macOS 13+) newer than the cursor's deletion mark and emits
+ * `message-deleted` for each — deletions leave no trace in the insert/update cursor, so this is
+ * the only way clients learn a message was removed (P6).
  */
 export class IMessageListener {
     readonly #reader: MessageReader;
-    readonly #deletedReader: DeletedMessageReader | undefined;
     readonly #cursorStore: CursorStore;
     readonly #bus: EventBus<DomainEvents>;
     readonly #logger: Logger;
-    readonly #observeDeletedMessages: DeletionObservationWriter | undefined;
     readonly #readObservedDeletions: IMessageListenerOptions["readObservedDeletions"];
     readonly #observeMessageState: IMessageListenerOptions["observeMessageState"];
     readonly #now: () => number;
@@ -91,16 +91,12 @@ export class IMessageListener {
         cursorStore: CursorStore,
         bus: EventBus<DomainEvents>,
         logger: Logger,
-        deletedReader?: DeletedMessageReader,
-        observeDeletedMessages?: DeletionObservationWriter,
         options: IMessageListenerOptions = {}
     ) {
         this.#reader = reader;
         this.#cursorStore = cursorStore;
         this.#bus = bus;
         this.#logger = logger.child({ component: "IMessageListener" });
-        this.#deletedReader = deletedReader;
-        this.#observeDeletedMessages = observeDeletedMessages;
         this.#readObservedDeletions = options.readObservedDeletions;
         this.#observeMessageState = options.observeMessageState;
         this.#now = options.now ?? (() => performance.now());
@@ -253,8 +249,8 @@ export class IMessageListener {
         // can't drop message events — but it runs even when the message READ above failed (its cursor
         // is independent, Finding 3). Reads from the SAME start-of-poll cursor (the deletion mark is
         // independent of the message ROWID/date marks) and only advances maxDeleteDate. Degrades to
-        // "no deletions" when the reader is absent (older macOS / degraded read path) or throws
-        // (transient chat.db busy) — never propagates out of poll (invariant 5, audit F19).
+        // "no deletions" when there is no ledger read or it throws (transient chat.db busy, or a failed
+        // ledger save) — never propagates out of poll (invariant 5, audit F19).
         let nextCursor = cursor;
         let deletedCount = 0;
         if (this.#observeMessageState) {
@@ -273,20 +269,17 @@ export class IMessageListener {
                 this.#messageStateReadFailed = true;
             }
         }
-        if (this.#deletedReader) {
+        // The shared deletion ledger first saves what is in Recently Deleted (nothing on older macOS),
+        // then returns the rows newer than the mark, oldest first, and the mark moves to the newest.
+        // So each deletion is sent once, and again only if the message is recovered and deleted again
+        // (a later delete_date). On first run or upgrade the mark is seeded to the newest deletion
+        // already in chat.db, so history never replays. A row that first appears at or below the mark
+        // is not sent here (`>`, like the message dates), but the ledger keeps it for the catch-up
+        // route (GET /api/v1/message/deleted with ledger=1). A failed read leaves the mark unchanged,
+        // so the next poll retries.
+        if (this.#readObservedDeletions) {
             try {
-                let del: ReturnType<DeletedMessageReader["readSince"]>;
-                if (this.#readObservedDeletions) {
-                    del = this.#readObservedDeletions(previous);
-                } else if (this.#observeDeletedMessages) {
-                    const exactPoll = this.#deletedReader.readCurrentExactSince(previous);
-                    // This synchronous durable write must succeed before fanout or cursor advance.
-                    // A failure leaves the deletion mark unchanged so the next poll retries.
-                    this.#observeDeletedMessages(exactPoll.observations);
-                    del = exactPoll;
-                } else {
-                    del = this.#deletedReader.readSince(previous);
-                }
+                const del = this.#readObservedDeletions(previous);
                 for (const d of del.rows) this.#bus.emit("message-deleted", d);
                 deletedCount = del.rows.length;
                 nextCursor = { ...nextCursor, maxDeleteDate: del.maxDeleteDate };

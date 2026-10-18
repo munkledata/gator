@@ -49,7 +49,6 @@ export interface BackendBackgroundRuntimeOptions {
     messagesDirectory: ReadPathCompositionOptions["messagesDirectory"];
     messageReader: ReadPathCompositionOptions["messageReader"];
     deletedMessageReader: ReadPathCompositionOptions["deletedMessageReader"];
-    observeDeletedMessages: ReadPathCompositionOptions["observeDeletedMessages"];
     readObservedDeletions?: ReadPathCompositionOptions["readObservedDeletions"];
     observeMessageState?: ReadPathCompositionOptions["observeMessageState"];
     domainBus: ReadPathCompositionOptions["bus"];
@@ -129,7 +128,6 @@ export function composeBackendBackgroundRuntime(
         messagesDirectory: options.messagesDirectory,
         messageReader: options.messageReader,
         deletedMessageReader: options.deletedMessageReader,
-        observeDeletedMessages: options.observeDeletedMessages,
         readObservedDeletions: options.readObservedDeletions,
         observeMessageState: options.observeMessageState,
         bus: options.domainBus,
