@@ -491,15 +491,25 @@ export const ChatSchema = z
 // types themselves, so even an extra optional field fails; assignability in both directions would
 // let one through. Two differences are by design: the message schema has no `chats` key (the bbd
 // routes that hydrate it add it), and it lists MessageV1's two RCS attempt cases as one object with
-// three optional fields, whose pairing validateRcsAttemptCorrelation checks at run time.
+// three optional fields. Omit keeps only the keys both cases share, so the message check cannot see a
+// key on one case only; the key check compares the keys of either case and catches it. Not caught:
+// which attempt fields travel together (all three or none, and only on an outbound message), since
+// each is compared merged across both cases; validateRcsAttemptCorrelation checks that at run time.
+// Value rules (bounds, patterns, refinements), key order and strict mode are not part of the types,
+// so they are not caught either.
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Assert<Condition extends true> = Condition;
 type Flatten<T> = { [Key in keyof T]: T[Key] };
+/** Every key that any member of a union has; keyof on a union gives only the keys all members share. */
+type KeysOfUnion<T> = T extends unknown ? keyof T : never;
 /** MessageV1 as the chat message schema models it. */
 type ChatMessageV1 = Omit<MessageV1, "chats">;
 type _HandleMatchesProtocol = Assert<Exact<z.output<typeof HandleSchema>, HandleV1>>;
 type _AttachmentMatchesProtocol = Assert<Exact<z.output<typeof AttachmentSchema>, AttachmentV1>>;
 type _ChatMessageMatchesProtocol = Assert<Exact<z.output<typeof ChatMessageSchema>, ChatMessageV1>>;
+type _ChatMessageKeysMatchProtocol = Assert<
+    Exact<KeysOfUnion<z.output<typeof ChatMessageSchema>>, Exclude<KeysOfUnion<MessageV1>, "chats">>
+>;
 type _ChatMatchesProtocol = Assert<
     Exact<z.output<typeof ChatSchema>, Flatten<Omit<ChatV1, "lastMessage"> & { lastMessage?: ChatMessageV1 | null }>>
 >;

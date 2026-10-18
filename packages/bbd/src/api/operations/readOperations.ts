@@ -24,10 +24,7 @@ import { serializeMessage, type MessageExtra } from "../../serialize/messageSeri
 import { serializeHandle } from "../../serialize/handleSerializer";
 import { serializeAttachment, type AttachmentDimensions } from "../../serialize/attachmentSerializer";
 import type { AttachmentDimensionService } from "../../data/imessage/attachmentDimensions";
-import {
-    type ChatV1,
-    type MessageDeletedPageV1
-} from "@bluebubbles/protocol";
+import { type ChatV1, type MessageDeletedPageV1 } from "@bluebubbles/protocol";
 import {
     DELETION_CURSOR_MAX_LENGTH,
     SQLITE_INT64_MAX,
