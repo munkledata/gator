@@ -1,6 +1,5 @@
 import type DatabaseType from "better-sqlite3";
 import { introspectTable, tableExists } from "./schema";
-import type { Cursor } from "./cursor";
 
 /**
  * The macOS 13+ "Recently Deleted" join table. Absent on older macOS — the reader gates on it
@@ -46,11 +45,6 @@ export interface ExactDeletedMessageRow {
     guid: string;
     chatGuid: string | null;
     deleteDate: bigint;
-}
-
-export interface ExactDeletionPollResult extends DeletedReadResult {
-    /** Full exact source snapshot persisted before the realtime cursor may advance. */
-    observations: ExactDeletedMessageRow[];
 }
 
 function isAppleNanosecondDeleteDate(value: unknown): value is number {
@@ -192,62 +186,15 @@ export class DeletedMessageReader {
     }
 
     /**
-     * Use one exact full-source statement for both durable observation and realtime delta output.
-     * This prevents a row seen by the listener from disappearing between two separate queries.
-     */
-    readCurrentExactSince(cursor: Cursor): ExactDeletionPollResult {
-        const observations = this.readCurrentExact();
-        const rows: DeletedMessageRow[] = [];
-        let maxDeleteDate = cursor.maxDeleteDate;
-        for (const row of observations) {
-            const deleteDate = Number(row.deleteDate);
-            if (deleteDate <= cursor.maxDeleteDate) continue;
-            rows.push({ guid: row.guid, chatGuid: row.chatGuid, deleteDate });
-            if (deleteDate > maxDeleteDate) maxDeleteDate = deleteDate;
-        }
-        return { observations, rows, maxDeleteDate };
-    }
-
-    /**
-     * Read every deletion whose `delete_date` advanced past the cursor and report the new mark.
-     *
-     * Delta query — `delete_date > @maxDeleteDate`, joining `message` to recover the deleted
-     * message's guid and `chat` for the chat guid. The only value is the bound `@maxDeleteDate`;
-     * the table/column identifiers are fixed literals (a hardcoded constant, not user input).
-     *
-     * NEVER-MISS / NEVER-RE-EMIT (invariant 6) — `maxDeleteDate` is the single high-water mark of
-     * the largest `delete_date` already emitted:
-     *  - Never re-emit: every returned row has `delete_date > maxDeleteDate_before`. We then set
-     *    `maxDeleteDate = max(delete_date)` over the batch, so every emitted row now satisfies
-     *    `delete_date <= maxDeleteDate`, and the next poll's `> maxDeleteDate` excludes them all. A
-     *    row only reappears if its `delete_date` grows — i.e. the user recovered then re-deleted
-     *    the message, minting a strictly larger delete_date, which is a genuinely new deletion that
-     *    SHOULD re-emit.
-     *  - Never miss: `delete_date` is wall-clock deletion time, monotonically non-decreasing. We
-     *    seed the mark to the DB's current max on first run (currentMaxDeleteDate), so a poll only
-     *    ever skips deletions that predate this server — which we intentionally never emit. Any
-     *    deletion made while the server runs has `delete_date >= seed`; the first exceeding the
-     *    last-emitted max qualifies and is caught on the next poll.
-     *  - Tie caveat (documented; matches the message cursor's `>`-on-dates for edits/receipts): a
-     *    batch delete may stamp N rows with the SAME `delete_date` D. They are all caught together
-     *    in the first poll that sees D (`> maxDeleteDate` returns every row with delete_date D at
-     *    once), advancing the mark to D. The only unhandled case is identical-D rows becoming
-     *    visible to a LATER poll after the mark already reached D — which needs Apple to write
-     *    same-nanosecond rows non-atomically across a watcher-fired poll boundary, not observable
-     *    in practice. `>=` would re-emit already-seen deletions (worse), so we match `>`.
-     */
-    readSince(cursor: Cursor): DeletedReadResult {
-        return this.readAfterMark(cursor.maxDeleteDate);
-    }
-
-    /**
-     * The same delta query with a caller-supplied high-water mark (raw Apple nanos) and an
-     * optional row cap — the entry point for the REST catch-up endpoint (`GET
+     * Read every deletion whose `delete_date` is past a caller-supplied high-water mark (raw Apple
+     * nanos), with an optional row cap — the entry point for the REST catch-up endpoint (`GET
      * /api/v1/message/deleted`, R1), which converts the app's Unix-ms watermark to nanos and
-     * pages by re-calling with the max `deleteDate` it received. `limit` is a soft page cap:
-     * an ordered read returns the OLDEST pending deletions and expands through every row tied at
-     * its boundary timestamp so the caller's next watermark never skips a tie. Omitted = unbounded
-     * (the event path).
+     * pages by re-calling with the max `deleteDate` it received. The query is `delete_date >
+     * @maxDeleteDate`, joining `message` for the deleted message's guid and `chat` for the chat
+     * guid; every value is a bound parameter and the table/column names are fixed literals.
+     * `limit` is a soft page cap: an ordered read returns the OLDEST pending deletions and expands
+     * through every row tied at its boundary timestamp so the caller's next watermark never skips
+     * a tie. Omitted = unbounded.
      */
     readAfterMark(maxDeleteDate: number, limit?: number): DeletedReadResult {
         if (!this.#enabled) return { rows: [], maxDeleteDate };

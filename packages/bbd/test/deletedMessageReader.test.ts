@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { DeletedMessageReader, RECOVERABLE_JOIN_TABLE } from "../src/data/imessage/DeletedMessageReader";
-import { INITIAL_CURSOR, type Cursor } from "../src/data/imessage/cursor";
 
 /** A fixture WITH the macOS 13+ Recently-Deleted join table (message + chat + join). */
 function seedWithJoinTable(): Database.Database {
@@ -56,16 +55,16 @@ test("reader is disabled (empty, no throw) when the Recently-Deleted table is ab
     assert.equal(reader.enabled, false);
     assert.equal(reader.currentMaxDeleteDate(), 0);
     assert.deepEqual(reader.readCurrentExact(), []);
-    const res = reader.readSince(INITIAL_CURSOR);
+    const res = reader.readAfterMark(0);
     assert.deepEqual(res.rows, []);
-    assert.equal(res.maxDeleteDate, INITIAL_CURSOR.maxDeleteDate);
+    assert.equal(res.maxDeleteDate, 0);
 });
 
 test("reader is DISABLED (no throw) when the Recently-Deleted table exists but LACKS delete_date", () => {
     // Schema variant (Finding 1c): the join table is present but has NO delete_date column. Every
-    // readSince/seed SELECT delete_date would throw here, so advertising deletion detection would be
+    // readAfterMark/seed SELECT delete_date would throw here, so advertising deletion detection would be
     // a lie. The reader must self-disable at construction → enabled false → supports_message_deleted
-    // false → currentMaxDeleteDate()/readSince() return 0/empty and never touch the DB, no throw.
+    // false → currentMaxDeleteDate()/readAfterMark() return 0/empty and never touch the DB, no throw.
     const db = new Database(":memory:");
     db.exec(
         `CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER);
@@ -76,10 +75,10 @@ test("reader is DISABLED (no throw) when the Recently-Deleted table exists but L
     assert.equal(reader.enabled, false, "table present but delete_date absent → disabled");
     assert.doesNotThrow(() => reader.currentMaxDeleteDate());
     assert.equal(reader.currentMaxDeleteDate(), 0);
-    assert.doesNotThrow(() => reader.readSince(INITIAL_CURSOR));
-    const res = reader.readSince(INITIAL_CURSOR);
+    assert.doesNotThrow(() => reader.readAfterMark(0));
+    const res = reader.readAfterMark(0);
     assert.deepEqual(res.rows, []);
-    assert.equal(res.maxDeleteDate, INITIAL_CURSOR.maxDeleteDate);
+    assert.equal(res.maxDeleteDate, 0);
 });
 
 test("currentMaxDeleteDate degrades to 0 (never throws) when the query fails at runtime", () => {
@@ -104,7 +103,7 @@ test("delta query recovers guid + chatGuid and advances the high-water mark", ()
     const reader = new DeletedMessageReader(db);
     assert.equal(reader.enabled, true);
 
-    const res = reader.readSince(INITIAL_CURSOR);
+    const res = reader.readAfterMark(0);
     assert.equal(res.rows.length, 1);
     assert.equal(res.rows[0]!.guid, "msg-guid-1");
     assert.equal(res.rows[0]!.chatGuid, "iMessage;-;+15550001111");
@@ -112,23 +111,23 @@ test("delta query recovers guid + chatGuid and advances the high-water mark", ()
     assert.equal(res.maxDeleteDate, deleteDate);
 });
 
-test("a deletion emits exactly once across polls (never re-emit)", () => {
+test("readAfterMark returns a deletion once; reading from the advanced mark never returns it again", () => {
     const db = seedWithJoinTable();
     recover(db, 1, 1, 100);
     const reader = new DeletedMessageReader(db);
 
-    const first = reader.readSince(INITIAL_CURSOR);
+    const first = reader.readAfterMark(0);
     assert.equal(first.rows.length, 1);
 
-    // Poll again from the advanced cursor — the same deletion must NOT come back.
-    const cursor: Cursor = { ...INITIAL_CURSOR, maxDeleteDate: first.maxDeleteDate };
-    const second = reader.readSince(cursor);
+    // Read again from the advanced mark — the same deletion must NOT come back.
+    const mark = first.maxDeleteDate;
+    const second = reader.readAfterMark(mark);
     assert.equal(second.rows.length, 0);
     assert.equal(second.maxDeleteDate, first.maxDeleteDate);
 
     // A NEW deletion (strictly larger delete_date) qualifies exactly once.
     recover(db, 1, 2, 200);
-    const third = reader.readSince(cursor); // cursor.maxDeleteDate is still 100
+    const third = reader.readAfterMark(mark); // the mark is still 100
     assert.equal(third.rows.length, 1);
     assert.equal(third.rows[0]!.guid, "msg-guid-2");
     assert.equal(third.maxDeleteDate, 200);
@@ -156,13 +155,6 @@ test("a deletion remains observable after its referenced chat row disappears", (
             guid: "msg-guid-1",
             chatGuid: null,
             deleteDate: 100n
-        }
-    ]);
-    assert.deepEqual(reader.readSince(INITIAL_CURSOR).rows, [
-        {
-            guid: "msg-guid-1",
-            chatGuid: null,
-            deleteDate: 100
         }
     ]);
     assert.deepEqual(reader.readAfterMark(0).rows, [
@@ -350,7 +342,7 @@ test("a recoverable row for a message with a NULL guid is defensively skipped; w
     recover(db, 1, 1, 200); // a well-formed deletion (newer)
     const reader = new DeletedMessageReader(db);
 
-    const res = reader.readSince(INITIAL_CURSOR);
+    const res = reader.readAfterMark(0);
     assert.equal(res.rows.length, 1, "only the well-formed deletion survives; the NULL-guid row is dropped");
     assert.equal(res.rows[0]!.guid, "msg-guid-1");
     assert.deepEqual(res.rows.map(r => r.guid), ["msg-guid-1"], "no row with a null guid leaks through");
@@ -364,7 +356,7 @@ test("multiple deletions past the mark all come back in one read, ordered by del
     recover(db, 1, 1, 100);
     recover(db, 1, 2, 300);
     const reader = new DeletedMessageReader(db);
-    const res = reader.readSince(INITIAL_CURSOR);
+    const res = reader.readAfterMark(0);
     assert.deepEqual(
         res.rows.map(r => r.deleteDate),
         [100, 300]
