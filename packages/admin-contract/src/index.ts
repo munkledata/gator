@@ -1,5 +1,6 @@
 export * from "./client";
 export * from "./capabilities";
+export * from "./chatMessageSchemas";
 export * from "./configPatchKeys";
 export * from "./contracts";
 export * from "./daemonLifecycle";
