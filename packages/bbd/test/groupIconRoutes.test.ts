@@ -1807,9 +1807,14 @@ test("SET group icon: a client abort removes the partial file and does not leak 
         partial.request.destroy(new Error(GROUP_ICON_PRIVATE_CANARIES.join(" | ")));
         const outcome = await within("the group-icon client request to abort", partial.outcome);
         assert.equal(outcome.error?.message, GROUP_ICON_PRIVATE_CANARIES.join(" | "));
+        // The route deletes the folder before it releases the reservation and then the slot, and an
+        // upload sent without a declared size can still hold 0 bytes then, so wait for the count as well.
         await waitUntil(
             "group-icon abort cleanup",
-            () => stagedIconDirs(stagingDir).length === 0 && uploadGate.reservedBytes === 0,
+            () =>
+                stagedIconDirs(stagingDir).length === 0 &&
+                uploadGate.reservedBytes === 0 &&
+                uploadGate.stagingObjectCount === 0,
             5_000
         );
         assert.equal(transport.sends, 0);
