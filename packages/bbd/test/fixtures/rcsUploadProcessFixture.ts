@@ -4,12 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import Fastify from "fastify";
 import fastifyMultipart from "@fastify/multipart";
-import {
-    mountAttachmentUploadRoute,
-    UploadConcurrencyGate,
-    UploadStagingError,
-    type UploadStagingReservation
-} from "../../src/api/attachmentUploadRoutes";
+import { mountAttachmentUploadRoute, UploadConcurrencyGate } from "../../src/api/attachmentUploadRoutes";
 import { base64EncodedByteLength, RcsMediaDispatchGate } from "../../src/rcs/rcsMediaDispatchGate";
 import { createConsoleLogger } from "../../src/core/logger";
 import { MessageSender } from "../../src/messaging/MessageSender";
@@ -24,106 +19,6 @@ const RCS_UPLOAD_CHAT_GUID = rcsChatGuid("memory-test", UPLOAD_PROVIDER_EPOCH);
 
 const mode = process.env.BBD_SEC02_FIXTURE_MODE ?? "memory";
 const logger = createConsoleLogger("sec02-process-fixture", { level: "fatal" });
-
-function sendIpc(message: unknown): void {
-    process.send?.(message);
-}
-
-function waitForIpc(command: string): Promise<void> {
-    return new Promise(resolve => {
-        const listener = (message: unknown): void => {
-            if (message !== null && typeof message === "object" && (message as { command?: unknown }).command === command) {
-                process.off("message", listener);
-                resolve();
-            }
-        };
-        process.on("message", listener);
-    });
-}
-
-async function runCoordinationFixture(): Promise<void> {
-    const stagingDir = process.env.BBD_SEC02_STAGING_DIR;
-    if (!stagingDir) throw new Error("BBD_SEC02_STAGING_DIR is required");
-    if (mode === "coord-lock-crash") {
-        const crashGate = new UploadConcurrencyGate({
-            maxReservedBytes: 100,
-            minFreeBytes: 0,
-            statDiskAvailableBytes: async () => {
-                sendIpc({ type: "ready", pid: process.pid });
-                await new Promise<void>(() => {});
-                return 10_000;
-            }
-        });
-        // The parent SIGKILLs this process while statDiskAvailableBytes is pending. Its inherited
-        // FileHandle then closes in the kernel, which must release the advisory capacity lock.
-        await crashGate.reserveStaging(stagingDir, 1);
-        return;
-    }
-    const gate = new UploadConcurrencyGate({
-        maxConcurrent: 1,
-        maxReservedBytes: 100,
-        minFreeBytes: 0,
-        reservationChunkBytes: 1,
-        statDiskAvailableBytes: async () => 10_000
-    });
-    let reservation: UploadStagingReservation | undefined;
-    let releaseSlot: (() => Promise<void>) | null | undefined;
-
-    if (mode === "coord-chunked") reservation = await gate.reserveStaging(stagingDir);
-    sendIpc({ type: "ready", pid: process.pid });
-    await waitForIpc("go");
-    try {
-        if (mode === "coord-known") reservation = await gate.reserveStaging(stagingDir, 60);
-        else if (mode === "coord-chunked") await reservation!.prepareWrite(60);
-        else if (mode === "coord-slot") releaseSlot = await gate.tryAcquire(stagingDir);
-        else throw new Error(`unknown coordination fixture mode: ${mode}`);
-        sendIpc({ type: "result", admitted: mode === "coord-slot" ? releaseSlot !== null : true });
-    } catch (error) {
-        sendIpc({
-            type: "result",
-            admitted: false,
-            errorType: error instanceof UploadStagingError ? error.type : "unexpected",
-            message: error instanceof Error ? error.message : String(error)
-        });
-    }
-    await waitForIpc("release");
-    await reservation?.release();
-    await releaseSlot?.();
-}
-
-async function runLifecycleFixture(): Promise<void> {
-    const stagingDir = process.env.BBD_SEC02_STAGING_DIR;
-    if (!stagingDir) throw new Error("BBD_SEC02_STAGING_DIR is required");
-    const gate = new UploadConcurrencyGate({
-        maxConcurrent: 1,
-        maxReservedBytes: 10,
-        maxStagingObjects: 1,
-        minFreeBytes: 0,
-        reservationChunkBytes: 1,
-        statDiskAvailableBytes: async () => 10_000
-    });
-    let stagingPath: string | undefined;
-    if (mode === "lifecycle-slot") {
-        const release = await gate.tryAcquire(stagingDir);
-        if (!release) throw new Error("lifecycle fixture could not acquire its slot");
-    } else {
-        const reservation = await gate.reserveStaging(stagingDir, 10);
-        if (mode === "lifecycle-receiving" || mode === "lifecycle-deferred") {
-            stagingPath = path.join(stagingDir, `gator-upload-${mode}`);
-            fs.mkdirSync(stagingPath, { mode: 0o700 });
-            fs.writeFileSync(path.join(stagingPath, "payload"), Buffer.alloc(10), { mode: 0o600 });
-            await reservation.setStagingPath(stagingPath);
-            reservation.noteWritten(10);
-            await reservation.finish();
-            if (mode === "lifecycle-deferred") await reservation.markDeferred();
-        } else if (mode !== "lifecycle-pathless") {
-            throw new Error(`unknown lifecycle fixture mode: ${mode}`);
-        }
-    }
-    sendIpc({ type: "ready", pid: process.pid, stagingPath });
-    // The parent intentionally SIGKILLs this process; keep the IPC channel and manifest alive.
-    await waitForIpc("never");
-}
 
 class UnusedTransport implements PrivateApiTransport {
     connected = true;
@@ -475,9 +370,8 @@ async function runMemoryFixture(): Promise<void> {
 }
 
 try {
-    if (mode.startsWith("coord-")) await runCoordinationFixture();
-    else if (mode.startsWith("lifecycle-")) await runLifecycleFixture();
-    else await runMemoryFixture();
+    if (mode !== "memory") throw new Error(`unknown fixture mode: ${mode}`);
+    await runMemoryFixture();
 } catch (error) {
     process.stderr.write((error instanceof Error ? error.stack ?? error.message : String(error)) + "\n");
     process.exitCode = 1;
