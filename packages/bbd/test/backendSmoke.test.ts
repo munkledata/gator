@@ -46,6 +46,12 @@ const NOOP_AUTO_START_RECONCILER: NonNullable<BackendOptions["autoStartReconcile
     apply: async () => undefined,
     status: () => ({ configuredMethod: "unset", state: "disabled_next_login" })
 };
+// A backend whose saved settings open Find My at startup would otherwise run /usr/bin/open -a FindMy
+// on this Mac, and then ask System Events to hide the app. This runner only records the commands.
+const smokeFindMyCommands: string[] = [];
+const RECORDING_FIND_MY_RUNNER: NonNullable<BackendOptions["findMyRunner"]> = async command => {
+    smokeFindMyCommands.push(command);
+};
 
 // A throwaway home for the Messages and FaceTime containers, so no smoke test touches the real ones:
 // Gator's upload staging folder and the helpers' socket and handshake files belong inside them. It is
@@ -61,7 +67,8 @@ const startBbdBackend = (options: BackendOptions = {}) =>
     startProductionBbdBackend({
         ...options,
         privateApiHomeDir: options.privateApiHomeDir ?? SMOKE_PRIVATE_API_HOME,
-        autoStartReconciler: options.autoStartReconciler ?? NOOP_AUTO_START_RECONCILER
+        autoStartReconciler: options.autoStartReconciler ?? NOOP_AUTO_START_RECONCILER,
+        findMyRunner: options.findMyRunner ?? RECORDING_FIND_MY_RUNNER
     });
 
 test("only string proxy values can opt the primary listener into LAN exposure", () => {
@@ -5915,6 +5922,7 @@ test(
             tlsCertPath: path.join(dir, BACKEND_PRIVATE_CANARIES[4], "certificate.pem"),
             tlsKeyPath: path.join(dir, BACKEND_PRIVATE_CANARIES[4], "private-key.pem")
         });
+        smokeFindMyCommands.length = 0;
 
         mock.method(NotificationRegistry.prototype, "warmUp", async () => {
             throw backendPrivateError("ECONNREFUSED");
@@ -5989,6 +5997,15 @@ test(
                 "the custom-certificate path failure retains no raw file-error metadata"
             );
             assert.ok(lines.includes("info:backend: listener started; listener=tls"));
+
+            // These saved settings open Find My at startup, so the launch must reach the recording runner
+            // rather than the real app.
+            await waitFor(
+                () => smokeFindMyCommands.length === 2,
+                "the startup Find My launch never reached the recording runner",
+                5_000
+            );
+            assert.deepEqual(smokeFindMyCommands, ["/usr/bin/open", "/usr/bin/osascript"]);
         } finally {
             if (running) await running.stop();
             mock.restoreAll();
