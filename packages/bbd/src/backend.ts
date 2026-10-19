@@ -327,8 +327,8 @@ async function composeAndStartBackend(
         // plus one-to-one plain iMessage new-chat. Only Electron can hand off the exact manifest-
         // verified artifact; rich sends, broad helper events, Find My, iCloud, FaceTime, and broad
         // reinjection remain disconnected. A separate default-off filter owns typing events.
-        // One gate remains shared by legacy JSON attachments, multipart uploads, and every listener;
-        // both byte paths use the same cross-process disk/object/concurrency limits.
+        // One gate is shared by legacy JSON attachments, multipart uploads, group photos and every
+        // listener; it counts slots, bytes and objects in this process's memory.
         const writePath = composeBackendWritePath({
             attachmentStagingDirectory: attachmentStagingDir,
             uploadConcurrency: ATTACHMENT_UPLOAD_CONCURRENCY,

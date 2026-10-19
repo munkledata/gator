@@ -176,7 +176,7 @@ export interface SendResult {
 /** A securely staged legacy JSON attachment whose lifecycle outlives the helper acknowledgement. */
 export interface AttachmentStagingLease {
     readonly filePath: string;
-    /** Persist deferred ownership before the helper can observe the path. */
+    /** Re-check the staged folder and mark it handed off before the helper can observe the path. */
     prepareForHandoff(): Promise<void>;
     /** Keep the path for imagent's asynchronous copy; cleanup is owned by the staging sweeper. */
     preserve(): Promise<void>;
@@ -302,9 +302,10 @@ export class MessageSender {
 
     /**
      * Send a file as an attachment via the Private API. The bytes arrive base64-encoded over the
-     * legacy JSON API and are materialized through the same bounded, crash-recoverable staging
-     * lifecycle as multipart uploads. A helper acknowledgement is only a handoff: imagent reads
-     * the path asynchronously, so success and outcome-unknown failures must preserve it.
+     * legacy JSON API and are materialized through the same bounded staging lifecycle as multipart
+     * uploads; after a crash the age-based sweep removes what is left. A helper acknowledgement is
+     * only a handoff: imagent reads the path asynchronously, so success and outcome-unknown failures
+     * must preserve it.
      */
     async sendAttachment(input: SendAttachmentInput): Promise<SendResult> {
         if (!this.#attachmentStager) {
@@ -314,9 +315,9 @@ export class MessageSender {
         const staged = await this.#attachmentStager.stage(safeName, Buffer.from(input.dataBase64, "base64"));
         let preserve = false;
         try {
-            // The durable deferred marker must exist before the helper sees the path. A crash from
-            // this point onward therefore leaves a sweepable, quota-accounted handoff instead of
-            // deleting bytes imagent may still need.
+            // The folder is re-checked and marked handed off before the helper sees the path. From
+            // here on a crash leaves a folder that only the age-based sweep deletes, never one
+            // deleted while imagent may still need it.
             await staged.prepareForHandoff();
             try {
                 const result = await this.sendAttachmentFile({
@@ -354,9 +355,8 @@ export class MessageSender {
             }
         } finally {
             if (!preserve) {
-                // Cleanup is best-effort and may never replace the dispatch classification. The
-                // persisted receiving/deferred record lets the lifecycle sweeper retry after an
-                // I/O failure or crash.
+                // Cleanup is best-effort and may never replace the dispatch classification. A folder
+                // that cannot be removed now is deleted later by the age-based sweep.
                 await staged
                     .discard()
                     .catch(error =>
