@@ -290,8 +290,11 @@ the ops-relevant summary of what the server half now does.
   waiting for that loader. A lifecycle detach keeps its original lifecycle or generic response and
   is never mislabeled as a preparation timeout. The staging-byte reservation and media-dispatch
   capacity remain charged until raw work physically settles. Cleanup stays bound to the originally
-  captured directory identity; a same-path replacement is never adopted or deleted, and an identity
-  or cleanup failure remains charged for reconciliation.
+  captured directory identity; a same-path replacement is never adopted or deleted. If the original
+  folder cannot be removed but still passes its safety check, its staging bytes stay charged until
+  the age-based cleanup deletes it. If the path no longer holds the original folder, the folder
+  fails its safety check, or that hand-off to the age-based cleanup fails, the bytes are released at
+  once and the folder is left to the age-based cleanup.
 - Protocol envelope additions (additive, backward-compatible): statuses 409 + 413 + 503, and an
   optional `error.retryable` boolean; RCS `message-send-error` may also carry top-level
   `attemptGuid`.
