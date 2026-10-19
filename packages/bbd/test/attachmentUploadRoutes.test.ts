@@ -447,6 +447,20 @@ test("legacy buffered attachments use the secure deferred staging lifecycle", as
         const next = await stager.stage("next.bin", Buffer.from("next"));
         await next.discard();
         assert.equal(gate.reservedBytes, 0);
+
+        // A preserve called before prepareForHandoff() is refused but still gives back its bytes and its slot.
+        const unprepared = await stager.stage("unprepared.bin", Buffer.from("unprepared"));
+        assert.equal(gate.reservedBytes, Buffer.byteLength("unprepared"));
+        const unpreparedDirectory = path.dirname(unprepared.filePath);
+        await assert.rejects(() => unprepared.preserve(), {
+            message: "attachment staging was not prepared for compatibility handoff"
+        });
+        assert.equal(gate.reservedBytes, 0);
+        assert.equal(gate.stagingObjectCount, 0);
+        assert.equal(fs.existsSync(unpreparedDirectory), true, "the folder waits for the age-based sweep");
+        const afterUnprepared = await stager.stage("after-unprepared.bin", Buffer.from("after"));
+        await afterUnprepared.discard();
+        assert.equal(gate.reservedBytes, 0);
     } finally {
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
