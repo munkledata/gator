@@ -689,7 +689,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                 logSafely(
                                     "warn",
                                     () =>
-                                        `group-icon: cleanup failed; operation=release-manifest; outcome=reconcile-later; ${formatSafeErrorMetadata(error)}`
+                                        `group-icon: cleanup failed; operation=release-reservation; outcome=unknown; ${formatSafeErrorMetadata(error)}`
                                 )
                             );
                     } else if (tmpDir) {
@@ -699,7 +699,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                 logSafely(
                                     "warn",
                                     () =>
-                                        `group-icon: cleanup failed; operation=defer-manifest; outcome=reconcile-later; ${formatSafeErrorMetadata(error)}`
+                                        `group-icon: cleanup failed; operation=defer-reservation; outcome=retained; ${formatSafeErrorMetadata(error)}`
                                 )
                             );
                     }
@@ -708,7 +708,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                     logSafely(
                         "warn",
                         () =>
-                            `group-icon: cleanup failed; operation=release-slot; outcome=reconcile-later; ${formatSafeErrorMetadata(error)}`
+                            `group-icon: cleanup failed; operation=release-slot; outcome=unknown; ${formatSafeErrorMetadata(error)}`
                     )
                 );
             }

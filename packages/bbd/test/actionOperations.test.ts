@@ -1786,6 +1786,9 @@ test("legacy JSON attachment staging reports stable capacity and disk-space erro
             assert.equal(response.error?.retryable, true);
             // The gate's own wording is not on the operation's public list, so only the fixed label shows.
             assert.equal(response.error?.message, "Service Unavailable");
+            // The folder could not be removed, but the failed discard still gave back what it reserved.
+            assert.equal(gate.reservedBytes, 0);
+            assert.equal(gate.stagingObjectCount, 0);
         } finally {
             await fs.rm(dir, { recursive: true, force: true });
         }

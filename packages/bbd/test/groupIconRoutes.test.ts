@@ -800,7 +800,7 @@ test("SET group icon closes an authenticated open RCS upload before EOF or uploa
     }
 });
 
-test("SET group icon contains deferred-manifest and slot release failures without changing a successful response", async () => {
+test("SET group icon contains deferred-reservation and slot release failures without changing a successful response", async () => {
     const stagingDir = tmpDir();
     const capture = makeGroupIconLogCapture();
     const uploadGate = new CleanupFailureGate(privateGroupIconError("ENOSPC"), privateGroupIconError("EIO"));
@@ -833,11 +833,11 @@ test("SET group icon contains deferred-manifest and slot release failures withou
             {
                 level: "warn",
                 message:
-                    "group-icon: cleanup failed; operation=defer-manifest; outcome=reconcile-later; code=ENOSPC errno=5"
+                    "group-icon: cleanup failed; operation=defer-reservation; outcome=retained; code=ENOSPC errno=5"
             },
             {
                 level: "warn",
-                message: "group-icon: cleanup failed; operation=release-slot; outcome=reconcile-later; code=EIO errno=5"
+                message: "group-icon: cleanup failed; operation=release-slot; outcome=unknown; code=EIO errno=5"
             }
         ]);
     } finally {

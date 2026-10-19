@@ -430,6 +430,23 @@ test("legacy buffered attachments use the secure deferred staging lifecycle", as
         assert.deepEqual(swept, { removed: 1, failed: 0 });
         assert.equal(fs.existsSync(preservedDirectory), false);
         assert.equal(gate.reservedBytes, 0);
+
+        // A discard whose folder cannot be removed still gives back its bytes and its slot. The folder
+        // stays for the age-based sweep.
+        const stuck = await stager.stage("stuck.bin", Buffer.from("stuck"));
+        assert.equal(gate.reservedBytes, Buffer.byteLength("stuck"));
+        const stuckDirectory = path.dirname(stuck.filePath);
+        const strayPath = path.join(stuckDirectory, ".DS_Store");
+        fs.writeFileSync(strayPath, "finder");
+        await assert.rejects(() => stuck.discard());
+        assert.equal(fs.existsSync(stuckDirectory), true, "the folder that could not be removed stays");
+        assert.equal(fs.readFileSync(strayPath, "utf8"), "finder");
+        assert.equal(gate.reservedBytes, 0);
+        assert.equal(gate.stagingObjectCount, 0);
+        // The gate has only one slot, so this stage succeeds only if the failed discard returned it.
+        const next = await stager.stage("next.bin", Buffer.from("next"));
+        await next.discard();
+        assert.equal(gate.reservedBytes, 0);
     } finally {
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
@@ -1050,6 +1067,21 @@ test("a failed folder check in set-path or defer answers a retryable 503 and cha
         fs.rmSync(strayPath);
         await reservation.markDeferred();
         assert.equal(reservation.deferred, true);
+
+        // A deferral that fails its folder check gives the bytes back at once: nothing else would. The
+        // folder and its stray item stay for the age-based sweep.
+        const fresh = await gate.reserveStaging(stagingDir, 10);
+        assert.equal(gate.reservedBytes, 20);
+        assert.equal(gate.stagingObjectCount, 2);
+        const deferralPath = path.join(stagingDir, "gator-upload-deferral-check");
+        const deferralStrayPath = path.join(deferralPath, ".DS_Store");
+        fs.mkdirSync(deferralPath);
+        fs.writeFileSync(path.join(deferralPath, "photo.jpg"), Buffer.alloc(10));
+        fs.writeFileSync(deferralStrayPath, "finder");
+        await assert.rejects(() => gate.deferReservationUntilCleanup(deferralPath, fresh), retryableCheckFailure);
+        assert.equal(gate.reservedBytes, 10, "the failed deferral released its bytes");
+        assert.equal(gate.stagingObjectCount, 1, "the failed deferral released its staging object");
+        assert.equal(fs.readFileSync(deferralStrayPath, "utf8"), "finder", "the stray item is untouched");
     } finally {
         await reservation.release();
         fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -3577,9 +3609,10 @@ test("RCS preparation handoff rejects a replacement at the staged pathname", { t
             routeLogger.calls.some(call => call.message.includes("preparation handoff failed"))
         );
         assert.equal(uploadGate.deferCalls, 0, "identity failure happens before the path-keyed deferral");
-        assert.equal(uploadGate.reservedBytes, 3, "the original durable reservation remains charged");
+        assert.equal(uploadGate.reservedBytes, 0, "the bytes are released; the replacement is never adopted");
+        assert.equal(uploadGate.stagingObjectCount, 0);
         assert.equal(fs.readFileSync(replacementCanary, "utf8"), "replacement");
-        assert.equal(fs.existsSync(quarantinedPath), true, "the original inode is also preserved for reconciliation");
+        assert.equal(fs.existsSync(quarantinedPath), true, "the original inode is also preserved");
         assert.equal(calls.length, 0, "late raw settlement cannot dispatch");
         assert.equal(rcsMediaDispatchGate.active, 0, "media capacity follows raw settlement, not cleanup success");
     } finally {
@@ -4796,7 +4829,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             '"upload staging check passed; attachment sends resumed"',
             "`attachment RCS preparation cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`",
             "`attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`",
-            "`attachment RCS preparation handoff failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`",
+            "`attachment RCS preparation handoff failed; reservation=released; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background send failed; retryable=${retryable}; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background completion failed; ${formatSafeErrorMetadata(error)}`",

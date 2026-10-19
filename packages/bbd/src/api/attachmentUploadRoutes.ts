@@ -1205,16 +1205,26 @@ export class UploadConcurrencyGate {
         return reservation;
     }
 
-    /** Hold a successful iMessage upload's bytes until its deferred staging directory is deleted. */
+    /**
+     * Hold a successful iMessage handoff's bytes until its folder is deleted. If the handoff cannot be
+     * recorded, release the bytes now and rethrow: the folder still waits for the age-based sweep,
+     * which is the only code that deletes handed-off folders.
+     */
     async deferReservationUntilCleanup(stagingPath: string, reservation: UploadStagingReservation): Promise<void> {
-        const key = await canonicalizeDirectChildPath(stagingPath);
-        const previous = this.#deferredReleases.get(key);
-        if (previous) await previous();
-        if (!reservation.deferred) {
-            await reservation.setStagingPath(key);
-            await reservation.markDeferred();
+        try {
+            const key = await canonicalizeDirectChildPath(stagingPath);
+            const previous = this.#deferredReleases.get(key);
+            if (previous) await previous();
+            if (!reservation.deferred) {
+                await reservation.setStagingPath(key);
+                await reservation.markDeferred();
+            }
+            this.#deferredReleases.set(key, async () => await reservation.release());
+        } catch (error) {
+            // A replacement gate's release may itself fail; it must not hide why the deferral failed.
+            await reservation.release().catch(() => {});
+            throw error;
         }
-        this.#deferredReleases.set(key, async () => await reservation.release());
     }
 
     /** Called only after `fs.rm` succeeds for a deferred staging directory. */
@@ -1524,8 +1534,8 @@ function transferRcsPreparationCleanup(
                     `attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`
                 )
             );
-            // Re-verify and durably bind the original directory identity before the path-keyed gate
-            // can observe it. A replacement at the same pathname therefore fails closed here.
+            // Re-check the original folder before the path-keyed gate can see it, so a replacement at
+            // the same path fails here and is never adopted.
             await reservation.markDeferred();
             await uploadGate.deferReservationUntilCleanup(stagingDirectory.path, reservation);
             return;
@@ -1533,13 +1543,16 @@ function transferRcsPreparationCleanup(
         await reservation.release();
     };
     const continuation = preparation.then(cleanup, cleanup);
-    void continuation.catch(error =>
+    void continuation.catch(async error => {
+        // Nothing else will release these bytes now. A folder that is still this upload's waits for
+        // the age-based sweep; a replacement at the same path is never adopted.
+        await reservation.release().catch(() => {});
         logSafely(() =>
             logger.warn(
-                `attachment RCS preparation handoff failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`
+                `attachment RCS preparation handoff failed; reservation=released; ${formatSafeErrorMetadata(error)}`
             )
-        )
-    );
+        );
+    });
 }
 
 class ReservedUploadWriter extends Writable {
@@ -1799,8 +1812,13 @@ export class SecureBufferedAttachmentStager implements AttachmentStager {
                 },
                 preserve: async (): Promise<void> => {
                     if (preserved) return;
-                    if (!prepared) throw new Error("attachment staging was not prepared for compatibility handoff");
                     try {
+                        if (!prepared) {
+                            // Unreachable from today's callers, which always prepare first. Give the bytes back
+                            // so a caller mistake cannot hold them until restart; the folder waits for the sweep.
+                            await ownedReservation.release().catch(() => {});
+                            throw new Error("attachment staging was not prepared for compatibility handoff");
+                        }
                         await this.#gate.deferReservationUntilCleanup(ownedDirectory.path, ownedReservation);
                         preserved = true;
                     } finally {
@@ -1811,9 +1829,15 @@ export class SecureBufferedAttachmentStager implements AttachmentStager {
                     if (preserved) return;
                     try {
                         await removeSecureStagingDirectory(root, ownedDirectory);
-                        await ownedReservation.release();
                     } finally {
-                        await releaseOwnedSlot();
+                        // Release even if the folder stays: nothing else would release these bytes, and a
+                        // folder that is left behind waits for the age-based sweep. The slot is returned even
+                        // if a replacement gate's release throws.
+                        try {
+                            await ownedReservation.release();
+                        } finally {
+                            await releaseOwnedSlot();
+                        }
                     }
                 }
             };
