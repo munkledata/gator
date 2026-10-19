@@ -1761,6 +1761,35 @@ test("legacy JSON attachment staging reports stable capacity and disk-space erro
             await fs.rm(dir, { recursive: true, force: true });
         }
     });
+
+    await t.test("own folder fails its safety check", async () => {
+        /** Leaves a Finder .DS_Store beside each staged file, before the handoff re-checks the folder. */
+        class StrayFileStager extends SecureBufferedAttachmentStager {
+            override async stage(name: string, data: Buffer) {
+                const lease = await super.stage(name, data);
+                await fs.writeFile(path.join(path.dirname(lease.filePath), ".DS_Store"), "finder");
+                return lease;
+            }
+        }
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-json-staging-own-folder-"));
+        const gate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1024,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        try {
+            const response = await run(new StrayFileStager(dir, gate));
+            assert.equal(response.status, 503);
+            assert.equal(response.error?.type, "staging_check_failed");
+            assert.equal(response.error?.retryable, true);
+            // The gate's own wording is not on the operation's public list, so only the fixed label shows.
+            assert.equal(response.error?.message, "Service Unavailable");
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
 });
 
 test("send-contact dedups a retried tempGuid — the card is sent once", async () => {

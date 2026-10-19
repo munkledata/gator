@@ -17,9 +17,11 @@ import {
     UploadConcurrencyGate,
     type UploadStagingReservation
 } from "../src/api/attachmentUploadRoutes";
+import { composeAttachmentWrites } from "../src/api/composeAttachmentWrites";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
 import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
+import type { MessageSender } from "../src/messaging/MessageSender";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import { composeSendIdempotency } from "../src/messaging/composeSendIdempotency";
 import { HelperIMessageGroupPhotoSender } from "../src/private-api/IMessageGroupPhotoSender";
@@ -1581,6 +1583,82 @@ test("SET group icon shares a bounded upload slot and releases it after success"
         transport.release();
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("the composed stager, attachment route and group-photo route share one upload gate", async () => {
+    const stagingDir = tmpDir();
+    const ledgerDirectory = tmpDir();
+    const attachmentWrites = composeAttachmentWrites({
+        stagingDirectory: stagingDir,
+        uploadConcurrency: 1,
+        uploadTimeoutMs: 60_000,
+        logger
+    });
+    const idempotency = new IdempotencyCache<unknown>({
+        persistence: new SqliteIdempotencyStore(path.join(ledgerDirectory, "group-photo-idempotency.db"), () => true)
+    });
+    const transport = new FakeTransport();
+    const app = Fastify();
+    app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
+    attachmentWrites.mountRoutes(app, {
+        // Never used: the attachment route answers before reading the body while the only slot is taken.
+        sender: {} as unknown as MessageSender,
+        rcsSender: null,
+        rcsActive: () => false,
+        idempotency,
+        auth: { password: "pw" },
+        groupPhoto: new HelperIMessageGroupPhotoSender(transport, true),
+        chatReader: {
+            getChatByGuid: guid => ({ ROWID: 1, guid, service_name: "iMessage", style: 43 }),
+            getParticipants: () =>
+                new Map([
+                    [
+                        1,
+                        [
+                            { id: "+15550000001", service: "iMessage" },
+                            { id: "+15550000002", service: "iMessage" }
+                        ]
+                    ]
+                ])
+        }
+    });
+    const sendIcon = () =>
+        app.inject({
+            method: "POST",
+            url: url("shared-gate"),
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: VALID_PNG })
+        });
+    try {
+        await app.ready();
+        // The stager takes the only slot, as a contact card or a scheduled photo would.
+        const held = await attachmentWrites.stager.stage("held.jpg", Buffer.from("held-photo"));
+        try {
+            const attachment = await app.inject({
+                method: "POST",
+                url: "/api/v1/message/attachment/upload",
+                headers: MULTIPART_HEADERS,
+                payload: multipartBody({}, { name: "photo.png", mime: "image/png", data: VALID_PNG })
+            });
+            assert.equal(attachment.statusCode, 503);
+            assert.equal(attachment.json().error.type, "upload_busy");
+            const busyIcon = await sendIcon();
+            assert.equal(busyIcon.statusCode, 503);
+            assert.equal(busyIcon.json().error.type, "upload_busy");
+            assert.equal(transport.sends, 0);
+        } finally {
+            await held.discard();
+        }
+
+        const icon = await sendIcon();
+        assert.equal(icon.statusCode, 200, "the slot the stager gave back is the one the group-photo route takes");
+        assert.equal(transport.sends, 1);
+    } finally {
+        await app.close();
+        idempotency.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+        fs.rmSync(ledgerDirectory, { recursive: true, force: true });
     }
 });
 

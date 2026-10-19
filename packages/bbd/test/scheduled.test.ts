@@ -11,7 +11,11 @@ import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledM
 import { composeScheduledMessages } from "../src/scheduled/composeScheduledMessages";
 import { buildScheduledOperations } from "../src/api/operations/scheduledOperations";
 import { executeOperation } from "../src/api/execute";
-import { UploadStagingError } from "../src/api/attachmentUploadRoutes";
+import {
+    SecureBufferedAttachmentStager,
+    UploadConcurrencyGate,
+    UploadStagingError
+} from "../src/api/attachmentUploadRoutes";
 import { MessageDispatchError, MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
@@ -2957,6 +2961,41 @@ test("a scheduled attachment waits while uploads are busy and is sent on the nex
     assert.equal((await store.get(id))!.status, "sent");
     assert.deepEqual(handoffs, ["/test-secure-staging/photo.jpg"]);
     assertReviewedSchedulerLogs(capture, [{ level: "warn", message: SCHEDULED_BUSY_WARNING }]);
+});
+
+test("a scheduled attachment waits while the real upload gate is full, then is sent once", async () => {
+    const { store, id, handoffs, sender } = await dueNarrowAttachment();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-scheduled-full-gate-"));
+    const gate = new UploadConcurrencyGate({
+        maxConcurrent: 2,
+        minFreeBytes: 0,
+        statDiskAvailableBytes: async () => 1024 * 1024
+    });
+    const capture = makeSchedulerLogCapture();
+    const scheduler = new Scheduler(store, sender, capture.logger, {
+        now: () => 5000,
+        idempotency: new IdempotencyCache<unknown>({ now: () => 5000 }),
+        attachmentStager: new SecureBufferedAttachmentStager(dir, gate),
+        isExistingOneToOneIMessageChat: guid => guid === NARROW_CHAT
+    });
+    // Two other uploads hold both slots.
+    const heldSlots = [await gate.tryAcquire(dir), await gate.tryAcquire(dir)];
+    try {
+        assert.equal(heldSlots.filter(Boolean).length, 2);
+        assert.equal(await scheduler.tick(), 0);
+        assert.equal((await store.get(id))!.status, "pending", "a full gate makes the due message wait");
+        assert.deepEqual(handoffs, [], "nothing reached Messages");
+
+        for (const release of heldSlots) await release?.();
+        assert.equal(await scheduler.tick(), 1);
+        assert.equal((await store.get(id))!.status, "sent");
+        assert.equal(handoffs.length, 1, "sent exactly once");
+        assert.equal(gate.reservedBytes, 4, "the handed-off photo stays reserved until its folder is swept");
+        assertReviewedSchedulerLogs(capture, [{ level: "warn", message: SCHEDULED_BUSY_WARNING }]);
+    } finally {
+        for (const release of heldSlots) await release?.();
+        await fs.rm(dir, { recursive: true, force: true });
+    }
 });
 
 test("a scheduled attachment that stays busy for two ticks warns once, then is sent", async () => {
