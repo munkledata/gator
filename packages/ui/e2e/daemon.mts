@@ -71,6 +71,14 @@ class E2ePermissions extends MacPermissions {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-e2e-"));
+// The Messages and FaceTime containers come from this throwaway home rather than the real one:
+// Gator's upload staging folder and the helpers' socket and handshake files belong inside them.
+// Socket paths here would be longer than macOS allows, which does not matter: this daemon never
+// admits a helper, so no socket is made.
+const privateApiHomeDir = path.join(dir, "private-api-home");
+for (const bundleId of ["com.apple.MobileSMS", "com.apple.FaceTime"]) {
+    fs.mkdirSync(path.join(privateApiHomeDir, "Library", "Containers", bundleId, "Data"), { recursive: true });
+}
 const statsFixture = createStatsChatDbFixture(dir);
 
 const attachmentFixture = process.env.GATOR_E2E_SETUP_DAEMON === "1"
@@ -101,6 +109,7 @@ const cloudflareDdnsFetch: DdnsFetch = async (url, init) => {
 };
 const running = await startBbdBackend({
     userDataPath: dir,
+    privateApiHomeDir,
     messagesDir: statsFixture.messagesDir,
     chatDbPath: statsFixture.chatDbPath,
     port: E2E_PORT,
