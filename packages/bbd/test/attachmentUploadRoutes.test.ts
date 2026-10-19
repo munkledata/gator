@@ -320,9 +320,9 @@ function successfulRcsResponseForCall(call: { body: Record<string, unknown> } | 
 
 interface UploadGateHooks {
     onReserve?: (directory: string) => Promise<void> | void;
-    finishManifest?: () => Promise<void> | void;
-    releaseManifest?: () => Promise<void> | void;
-    deferManifest?: (stagingPath: string) => Promise<void> | void;
+    finishReservation?: () => Promise<void> | void;
+    releaseReservation?: () => Promise<void> | void;
+    deferReservation?: (stagingPath: string) => Promise<void> | void;
     releaseSlot?: () => Promise<void> | void;
 }
 
@@ -360,11 +360,11 @@ class HookedUploadGate extends UploadConcurrencyGate {
                 deferred = true;
             },
             finish: async () => {
-                await this.#hooks.finishManifest?.();
+                await this.#hooks.finishReservation?.();
                 reservedBytes = writtenBytes;
             },
             release: async () => {
-                await this.#hooks.releaseManifest?.();
+                await this.#hooks.releaseReservation?.();
                 reservedBytes = 0;
                 writtenBytes = 0;
             }
@@ -387,7 +387,7 @@ class HookedUploadGate extends UploadConcurrencyGate {
         stagingPath: string,
         _reservation: UploadStagingReservation
     ): Promise<void> {
-        await this.#hooks.deferManifest?.(stagingPath);
+        await this.#hooks.deferReservation?.(stagingPath);
     }
 
     override async noteStagingPathCleaned(_stagingPath: string): Promise<void> {}
@@ -3192,7 +3192,7 @@ test(
         let finishCalls = 0;
         let abortedDuringFinish = false;
         const uploadGate = new HookedUploadGate({
-            finishManifest: async () => {
+            finishReservation: async () => {
                 finishCalls += 1;
                 finishActive = true;
                 try {
@@ -4616,7 +4616,7 @@ test("attachment upload cleanup and slot failures retain behavior without leakin
     fs.mkdirSync(stagingDir);
     const routeLogger = new CapturingLogger();
     const uploadGate = new HookedUploadGate({
-        releaseManifest: () => {
+        releaseReservation: () => {
             throw hostileUploadError("EACCES", UPLOAD_PRIVATE_CANARIES.manifest);
         },
         releaseSlot: () => {
@@ -4691,7 +4691,7 @@ test("unknown helper outcome and deferral failure logs omit helper and staging d
     const routeLogger = new CapturingLogger();
     const transport = new HostileOutcomeTransport();
     const uploadGate = new HookedUploadGate({
-        deferManifest: stagingPath => {
+        deferReservation: stagingPath => {
             throw hostileUploadError("EIO", `${stagingPath}/${UPLOAD_PRIVATE_CANARIES.manifest}`);
         }
     });

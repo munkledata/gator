@@ -163,7 +163,7 @@ class BlockingTransport extends FakeTransport {
 
 class CleanupFailureGate extends UploadConcurrencyGate {
     constructor(
-        readonly manifestFailure: Error,
+        readonly releaseFailure: Error,
         readonly slotFailure: Error
     ) {
         super(1);
@@ -183,7 +183,7 @@ class CleanupFailureGate extends UploadConcurrencyGate {
         declaredContentLength?: number
     ): Promise<UploadStagingReservation> {
         const reservation = await super.reserveStaging(directory, declaredContentLength);
-        const manifestFailure = this.manifestFailure;
+        const releaseFailure = this.releaseFailure;
         return {
             get reservedBytes() {
                 return reservation.reservedBytes;
@@ -201,7 +201,7 @@ class CleanupFailureGate extends UploadConcurrencyGate {
             finish: async () => await reservation.finish(),
             async release() {
                 await reservation.release();
-                throw manifestFailure;
+                throw releaseFailure;
             }
         };
     }
