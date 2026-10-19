@@ -1,4 +1,4 @@
-import { mock, test } from "node:test";
+import { after, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -47,10 +47,20 @@ const NOOP_AUTO_START_RECONCILER: NonNullable<BackendOptions["autoStartReconcile
     status: () => ({ configuredMethod: "unset", state: "disabled_next_login" })
 };
 
+// A throwaway home for the Messages and FaceTime containers, so no smoke test touches the real ones:
+// Gator's upload staging folder and the helpers' socket and handshake files belong inside them. It is
+// in /tmp, like the other test homes in this file, because macOS caps socket paths at about 104 bytes.
+const SMOKE_PRIVATE_API_HOME = fs.mkdtempSync(path.join("/tmp", "bbd-smoke-home-"));
+for (const bundleId of ["com.apple.MobileSMS", "com.apple.FaceTime"]) {
+    fs.mkdirSync(path.join(SMOKE_PRIVATE_API_HOME, "Library", "Containers", bundleId, "Data"), { recursive: true });
+}
+after(() => fs.rmSync(SMOKE_PRIVATE_API_HOME, { recursive: true, force: true }));
+
 /** Keep every real-composition smoke test inside its declared temporary host boundaries. */
 const startBbdBackend = (options: BackendOptions = {}) =>
     startProductionBbdBackend({
         ...options,
+        privateApiHomeDir: options.privateApiHomeDir ?? SMOKE_PRIVATE_API_HOME,
         autoStartReconciler: options.autoStartReconciler ?? NOOP_AUTO_START_RECONCILER
     });
 
@@ -471,7 +481,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             path.join(fs.realpathSync(dir), "FindMyKeys"),
             path.join(fs.realpathSync(dir), "cache", "private-temp"),
             path.join(
-                os.homedir(),
+                SMOKE_PRIVATE_API_HOME,
                 "Library",
                 "Containers",
                 "com.apple.MobileSMS",
@@ -2020,6 +2030,7 @@ test("tunnel-provider alias remains projection-only until a canonical save and r
         running = await startBbdBackend({
             userDataPath: dir,
             messagesDir: path.join(dir, "no-messages"),
+            privateApiHomeDir: hostHome,
             port: 0,
             password,
             localAuthToken,
@@ -2159,6 +2170,7 @@ test("tunnel-provider alias remains projection-only until a canonical save and r
         running = await startBbdBackend({
             userDataPath: dir,
             messagesDir: path.join(dir, "no-messages"),
+            privateApiHomeDir: hostHome,
             port: 0,
             password,
             localAuthToken,
@@ -2325,6 +2337,7 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
         running = await startBbdBackend({
             userDataPath: dir,
             messagesDir: path.join(dir, "no-messages"),
+            privateApiHomeDir: hostHome,
             port: 0,
             password,
             localAuthToken,
@@ -2976,6 +2989,7 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
         running = await startBbdBackend({
             userDataPath: dir,
             messagesDir: path.join(dir, "no-messages"),
+            privateApiHomeDir: hostHome,
             port: 0,
             password,
             localAuthToken,
@@ -3186,6 +3200,7 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         running = await startBbdBackend({
             userDataPath: dir,
             messagesDir: path.join(dir, "no-messages"),
+            privateApiHomeDir: hostHome,
             port: 0,
             password,
             localAuthToken,
@@ -3395,6 +3410,7 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         running = await startBbdBackend({
             userDataPath: dir,
             messagesDir: path.join(dir, "no-messages"),
+            privateApiHomeDir: hostHome,
             port: 0,
             password,
             localAuthToken,
