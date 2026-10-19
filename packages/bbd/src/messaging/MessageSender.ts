@@ -356,7 +356,8 @@ export class MessageSender {
         } finally {
             if (!preserve) {
                 // Cleanup is best-effort and may never replace the dispatch classification. A folder
-                // that cannot be removed now is deleted later by the age-based sweep.
+                // that cannot be removed now is left for the age-based sweep, which deletes it once it
+                // passes its safety check.
                 await staged
                     .discard()
                     .catch(error =>
