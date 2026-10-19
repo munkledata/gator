@@ -1662,6 +1662,45 @@ test("the composed stager, attachment route and group-photo route share one uplo
     }
 });
 
+test("the composed sweeper frees a handed-off upload's space on the gate the stager uses", async t => {
+    const stagingDir = tmpDir();
+    const attachmentWrites = composeAttachmentWrites({
+        stagingDirectory: stagingDir,
+        uploadConcurrency: 1,
+        uploadTimeoutMs: 60_000,
+        logger
+    });
+    // These spies still run the real methods, and each recorded call keeps the gate it ran on.
+    const deferCalls = t.mock.method(UploadConcurrencyGate.prototype, "deferReservationUntilCleanup");
+    const missingCalls = t.mock.method(UploadConcurrencyGate.prototype, "releaseMissingDeferredPaths");
+    try {
+        // A sent JSON attachment is prepared, then preserved for Messages, so its bytes stay reserved.
+        const lease = await attachmentWrites.stager.stage("handed-off.jpg", Buffer.from("handed-off"));
+        await lease.prepareForHandoff();
+        await lease.preserve();
+        assert.equal(deferCalls.mock.callCount(), 1);
+        const gate = deferCalls.mock.calls[0]?.this;
+        assert.ok(gate instanceof UploadConcurrencyGate);
+        assert.equal(gate.stagingObjectCount, 1);
+        assert.equal(gate.reservedBytes, Buffer.byteLength("handed-off"));
+
+        // Only the sweeper can notice a handed-off folder that a person deleted by hand.
+        fs.rmSync(path.dirname(lease.filePath), { recursive: true, force: true });
+        // start() runs one sweep before it sets its timer.
+        await attachmentWrites.sweeperService.start();
+        await attachmentWrites.sweeperService.stop?.();
+
+        assert.ok(missingCalls.mock.callCount() >= 1, "the composed sweeper looked for deleted folders");
+        for (const call of missingCalls.mock.calls) {
+            assert.strictEqual(call.this, gate, "the sweeper checks the gate the stager handed the upload to");
+        }
+        assert.equal(gate.stagingObjectCount, 0);
+        assert.equal(gate.reservedBytes, 0, "the sweeper gave the handed-off space back");
+    } finally {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
 /**
  * One stalled group-icon upload with the given deadline. Returns false when the deadline ran out
  * before the route started staging the file; otherwise checks the timeout cleanup and returns true.
