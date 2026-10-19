@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { constants as fsConstants, type BigIntStats, type Dir, type Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -173,7 +172,7 @@ const DEFAULT_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 const MIN_STAGING_SWEEP_AGE_MS = 15 * 60 * 1000;
 const STAGING_SWEEP_SAFETY_MS = 5 * 60 * 1000;
 
-/** Maximum aggregate bytes reserved by every daemon process sharing the staging directory. */
+/** Maximum bytes all of this daemon's uploads may reserve in staging at once. */
 export const DEFAULT_STAGING_QUOTA_BYTES = 4 * 1024 * 1024 * 1024;
 /** Always leave at least 1 GiB available on the filesystem that owns the staging directory. */
 export const DEFAULT_MIN_STAGING_FREE_BYTES = 1 * 1024 * 1024 * 1024;
@@ -185,26 +184,17 @@ const DEFAULT_STAGING_RESERVATION_CHUNK_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_STAGING_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 /** One cleanup tick/request handles a finite number of directories without parallel rm fan-out. */
 export const DEFAULT_STAGING_SWEEP_BATCH_SIZE = 64;
-/** Coordination waits fail closed instead of allowing an upload request to hang indefinitely. */
-const DEFAULT_STAGING_LOCK_TIMEOUT_MS = 5_000;
-/** Filesystem capacity probes are also bounded while the kernel capacity lock is held. */
+/** A free-space check that takes longer fails with a retryable 503 instead of stalling the capacity queue. */
 const DEFAULT_STAGING_CHECK_TIMEOUT_MS = 5_000;
-/** Longer than the maximum body deadline plus its sweep safety margin. */
-const DEFAULT_STAGING_RESERVATION_STALE_MS =
-    DEFAULT_UPLOAD_TIMEOUT_MS + STAGING_SWEEP_SAFETY_MS + DEFAULT_STAGING_SWEEP_INTERVAL_MS;
+/**
+ * Longer than any upload can hold a slot on purpose: the longest body deadline, its sweep margin and
+ * one sweep tick (40 minutes).
+ */
+const UPLOAD_SLOT_EXPIRY_MS = DEFAULT_UPLOAD_TIMEOUT_MS + STAGING_SWEEP_SAFETY_MS + DEFAULT_STAGING_SWEEP_INTERVAL_MS;
 
-export const STAGING_COORDINATION_DIRECTORY = ".gator-staging-reservations";
-export const STAGING_CAPACITY_LOCK_FILE = "capacity.lock";
-const RESERVATION_FILE_RE =
-    /^reservation-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.json$/i;
-const SLOT_FILE_RE = /^slot-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.json$/i;
-const LOCK_AUXILIARY_FILE_RE =
-    /^candidate-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.lock$/i;
-const LOCKF_PATH = "/usr/bin/lockf";
 // Darwin's O_NOFOLLOW_ANY rejects symlinks in every path component. Node 24 exposes O_NOFOLLOW
 // but not this macOS SDK flag, so use the documented numeric value on Darwin only.
 const MACOS_O_NOFOLLOW_ANY = 0x20000000;
-const PRIVATE_JSON_MAX_BYTES = 64 * 1024;
 /** Fixed wire values: a thrown subclass may replace its own public-looking fields at runtime. */
 const IDEMPOTENCY_OUTCOME_UNKNOWN_TYPE = "idempotency_outcome_unknown";
 const IDEMPOTENCY_OUTCOME_UNKNOWN_MESSAGE =
@@ -226,10 +216,8 @@ export interface UploadConcurrencyGateOptions {
     reservationChunkBytes?: number;
     /** Injectable `statfs` seam for deterministic low-space tests. */
     statDiskAvailableBytes?: StagingDiskAvailableBytes;
-    /** Test seams; production uses bounded conservative defaults. */
-    capacityLockTimeoutMs?: number;
+    /** Test seam; production uses the bounded default. */
     stagingCheckTimeoutMs?: number;
-    staleReservationMs?: number;
 }
 
 export type UploadStagingErrorType =
@@ -263,7 +251,10 @@ export interface UploadStagingReservation {
     noteWritten(byteLength: number): void;
     /** Associate the reservation with the exact, prefix-validated staging directory before writing. */
     setStagingPath(stagingPath: string): Promise<void>;
-    /** Persist legacy async iMessage ownership before entering compatibility dispatch. */
+    /**
+     * Mark the upload as handed off to Messages after re-checking its folder; its bytes then stay
+     * reserved until the folder is deleted.
+     */
     markDeferred(): Promise<void>;
     finish(): Promise<void>;
     release(): Promise<void>;
@@ -387,82 +378,6 @@ async function openVerifiedDirectory(
     }
 }
 
-interface DirectoryEntrySnapshot {
-    readonly name: string;
-    readonly isFile: boolean;
-    readonly isDirectory: boolean;
-    readonly isSymbolicLink: boolean;
-}
-
-async function snapshotMatchingDirectoryEntries(
-    directoryPath: string,
-    expected: StagingPathIdentity | undefined,
-    description: string,
-    matches: (name: string) => boolean
-): Promise<DirectoryEntrySnapshot[]> {
-    const opened = await openVerifiedDirectory(directoryPath, expected, description);
-    const entries: DirectoryEntrySnapshot[] = [];
-    let directory: Dir | undefined;
-    let primaryFailure: unknown;
-    let primaryFailed = false;
-    try {
-        directory = await fs.opendir(directoryPath, { bufferSize: 1 });
-        while (true) {
-            const entry = await directory.read();
-            if (!entry) break;
-            if (!matches(entry.name)) continue;
-            entries.push({
-                name: entry.name,
-                isFile: entry.isFile(),
-                isDirectory: entry.isDirectory(),
-                isSymbolicLink: entry.isSymbolicLink()
-            });
-        }
-    } catch (error) {
-        primaryFailure = error;
-        primaryFailed = true;
-    }
-    if (directory) {
-        try {
-            await directory.close();
-        } catch (error) {
-            if (!primaryFailed) {
-                primaryFailure = error;
-                primaryFailed = true;
-            }
-        }
-    }
-    if (!primaryFailed) {
-        let rechecked: Awaited<ReturnType<typeof openVerifiedDirectory>> | undefined;
-        try {
-            rechecked = await openVerifiedDirectory(directoryPath, opened.identity, description);
-        } catch (error) {
-            primaryFailure = error;
-            primaryFailed = true;
-        }
-        if (rechecked) {
-            try {
-                await rechecked.handle.close();
-            } catch (error) {
-                if (!primaryFailed) {
-                    primaryFailure = error;
-                    primaryFailed = true;
-                }
-            }
-        }
-    }
-    try {
-        await opened.handle.close();
-    } catch (error) {
-        if (!primaryFailed) {
-            primaryFailure = error;
-            primaryFailed = true;
-        }
-    }
-    if (primaryFailed) throw primaryFailure;
-    return entries;
-}
-
 /**
  * Resolve accepted parent aliases (notably macOS `/var` -> `/private/var`) once, then use the
  * canonical root for O_NOFOLLOW_ANY operations. The configured final component itself may never
@@ -492,14 +407,6 @@ export async function prepareSecureStagingRoot(directory: string): Promise<Secur
 export async function assertSecureRootIdentity(root: SecureStagingRoot): Promise<void> {
     const opened = await openVerifiedDirectory(root.path, root.identity, "upload staging root");
     await opened.handle.close();
-}
-
-async function prepareCoordinatedStagingRoot(directory: string): Promise<SecureStagingRoot> {
-    try {
-        return await prepareSecureStagingRoot(directory);
-    } catch {
-        throw new UploadStagingError("staging_check_failed", "upload staging root is unsafe or unavailable");
-    }
 }
 
 function safeChildPath(root: SecureStagingRoot, value: string): string {
@@ -620,113 +527,6 @@ export async function touchSecureStagingDirectory(
     await assertSecureRootIdentity(root);
 }
 
-interface StagingOwnerRecord {
-    version: 1;
-    ownerId: string;
-    pid: number;
-    createdAt: number;
-}
-
-interface StagingReservationRecord extends StagingOwnerRecord {
-    kind: "reservation";
-    reservedBytes: number;
-    updatedAt: number;
-    lifecycle?: "receiving" | "deferred";
-    stagingPath?: string;
-    stagingIdentity?: StagingPathIdentity;
-}
-
-interface StagingSlotRecord extends StagingOwnerRecord {
-    kind: "slot";
-    updatedAt: number;
-}
-
-interface StagingLockFileRecord extends StagingOwnerRecord {
-    kind: "capacity-lock-file";
-}
-
-function coordinationDirectory(directory: string): string {
-    return path.join(directory, STAGING_COORDINATION_DIRECTORY);
-}
-
-async function ensureCoordinationDirectory(root: SecureStagingRoot): Promise<string> {
-    await assertSecureRootIdentity(root);
-    const ledger = coordinationDirectory(root.path);
-    try {
-        await fs.mkdir(ledger, { mode: 0o700 });
-    } catch (error) {
-        if (!isErrno(error, "EEXIST")) throw error;
-    }
-    const opened = await openVerifiedDirectory(ledger, undefined, "upload staging coordination directory");
-    try {
-        await opened.handle.chmod(0o700);
-    } finally {
-        await opened.handle.close();
-    }
-    await assertSecureRootIdentity(root);
-    return ledger;
-}
-
-async function writeExclusivePrivateFile(filePath: string, contents: string): Promise<void> {
-    const handle = await fs.open(
-        filePath,
-        noFollowFlags(fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL),
-        0o600
-    );
-    try {
-        await handle.writeFile(contents, "utf8");
-    } finally {
-        await handle.close();
-    }
-}
-
-async function writePrivateJsonAtomically(root: SecureStagingRoot, filePath: string, value: unknown): Promise<void> {
-    if (!validOwnerRecord(value)) throw new Error("staging coordination record has an invalid owner");
-    const ledgerPath = path.dirname(filePath);
-    const ledger = await openVerifiedDirectory(ledgerPath, undefined, "upload staging coordination directory");
-    const temporaryPath = path.join(ledgerPath, `candidate-${value.ownerId}.lock`);
-    try {
-        await assertSecureRootIdentity(root);
-        try {
-            await writeExclusivePrivateFile(temporaryPath, JSON.stringify(value));
-        } catch (error) {
-            if (!isErrno(error, "EEXIST")) throw error;
-            const existing = await readJson(temporaryPath);
-            if (!validOwnerRecord(existing) || existing.ownerId !== value.ownerId) throw error;
-            await fs.rm(temporaryPath, { force: true });
-            await writeExclusivePrivateFile(temporaryPath, JSON.stringify(value));
-        }
-        const recheckedLedger = await openVerifiedDirectory(
-            ledgerPath,
-            ledger.identity,
-            "upload staging coordination directory"
-        );
-        await recheckedLedger.handle.close();
-        await fs.rename(temporaryPath, filePath);
-        await assertSecureRootIdentity(root);
-    } finally {
-        await ledger.handle.close();
-        await fs.rm(temporaryPath, { force: true }).catch(() => {});
-    }
-}
-
-const isUnknownRecord = (value: unknown): value is Record<string, unknown> =>
-    value !== null && typeof value === "object";
-
-function validOwnerRecord(value: unknown): value is StagingOwnerRecord & Record<string, unknown> {
-    if (!isUnknownRecord(value)) return false;
-    const record = value;
-    return (
-        record.version === 1 &&
-        typeof record.ownerId === "string" &&
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.ownerId) &&
-        Number.isSafeInteger(record.pid) &&
-        Number(record.pid) > 0 &&
-        Number.isSafeInteger(record.createdAt) &&
-        Number(record.createdAt) >= 0
-    );
-}
-
 function safeStagingPath(directory: string, value: unknown): string | undefined {
     if (typeof value !== "string") return undefined;
     const base = path.resolve(directory);
@@ -735,42 +535,6 @@ function safeStagingPath(directory: string, value: unknown): string | undefined 
     const name = path.basename(candidate);
     if (!name.startsWith("gator-upload-") && !name.startsWith("gator-icon-")) return undefined;
     return candidate;
-}
-
-function validReservationRecord(directory: string, value: unknown): value is StagingReservationRecord {
-    if (!validOwnerRecord(value)) return false;
-    const record = value;
-    if (
-        record.kind !== "reservation" ||
-        !Number.isSafeInteger(record.reservedBytes) ||
-        Number(record.reservedBytes) < 0 ||
-        !Number.isSafeInteger(record.updatedAt) ||
-        Number(record.updatedAt) < 0
-    ) {
-        return false;
-    }
-    if (record.lifecycle !== undefined && record.lifecycle !== "receiving" && record.lifecycle !== "deferred") {
-        return false;
-    }
-    if (record.stagingIdentity !== undefined && !validPathIdentity(record.stagingIdentity)) return false;
-    return record.stagingPath === undefined || safeStagingPath(directory, record.stagingPath) !== undefined;
-}
-
-function validPathIdentity(value: unknown): value is StagingPathIdentity {
-    if (!isUnknownRecord(value)) return false;
-    const identity = value;
-    return /^\d+$/.test(String(identity.dev)) && /^\d+$/.test(String(identity.ino));
-}
-
-function validSlotRecord(value: unknown): value is StagingSlotRecord {
-    if (!validOwnerRecord(value)) return false;
-    const record = value;
-    return record.kind === "slot" && Number.isSafeInteger(record.updatedAt) && Number(record.updatedAt) >= 0;
-}
-
-function validLockFileRecord(value: unknown): value is StagingLockFileRecord {
-    if (!validOwnerRecord(value)) return false;
-    return value.kind === "capacity-lock-file";
 }
 
 function fingerprintOf(stats: BigIntStats): StagedUploadFile {
@@ -924,394 +688,6 @@ export async function renameStagedUploadFile(
     const renamed = await identifyStagedUploadFile(safeDestination, expectedFile);
     await assertSecureStagingDirectory(root, stagingDirectory);
     return renamed;
-}
-
-class CoordinationRecordMissingError extends Error {
-    readonly code = "ENOENT";
-
-    constructor() {
-        super("staging coordination record disappeared before it could be opened");
-        this.name = "CoordinationRecordMissingError";
-    }
-}
-
-class CoordinationRecordReleasedError extends Error {
-    readonly code = "ENOENT";
-
-    constructor() {
-        super("staging coordination record was released while it was open");
-        this.name = "CoordinationRecordReleasedError";
-    }
-}
-
-function assertPrivateCoordinationRecordStats(stats: BigIntStats): void {
-    if (!stats.isFile() || stats.isSymbolicLink()) {
-        throw new Error("staging coordination record is not a regular file");
-    }
-    assertExpectedOwner(stats, "staging coordination record");
-    if ((stats.mode & 0o077n) !== 0n) {
-        throw new Error("staging coordination record is not private");
-    }
-}
-
-async function releasedCoordinationRecord(
-    handle: Awaited<ReturnType<typeof fs.open>>,
-    openedIdentity: StagingPathIdentity
-): Promise<never> {
-    const releasedStats = await handle.stat({ bigint: true });
-    assertPrivateCoordinationRecordStats(releasedStats);
-    if (!sameIdentity(openedIdentity, identityOf(releasedStats)) || releasedStats.nlink !== 0n) {
-        throw new Error("staging coordination record disappeared without a verified release");
-    }
-    throw new CoordinationRecordReleasedError();
-}
-
-async function assertCoordinationRecordStillLinked(
-    handle: Awaited<ReturnType<typeof fs.open>>,
-    filePath: string,
-    openedIdentity: StagingPathIdentity
-): Promise<void> {
-    const descriptorStats = await handle.stat({ bigint: true });
-    assertPrivateCoordinationRecordStats(descriptorStats);
-    if (!sameIdentity(openedIdentity, identityOf(descriptorStats))) {
-        throw new Error("staging coordination record changed identity while it was read");
-    }
-
-    let pathStats: BigIntStats;
-    try {
-        pathStats = await fs.lstat(filePath, { bigint: true });
-    } catch (error) {
-        if (isErrno(error, "ENOENT")) {
-            await releasedCoordinationRecord(handle, openedIdentity);
-        }
-        throw error;
-    }
-    assertPrivateCoordinationRecordStats(pathStats);
-    if (pathStats.nlink === 0n && sameIdentity(openedIdentity, identityOf(pathStats))) {
-        await releasedCoordinationRecord(handle, openedIdentity);
-    }
-    if (
-        descriptorStats.nlink !== 1n ||
-        pathStats.nlink !== 1n ||
-        !sameIdentity(openedIdentity, identityOf(pathStats))
-    ) {
-        throw new Error("staging coordination record changed identity while it was read");
-    }
-}
-
-async function readJson(filePath: string): Promise<unknown> {
-    let handle: Awaited<ReturnType<typeof fs.open>>;
-    try {
-        if (typeof fsConstants.O_NONBLOCK !== "number") {
-            throw new Error("O_NONBLOCK is required for secure upload staging");
-        }
-        handle = await fs.open(filePath, noFollowFlags(fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
-    } catch (error) {
-        if (isErrno(error, "ENOENT")) throw new CoordinationRecordMissingError();
-        throw error;
-    }
-
-    let primaryFailed = false;
-    try {
-        try {
-            const descriptorStats = await handle.stat({ bigint: true });
-            assertPrivateCoordinationRecordStats(descriptorStats);
-            const openedIdentity = identityOf(descriptorStats);
-            let pathStats: BigIntStats;
-            try {
-                pathStats = await fs.lstat(filePath, { bigint: true });
-            } catch (error) {
-                if (isErrno(error, "ENOENT")) {
-                    return await releasedCoordinationRecord(handle, openedIdentity);
-                }
-                throw error;
-            }
-            assertPrivateCoordinationRecordStats(pathStats);
-            if (pathStats.nlink === 0n && sameIdentity(openedIdentity, identityOf(pathStats))) {
-                return await releasedCoordinationRecord(handle, openedIdentity);
-            }
-            if (
-                descriptorStats.nlink !== 1n ||
-                pathStats.nlink !== 1n ||
-                !sameIdentity(openedIdentity, identityOf(pathStats))
-            ) {
-                throw new Error("staging coordination record changed identity while it was opened");
-            }
-
-            const opened = { handle, file: fingerprintOf(descriptorStats), mode: Number(descriptorStats.mode) };
-            const bytes = await readPinnedFileBounded(opened, PRIVATE_JSON_MAX_BYTES);
-            await assertCoordinationRecordStillLinked(handle, filePath, openedIdentity);
-            return JSON.parse(bytes.toString("utf8")) as unknown;
-        } catch (error) {
-            primaryFailed = true;
-            throw error;
-        }
-    } finally {
-        try {
-            await handle.close();
-        } catch (error) {
-            // The close error is primary only when the read did not already fail.
-            // eslint-disable-next-line no-unsafe-finally
-            if (!primaryFailed) throw error;
-        }
-    }
-}
-
-async function openCapacityLockFile(
-    root: SecureStagingRoot,
-    ledger: string
-): Promise<Awaited<ReturnType<typeof openVerifiedRegularFile>>> {
-    const lockPath = path.join(ledger, STAGING_CAPACITY_LOCK_FILE);
-    await assertSecureRootIdentity(root);
-    const ledgerDirectory = await openVerifiedDirectory(ledger, undefined, "upload staging coordination directory");
-    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
-    let opened: Awaited<ReturnType<typeof openVerifiedRegularFile>> | undefined;
-    try {
-        try {
-            // The empty marker is complete the instant O_EXCL creates it. A crash at any later
-            // instruction therefore leaves a valid one-link inode that every process can reopen.
-            handle = await fs.open(
-                lockPath,
-                noFollowFlags(fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL),
-                0o600
-            );
-        } catch (error) {
-            if (!isErrno(error, "EEXIST")) throw error;
-            handle = await fs.open(lockPath, noFollowFlags(fsConstants.O_RDWR));
-        }
-
-        opened = await verifyOpenedRegularFile(handle, lockPath, undefined, "upload staging capacity lock file");
-        handle = undefined;
-        if ((opened.mode & 0o077) !== 0) {
-            throw new Error("upload staging capacity lock file is not private");
-        }
-        if (opened.file.size !== 0) {
-            // Compatibility with the previous JSON-formatted stable lock. New installations use
-            // the crash-atomic empty marker, but an existing valid inode must keep its identity.
-            const record = JSON.parse(
-                (await readPinnedFileBounded(opened, PRIVATE_JSON_MAX_BYTES)).toString("utf8")
-            ) as unknown;
-            if (!validLockFileRecord(record)) {
-                throw new Error("upload staging capacity lock file is invalid");
-            }
-        }
-
-        const recheckedLedger = await openVerifiedDirectory(
-            ledger,
-            ledgerDirectory.identity,
-            "upload staging coordination directory"
-        );
-        await recheckedLedger.handle.close();
-        await assertSecureRootIdentity(root);
-        return opened;
-    } catch (error) {
-        await opened?.handle.close().catch(() => {});
-        await handle?.close().catch(() => {});
-        throw error;
-    } finally {
-        await ledgerDirectory.handle.close();
-    }
-}
-
-async function runLockfOnDescriptor(fileDescriptor: number, timeoutMs: number): Promise<void> {
-    const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1_000));
-    const child = spawn(LOCKF_PATH, ["-s", "-t", String(timeoutSeconds), "3"], {
-        env: {},
-        stdio: ["ignore", "ignore", "ignore", fileDescriptor]
-    });
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const hardTimeout = setTimeout(
-            () => {
-                child.kill("SIGKILL");
-                reject(new UploadStagingError("staging_check_failed", "upload staging capacity lock timed out"));
-            },
-            timeoutSeconds * 1_000 + 1_000
-        );
-        hardTimeout.unref();
-        child.once("error", error => {
-            clearTimeout(hardTimeout);
-            reject(error);
-        });
-        child.once("exit", code => {
-            clearTimeout(hardTimeout);
-            resolve(code);
-        });
-    });
-    if (exitCode === 0) return;
-    if (exitCode === 75) {
-        throw new UploadStagingError("staging_check_failed", "upload staging capacity lock timed out");
-    }
-    throw new Error(`lockf failed with exit code ${exitCode ?? "signal"}`);
-}
-
-/**
- * Cross-process mutex backed by macOS's kernel advisory lock. `lockf` locks the inherited open-file
- * description and exits; the lock remains attached to this process's FileHandle until release.
- * A crash closes that descriptor in the kernel, so recovery is atomic and has no stale-path or PID
- * reuse race. The stable `-k`-style file is never renamed or unlinked after initialization.
- */
-async function acquireStagingCapacityLock(root: SecureStagingRoot, timeoutMs: number): Promise<() => Promise<void>> {
-    const ledger = await ensureCoordinationDirectory(root);
-    const opened = await openCapacityLockFile(root, ledger);
-    const handle = opened.handle;
-    try {
-        await assertSecureRootIdentity(root);
-        await runLockfOnDescriptor(handle.fd, timeoutMs);
-        let released = false;
-        return async () => {
-            if (released) return;
-            released = true;
-            await handle.close();
-        };
-    } catch (error) {
-        await handle.close().catch(() => {});
-        throw error;
-    }
-}
-
-function processIsDefinitelyDead(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return false;
-    } catch (error) {
-        // EPERM means the process exists but cannot be signalled. Any unknown probe failure is
-        // treated as alive; only the kernel's explicit ESRCH permits immediate reclamation.
-        return isErrno(error, "ESRCH");
-    }
-}
-
-function reservationLifecycle(record: StagingReservationRecord): "receiving" | "deferred" {
-    // Upgrade compatibility: old path-bearing manifests predate explicit lifecycle state and may
-    // represent a pre-retirement imagent handoff, so preserve them conservatively as deferred.
-    return record.lifecycle ?? (record.stagingPath ? "deferred" : "receiving");
-}
-
-interface StagingUsageSnapshot {
-    reservations: Array<{ filePath: string; record: StagingReservationRecord; stagedBytes: number }>;
-    slots: Array<{ filePath: string; record: StagingSlotRecord }>;
-    untrackedStagedBytes: number;
-    stagingObjectCount: number;
-}
-
-async function readStagingUsage(
-    root: SecureStagingRoot,
-    staleRecordMs: number,
-    now = Date.now()
-): Promise<StagingUsageSnapshot> {
-    const directory = root.path;
-    const ledger = await ensureCoordinationDirectory(root);
-    const reservations: StagingUsageSnapshot["reservations"] = [];
-    const slots: StagingUsageSnapshot["slots"] = [];
-    const ledgerEntries = await snapshotMatchingDirectoryEntries(
-        ledger,
-        undefined,
-        "upload staging coordination directory",
-        name => RESERVATION_FILE_RE.test(name) || SLOT_FILE_RE.test(name)
-    );
-    await assertSecureRootIdentity(root);
-    for (const entry of ledgerEntries) {
-        const reservationMatch = RESERVATION_FILE_RE.exec(entry.name);
-        const slotMatch = SLOT_FILE_RE.exec(entry.name);
-        const filePath = path.join(ledger, entry.name);
-        if (!entry.isFile) {
-            throw new Error(`staging coordination record is not a regular file: ${entry.name}`);
-        }
-        let record: unknown;
-        try {
-            record = await readJson(filePath);
-        } catch (error) {
-            // Release can remove a manifest concurrently because it does not need the capacity
-            // lock. Only a pre-open disappearance or a securely-opened private regular file whose
-            // link count reached zero is harmless; every live replacement or malformed entry fails.
-            if (error instanceof CoordinationRecordMissingError || error instanceof CoordinationRecordReleasedError) {
-                continue;
-            }
-            // The fixed message deliberately does not retain a potentially sensitive filesystem cause.
-            // eslint-disable-next-line preserve-caught-error
-            throw new Error(`staging coordination record is unreadable: ${entry.name}`);
-        }
-        if (reservationMatch) {
-            if (!validReservationRecord(directory, record) || record.ownerId !== reservationMatch[1]) {
-                throw new Error(`staging reservation record is invalid: ${entry.name}`);
-            }
-            const stagingPath = safeStagingPath(directory, record.stagingPath);
-            if (record.lifecycle !== undefined && stagingPath && !record.stagingIdentity) {
-                throw new Error(`staging reservation lacks its directory identity: ${entry.name}`);
-            }
-            let stagedDirectory: SecureStagingDirectory | undefined;
-            if (stagingPath) {
-                try {
-                    stagedDirectory = await inspectSecureStagingDirectory(root, stagingPath, record.stagingIdentity);
-                } catch (error) {
-                    if (!isErrno(error, "ENOENT")) throw error;
-                }
-            }
-            const stagedBytes = stagedDirectory?.bytes ?? 0;
-            if (stagedBytes > record.reservedBytes) {
-                throw new Error(`staging reservation undercounts its staged path: ${entry.name}`);
-            }
-            const pathMissing = stagingPath !== undefined && stagedDirectory === undefined;
-            const deadReceivingOwner =
-                reservationLifecycle(record) === "receiving" && processIsDefinitelyDead(record.pid);
-            if (deadReceivingOwner && stagedDirectory) {
-                await removeSecureStagingDirectory(root, stagedDirectory);
-            }
-            if (pathMissing || deadReceivingOwner || now - record.updatedAt > staleRecordMs) {
-                await fs.rm(filePath, { force: true });
-                continue;
-            }
-            reservations.push({ filePath, record, stagedBytes });
-            continue;
-        }
-        if (!slotMatch || !validSlotRecord(record) || record.ownerId !== slotMatch[1]) {
-            throw new Error(`staging slot record is invalid: ${entry.name}`);
-        }
-        if (processIsDefinitelyDead(record.pid) || now - record.updatedAt > staleRecordMs) {
-            await fs.rm(filePath, { force: true });
-            continue;
-        }
-        slots.push({ filePath, record });
-    }
-
-    const trackedPaths = new Set(
-        reservations
-            .map(({ record }) => safeStagingPath(directory, record.stagingPath))
-            .filter((value): value is string => value !== undefined)
-    );
-    let untrackedStagedBytes = 0;
-    let untrackedStagingObjects = 0;
-    const stagingEntries = await snapshotMatchingDirectoryEntries(
-        directory,
-        root.identity,
-        "upload staging root",
-        name => name.startsWith("gator-upload-") || name.startsWith("gator-icon-")
-    );
-    for (const entry of stagingEntries) {
-        if (!entry.isDirectory || entry.isSymbolicLink) {
-            throw new Error(`owned staging path is not a real directory: ${entry.name}`);
-        }
-        const stagingPath = path.resolve(directory, entry.name);
-        if (trackedPaths.has(stagingPath)) continue;
-        let stagedDirectory: SecureStagingDirectory;
-        try {
-            stagedDirectory = await inspectSecureStagingDirectory(root, stagingPath);
-        } catch (error) {
-            // Request cleanup does not take the capacity lock. A directory that existed in the
-            // root directory snapshot can therefore disappear before its verified inspection. Once
-            // it is gone it consumes no staging capacity; every other inspection failure remains
-            // a fail-closed coordination error.
-            if (isErrno(error, "ENOENT")) continue;
-            throw error;
-        }
-        untrackedStagingObjects += 1;
-        untrackedStagedBytes = Math.min(Number.MAX_SAFE_INTEGER, untrackedStagedBytes + stagedDirectory.bytes);
-    }
-    return {
-        reservations,
-        slots,
-        untrackedStagedBytes,
-        stagingObjectCount: reservations.length + untrackedStagingObjects
-    };
 }
 
 class UploadTimeoutError extends Error {
@@ -1569,15 +945,38 @@ function rcsMediaPreparationTimeoutUploadResponse(): UploadHttpResponse {
     };
 }
 
+/** Any unexpected failure inside a gate check becomes a retryable 503, never a 500. */
+function asStagingCheckFailure(error: unknown): UploadStagingError {
+    return error instanceof UploadStagingError
+        ? error
+        : new UploadStagingError("staging_check_failed", "upload staging folder failed its safety check");
+}
+
+/** One reservation's byte counts, as the gate sees them. */
+interface ReservationBytes {
+    reservedBytes: number;
+    writtenBytes: number;
+}
+
 /**
- * Shared concurrency and staging-volume gate for every upload route and public listener.
+ * Shared concurrency and staging-volume gate for every upload route, the attachment stager (legacy
+ * JSON attachments, contact cards, locations and scheduled attachments) and every public listener.
+ *
+ * Everything is counted in this process's memory, and separate instances share nothing, so every
+ * surface must be given the same instance (composeAttachmentWrites does). Gator supports one daemon
+ * per macOS user. The Electron single-instance lock enforces that only for app launches; a headless
+ * or test daemon, or a brief overlap during a relaunch, can run a second gate on the same folder.
+ * Limits are then per process; deletion stays age-only, so nothing is deleted early. A slot held for
+ * more than 40 minutes is treated as lost and freed for the next upload. Reservations never expire:
+ * each is released by its owner, or by a restart, which starts from zero. Folders left on disk are
+ * not counted, and only the age-based sweep deletes them.
  *
  * A known Content-Length is reserved before multipart parsing. It is the whole multipart body, not
  * just the file, so it deliberately overestimates disk use until `finish()` shrinks the reservation
  * to bytes actually written. Chunked requests have no trustworthy upfront size; they reserve small
- * windows immediately before each disk write. A filesystem lock serializes each accounting change
- * across daemon processes, while owner manifests preserve claims across a crash until safe stale
- * reconciliation. The free-space calculation also subtracts reserved-but-not-yet-written bytes.
+ * windows immediately before each disk write. New reservations and growth are checked and committed
+ * one at a time, so two uploads can never both claim the same quota or free space. The free-space
+ * check also subtracts reserved-but-not-yet-written bytes.
  */
 export class UploadConcurrencyGate {
     readonly #maxConcurrent: number;
@@ -1586,13 +985,15 @@ export class UploadConcurrencyGate {
     readonly #minFreeBytes: number;
     readonly #reservationChunkBytes: number;
     readonly #statDiskAvailableBytes: StagingDiskAvailableBytes;
-    readonly #capacityLockTimeoutMs: number;
     readonly #stagingCheckTimeoutMs: number;
-    readonly #staleReservationMs: number;
-    readonly #instanceId = randomUUID();
-    #reservedBytes = 0;
+    /** Each slot in use, with the time it was taken. */
+    readonly #slots = new Map<symbol, number>();
+    /** Every reservation that is not released yet, including deferred iMessage handoffs. */
+    readonly #reservations = new Set<ReservationBytes>();
+    /** Deferred handoffs by canonical folder path. Each is released once its folder is gone. */
     readonly #deferredReleases = new Map<string, () => Promise<void>>();
-    readonly #pendingRecordRemovals = new Set<string>();
+    /** The last capacity check in the queue; the next one starts after it settles. */
+    #capacityQueue: Promise<void> = Promise.resolve();
 
     constructor(maxConcurrentOrOptions: number | UploadConcurrencyGateOptions = 2) {
         const options =
@@ -1617,61 +1018,56 @@ export class UploadConcurrencyGate {
             "reservationChunkBytes"
         );
         this.#statDiskAvailableBytes = options.statDiskAvailableBytes ?? statDiskAvailableBytes;
-        this.#capacityLockTimeoutMs = positiveSafeInteger(
-            options.capacityLockTimeoutMs ?? DEFAULT_STAGING_LOCK_TIMEOUT_MS,
-            "capacityLockTimeoutMs"
-        );
         this.#stagingCheckTimeoutMs = positiveSafeInteger(
             options.stagingCheckTimeoutMs ?? DEFAULT_STAGING_CHECK_TIMEOUT_MS,
             "stagingCheckTimeoutMs"
         );
-        this.#staleReservationMs = positiveSafeInteger(
-            options.staleReservationMs ?? DEFAULT_STAGING_RESERVATION_STALE_MS,
-            "staleReservationMs"
-        );
     }
 
+    /** Bytes held by every unreleased reservation. The leak tests read this. */
     get reservedBytes(): number {
-        return this.#reservedBytes;
+        let total = 0;
+        for (const reservation of this.#reservations) total += reservation.reservedBytes;
+        return total;
     }
 
-    /** Acquire a slot that is visible to every daemon process sharing this staging directory. */
-    async tryAcquire(directory: string): Promise<(() => Promise<void>) | null> {
-        const root = await prepareCoordinatedStagingRoot(directory);
-        return await this.#withCapacityLock(root, async () => {
-            const usage = await readStagingUsage(root, this.#staleReservationMs);
-            if (usage.slots.length >= this.#maxConcurrent) return null;
+    /** Unreleased reservations, deferred ones included; the object limit counts these. Tests read it. */
+    get stagingObjectCount(): number {
+        return this.#reservations.size;
+    }
 
-            const ownerId = randomUUID();
-            const now = Date.now();
-            const record: StagingSlotRecord = {
-                version: 1,
-                kind: "slot",
-                ownerId,
-                pid: process.pid,
-                createdAt: now,
-                updatedAt: now
-            };
-            const recordPath = path.join(coordinationDirectory(root.path), `slot-${ownerId}.json`);
-            await writePrivateJsonAtomically(root, recordPath, record);
-            let released = false;
-            return async () => {
-                if (released) return;
-                released = true;
-                try {
-                    await fs.rm(recordPath, { force: true });
-                    this.#pendingRecordRemovals.delete(recordPath);
-                } catch (error) {
-                    this.#pendingRecordRemovals.add(recordPath);
-                    throw error;
-                }
-            };
-        });
+    /**
+     * Take one upload slot, or return null when every slot is in use. The returned release is
+     * idempotent. Slots are counted for the whole gate, so the directory is not needed; it stays so
+     * callers and test subclasses keep one signature.
+     *
+     * A slot is normally given back when its request ends. One held for more than 40 minutes is
+     * treated as lost and handed to the next upload, so one stuck request cannot refuse every
+     * attachment send until Gator restarts. Its late release then frees nothing.
+     */
+    async tryAcquire(_directory: string): Promise<(() => Promise<void>) | null> {
+        const now = Date.now();
+        if (this.#slots.size >= this.#maxConcurrent) {
+            for (const [slot, takenAt] of this.#slots) {
+                if (now - takenAt > UPLOAD_SLOT_EXPIRY_MS) this.#slots.delete(slot);
+            }
+            if (this.#slots.size >= this.#maxConcurrent) return null;
+        }
+        const slot = Symbol("upload slot");
+        this.#slots.set(slot, now);
+        return async () => {
+            this.#slots.delete(slot);
+        };
     }
 
     /** Reserve staging capacity before any request bytes are written. */
     async reserveStaging(directory: string, declaredContentLength?: number): Promise<UploadStagingReservation> {
-        const root = await prepareCoordinatedStagingRoot(directory);
+        let root: SecureStagingRoot;
+        try {
+            root = await prepareSecureStagingRoot(directory);
+        } catch {
+            throw new UploadStagingError("staging_check_failed", "upload staging root is unsafe or unavailable");
+        }
         const initialBytes =
             declaredContentLength === undefined
                 ? 0
@@ -1680,31 +1076,21 @@ export class UploadConcurrencyGate {
             throw new UploadStagingError("staging_request_too_large", "upload exceeds the maximum staging capacity");
         }
 
-        const ownerId = randomUUID();
-        const now = Date.now();
-        const record: StagingReservationRecord = {
-            version: 1,
-            kind: "reservation",
-            ownerId,
-            pid: process.pid,
-            createdAt: now,
-            updatedAt: now,
-            lifecycle: "receiving",
-            reservedBytes: 0
-        };
-        const recordPath = path.join(coordinationDirectory(root.path), `reservation-${ownerId}.json`);
-        await this.#reserveMore(root, recordPath, record, 0, initialBytes, true);
+        const bytes: ReservationBytes = { reservedBytes: 0, writtenBytes: 0 };
+        await this.#reserveMore(root, bytes, initialBytes, true);
         // Reservation object methods have their own `this`; keep the gate owner explicit.
         // eslint-disable-next-line @typescript-eslint/no-this-alias
         const owner = this;
-        let reservedBytes = initialBytes;
-        let writtenBytes = 0;
+        let verifiedPath: string | undefined;
+        let verifiedIdentity: StagingPathIdentity | undefined;
+        let deferred = false;
         let released = false;
         let releaseRequested = false;
         let pendingGrowth: Promise<void> | undefined;
         let metadataUpdateTail: Promise<void> = Promise.resolve();
         let releasePromise: Promise<void> | undefined;
 
+        // Folder checks run in call order, and release() waits for any that already started.
         const updateMetadata = (operation: () => Promise<void>): Promise<void> => {
             if (released || releaseRequested) {
                 return Promise.reject(new Error("staging reservation has already been released"));
@@ -1713,16 +1099,11 @@ export class UploadConcurrencyGate {
                 if (released || releaseRequested) {
                     throw new Error("staging reservation has already been released");
                 }
-                await owner.#withCapacityLock(
-                    root,
-                    async () => {
-                        if (released || releaseRequested) {
-                            throw new Error("staging reservation has already been released");
-                        }
-                        await operation();
-                    },
-                    false
-                );
+                try {
+                    await operation();
+                } catch (error) {
+                    throw asStagingCheckFailure(error);
+                }
             });
             // Preserve FIFO ordering after a failed transition without hiding that failure from its caller.
             metadataUpdateTail = update.catch(() => {});
@@ -1731,35 +1112,26 @@ export class UploadConcurrencyGate {
 
         const reservation: UploadStagingReservation = {
             get reservedBytes(): number {
-                return reservedBytes;
+                return bytes.reservedBytes;
             },
             get writtenBytes(): number {
-                return writtenBytes;
+                return bytes.writtenBytes;
             },
             get deferred(): boolean {
-                return record.lifecycle === "deferred";
+                return deferred;
             },
             async prepareWrite(byteLength: number): Promise<void> {
                 if (released || releaseRequested) throw new Error("staging reservation has already been released");
                 nonNegativeSafeInteger(byteLength, "byteLength");
-                const targetWrittenBytes = writtenBytes + byteLength;
+                const targetWrittenBytes = bytes.writtenBytes + byteLength;
                 if (!Number.isSafeInteger(targetWrittenBytes)) {
                     throw new UploadStagingError(
                         "staging_request_too_large",
                         "upload exceeds the maximum staging capacity"
                     );
                 }
-                if (targetWrittenBytes <= reservedBytes) return;
-                const growth = (async () => {
-                    reservedBytes = await owner.#reserveMore(
-                        root,
-                        recordPath,
-                        record,
-                        reservedBytes,
-                        targetWrittenBytes,
-                        false
-                    );
-                })();
+                if (targetWrittenBytes <= bytes.reservedBytes) return;
+                const growth = owner.#reserveMore(root, bytes, targetWrittenBytes, false);
                 pendingGrowth = growth;
                 try {
                     await growth;
@@ -1772,10 +1144,10 @@ export class UploadConcurrencyGate {
                 // An aborted pipeline can finish an already-started write after release begins.
                 // Its unlinked staging inode no longer consumes tracked capacity, so ignore it.
                 if (released || releaseRequested) return;
-                if (writtenBytes + byteLength > reservedBytes) {
+                if (bytes.writtenBytes + byteLength > bytes.reservedBytes) {
                     throw new Error("staging write exceeded its reservation");
                 }
-                writtenBytes += byteLength;
+                bytes.writtenBytes += byteLength;
             },
             async setStagingPath(stagingPath: string): Promise<void> {
                 await updateMetadata(async () => {
@@ -1791,71 +1163,41 @@ export class UploadConcurrencyGate {
                         safePath,
                         identityOf(originalStats)
                     );
-                    const nextRecord: StagingReservationRecord = {
-                        ...record,
-                        stagingPath: safePath,
-                        stagingIdentity: stagedDirectory.identity,
-                        lifecycle: "receiving",
-                        updatedAt: Date.now()
-                    };
-                    await writePrivateJsonAtomically(root, recordPath, nextRecord);
-                    Object.assign(record, nextRecord);
+                    verifiedPath = safePath;
+                    verifiedIdentity = stagedDirectory.identity;
+                    deferred = false;
                 });
             },
             async markDeferred(): Promise<void> {
                 await updateMetadata(async () => {
-                    if (!record.stagingPath || !record.stagingIdentity) {
+                    if (!verifiedPath || !verifiedIdentity) {
                         throw new Error("staging reservation has no verified path to defer");
                     }
-                    await inspectSecureStagingDirectory(root, record.stagingPath, record.stagingIdentity);
-                    const nextRecord: StagingReservationRecord = {
-                        ...record,
-                        lifecycle: "deferred",
-                        updatedAt: Date.now()
-                    };
-                    await writePrivateJsonAtomically(root, recordPath, nextRecord);
-                    Object.assign(record, nextRecord);
+                    // The folder must still hold only this upload's one file before Messages sees it.
+                    await inspectSecureStagingDirectory(root, verifiedPath, verifiedIdentity);
+                    deferred = true;
                 });
             },
             async finish(): Promise<void> {
                 if (released || releaseRequested) return;
+                // Give back the conservative multipart overhead and any unused growth window.
                 await updateMetadata(async () => {
-                    const nextReservedBytes = writtenBytes;
-                    const unusedBytes = reservedBytes - nextReservedBytes;
-                    const nextRecord: StagingReservationRecord = {
-                        ...record,
-                        reservedBytes: nextReservedBytes,
-                        updatedAt: Date.now()
-                    };
-                    await writePrivateJsonAtomically(root, recordPath, nextRecord);
-                    Object.assign(record, nextRecord);
-                    owner.#reservedBytes -= unusedBytes;
-                    reservedBytes = nextReservedBytes;
+                    bytes.reservedBytes = bytes.writtenBytes;
                 });
             },
             async release(): Promise<void> {
                 releasePromise ??= (async () => {
                     releaseRequested = true;
-                    // pipeline() may reject on abort before an in-flight Writable._write promise
-                    // settles. Join its capacity growth so cleanup subtracts the committed value
-                    // and removes any manifest that the late growth wrote.
+                    // pipeline() may reject on abort before an in-flight write's growth settles. Join it,
+                    // even while it still waits its turn, so the bytes it commits are released too.
                     await pendingGrowth?.catch(() => {});
-                    // A queued metadata writer may already be waiting for the capacity lock. Join
-                    // its FIFO before unlinking so it cannot recreate this reservation afterward.
+                    // Join a folder check that already started, so it cannot finish after the release.
                     await metadataUpdateTail;
                     if (released) return;
                     released = true;
-                    try {
-                        await fs.rm(recordPath, { force: true });
-                        owner.#pendingRecordRemovals.delete(recordPath);
-                    } catch (error) {
-                        owner.#pendingRecordRemovals.add(recordPath);
-                        throw error;
-                    } finally {
-                        owner.#reservedBytes -= reservedBytes;
-                        reservedBytes = 0;
-                        writtenBytes = 0;
-                    }
+                    owner.#reservations.delete(bytes);
+                    bytes.reservedBytes = 0;
+                    bytes.writtenBytes = 0;
                 })();
                 await releasePromise;
             }
@@ -1884,109 +1226,62 @@ export class UploadConcurrencyGate {
         await release();
     }
 
-    async #releaseMissingDeferredPaths(root: SecureStagingRoot): Promise<void> {
+    /**
+     * Release deferred handoffs whose folder is already gone, for example one a person deleted by
+     * hand. The sweeper calls this on every tick. It never throws: a path it cannot check now is
+     * checked again on the next tick.
+     */
+    async releaseMissingDeferredPaths(): Promise<void> {
         for (const [stagingPath, release] of [...this.#deferredReleases]) {
-            if (path.dirname(stagingPath) !== root.path) continue;
+            let missing = false;
             try {
                 await fs.lstat(stagingPath);
             } catch (error) {
-                if (!isErrno(error, "ENOENT")) throw error;
-                // A different daemon may have performed the successful age sweep. Its gate cannot
-                // call this process's closure, so reconcile the local counters on our next locked
-                // operation. release() is idempotent if the foreign sweep also removed the manifest.
-                this.#deferredReleases.delete(stagingPath);
-                await release();
+                missing = isErrno(error, "ENOENT");
             }
+            if (!missing) continue;
+            this.#deferredReleases.delete(stagingPath);
+            await release().catch(() => {});
         }
     }
 
-    /** Reconcile stale/foreign-process manifests after directory cleanup or a daemon restart. */
-    async reconcileStaging(directory: string, staleRecordMs = this.#staleReservationMs): Promise<void> {
-        const root = await prepareCoordinatedStagingRoot(directory);
-        await this.#withCapacityLock(root, async () => {
-            const ledger = coordinationDirectory(root.path);
-            for (const recordPath of [...this.#pendingRecordRemovals]) {
-                if (path.dirname(recordPath) !== ledger) continue;
-                const basename = path.basename(recordPath);
-                const reservationMatch = RESERVATION_FILE_RE.exec(basename);
-                const slotMatch = SLOT_FILE_RE.exec(basename);
-                if (!reservationMatch && !slotMatch) continue;
-                try {
-                    const record = await readJson(recordPath);
-                    const owned = reservationMatch
-                        ? validReservationRecord(root.path, record) && record.ownerId === reservationMatch[1]
-                        : slotMatch !== null && validSlotRecord(record) && record.ownerId === slotMatch[1];
-                    if (!owned) continue;
-                    await fs.rm(recordPath, { force: true });
-                    this.#pendingRecordRemovals.delete(recordPath);
-                } catch (error) {
-                    if (isErrno(error, "ENOENT")) {
-                        this.#pendingRecordRemovals.delete(recordPath);
-                    }
-                    // Any other error stays queued for the next lifecycle sweep.
-                }
-            }
-            await readStagingUsage(root, positiveSafeInteger(staleRecordMs, "staleRecordMs"));
-            const now = Date.now();
-            const entries = await snapshotMatchingDirectoryEntries(
-                ledger,
-                undefined,
-                "upload staging coordination directory",
-                name => LOCK_AUXILIARY_FILE_RE.test(name)
-            );
-            await assertSecureRootIdentity(root);
-            for (const entry of entries) {
-                const match = LOCK_AUXILIARY_FILE_RE.exec(entry.name);
-                if (!entry.isFile || !match) continue;
-                const filePath = path.join(ledger, entry.name);
-                try {
-                    const [record, stats] = await Promise.all([readJson(filePath), fs.stat(filePath)]);
-                    if (
-                        validOwnerRecord(record) &&
-                        record.ownerId === match[1] &&
-                        now - stats.mtimeMs > staleRecordMs
-                    ) {
-                        await fs.rm(filePath, { force: true });
-                    }
-                } catch {
-                    // Never delete an unrecognized file merely because it uses our directory.
-                }
-            }
-        });
-    }
-
+    /**
+     * Check every limit, then commit the reservation's new size. The first call for a reservation
+     * reserves exactly the declared size and adds one staging object; later calls grow it in
+     * chunk-sized windows.
+     */
     async #reserveMore(
         root: SecureStagingRoot,
-        recordPath: string,
-        record: StagingReservationRecord,
-        currentReservationBytes: number,
+        bytes: ReservationBytes,
         targetWrittenBytes: number,
-        exact: boolean
-    ): Promise<number> {
+        initial: boolean
+    ): Promise<void> {
         if (targetWrittenBytes > this.#maxReservedBytes) {
             throw new UploadStagingError("staging_request_too_large", "upload exceeds the maximum staging capacity");
         }
-        const roundedTarget = exact
+        const roundedTarget = initial
             ? targetWrittenBytes
             : Math.min(
                   this.#maxReservedBytes,
                   Math.ceil(targetWrittenBytes / this.#reservationChunkBytes) * this.#reservationChunkBytes
               );
-        const additionalBytes = roundedTarget - currentReservationBytes;
-        return await this.#withCapacityLock(root, async () => {
-            const usage = await readStagingUsage(root, this.#staleReservationMs);
-            const own = usage.reservations.find(item => item.filePath === recordPath);
-            if (!own && usage.stagingObjectCount >= this.#maxStagingObjects) {
+        await this.#oneAtATime(async () => {
+            if (initial && this.#reservations.size >= this.#maxStagingObjects) {
                 throw new UploadStagingError(
                     "staging_object_limit",
                     "upload staging has too many retained objects; retry after cleanup"
                 );
             }
-            const otherReservedBytes = usage.reservations.reduce(
-                (total, item) => total + (item.filePath === recordPath ? 0 : item.record.reservedBytes),
-                0
-            );
-            const aggregateReservedBytes = otherReservedBytes + roundedTarget + usage.untrackedStagedBytes;
+            // Take both sums before the free-space probe. While it is awaited, other uploads can only
+            // write, shrink or release, so this snapshot can only be stricter than the disk.
+            let otherReservedBytes = 0;
+            let unwrittenBytes = roundedTarget - bytes.writtenBytes;
+            for (const other of this.#reservations) {
+                if (other === bytes) continue;
+                otherReservedBytes += other.reservedBytes;
+                unwrittenBytes += other.reservedBytes - other.writtenBytes;
+            }
+            const aggregateReservedBytes = otherReservedBytes + roundedTarget;
             if (!Number.isSafeInteger(aggregateReservedBytes) || aggregateReservedBytes > this.#maxReservedBytes) {
                 throw new UploadStagingError(
                     "staging_quota_exceeded",
@@ -2010,75 +1305,21 @@ export class UploadConcurrencyGate {
                     "upload staging space check returned an invalid value"
                 );
             }
-
-            const otherReservedButUnwritten = usage.reservations.reduce((total, item) => {
-                if (item.filePath === recordPath) return total;
-                return total + Math.max(0, item.record.reservedBytes - item.stagedBytes);
-            }, 0);
-            const ownStagedBytes = own?.stagedBytes ?? 0;
-            const projectedReservedButUnwritten =
-                otherReservedButUnwritten + Math.max(0, roundedTarget - ownStagedBytes);
-            if (availableBytes < this.#minFreeBytes + projectedReservedButUnwritten) {
+            // Written bytes are already missing from availableBytes; promised but unwritten ones are not.
+            if (availableBytes < this.#minFreeBytes + unwrittenBytes) {
                 throw new UploadStagingError("staging_space_low", "upload staging disk has insufficient free space");
             }
 
-            const nextRecord: StagingReservationRecord = {
-                ...record,
-                reservedBytes: roundedTarget,
-                updatedAt: Date.now()
-            };
-            await writePrivateJsonAtomically(root, recordPath, nextRecord);
-            Object.assign(record, nextRecord);
-            this.#reservedBytes += additionalBytes;
-            return roundedTarget;
+            bytes.reservedBytes = roundedTarget;
+            if (initial) this.#reservations.add(bytes);
         });
     }
 
-    async #withCapacityLock<T>(
-        root: SecureStagingRoot,
-        operation: () => Promise<T>,
-        reconcileMissingDeferredPaths = true
-    ): Promise<T> {
-        let release: (() => Promise<void>) | undefined;
-        let result!: T;
-        let primaryFailed = false;
-        let primaryError: unknown;
-        try {
-            release = await acquireStagingCapacityLock(root, this.#capacityLockTimeoutMs);
-            // A reservation metadata transition can itself be the tail that release() is joining.
-            // Skipping this local-closure reconciliation for that already-accounted transition
-            // avoids a same-reservation release -> metadata-tail cycle while retaining the mutex.
-            if (reconcileMissingDeferredPaths) await this.#releaseMissingDeferredPaths(root);
-            result = await operation();
-        } catch (error) {
-            primaryFailed = true;
-            primaryError = error;
-        }
-
-        let releaseFailed = false;
-        try {
-            await release?.();
-        } catch {
-            releaseFailed = true;
-        }
-
-        if (primaryFailed) {
-            let typedPrimary = false;
-            try {
-                typedPrimary = primaryError instanceof UploadStagingError;
-            } catch {
-                // Hostile thrown values cannot escape before the kernel lock release above.
-            }
-            if (typedPrimary) throw primaryError;
-            throw new UploadStagingError(
-                "staging_check_failed",
-                `upload staging capacity could not be coordinated by ${this.#instanceId.slice(0, 8)}`
-            );
-        }
-        if (releaseFailed) {
-            throw new UploadStagingError("staging_check_failed", "upload staging capacity lock could not be released");
-        }
-        return result;
+    /** Run capacity checks one at a time, in arrival order. A failed check never blocks the next. */
+    #oneAtATime(check: () => Promise<void>): Promise<void> {
+        const turn = this.#capacityQueue.then(check);
+        this.#capacityQueue = turn.catch(() => {});
+        return turn;
     }
 }
 
@@ -2097,6 +1338,8 @@ export interface UploadStagingSweeperOptions {
  * this timer is the durable backstop: a failed rm is retried even if no client uploads again.
  * Each sweep also runs the staging check that guards every attachment send. A failed check is
  * recorded in uploadsBlocked and re-checked on every tick; it never stops Gator from starting.
+ * A folder the sweep cannot inspect or delete (for example one holding a stray `.DS_Store`) is only
+ * counted in the cleanup-incomplete warning and never blocks uploads.
  */
 export class UploadStagingSweeper {
     readonly #directory: string;
@@ -2147,8 +1390,8 @@ export class UploadStagingSweeper {
     }
 
     /**
-     * True while the last staging check failed. Attachment sends may then be refused with 503
-     * staging_check_failed until the staging folder is fixed and a later check passes.
+     * True while the last check found the staging root unusable. Attachment sends may then be refused
+     * with 503 staging_check_failed until the staging folder is fixed and a later check passes.
      */
     get uploadsBlocked(): boolean {
         return this.#uploadsBlocked;
@@ -2177,10 +1420,10 @@ export class UploadStagingSweeper {
                 );
                 failed += result.failed;
             }
-            await this.#uploadGate.reconcileStaging(this.#directory, this.#maxAgeMs + this.#intervalMs);
+            await this.#uploadGate.releaseMissingDeferredPaths();
         } catch (error) {
-            // Every attachment send runs these same checks, so while they fail those sends may be
-            // refused. Remember that for health instead of throwing.
+            // Only an unusable staging root gets here; every upload route checks that same root first,
+            // so those sends are being refused. Remember it for health instead of throwing.
             checkFailed = true;
             checkError = error;
         }
@@ -2637,8 +1880,11 @@ export interface AttachmentUploadDeps {
     idempotency?: IdempotencyCache<unknown>;
     auth: AuthConfig;
     logger: Logger;
-    /** Shared across every public listener so aggregate staging concurrency and reserved bytes stay bounded. */
-    uploadGate?: UploadConcurrencyGate;
+    /**
+     * The one gate composeAttachmentWrites shares with the stager, the sweeper and the other upload route.
+     * Required: a separate instance would count separately.
+     */
+    uploadGate: UploadConcurrencyGate;
     /** Shared across every listener; owns background RCS payload capacity until each relay settles. */
     rcsMediaDispatchGate?: RcsMediaDispatchGate;
     /** Wall-clock budget for receiving + staging the multipart body. Defaults to 30 minutes. */
@@ -2669,7 +1915,7 @@ export interface AttachmentUploadDeps {
  * remain disabled. Auth uses the JSON operations' password and lockout policy.
  */
 export function mountAttachmentUploadRoute(app: FastifyInstance, deps: AttachmentUploadDeps): void {
-    const uploadGate = deps.uploadGate ?? new UploadConcurrencyGate();
+    const uploadGate = deps.uploadGate;
     const rcsMediaDispatchGate = deps.rcsMediaDispatchGate ?? new RcsMediaDispatchGate();
     const readRcsStagedUploadFile = deps.readStagedUploadFile ?? readStagedUploadFile;
     const messagingGateway = createMessagingGateway({
@@ -3303,10 +2549,10 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     // Capability loss during a slow upload must fail before the one-way helper call.
                     if (!voiceUpload) assertNarrowIMessageCaption(text);
                     // Preserve the uncertain-outcome retention boundary. This touch must succeed
-                    // before durable state changes; a proven pre-dispatch failure is reclaimed below.
+                    // before the handoff is marked; a proven pre-dispatch failure is reclaimed below.
                     await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date());
-                    // Persist deferred state immediately before helper dispatch so an
-                    // outcome-unknown handoff remains recoverable across a crash.
+                    // Mark the handoff immediately before helper dispatch. markDeferred also re-checks
+                    // that the folder still holds only this file, so a planted extra entry is never sent.
                     await activeReservation.markDeferred();
                     const result = await admission.dispatch(
                         {
@@ -3495,8 +2741,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     stagingCleaned = true;
                 } catch (error) {
                     // Recursive rm can report a late traversal error after another teardown path
-                    // already removed the directory. Reconcile the observable path before deciding
-                    // to retain capacity; a genuinely present path remains charged for the sweeper.
+                    // already removed the directory. A folder that is already gone counts as cleaned;
+                    // one that is still there is left for the age-based sweep, and its bytes are
+                    // released below.
                     try {
                         await inspectSecureStagingDirectory(stagingRoot, tmpDir, stagedDirectory.identity);
                         stagingCleaned = false;
@@ -3515,7 +2762,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     if (!stagingCleaned) {
                         logSafely(() =>
                             deps.logger.warn(
-                                `attachment staging cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`
+                                `attachment staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`
                             )
                         );
                     }
@@ -3528,7 +2775,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         .catch(error =>
                             logSafely(() =>
                                 deps.logger.warn(
-                                    `attachment staging manifest release failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`
+                                    `attachment staging reservation release failed; ${formatSafeErrorMetadata(error)}`
                                 )
                             )
                         );
@@ -3540,7 +2787,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         .catch(error =>
                             logSafely(() =>
                                 deps.logger.warn(
-                                    `attachment staging deferral manifest update failed; ${formatSafeErrorMetadata(error)}`
+                                    `attachment staging deferral failed; folder=retained; ${formatSafeErrorMetadata(error)}`
                                 )
                             )
                         );
@@ -3548,9 +2795,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             }
             await releaseUploadSlot().catch(error =>
                 logSafely(() =>
-                    deps.logger.warn(
-                        `attachment upload slot release failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`
-                    )
+                    deps.logger.warn(`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`)
                 )
             );
         }

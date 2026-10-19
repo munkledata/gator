@@ -306,12 +306,6 @@ test("the daemon child-process inventory cannot grow without explicit environmen
 
     assert.deepEqual(inventory, [
         {
-            file: "api/attachmentUploadRoutes.ts",
-            imports: ["spawn"],
-            calls: [{ method: "spawn", environment: "empty" }],
-            spreadsProcessEnv: false
-        },
-        {
             file: "data/config-db/SecretStore.ts",
             imports: ["spawn"],
             calls: [{ method: "spawn", environment: "minimal" }],

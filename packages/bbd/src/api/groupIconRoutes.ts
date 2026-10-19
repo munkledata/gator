@@ -147,8 +147,11 @@ export interface GroupIconRoutesDeps {
     idempotency?: IdempotencyCache<unknown>;
     auth: AuthConfig;
     logger: Logger;
-    /** Shared with attachment uploads across every public listener. */
-    uploadGate?: UploadConcurrencyGate;
+    /**
+     * The one gate composeAttachmentWrites shares with the stager, the sweeper and the other upload route.
+     * Required: a separate instance would count separately.
+     */
+    uploadGate: UploadConcurrencyGate;
     /** Wall-clock budget for receiving and staging the multipart body. */
     uploadTimeoutMs?: number;
     /** Override of {@link GROUP_ICON_MAX_BYTES}; intended for deterministic tests. */
@@ -171,7 +174,7 @@ export interface GroupIconRoutesDeps {
  * generic group-mutation gateway. Runtime still fails closed unless the exact helper is verified.
  */
 export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesDeps): void {
-    const uploadGate = deps.uploadGate ?? new UploadConcurrencyGate();
+    const uploadGate = deps.uploadGate;
     const configuredTimeout = deps.uploadTimeoutMs ?? DEFAULT_GROUP_ICON_UPLOAD_TIMEOUT_MS;
     const uploadTimeoutMs =
         Number.isFinite(configuredTimeout) && configuredTimeout > 0
