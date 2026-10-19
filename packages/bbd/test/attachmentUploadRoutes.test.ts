@@ -1124,7 +1124,7 @@ test("release waits for a folder check already in progress and refuses later one
         await new Promise(resolve => setImmediate(resolve));
         events.push("check unblocked");
         allowCheck.resolve(undefined);
-        await Promise.all([checkFinished, releaseFinished]);
+        await within("the folder check and the release", Promise.all([checkFinished, releaseFinished]));
 
         assert.deepEqual(events, ["check unblocked", "check finished", "release finished"]);
         assert.equal(reservation.deferred, false);
@@ -1133,7 +1133,8 @@ test("release waits for a folder check already in progress and refuses later one
     } finally {
         allowCheck.resolve(undefined);
         mock.restoreAll();
-        await reservation.release();
+        // A stuck release would stick here as well and hide the timeout above, so cap it and ignore its error.
+        await within("the cleanup release", reservation.release(), 1_000).catch(() => {});
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
@@ -1173,7 +1174,7 @@ test("release waits for a growth still queued behind another upload's free-space
         await new Promise(resolve => setImmediate(resolve));
         events.push("first check unblocked");
         allowThirdCheck.resolve(undefined);
-        await Promise.all([firstGrowth, secondGrowth, secondRelease]);
+        await within("both growths and the second release", Promise.all([firstGrowth, secondGrowth, secondRelease]));
 
         assert.deepEqual(events, ["first check unblocked", "second growth committed", "second release finished"]);
         assert.equal(statCalls, 4, "the queued growth ran its own free-space check");
@@ -1182,8 +1183,9 @@ test("release waits for a growth still queued behind another upload's free-space
         assert.equal(gate.reservedBytes, 10, "only the first upload's bytes stay reserved");
     } finally {
         allowThirdCheck.resolve(undefined);
-        await first.release();
-        await second.release();
+        // A stuck release would stick here as well and hide the timeout above, so cap these and ignore their errors.
+        await within("the first cleanup release", first.release(), 1_000).catch(() => {});
+        await within("the second cleanup release", second.release(), 1_000).catch(() => {});
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
@@ -1398,7 +1400,7 @@ test("a hanging statfs probe times out and the same gate accepts the next reserv
     });
     try {
         await assert.rejects(
-            () => hangingGate.reserveStaging(stagingDir, 1),
+            () => within("the hanging probe's timeout", hangingGate.reserveStaging(stagingDir, 1)),
             (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
         );
         const recovered = await within(
