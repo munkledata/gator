@@ -2886,9 +2886,14 @@ test("a client-aborted upload removes its partial file and does not leak the upl
         const outcome = await within("the client request to abort", partial.outcome);
         assert.match(outcome.error?.message ?? "", new RegExp(UPLOAD_PRIVATE_CANARIES.errorMessage));
         try {
+            // The route deletes the folder before it releases the reservation, and an upload sent
+            // without a declared size can still hold 0 bytes then, so wait for the count as well.
             await waitUntil(
                 "aborted upload cleanup",
-                () => stagedUploadDirs(stagingDir).length === 0 && uploadGate.reservedBytes === 0,
+                () =>
+                    stagedUploadDirs(stagingDir).length === 0 &&
+                    uploadGate.reservedBytes === 0 &&
+                    uploadGate.stagingObjectCount === 0,
                 5_000
             );
         } catch (error) {
