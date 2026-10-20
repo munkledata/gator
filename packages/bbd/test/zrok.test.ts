@@ -768,9 +768,17 @@ test("automatic spawn failures continue retrying but remain capped", async () =>
 
     await tunnel.start();
     fc.emitExit(1);
-    await new Promise(resolve => setTimeout(resolve, 25));
+    // Wait for the retry loop's own last step, the failure-cap log line, instead of a fixed time,
+    // so a busy machine only makes this test slower (up to the 2 s limit).
+    const deadline = Date.now() + 2_000;
+    while (!logger.calls.some(call => String(call.args[0]).includes("result=failure_cap"))) {
+        assert.ok(Date.now() < deadline, "the automatic zrok retries never reached their cap");
+        await new Promise(resolve => setTimeout(resolve, 1));
+    }
     assert.equal(spawns, 7, "six bounded restart attempts follow the initial process");
     assert.equal(tunnel.isRunning(), false);
+    // No restart timer is left after the cap, so no eighth spawn can follow.
+    assert.equal(tunnel.health().detail, "zrok tunnel is not running");
     const logs = assertSafeZrokLogs(logger, [privateProse, privatePath]);
     assert.equal(logs.match(/zrok tunnel restart failed/g)?.length, 6);
     assert.match(logs, /zrok tunnel restart stopped; attempts=6 result=failure_cap/);
