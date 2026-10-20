@@ -423,7 +423,7 @@ Gator leaves the encrypted password untouched, so the copy can still be converte
 updates its database format and removes the retired zrok token, as any Gator from 2.0.17 on would.
 
 1. Quit Gator and take the [offline application-state backup](#offline-application-state-backup).
-2. Install the newest Gator from 2.0.17 to 2.0.24 that you have, preferably 2.0.24, with the
+2. Install the newest Gator from 2.0.17 to 2.0.25 that you have, preferably 2.0.25, with the
    installer command from the rollback steps above. Unlike a rollback, leave this copy in place so
    that release opens it.
 3. Start it once on the Mac whose login Keychain holds this copy's data key, with the Keychain
@@ -433,14 +433,14 @@ updates its database format and removes the retired zrok token, as any Gator fro
    password in its Settings instead, then quit it and reinstall the current version.
 
 This is the one exception to the rule against running an older Gator on state that a newer one has
-changed. It is safe here because Gator 2.0.17 to 2.0.24 use the same database migrations (v1-v15)
+changed. It is safe here because Gator 2.0.17 to 2.0.25 use the same database migrations (v1-v15)
 as this version, and this version left the password untouched.
 
 **Credentials kept only in the old `bluebubbles-server` Keychain service** (a `config.db` from
 before 2026-07-30). Gator starts, but those credentials (for example the Firebase OAuth client
 secret or the Cloudflare token) are blank: enter them again in Settings. To bring them back instead,
-take a copy that no Gator newer than 2.0.24 has opened and open it once with a release from 2.0.17
-to 2.0.24, as in steps 1 to 3 above, on the Mac whose login Keychain holds those items.
+take a copy that no Gator newer than 2.0.25 has opened and open it once with a release from 2.0.17
+to 2.0.25, as in steps 1 to 3 above, on the Mac whose login Keychain holds those items.
 
 ## Liveness and optional watchdog health
 
