@@ -15,13 +15,13 @@ import {
     mountAttachmentUploadRoute,
     SecureBufferedAttachmentStager,
     stageUploadFile,
-    sweepOldStagingDirs,
     type AttachmentUploadDeps,
     type UploadStagingReservation,
     UploadConcurrencyGate,
     UploadStagingSweeper,
     UploadStagingError
 } from "../src/api/attachmentUploadRoutes";
+import { sweepOldStagingDirs } from "../src/api/uploadStagingFs";
 import {
     base64EncodedByteLength,
     DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY,

@@ -24,6 +24,13 @@ import {
     type IMessageGroupPhotoTargetReader
 } from "../private-api/IMessageGroupPhotoSender";
 import {
+    stagingSweepAgeMsForUploadTimeout,
+    stageUploadFile,
+    stagingUploadClientError,
+    UploadConcurrencyGate,
+    type UploadStagingReservation
+} from "./attachmentUploadRoutes";
+import {
     assertSecureStagingDirectory,
     createSecureStagingDirectory,
     identifyStagedUploadFile,
@@ -31,17 +38,12 @@ import {
     readStagedUploadFile,
     removeSecureStagingDirectory,
     renameStagedUploadFile,
-    stagingSweepAgeMsForUploadTimeout,
-    stageUploadFile,
-    stagingUploadClientError,
     sweepOldStagingDirs,
     touchSecureStagingDirectory,
-    UploadConcurrencyGate,
     type SecureStagingDirectory,
     type SecureStagingRoot,
-    type StagedUploadFile,
-    type UploadStagingReservation
-} from "./attachmentUploadRoutes";
+    type StagedUploadFile
+} from "./uploadStagingFs";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
 import { createInternalErrorEnvelope, type AuthConfig } from "./execute";
 import {
