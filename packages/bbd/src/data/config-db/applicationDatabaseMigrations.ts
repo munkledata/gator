@@ -1,15 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isWebhookDeletionId } from "@bluebubbles/admin-contract";
 import Database from "better-sqlite3";
-import type { RetiredZrokTokenStorageStripResult } from "./ConfigStore";
 import { migrateMessageState, verifyMessageStateSchema } from "./messageStateSchema";
 
 export const APPLICATION_DATABASE_MIGRATION_TABLE = "bbd_schema_migrations";
 export const LEGACY_BACKUP_PURGE_PENDING_KEY = "__bbd_internal_legacy_backup_purge_pending_v1__";
-/** Storage-private state; `complete` is written only after the DB strip and physical purge succeed. */
+/**
+ * Storage-private Zrok cleanup state. This build writes only `pending` (v14 and the strip) and never
+ * reads it. Older releases read it and write `complete` after the purge, so keep writing it in case
+ * of a rollback.
+ */
 export const RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY = "__bbd_internal_retired_zrok_token_cleanup_v1__";
 export const RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE = "pending";
-export const RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE = "complete";
 /** Shared with VaultedConfigStore's existing crash-safe physical-purge recovery path. */
 export const CONFIG_PLAINTEXT_PURGE_PENDING_KEY = "__bbd_plaintext_purge_pending_v1__";
 export const CONFIG_PLAINTEXT_PURGE_PENDING_VALUE = "1";
@@ -726,6 +728,14 @@ interface ConfigValueRow {
     value: unknown;
 }
 
+/** Value-free summary of the storage half of the retired Zrok-token cleanup. */
+export interface RetiredZrokTokenStorageStripResult {
+    readonly removedConfigFields: number;
+    readonly removedSecretEnvelopes: number;
+    readonly removedQuarantineFields: number;
+    readonly plaintextPurgePending: boolean;
+}
+
 type RetiredZrokCleanupMetadataKind = "config" | "secrets" | "quarantine";
 
 /** Fixed and value-free: malformed recovery data must never be copied into an error. */
@@ -816,8 +826,7 @@ function readConfigValueRow(sqlite: Database.Database, key: string): ConfigValue
 /**
  * Remove every database representation of the two retired Zrok token names in one transaction.
  * The existing vault purge marker commits with the redaction, so a crash can delay physical
- * compaction but can never make it optional. The overall cleanup remains pending until the vault
- * has run that compaction.
+ * compaction but can never make it optional. The vault's startup purge then compacts the file.
  */
 export function stripRetiredZrokTokenStorage(
     sqlite: Database.Database,

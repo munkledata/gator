@@ -35,14 +35,6 @@ export interface PersistedDeviceRecord {
     readonly pushEncryptionKeyEnvelope: unknown | null;
 }
 
-/** Value-free summary of the storage half of the retired Zrok-token cleanup. */
-export interface RetiredZrokTokenStorageStripResult {
-    readonly removedConfigFields: number;
-    readonly removedSecretEnvelopes: number;
-    readonly removedQuarantineFields: number;
-    readonly plaintextPurgePending: boolean;
-}
-
 /**
  * Persistence boundary for the writable config DB. Implementations: the production
  * {@link DrizzleConfigStore} (better-sqlite3) and {@link InMemoryConfigStore}
@@ -60,12 +52,6 @@ export interface ConfigStore {
      * plaintext, so a restored database cannot be split across incompatible keys.
      */
     getExternalSecretEnvelopes?(): unknown[];
-    /** Whether the retired token's config.db strip and physical purge were durably completed. */
-    isRetiredZrokTokenCleanupComplete?(): boolean;
-    /** Atomically strip both retired token spellings from every config.db representation. */
-    stripRetiredZrokTokenStorage?(): Promise<RetiredZrokTokenStorageStripResult>;
-    /** Persist completion only after the physical purge succeeds. */
-    markRetiredZrokTokenCleanupComplete?(): Promise<void>;
     /** The current, fully-parsed config (all defaults applied). */
     getConfig(): Config;
     /** Shallow-merge a patch over the top-level config, re-validate, persist, return it. */
@@ -134,57 +120,11 @@ export class InMemoryConfigStore implements ConfigStore {
     #config: Config;
     #secrets: Record<string, string> = {};
     #sharedPasswordVerifier: string | null = null;
-    #retiredZrokTokenCleanupComplete: boolean;
     readonly #devices = new Map<string, Device>();
     readonly #devicePushKeyEnvelopes = new Map<string, string>();
 
-    constructor(initial?: unknown, options: { retiredZrokTokenCleanupComplete?: boolean } = {}) {
+    constructor(initial?: unknown) {
         this.#config = initial === undefined ? DEFAULT_CONFIG : parseConfig(initial);
-        // This store has no historical SQLite or Keychain namespace. Focused migration tests can
-        // explicitly opt into the pending state without changing every ordinary in-memory caller.
-        this.#retiredZrokTokenCleanupComplete = options.retiredZrokTokenCleanupComplete ?? true;
-    }
-
-    isRetiredZrokTokenCleanupComplete(): boolean {
-        return this.#retiredZrokTokenCleanupComplete;
-    }
-
-    async stripRetiredZrokTokenStorage(): Promise<RetiredZrokTokenStorageStripResult> {
-        const configRecord: Record<string, unknown> = { ...this.#config };
-        const nextSecrets = { ...this.#secrets };
-        let removedConfigFields = 0;
-        let removedSecretEnvelopes = 0;
-        for (const key of ["zrokToken", "zrok_token"] as const) {
-            if (Object.hasOwn(configRecord, key)) {
-                delete configRecord[key];
-                removedConfigFields += 1;
-            }
-            if (Object.hasOwn(nextSecrets, key)) {
-                delete nextSecrets[key];
-                removedSecretEnvelopes += 1;
-            }
-        }
-        const removedRepresentations = removedConfigFields + removedSecretEnvelopes;
-        if (removedRepresentations > 0) {
-            nextSecrets.__bbd_plaintext_purge_pending_v1__ = "1";
-            const parsed = parseConfig(configRecord);
-            this.#config = parsed;
-            this.#secrets = nextSecrets;
-            this.#retiredZrokTokenCleanupComplete = false;
-        }
-        return {
-            removedConfigFields,
-            removedSecretEnvelopes,
-            removedQuarantineFields: 0,
-            plaintextPurgePending: nextSecrets.__bbd_plaintext_purge_pending_v1__ === "1"
-        };
-    }
-
-    async markRetiredZrokTokenCleanupComplete(): Promise<void> {
-        if (this.#secrets.__bbd_plaintext_purge_pending_v1__ === "1") {
-            throw new Error("retired Zrok token cleanup cannot complete while plaintext purge is pending");
-        }
-        this.#retiredZrokTokenCleanupComplete = true;
     }
 
     getConfig(): Config {

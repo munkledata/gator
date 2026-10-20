@@ -806,6 +806,11 @@ Keychain, and final-marker failures remain pending and retry. The shared `bluebu
 compatibility service remains read-only and is no longer queried for either token name because a
 coexisting BlueBubbles installation may own it.
 
+Update 2026-10: Gator never wrote these accounts in `com.gator.server`, so 2.0.23 stopped those
+Keychain calls, and the vault no longer keeps the pending/complete state either. Migration v14, the
+strip that runs whenever the database opens, and the existing purge marker now carry the whole
+cleanup; the state row is still written as `pending` for older releases after a rollback.
+
 - [x] Reject future writes of both legacy token spellings without weakening unknown-config handling.
 - [x] Remove their active-database/Vault envelopes and Gator-owned legacy-Keychain candidates during
       an idempotent migration, including interrupted-migration recovery.
@@ -1257,7 +1262,8 @@ The supported migrations are explicit:
 - `zrokToken`/`zrok_token` are retired because the supported externally enrolled Zrok v2 profile
   needs no daemon-held token. Upgrade cleanup covers active config, encrypted envelopes, recovery
   quarantine, and Gator-owned Keychain entries, retries interrupted work, and deliberately leaves
-  the older shared BlueBubbles Keychain namespace untouched.
+  the older shared BlueBubbles Keychain namespace untouched. Update 2026-10: since 2.0.23 the
+  cleanup makes no Keychain call, because Gator never wrote these tokens in `com.gator.server`.
 
 No generic extension mechanism is required. A future supported setting must add a reviewed typed
 key or purpose-built route; a future plugin system must use dedicated namespaced storage. Reopening

@@ -1438,231 +1438,6 @@ test("a missing encrypted-blob writer cannot silently redact or accept a credent
     assert.ok(!rawPersisted(writeInner).includes("NEW_WRITE_CANARY"));
 });
 
-test("retired Zrok token envelopes are stripped and purged before any data-key read", async () => {
-    const timeline: string[] = [];
-    class TrackingStore extends InMemoryConfigStore {
-        constructor() {
-            super({}, { retiredZrokTokenCleanupComplete: false });
-        }
-
-        override async stripRetiredZrokTokenStorage() {
-            timeline.push("store:strip");
-            return super.stripRetiredZrokTokenStorage();
-        }
-
-        override async compact(): Promise<void> {
-            timeline.push("store:compact");
-            return super.compact();
-        }
-
-        override async setConfigAndSecrets(...args: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>) {
-            timeline.push(
-                Object.hasOwn(args[1], "__bbd_plaintext_purge_pending_v1__")
-                    ? "store:marker-present"
-                    : "store:marker-cleared"
-            );
-            return super.setConfigAndSecrets(...args);
-        }
-
-        override async markRetiredZrokTokenCleanupComplete(): Promise<void> {
-            timeline.push("store:mark-complete");
-            return super.markRetiredZrokTokenCleanupComplete();
-        }
-    }
-    class UnavailableTrackingSecrets extends InMemorySecretStore {
-        readonly reads: string[] = [];
-
-        constructor() {
-            super(false);
-        }
-
-        override async get(account: string): Promise<string | null> {
-            this.reads.push(account);
-            return super.get(account);
-        }
-
-        async peek(account: string): Promise<string | null> {
-            return super.get(account);
-        }
-    }
-
-    const inner = new TrackingStore();
-    await inner.setConfigAndSecrets({}, {
-        zrokToken: "RETIRED_CANONICAL_ENVELOPE_CANARY",
-        zrok_token: "RETIRED_ALIAS_ENVELOPE_CANARY"
-    });
-    timeline.length = 0;
-    const secrets = new UnavailableTrackingSecrets();
-
-    await VaultedConfigStore.create(inner, secrets, silent);
-
-    assert.deepEqual(inner.getSecretsBlob(), {}, "both envelopes and the completed purge marker are absent");
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "completion waits only for the purge");
-    assert.deepEqual(secrets.reads, [], "cleanup reads no Keychain item, not even the data key");
-    assert.equal(await secrets.peek("__bbd_secrets_data_key__"), null, "cleanup does not mint a data key");
-    assert.deepEqual(timeline.slice(0, 4), [
-        "store:strip",
-        "store:compact",
-        "store:marker-cleared",
-        "store:mark-complete"
-    ]);
-});
-
-test("retired Zrok cleanup completes after the purge without reading or deleting Keychain items", async () => {
-    const events: string[] = [];
-    class RecordingSecrets extends InMemorySecretStore {
-        async peek(account: string): Promise<string | null> {
-            return super.get(account);
-        }
-
-        override async get(account: string): Promise<string | null> {
-            events.push(`secret:get:${account}`);
-            return super.get(account);
-        }
-
-        override async delete(account: string): Promise<void> {
-            events.push(`secret:delete:${account}`);
-            return super.delete(account);
-        }
-    }
-    class CleanupStore extends InMemoryConfigStore {
-        constructor() {
-            super({}, { retiredZrokTokenCleanupComplete: false });
-        }
-
-        override async markRetiredZrokTokenCleanupComplete(): Promise<void> {
-            events.push("store:mark-complete");
-            return super.markRetiredZrokTokenCleanupComplete();
-        }
-    }
-
-    const inner = new CleanupStore();
-    const secrets = new RecordingSecrets();
-    // No Gator build ever wrote these accounts in its own service. If such items appeared anyway,
-    // startup leaves them alone; the privacy erase still lists them.
-    await secrets.set("zrokToken", "RETIRED_CANONICAL_KEYCHAIN_CANARY");
-    await secrets.set("zrok_token", "");
-
-    await VaultedConfigStore.create(inner, secrets, silent);
-
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "nothing pending in config.db means complete");
-    assert.equal(events.filter(event => event === "store:mark-complete").length, 1, "completion is written once");
-    assert.deepEqual(
-        events.filter(event => event.includes("zrokToken") || event.includes("zrok_token")),
-        [],
-        "no Keychain call names a retired Zrok account"
-    );
-    assert.equal(
-        events.some(event => event.startsWith("secret:delete:")),
-        false,
-        "startup deletes no Keychain item"
-    );
-    assert.equal(await secrets.peek("zrokToken"), "RETIRED_CANONICAL_KEYCHAIN_CANARY", "the item is left alone");
-    assert.equal(await secrets.peek("zrok_token"), "", "the empty item is left alone");
-
-    events.length = 0;
-    await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(events.includes("store:mark-complete"), false, "a completed restart writes nothing again");
-    assert.deepEqual(
-        events.filter(event => event.includes("zrokToken") || event.includes("zrok_token")),
-        [],
-        "a completed restart makes no Zrok Keychain call either"
-    );
-});
-
-test("retired Zrok cleanup completes while the Keychain is locked and unlocking adds no Zrok call", async () => {
-    class TrackingSecrets extends InMemorySecretStore {
-        readonly reads: string[] = [];
-
-        override async get(account: string): Promise<string | null> {
-            this.reads.push(account);
-            return super.get(account);
-        }
-
-        async peek(account: string): Promise<string | null> {
-            return super.get(account);
-        }
-    }
-
-    const inner = new InMemoryConfigStore({}, { retiredZrokTokenCleanupComplete: false });
-    const secrets = new TrackingSecrets(false);
-    await secrets.set("zrokToken", "RETIRED_UNAVAILABLE_CANONICAL_CANARY");
-    await secrets.set("zrok_token", "RETIRED_UNAVAILABLE_ALIAS_CANARY");
-
-    await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "a locked Keychain does not delay completion");
-    assert.deepEqual(secrets.reads, [], "the locked Keychain is not read");
-
-    secrets.setAvailable(true);
-    await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(
-        secrets.reads.some(account => account === "zrokToken" || account === "zrok_token"),
-        false,
-        "an unlocked restart reads no retired Zrok account"
-    );
-    assert.equal(await secrets.peek("zrokToken"), "RETIRED_UNAVAILABLE_CANONICAL_CANARY", "the item is left alone");
-    assert.equal(await secrets.peek("zrok_token"), "RETIRED_UNAVAILABLE_ALIAS_CANARY", "the item is left alone");
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true);
-});
-
-test("retired Zrok completion retries after a final-marker failure and remains idempotent", async () => {
-    const events: string[] = [];
-    class FailingCompletionStore extends InMemoryConfigStore {
-        failCompletion = true;
-
-        constructor() {
-            super({}, { retiredZrokTokenCleanupComplete: false });
-        }
-
-        override async markRetiredZrokTokenCleanupComplete(): Promise<void> {
-            events.push("store:mark-complete");
-            if (this.failCompletion) throw new Error("simulated completion-marker failure");
-            return super.markRetiredZrokTokenCleanupComplete();
-        }
-    }
-    const keychainCalls: string[] = [];
-    class TrackingSecrets extends InMemorySecretStore {
-        async peek(account: string): Promise<string | null> {
-            return super.get(account);
-        }
-
-        override async get(account: string): Promise<string | null> {
-            keychainCalls.push(`secret:get:${account}`);
-            return super.get(account);
-        }
-
-        override async delete(account: string): Promise<void> {
-            keychainCalls.push(`secret:delete:${account}`);
-            return super.delete(account);
-        }
-    }
-
-    const inner = new FailingCompletionStore();
-    const secrets = new TrackingSecrets();
-    await secrets.set("zrokToken", "RETIRED_MARKER_CANONICAL_CANARY");
-    await secrets.set("zrok_token", "RETIRED_MARKER_ALIAS_CANARY");
-    events.length = 0;
-    await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), false, "failed final marker remains pending");
-    assert.deepEqual(events, ["store:mark-complete"], "the marker is attempted once");
-
-    inner.failCompletion = false;
-    events.length = 0;
-    await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true, "the next boot records completion");
-
-    events.length = 0;
-    await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(events.includes("store:mark-complete"), false, "completed cleanup remains a no-op on later boots");
-    assert.deepEqual(
-        keychainCalls.filter(call => call.includes("zrokToken") || call.includes("zrok_token")),
-        [],
-        "no boot makes a Keychain call for a retired Zrok account"
-    );
-    assert.equal(await secrets.peek("zrokToken"), "RETIRED_MARKER_CANONICAL_CANARY", "the item is left alone");
-    assert.equal(await secrets.peek("zrok_token"), "RETIRED_MARKER_ALIAS_CANARY", "the item is left alone");
-});
-
 test("startup never reads a credential from the old bluebubbles-server Keychain service", async () => {
     const oldServiceReads: string[] = [];
     const oldService = {
@@ -2251,24 +2026,20 @@ test("startup and saves touch only the data key in Gator's own Keychain service"
     const dataKey = "__bbd_secrets_data_key__";
     const keychain = new RecordingGatorKeychain();
     const oldServiceReader = { get: async (): Promise<string | null> => null };
-    const inner = new InMemoryConfigStore(
-        {
-            password: SHARED_PASSWORD,
-            cloudflareDdnsApiToken: "CALL_LOG_CLOUDFLARE_CANARY",
-            messageBackupSmbPassword: "CALL_LOG_SMB_CANARY",
-            notifications: {
-                fcm: { serviceAccount: SA, oauthClientSecret: "CALL_LOG_OAUTH_CANARY" },
-                webpush: { vapidPrivateKey: "CALL_LOG_VAPID_CANARY" }
-            }
-        },
-        { retiredZrokTokenCleanupComplete: false }
-    );
+    const inner = new InMemoryConfigStore({
+        password: SHARED_PASSWORD,
+        cloudflareDdnsApiToken: "CALL_LOG_CLOUDFLARE_CANARY",
+        messageBackupSmbPassword: "CALL_LOG_SMB_CANARY",
+        notifications: {
+            fcm: { serviceAccount: SA, oauthClientSecret: "CALL_LOG_OAUTH_CANARY" },
+            webpush: { vapidPrivateKey: "CALL_LOG_VAPID_CANARY" }
+        }
+    });
 
-    // The upgrade boot encrypts five plaintext credentials, turns the password into a verifier, and
-    // finishes the retired Zrok cleanup. Only the probe and the new data key reach the Keychain.
+    // The upgrade boot encrypts five plaintext credentials and turns the password into a verifier.
+    // Only the probe and the new data key reach the Keychain.
     await VaultedConfigStore.create(inner, keychain, silent, oldServiceReader);
     assert.deepEqual(keychain.take(), ["available", `get:${dataKey}`, `set:${dataKey}`, `get:${dataKey}`]);
-    assert.equal(inner.isRetiredZrokTokenCleanupComplete(), true);
 
     const store = await VaultedConfigStore.create(inner, keychain, silent, oldServiceReader);
     assert.deepEqual(keychain.take(), ["available", `get:${dataKey}`], "an ordinary restart reads only the data key");

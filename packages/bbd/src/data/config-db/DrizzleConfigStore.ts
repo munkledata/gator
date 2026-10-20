@@ -7,14 +7,9 @@ import {
     deviceDeliveryTargetsMatch,
     type ConfigPersistencePatch,
     type ConfigStore,
-    type PersistedDeviceRecord,
-    type RetiredZrokTokenStorageStripResult
+    type PersistedDeviceRecord
 } from "./ConfigStore";
-import {
-    RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE,
-    RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY,
-    stripRetiredZrokTokenStorage as stripRetiredZrokTokenStorageRows
-} from "./applicationDatabaseMigrations";
+import { stripRetiredZrokTokenStorage as stripRetiredZrokTokenStorageRows } from "./applicationDatabaseMigrations";
 import type { Device } from "../../notifications/types";
 import type { ApplicationDatabaseConnection } from "./ApplicationDatabase";
 import { isPublicHttpsUrl } from "../../networking/webhook";
@@ -290,59 +285,11 @@ export class DrizzleConfigStore implements ConfigStore {
         // namespace marker.
         this.#persistedConfigAtOpen =
             database.sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(CONFIG_KEY) !== undefined;
-        // Inspect raw rows before schema migration can canonicalize the public config. This also
-        // catches a restored or downgraded database whose v14 ledger and old completion marker
-        // survived while a retired token representation reappeared later.
+        // Strip both retired Zrok token spellings from the config, secrets and recovery rows on
+        // every open, before #load migrates the config. The purge marker the strip sets makes the
+        // vault's startup compaction remove the old bytes. This also covers a restored older database.
         stripRetiredZrokTokenStorageRows(database.sqlite, { deferUnreadableSecrets: true });
         this.#config = this.#load();
-    }
-
-    isRetiredZrokTokenCleanupComplete(): boolean {
-        const row = this.#database.sqlite
-            .prepare("SELECT value FROM config WHERE key = ?")
-            .get(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY) as { value: unknown } | undefined;
-        // Missing, malformed, and explicitly pending state all fail closed and rerun cleanup.
-        return row?.value === RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE;
-    }
-
-    async stripRetiredZrokTokenStorage(): Promise<RetiredZrokTokenStorageStripResult> {
-        const result = stripRetiredZrokTokenStorageRows(this.#database.sqlite, {
-            deferUnreadableSecrets: true
-        });
-        if (result.removedConfigFields > 0) {
-            const cleaned = { ...this.#config } as Record<string, unknown>;
-            delete cleaned.zrokToken;
-            delete cleaned.zrok_token;
-            this.#config = parseConfig(cleaned);
-        }
-        return result;
-    }
-
-    async markRetiredZrokTokenCleanupComplete(): Promise<void> {
-        // Recheck the rows at the last persistence boundary. If a representation appeared since
-        // startup, strip it and leave the state pending so physical purge must run first.
-        const markComplete = this.#database.sqlite.transaction(() => {
-            const storage = stripRetiredZrokTokenStorageRows(this.#database.sqlite);
-            if (!storage.plaintextPurgePending) {
-                this.#database.sqlite
-                    .prepare(
-                        "INSERT INTO config (key, value) VALUES (?, ?) " +
-                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-                    )
-                    .run(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY, RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE);
-            }
-            return storage;
-        });
-        const storage = markComplete.immediate();
-        if (storage.removedConfigFields > 0) {
-            const cleaned = { ...this.#config } as Record<string, unknown>;
-            delete cleaned.zrokToken;
-            delete cleaned.zrok_token;
-            this.#config = parseConfig(cleaned);
-        }
-        if (storage.plaintextPurgePending) {
-            throw new Error("retired Zrok token cleanup cannot complete while plaintext purge is pending");
-        }
     }
 
     getExternalSecretEnvelopes(): unknown[] {

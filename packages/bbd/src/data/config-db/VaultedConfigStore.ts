@@ -350,44 +350,6 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     async #init(): Promise<void> {
-        const retiredCleanupCapabilities = [
-            this.#inner.isRetiredZrokTokenCleanupComplete,
-            this.#inner.stripRetiredZrokTokenStorage,
-            this.#inner.markRetiredZrokTokenCleanupComplete
-        ];
-        const supportsRetiredZrokTokenCleanup = retiredCleanupCapabilities.every(
-            capability => capability !== undefined
-        );
-        if (
-            !supportsRetiredZrokTokenCleanup &&
-            retiredCleanupCapabilities.some(capability => capability !== undefined)
-        ) {
-            throw new SecretStorageUnavailableError(
-                "The configuration store cannot safely finish obsolete Zrok credential cleanup. Existing stored data was preserved."
-            );
-        }
-
-        let retiredZrokTokenCleanupPending = false;
-        if (supportsRetiredZrokTokenCleanup) {
-            try {
-                // Run even after a prior completion marker: a restored/downgraded database may
-                // reintroduce a retired representation. The store atomically resets completion in
-                // that case before ordinary config parsing or envelope verification can erase it.
-                await this.#inner.stripRetiredZrokTokenStorage!.call(this.#inner);
-                retiredZrokTokenCleanupPending = !this.#inner.isRetiredZrokTokenCleanupComplete!.call(this.#inner);
-            } catch (error) {
-                this.#logger.error(
-                    `retired Zrok credential storage cleanup failed; result=startup-aborted; ${formatSafeErrorMetadata(
-                        error
-                    )}`
-                );
-                throw new SecretStorageUnavailableError(
-                    "Obsolete Zrok credential storage could not be retired safely. Existing stored data was preserved; restart to retry or restore a trusted configuration backup.",
-                    error
-                );
-            }
-        }
-
         let disk = this.#inner.getConfig();
         this.#config = clone(disk);
         // Ciphertext is safe to inventory without the data key. Loading it before the Keychain
@@ -512,27 +474,10 @@ export class VaultedConfigStore implements ConfigStore {
             this.#logger.info("shared password recoverable database copy retired");
         }
 
-        // Physical purge does not require the data key. Retry before any Keychain early-return so
-        // a locked Keychain cannot strand plaintext bytes left by an interrupted prior migration.
-        const retiredStoragePurgeComplete = this.#hasPendingPlaintextPurge()
-            ? await this.#retryPendingPlaintextPurge()
-            : true;
-
-        // Gator never kept a Zrok token in its own Keychain service, so the retired token's cleanup
-        // is finished once config.db no longer holds it and the purge has run. A locked Keychain
-        // cannot delay it.
-        if (retiredZrokTokenCleanupPending && retiredStoragePurgeComplete) {
-            try {
-                await this.#inner.markRetiredZrokTokenCleanupComplete!.call(this.#inner);
-                this.#logger.info("retired Zrok credential storage cleanup completed");
-            } catch (error) {
-                this.#logger.warn(
-                    `retired Zrok credential cleanup completion deferred; ${formatSafeErrorMetadata(error)}`
-                );
-            }
-        } else if (retiredZrokTokenCleanupPending) {
-            this.#logger.warn("retired Zrok credential cleanup deferred; plaintext purge remains pending");
-        }
+        // Physical purge does not require the data key. Retry before any Keychain early-return so a
+        // locked Keychain cannot strand plaintext bytes left by an interrupted earlier migration or by
+        // the retired-Zrok strip that DrizzleConfigStore runs whenever it opens the database.
+        await this.#retryPendingPlaintextPurge();
 
         const soleAuthorityEncryptedAtOpen = this.#hasSoleAuthorityEncryptedEnvelopes(disk);
         let available = false;

@@ -9,6 +9,11 @@ import {
     DrizzleConfigStore
 } from "../src/data/config-db/DrizzleConfigStore";
 import {
+    RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE,
+    RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY,
+    stripRetiredZrokTokenStorage
+} from "../src/data/config-db/applicationDatabaseMigrations";
+import {
     type Config,
     CURRENT_CONFIG_SCHEMA_VERSION,
     DEFAULT_CONFIG,
@@ -421,11 +426,10 @@ test("a failed quarantine insert rolls back the active-config cleanup", () => {
     }
 });
 
-test("retired Zrok token storage strips atomically, schedules purge, and completes only afterward", async () => {
+test("retired Zrok token storage strips atomically and schedules the purge, also for a restored token", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-retired-zrok-token-storage-"));
     const database = new TestApplicationDatabase(path.join(dir, "config.db"));
     try {
-        const store = new DrizzleConfigStore(database.connection);
         const configRaw = JSON.stringify({
             ...DEFAULT_CONFIG,
             setupState: "complete",
@@ -458,7 +462,10 @@ test("retired Zrok token storage strips atomically, schedules purge, and complet
             END
         `);
 
-        await assert.rejects(store.stripRetiredZrokTokenStorage(), /synthetic retired-zrok cleanup failure/);
+        assert.throws(
+            () => stripRetiredZrokTokenStorage(database.connection.sqlite, { deferUnreadableSecrets: true }),
+            /synthetic retired-zrok cleanup failure/
+        );
         assert.equal(readConfigRow(database), configRaw, "the config redaction rolls back");
         assert.equal(readRawConfigStoreRow(database, "secrets"), secretsRaw, "the envelope redaction rolls back");
         assert.equal(
@@ -466,10 +473,9 @@ test("retired Zrok token storage strips atomically, schedules purge, and complet
             quarantineRaw,
             "the quarantine redaction rolls back"
         );
-        assert.equal(store.isRetiredZrokTokenCleanupComplete(), false);
 
         database.connection.sqlite.exec("DROP TRIGGER fail_retired_zrok_quarantine_update");
-        const stripped = await store.stripRetiredZrokTokenStorage();
+        const stripped = stripRetiredZrokTokenStorage(database.connection.sqlite, { deferUnreadableSecrets: true });
         assert.deepEqual(stripped, {
             removedConfigFields: 2,
             removedSecretEnvelopes: 2,
@@ -488,25 +494,15 @@ test("retired Zrok token storage strips atomically, schedules purge, and complet
             formatVersion: 1,
             fields: { retainedFutureField: { exact: ["sibling", null] } }
         });
-        assert.deepEqual(await store.stripRetiredZrokTokenStorage(), {
+        assert.deepEqual(stripRetiredZrokTokenStorage(database.connection.sqlite, { deferUnreadableSecrets: true }), {
             removedConfigFields: 0,
             removedSecretEnvelopes: 0,
             removedQuarantineFields: 0,
             plaintextPurgePending: true
         });
-        await assert.rejects(
-            store.markRetiredZrokTokenCleanupComplete(),
-            /cannot complete while plaintext purge is pending/
-        );
 
-        seedRawConfigStoreRow(
-            database,
-            "secrets",
-            JSON.stringify({ password: SYNTHETIC_SIBLING_SECRET_ENVELOPE })
-        );
-        await store.markRetiredZrokTokenCleanupComplete();
-        assert.equal(store.isRetiredZrokTokenCleanupComplete(), true);
-
+        // An older release records completion after its purge; a row restored later brings a token back.
+        seedRawConfigStoreRow(database, RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY, "complete");
         const restoredConfig = JSON.parse(readConfigRow(database)!) as Record<string, unknown>;
         restoredConfig.zrokToken = "RESTORED_CONFIG_TOKEN_CANARY";
         seedConfigRow(database, JSON.stringify(restoredConfig));
@@ -524,8 +520,12 @@ test("retired Zrok token storage strips atomically, schedules purge, and complet
             JSON.stringify({ formatVersion: 1, fields: { zrokToken: "RESTORED_QUARANTINE_TOKEN_CANARY" } })
         );
 
-        const reopened = new DrizzleConfigStore(database.connection);
-        assert.equal(reopened.isRetiredZrokTokenCleanupComplete(), false, "reappearing state resets completion");
+        new DrizzleConfigStore(database.connection);
+        assert.equal(
+            readRawConfigStoreRow(database, RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY),
+            RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE,
+            "an older release after a rollback sees the cleanup as pending again"
+        );
         assert.equal(readConfigRow(database)!.includes("RESTORED_CONFIG_TOKEN_CANARY"), false);
         assert.equal(readRawConfigStoreRow(database, "secrets")!.includes("RESTORED_CIPHERTEXT"), false);
         assert.equal(
