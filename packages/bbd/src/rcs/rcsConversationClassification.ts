@@ -38,8 +38,8 @@ export function classifyRcsSidecarConversation(value: unknown): RcsSidecarConver
         const unread = ownDataValue(value, "unread");
         const latestMessageID = ownDataValue(value, "latestMessageID");
         const status = ownDataValue(value, "status");
-        // The cache store, the sender and the message classifier accept a conversation id only when
-        // isRcsSourceId does, so the store never refuses a conversation accepted here for its id.
+        // The cache store and the message classifier accept a conversation id only when isRcsSourceId
+        // does, so the store never refuses a conversation accepted here for its id.
         if (!id?.present || !isRcsSourceId(id.value)) return undefined;
         if (!providerEpoch || (providerEpoch.present && !isRcsProviderEpoch(providerEpoch.value))) {
             return undefined;

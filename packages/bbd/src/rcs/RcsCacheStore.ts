@@ -364,12 +364,14 @@ function classifyRcsMessageStatusPair(
  * snippet becomes NULL and the two flags become 0 or 1. Every caller passes a conversation that was
  * already checked (see RcsCacheStore.upsertConversation), so only the id is checked again. The id is
  * the row's key: one that isRcsSourceId refuses could reach SQLite as another conversation's id (a
- * lone surrogate becomes U+FFFD) and overwrite that row, and no read check could catch it.
+ * lone surrogate becomes U+FFFD) and overwrite that row, and no read check could catch it. It reads
+ * the id once, so the row holds the same id it checked.
  */
 function conversationRow(conv: RcsSidecarConversation): ConversationPersistenceRow {
-    if (!isRcsSourceId(conv.conversationID)) throw new Error(INVALID_CONVERSATION_SNAPSHOT_MESSAGE);
+    const conversationID = conv.conversationID;
+    if (!isRcsSourceId(conversationID)) throw new Error(INVALID_CONVERSATION_SNAPSHOT_MESSAGE);
     return {
-        id: conv.conversationID,
+        id: conversationID,
         type: conv.type,
         name: conv.name ? conv.name : null,
         participantsJson: JSON.stringify(conv.participants),

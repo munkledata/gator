@@ -49,7 +49,8 @@ const REFUSED_LISTS: [string, unknown][] = [
     ["a numeric sender", [reaction({ sender: 7 })]],
     ["a bad member after a good one", [reaction(), reaction({ sender: 7 })]],
     ["a list with a hole", new Array(1)],
-    ["a member with another prototype", [Object.create(reaction()) as unknown]],
+    ["a member with only inherited fields", [Object.create(reaction()) as unknown]],
+    ["a member with another prototype", [Object.assign(Object.create({}), reaction()) as unknown]],
     ["a Proxy list", new Proxy([reaction()], {})]
 ];
 

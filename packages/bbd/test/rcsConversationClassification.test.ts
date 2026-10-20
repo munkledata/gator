@@ -11,9 +11,9 @@ import { classifyRcsSidecarConversation } from "../src/rcs/rcsConversationClassi
 // classifyRcsSidecarConversation checks each conversation the RCS sidecar sends (stream frames, the
 // reconciler's conversation lists and the conversation new-chat creates) before bbd uses it. This
 // file tests its rules for every field the cache store saves, and one test checks that the store
-// saves and reads back each listed conversation the boundary accepts. The cache store, the sender
-// and the message classifier accept a conversation id only when isRcsSourceId does, so the boundary
-// uses the same rule: the store never refuses a conversation the boundary let through for its id.
+// saves and reads back each listed conversation the boundary accepts. The cache store and the
+// message classifier accept a conversation id only when isRcsSourceId does, so the boundary uses the
+// same rule: the store never refuses a conversation the boundary let through for its id.
 
 const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
 
@@ -85,7 +85,8 @@ const REFUSED_CONVERSATIONS: [string, unknown][] = [
     ["null", null],
     ["an array", []],
     ["a string", "conversation"],
-    ["an object with another prototype", Object.create(sidecarConversation("inherited")) as unknown],
+    ["an object with only inherited fields", Object.create(sidecarConversation("inherited")) as unknown],
+    ["an object with another prototype", Object.assign(Object.create({}), sidecarConversation("c")) as unknown],
     ["a numeric type", { ...sidecarConversation("c"), type: 7 }],
     ["an object name", { ...sidecarConversation("c"), name: { PRIVATE_CANARY } }],
     ["participants as a string", { ...sidecarConversation("c"), participants: PRIVATE_CANARY }],
