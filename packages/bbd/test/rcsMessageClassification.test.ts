@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { classifyRcsSidecarReactionSnapshot } from "../src/rcs/rcsMessageClassification";
+import type { RcsSidecarReaction } from "../src/rcs/rcsTypes";
+
+// classifyRcsSidecarReactionSnapshot checks the reaction list on each message the RCS sidecar sends
+// (event-stream frames, history pages and reconciler pages) before bbd saves it. This file tests its
+// rules, and the last test checks that the cache store saves and reads back each listed reaction
+// list the boundary accepts.
+
+const PRIVATE_CANARY = "PRIVATE_RCS_REACTION_CANARY_1a9c";
+
+// Emoji are built from their code points, so this file stays plain ASCII.
+const THUMBS_UP = String.fromCodePoint(0x1f44d);
+const LAUGHING = String.fromCodePoint(0x1f602);
+/** Thumbs up with a dark skin-tone modifier: two code points. */
+const DARK_THUMBS_UP = String.fromCodePoint(0x1f44d, 0x1f3ff);
+/** A family joined with zero-width joiners: five code points. */
+const FAMILY = String.fromCodePoint(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467);
+
+function reaction(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return { sender: "+15550100000", emoji: THUMBS_UP, ...overrides };
+}
+
+/** Reaction lists the boundary accepts. */
+const ACCEPTED_LISTS: [string, unknown[]][] = [
+    ["one reaction", [reaction()]],
+    ["an empty list", []],
+    ["an empty sender and a sender with spaces", [reaction({ sender: "" }), reaction({ sender: "  peer  " })]],
+    ["a skin-tone emoji and a joined emoji", [reaction({ emoji: DARK_THUMBS_UP }), reaction({ emoji: FAMILY })]],
+    ["the same pair twice", [reaction(), reaction()]]
+];
+
+/** Reaction lists the boundary refuses, each with one thing wrong. */
+const REFUSED_LISTS: [string, unknown][] = [
+    ["null", null],
+    ["an object", {}],
+    ["a string", "not-an-array"],
+    ["a null member", [null]],
+    ["an array member", [[]]],
+    ["a member without an emoji", [{ sender: "+15550100000" }]],
+    ["a member without a sender", [{ emoji: THUMBS_UP }]],
+    ["an empty emoji", [reaction({ emoji: "" })]],
+    ["a numeric emoji", [reaction({ emoji: 7 })]],
+    ["a numeric sender", [reaction({ sender: 7 })]],
+    ["a bad member after a good one", [reaction(), reaction({ sender: 7 })]],
+    ["a list with a hole", new Array(1)],
+    ["a member with another prototype", [Object.create(reaction()) as unknown]],
+    ["a Proxy list", new Proxy([reaction()], {})]
+];
+
+test("the boundary accepts a well-formed reaction list and copies only emoji and sender", () => {
+    const refused = ACCEPTED_LISTS.filter(
+        ([, reactions]) => classifyRcsSidecarReactionSnapshot({ reactions }) === undefined
+    ).map(([label]) => label);
+    assert.deepEqual(refused, []);
+
+    let reads = 0;
+    const member = reaction({ sender: "me", emoji: LAUGHING });
+    Object.defineProperty(member, "unrelated", {
+        enumerable: true,
+        get: () => {
+            reads += 1;
+            throw new Error(PRIVATE_CANARY);
+        }
+    });
+    const reactions: unknown[] = [member];
+    const snapshot = classifyRcsSidecarReactionSnapshot({ reactions });
+    reactions.push(reaction());
+    assert.equal(reads, 0, "the unknown field is never read");
+    assert.deepEqual(snapshot, { present: true, reactions: [{ emoji: LAUGHING, sender: "me" }] });
+    assert.deepEqual(classifyRcsSidecarReactionSnapshot({}), { present: false, reactions: [] }, "no list at all");
+});
+
+test("the boundary refuses a malformed reaction list", () => {
+    const accepted = REFUSED_LISTS.filter(
+        ([, reactions]) => classifyRcsSidecarReactionSnapshot({ reactions }) !== undefined
+    ).map(([label]) => label);
+    assert.deepEqual(accepted, []);
+});
+
+test("the boundary refuses a reaction accessor or Proxy without running it", () => {
+    let reads = 0;
+    const trap = (): never => {
+        reads += 1;
+        throw new Error(PRIVATE_CANARY);
+    };
+    const emojiAccessor = reaction();
+    Object.defineProperty(emojiAccessor, "emoji", { enumerable: true, get: trap });
+    const listAccessor: unknown[] = [];
+    Object.defineProperty(listAccessor, "0", { enumerable: true, get: trap });
+    const memberProxy = new Proxy(reaction(), { get: trap, getPrototypeOf: trap, getOwnPropertyDescriptor: trap });
+    const messageAccessor = {};
+    Object.defineProperty(messageAccessor, "reactions", { enumerable: true, get: trap });
+    const accepted = [
+        { reactions: [emojiAccessor] },
+        { reactions: listAccessor },
+        { reactions: [memberProxy] },
+        messageAccessor
+    ].filter(message => classifyRcsSidecarReactionSnapshot(message) !== undefined);
+    assert.equal(accepted.length, 0);
+    assert.equal(reads, 0, "accessors and Proxy traps never ran");
+});
+
+test("the cache store saves and reads back each listed reaction list the boundary accepts", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-reaction-list-"));
+    const store = new RcsCacheStore(path.join(dir, "rcs.db"));
+    // The store keeps a repeated (sender, emoji) pair once, so compare the distinct pairs.
+    const pairs = (list: readonly RcsSidecarReaction[]): string[] =>
+        [...new Set(list.map(item => JSON.stringify([item.sender, item.emoji])))].sort();
+    try {
+        // getReactions throws on a saved row it cannot read, so a list the boundary accepts but the
+        // store cannot read back would break that message's reaction updates. Every list from both
+        // tables is tried, so this also fails if the boundary lets through a list the store cannot keep.
+        const lost: string[] = [];
+        for (const [label, reactions] of [...ACCEPTED_LISTS, ...REFUSED_LISTS]) {
+            const snapshot = classifyRcsSidecarReactionSnapshot({ reactions });
+            if (!snapshot) continue;
+            try {
+                store.replaceReactions("message-1", snapshot.reactions);
+                const read = pairs(store.getReactions("message-1"));
+                if (JSON.stringify(read) !== JSON.stringify(pairs(snapshot.reactions))) lost.push(label);
+            } catch {
+                lost.push(label);
+            }
+        }
+        assert.deepEqual(lost, []);
+    } finally {
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

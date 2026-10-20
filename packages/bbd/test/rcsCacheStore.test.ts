@@ -3554,3 +3554,67 @@ test("provider source-ID bounds are enforced before persistence and on persisted
         assert.deepEqual(store.getAttachments(maximum), []);
     });
 });
+
+test("a paused store refuses conversation writes until it is resumed", () => {
+    withStore(store => {
+        const conversation = (conversationID: string): RcsSidecarConversation => ({
+            conversationID,
+            type: "RCS",
+            name: "Paused",
+            participants: ["+1555"],
+            isGroup: false,
+            lastMessageSnippet: "",
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        const paused = /RCS conversation cache writes are paused/;
+        store.pauseConversationWrites();
+        assert.throws(() => store.upsertConversation(conversation("single")), paused);
+        assert.throws(() => store.upsertConversations([conversation("batch")]), paused);
+        store.resumeConversationWrites();
+        store.upsertConversations([conversation("batch")]);
+        assert.equal(store.getConversation("single"), undefined, "the refused write saved nothing");
+        assert.equal(store.getConversation("batch")?.name, "Paused");
+    });
+});
+
+test("upsertConversations refuses a batch with an id that isRcsSourceId refuses and saves none of it", () => {
+    withStore(store => {
+        const conversation = (conversationID: string, name: string): RcsSidecarConversation => ({
+            conversationID,
+            type: "RCS",
+            name,
+            participants: [],
+            isGroup: false,
+            lastMessageSnippet: "",
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        // A lone surrogate reaches SQLite as U+FFFD, so without the id check this batch would also
+        // overwrite the conversation saved under that look-alike id.
+        const lookAlike = `chat${String.fromCharCode(0xfffd)}`;
+        store.upsertConversation(conversation(lookAlike, "Saved"));
+        for (const badId of ["", `chat${String.fromCharCode(0xd800)}`]) {
+            assert.throws(
+                () => store.upsertConversations([conversation("batch-first", "First"), conversation(badId, "Bad")]),
+                /invalid RCS conversation snapshot/
+            );
+        }
+        assert.equal(store.getConversation("batch-first"), undefined, "a refused batch saves none of its members");
+        assert.equal(store.getConversation(lookAlike)?.name, "Saved", "the look-alike conversation is unchanged");
+    });
+});
+
+test("replaceReactions refuses a message id that isRcsSourceId refuses and deletes no saved reaction", () => {
+    withStore(store => {
+        // A lone surrogate reaches SQLite as U+FFFD, so without the id check this call would delete
+        // the reactions saved under that look-alike id.
+        const lookAlike = `message${String.fromCharCode(0xfffd)}`;
+        const saved = [{ sender: "+1555", emoji: "x" }];
+        store.replaceReactions(lookAlike, saved);
+        for (const badId of ["", `message${String.fromCharCode(0xd800)}`]) {
+            assert.throws(() => store.replaceReactions(badId, []), /invalid RCS reaction snapshot/);
+        }
+        assert.deepEqual(store.getReactions(lookAlike), saved);
+    });
+});
