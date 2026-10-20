@@ -11,7 +11,7 @@ import { SharedPasswordAuthority } from "../src/api/sharedPasswordAuthority";
 import { ConfigService, type ConfigEvents } from "../src/config/ConfigService";
 import { sanitizeConfig } from "../src/config/sanitize";
 import { EventBus } from "../src/core/bus";
-import { type ConfigStore, InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { SecretStorageUnavailableError, VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
 import { generateDataKey, unwrap, wrap } from "../src/data/config-db/secretEnvelope";
@@ -156,17 +156,6 @@ const rawPersisted = (inner: InMemoryConfigStore): string =>
     JSON.stringify(inner.getConfig()) +
     JSON.stringify(inner.getSecretsBlob()) +
     JSON.stringify(inner.getSharedPasswordVerifier());
-
-/** Simulate a custom/older ConfigStore that cannot atomically write ciphertext with config. */
-function withoutEnvelopeWriter(inner: InMemoryConfigStore): ConfigStore {
-    return new Proxy(inner, {
-        get(target, property) {
-            if (property === "setConfigAndSecrets") return undefined;
-            const value: unknown = Reflect.get(target, property, target);
-            return typeof value === "function" ? value.bind(target) : value;
-        }
-    });
-}
 
 function seeded() {
     return new InMemoryConfigStore({
@@ -1413,29 +1402,6 @@ test("invalid SMB URL winners block a mixed SMB password before every Vault and 
             assert.equal(rawPersisted(inner).includes(canary), false, `${fixture.name}: ${canary} is not persisted`);
         }
     }
-});
-
-test("a missing encrypted-blob writer cannot silently redact or accept a credential", async () => {
-    const migrationInner = new InMemoryConfigStore({ cloudflareDdnsApiToken: "MIGRATION_CANARY" });
-    await assert.rejects(
-        VaultedConfigStore.create(withoutEnvelopeWriter(migrationInner), new InMemorySecretStore(), silent),
-        error => error instanceof SecretStorageUnavailableError && error.status === 503
-    );
-    assert.equal(
-        migrationInner.getConfig().cloudflareDdnsApiToken,
-        "MIGRATION_CANARY",
-        "startup aborts before redacting the only plaintext copy"
-    );
-
-    const writeInner = new InMemoryConfigStore({});
-    const writeSecrets = new InMemorySecretStore();
-    await VaultedConfigStore.create(writeInner, writeSecrets, silent);
-    const store = await VaultedConfigStore.create(withoutEnvelopeWriter(writeInner), writeSecrets, silent);
-    await assert.rejects(
-        store.setConfig({ cloudflareDdnsApiToken: "NEW_WRITE_CANARY" } as never),
-        error => error instanceof SecretStorageUnavailableError && error.status === 503
-    );
-    assert.ok(!rawPersisted(writeInner).includes("NEW_WRITE_CANARY"));
 });
 
 test("startup never reads a credential from the old bluebubbles-server Keychain service", async () => {

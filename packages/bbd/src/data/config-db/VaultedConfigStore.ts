@@ -16,7 +16,7 @@ import {
     parseSerializedFcmPushEncryptionKeyMaterial,
     serializeFcmPushEncryptionKey
 } from "../../notifications/fcm/fcmPayloadCrypto";
-import type { ConfigPersistencePatch, ConfigPersistenceSnapshot, ConfigStore } from "./ConfigStore";
+import type { ConfigPersistence, ConfigPersistencePatch, ConfigPersistenceSnapshot, ConfigStore } from "./ConfigStore";
 import type { ReadOnlySecretStore, SecretStore } from "./SecretStore";
 import {
     generateDataKey,
@@ -265,7 +265,7 @@ function secretValueChanged(before: Config, after: Config, spec: SecretSpec): bo
  *    persistence. Newly entered secrets are never silently downgraded to plaintext.
  */
 export class VaultedConfigStore implements ConfigStore {
-    readonly #inner: ConfigStore;
+    readonly #inner: ConfigPersistence;
     readonly #secrets: SecretStore;
     readonly #legacySecrets: ReadOnlySecretStore | undefined;
     readonly #logger: Logger;
@@ -298,7 +298,12 @@ export class VaultedConfigStore implements ConfigStore {
         open: (envelope: string): string => this.#openSharedSecret(envelope)
     });
 
-    private constructor(inner: ConfigStore, secrets: SecretStore, logger: Logger, legacySecrets?: ReadOnlySecretStore) {
+    private constructor(
+        inner: ConfigPersistence,
+        secrets: SecretStore,
+        logger: Logger,
+        legacySecrets?: ReadOnlySecretStore
+    ) {
         this.#inner = inner;
         this.#secrets = secrets;
         this.#logger = logger;
@@ -339,7 +344,7 @@ export class VaultedConfigStore implements ConfigStore {
 
     /** Build the store: encrypt plaintext credentials found on disk and hydrate the rest. */
     static async create(
-        inner: ConfigStore,
+        inner: ConfigPersistence,
         secrets: SecretStore,
         logger: Logger,
         legacySecrets?: ReadOnlySecretStore
@@ -356,7 +361,7 @@ export class VaultedConfigStore implements ConfigStore {
         // probe lets an outage distinguish an explicitly requested clear from an already-blank
         // public config leaf, so the clear cannot falsely succeed and resurrect on next unlock.
         try {
-            this.#envelopes = this.#inner.getSecretsBlob?.() ?? {};
+            this.#envelopes = this.#inner.getSecretsBlob();
         } catch (e) {
             // A missing row is a valid empty vault, but a present unreadable/malformed row is not.
             // Continuing with `{}` could let migration or the next credential write replace
@@ -373,7 +378,7 @@ export class VaultedConfigStore implements ConfigStore {
 
         let storedSharedPasswordVerifier: string | null;
         try {
-            storedSharedPasswordVerifier = this.#inner.getSharedPasswordVerifier?.() ?? null;
+            storedSharedPasswordVerifier = this.#inner.getSharedPasswordVerifier();
             if (storedSharedPasswordVerifier !== null) {
                 this.#sharedPasswordAuthority.rotate(storedSharedPasswordVerifier);
                 this.#sharedPasswordVerifier = storedSharedPasswordVerifier;
@@ -576,7 +581,7 @@ export class VaultedConfigStore implements ConfigStore {
             const currentSpec = LEGACY_SECRET_SPECS.find(spec => spec.key === key);
             if (!currentSpec || !isNonEmpty(currentSpec.read(disk))) return true;
         }
-        return (this.#inner.getExternalSecretEnvelopes?.().length ?? 0) > 0;
+        return this.#inner.getExternalSecretEnvelopes().length > 0;
     }
 
     /** Prove one Keychain data key can decrypt every envelope that cannot be safely superseded. */
@@ -590,7 +595,7 @@ export class VaultedConfigStore implements ConfigStore {
             if (currentSpec && isNonEmpty(currentSpec.read(disk))) continue;
             unwrap(envelope, dataKey);
         }
-        for (const envelope of this.#inner.getExternalSecretEnvelopes?.() ?? []) {
+        for (const envelope of this.#inner.getExternalSecretEnvelopes()) {
             if (typeof envelope !== "string" || envelope.length === 0) {
                 throw new Error("external encrypted credential metadata is invalid");
             }
@@ -608,13 +613,8 @@ export class VaultedConfigStore implements ConfigStore {
      */
     async #retryPendingPlaintextPurge(): Promise<boolean> {
         if (!this.#hasPendingPlaintextPurge()) return true;
-        const compact = this.#inner.compact;
-        if (!compact) {
-            this.#logger.error("config vault plaintext purge unavailable; retry remains pending");
-            return false;
-        }
         try {
-            await compact.call(this.#inner);
+            await this.#inner.compact();
         } catch (e) {
             this.#logger.error(
                 `config vault plaintext purge failed; retry remains pending; ${formatSafeErrorMetadata(e)}`
@@ -1045,21 +1045,13 @@ export class VaultedConfigStore implements ConfigStore {
         }
         try {
             if (sharedPasswordUpdate) {
-                const write = this.#inner.setConfigAndSecretsAndSharedPasswordVerifier;
-                if (!write) {
-                    throw new SecretStorageUnavailableError(
-                        "The configuration store cannot atomically persist the shared-password verifier. Existing stored data was preserved."
-                    );
-                }
-                await write.call(this.#inner, redacted, envelopes, sharedPasswordUpdate.verifier);
+                await this.#inner.setConfigAndSecretsAndSharedPasswordVerifier(
+                    redacted,
+                    envelopes,
+                    sharedPasswordUpdate.verifier
+                );
             } else {
-                const write = this.#inner.setConfigAndSecrets;
-                if (!write) {
-                    throw new SecretStorageUnavailableError(
-                        "The configuration store cannot atomically persist encrypted credentials. Existing stored data was preserved."
-                    );
-                }
-                await write.call(this.#inner, redacted, envelopes);
+                await this.#inner.setConfigAndSecrets(redacted, envelopes);
             }
         } catch (e) {
             if (e instanceof SecretStorageUnavailableError) throw e;
@@ -1071,9 +1063,7 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     async listDevices(): Promise<Device[]> {
-        const readPersisted = this.#inner.listPersistedDevices;
-        if (!readPersisted) return this.#inner.listDevices();
-        const records = await readPersisted.call(this.#inner);
+        const records = await this.#inner.listPersistedDevices();
         return records.map(record => {
             const device = record.device;
             if (
@@ -1104,13 +1094,8 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     async upsertDevice(device: Device): Promise<void> {
-        const writePersisted = this.#inner.upsertDeviceWithPushEncryptionKeyEnvelope;
         if (device.provider !== "fcm" || device.pushEncryptionKey === undefined) {
-            if (writePersisted) {
-                await writePersisted.call(this.#inner, device);
-                return;
-            }
-            await this.#inner.upsertDevice(device);
+            await this.#inner.upsertDeviceWithPushEncryptionKeyEnvelope(device);
             return;
         }
         if (!isCanonicalFcmPushEncryptionKey(device.pushEncryptionKey)) {
@@ -1118,15 +1103,10 @@ export class VaultedConfigStore implements ConfigStore {
                 "The device push-encryption key is invalid. No device changes were saved."
             );
         }
-        if (!writePersisted) {
-            throw new SecretStorageUnavailableError(
-                "The configuration store cannot persist device push encryption securely. No device changes were saved."
-            );
-        }
         const envelope = this.secretEnvelopeVault.seal(
             serializeFcmPushEncryptionKey(device.pushEncryptionKey, device.pushEncryptionType ?? FCM_ENCRYPTION_TYPE)
         );
-        await writePersisted.call(this.#inner, withoutPushEncryptionKey(device), envelope);
+        await this.#inner.upsertDeviceWithPushEncryptionKeyEnvelope(withoutPushEncryptionKey(device), envelope);
     }
 
     removeDevice(id: string): Promise<void> {

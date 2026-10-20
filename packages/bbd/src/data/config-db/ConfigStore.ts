@@ -36,9 +36,8 @@ export interface PersistedDeviceRecord {
 }
 
 /**
- * Persistence boundary for the writable config DB. Implementations: the production
- * {@link DrizzleConfigStore} (better-sqlite3) and {@link InMemoryConfigStore}
- * (tests / headless). Callers depend on this interface, never on Drizzle directly.
+ * The config boundary the rest of bbd uses. Production composes VaultedConfigStore over a
+ * DrizzleConfigStore. The four optional members exist only on the vaulted store.
  */
 export interface ConfigStore {
     /**
@@ -46,50 +45,10 @@ export interface ConfigStore {
      * decorator supplies it; plaintext stores deliberately do not invent a fallback key.
      */
     readonly secretEnvelopeVault?: SecretEnvelopeVault;
-    /**
-     * Ciphertext in other tables that is protected by the shared data key. The vaulted decorator
-     * inventories it before minting a missing key and authenticates it before migrating any config
-     * plaintext, so a restored database cannot be split across incompatible keys.
-     */
-    getExternalSecretEnvelopes?(): unknown[];
     /** The current, fully-parsed config (all defaults applied). */
     getConfig(): Config;
     /** Shallow-merge a patch over the top-level config, re-validate, persist, return it. */
     setConfig(patch: ConfigPersistencePatch): Promise<Config>;
-    /**
-     * Optional: physically reclaim/rewrite the backing store (checkpoint WAL + VACUUM) so bytes
-     * from a just-overwritten value don't linger in freelist pages. Called after a
-     * credential-redacting migration and retried while its durable purge marker remains.
-     */
-    compact?(): Promise<void>;
-    /**
-     * Read the encrypted-secrets map: `{ [SecretSpec.key]: envelope }`, `{}` when absent.
-     *
-     * Kept in its OWN row, deliberately outside the config object. Secrets stored here are
-     * ciphertext (see `secretEnvelope.ts`), but keeping them off `Config` means the config schema
-     * is untouched, `sanitizeConfig` needs no new entry, and no read path — `GET /config`, admin
-     * `get-config`, the `config-update` broadcast — can ever serialize them by accident. The
-     * secret's own path stays blanked from the config blob exactly as before.
-     */
-    getSecretsBlob?(): Record<string, string>;
-    /** Read the opaque, non-recoverable shared-password verifier from its dedicated private row. */
-    getSharedPasswordVerifier?(): string | null;
-    /**
-     * Atomically replace the encrypted-secrets map and update the public config. Implementations
-     * must commit both writes or neither write. VaultedConfigStore requires this capability for
-     * credential migration, rotation, and clearing so a failed second write cannot split the
-     * redacted config from its ciphertext.
-     */
-    setConfigAndSecrets?(patch: ConfigPersistencePatch, blob: Record<string, string>): Promise<Config>;
-    /**
-     * Atomically update config, encrypted envelopes, and the dedicated password-verifier row. A
-     * null verifier deletes that row.
-     */
-    setConfigAndSecretsAndSharedPasswordVerifier?(
-        patch: ConfigPersistencePatch,
-        blob: Record<string, string>,
-        verifier: string | null
-    ): Promise<Config>;
     /** Present only on the composed secure store; raw persistence stores do not authenticate. */
     verifySharedPassword?(presented: string | undefined): Promise<SharedPasswordVerification>;
     /** Value-free live revision of the secure password authority, including rotation and clear. */
@@ -98,13 +57,6 @@ export interface ConfigStore {
     sharedPasswordConfigured?(): boolean;
     listDevices(): Promise<Device[]>;
     upsertDevice(device: Device): Promise<void>;
-    /** Narrow persistence seam used only by the Keychain-backed device-key decorator. */
-    listPersistedDevices?(): Promise<PersistedDeviceRecord[]>;
-    /**
-     * Persist a device and optional already-sealed key envelope atomically. An omitted envelope
-     * must preserve the existing value during refresh; a new row receives no envelope.
-     */
-    upsertDeviceWithPushEncryptionKeyEnvelope?(device: Device, envelope?: string): Promise<void>;
     removeDevice(id: string): Promise<void>;
     /**
      * Atomically remove only the captured failed delivery target. A refreshed registration under
@@ -115,8 +67,63 @@ export interface ConfigStore {
     purgeDevices(): Promise<number>;
 }
 
+/**
+ * The raw database store under VaultedConfigStore: DrizzleConfigStore in production,
+ * InMemoryConfigStore in tests. Every member is required, so the compiler checks what the vault
+ * needs instead of the vault checking at run time.
+ */
+export interface ConfigPersistence extends ConfigStore {
+    /**
+     * Ciphertext in other tables that is protected by the shared data key. The vaulted decorator
+     * inventories it before minting a missing key and authenticates it before migrating any config
+     * plaintext, so a restored database cannot be split across incompatible keys.
+     */
+    getExternalSecretEnvelopes(): unknown[];
+    /**
+     * Physically reclaim/rewrite the backing store (checkpoint WAL + VACUUM) so bytes from a
+     * just-overwritten value don't linger in freelist pages. Called after a credential-redacting
+     * migration and retried while its durable purge marker remains.
+     */
+    compact(): Promise<void>;
+    /**
+     * Read the encrypted-secrets map: `{ [SecretSpec.key]: envelope }`, `{}` when absent.
+     *
+     * Kept in its OWN row, deliberately outside the config object. Secrets stored here are
+     * ciphertext (see `secretEnvelope.ts`), but keeping them off `Config` means the config schema
+     * is untouched, `sanitizeConfig` needs no new entry, and no read path — `GET /config`, admin
+     * `get-config`, the `config-update` broadcast — can ever serialize them by accident. The
+     * secret's own path stays blanked from the config blob exactly as before.
+     */
+    getSecretsBlob(): Record<string, string>;
+    /** Read the opaque, non-recoverable shared-password verifier from its dedicated private row. */
+    getSharedPasswordVerifier(): string | null;
+    /**
+     * Atomically replace the encrypted-secrets map and update the public config. Implementations
+     * must commit both writes or neither write. VaultedConfigStore requires this capability for
+     * credential migration, rotation, and clearing so a failed second write cannot split the
+     * redacted config from its ciphertext.
+     */
+    setConfigAndSecrets(patch: ConfigPersistencePatch, blob: Record<string, string>): Promise<Config>;
+    /**
+     * Atomically update config, encrypted envelopes, and the dedicated password-verifier row. A
+     * null verifier deletes that row.
+     */
+    setConfigAndSecretsAndSharedPasswordVerifier(
+        patch: ConfigPersistencePatch,
+        blob: Record<string, string>,
+        verifier: string | null
+    ): Promise<Config>;
+    /** Narrow persistence seam used only by the Keychain-backed device-key decorator. */
+    listPersistedDevices(): Promise<PersistedDeviceRecord[]>;
+    /**
+     * Persist a device and optional already-sealed key envelope atomically. An omitted envelope
+     * must preserve the existing value during refresh; a new row receives no envelope.
+     */
+    upsertDeviceWithPushEncryptionKeyEnvelope(device: Device, envelope?: string): Promise<void>;
+}
+
 /** In-memory store for tests and headless/no-DB contexts. */
-export class InMemoryConfigStore implements ConfigStore {
+export class InMemoryConfigStore implements ConfigPersistence {
     #config: Config;
     #secrets: Record<string, string> = {};
     #sharedPasswordVerifier: string | null = null;
@@ -142,6 +149,12 @@ export class InMemoryConfigStore implements ConfigStore {
 
     getSharedPasswordVerifier(): string | null {
         return this.#sharedPasswordVerifier;
+    }
+
+    getExternalSecretEnvelopes(): unknown[] {
+        // Device envelopes kept here stay outside the vault's startup key check, as they always
+        // have for this test store.
+        return [];
     }
 
     async compact(): Promise<void> {

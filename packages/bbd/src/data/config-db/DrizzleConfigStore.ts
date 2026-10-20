@@ -5,8 +5,8 @@ import { type Config, migrateConfigPayloadWithUnknownFields, parseConfig } from 
 import {
     SHARED_PASSWORD_VERIFIER_CONFIG_KEY,
     deviceDeliveryTargetsMatch,
+    type ConfigPersistence,
     type ConfigPersistencePatch,
-    type ConfigStore,
     type PersistedDeviceRecord
 } from "./ConfigStore";
 import { stripRetiredZrokTokenStorage as stripRetiredZrokTokenStorageRows } from "./applicationDatabaseMigrations";
@@ -267,7 +267,7 @@ class EncryptedSecretsMetadataError extends Error {
  * Running it needs the native better-sqlite3 addon. The whole config blob lives in one row;
  * devices are individual rows with a provider discriminator.
  */
-export class DrizzleConfigStore implements ConfigStore {
+export class DrizzleConfigStore implements ConfigPersistence {
     readonly #db: BetterSQLite3Database;
     readonly #database: ApplicationDatabaseConnection;
     readonly #reportQuarantinedUnknownFields: (fieldCount: number) => void;
@@ -571,7 +571,7 @@ export class DrizzleConfigStore implements ConfigStore {
     /**
      * Checkpoint the WAL and VACUUM so any plaintext bytes overwritten by a redacting write
      * (audit F18 migration) are physically purged from the DB file/freelist rather than
-     * lingering until a future incidental vacuum. Re-applies the 0600 mode afterwards.
+     * lingering until a future incidental vacuum.
      */
     async compact(): Promise<void> {
         // Checkpoint, VACUUM, then checkpoint AGAIN. The second one is not redundant — without it
