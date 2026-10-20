@@ -1,7 +1,7 @@
 /**
- * Fixed definitions for the action operations in actionOperations.ts: input and result schemas,
- * error tables, small error classes and the helpers that go with them. They live in this file so
- * actionOperations.ts can start with its code.
+ * Fixed definitions for the action operations that actionOperations.ts builds: input and result
+ * schemas, error tables, small error classes and the helpers that go with them. They live in this
+ * file so the operation files can start with their code.
  */
 import { z } from "zod";
 import type { OperationErrorContract } from "../Operation";
@@ -726,7 +726,7 @@ const IDEMPOTENCY_OPERATION_ERRORS = [
 
 /**
  * Inventory of action handlers that can use the bridge-readiness or idempotency helpers
- * (actionOperationErrors below, withIdempotency in actionOperations.ts).
+ * (actionOperationErrors below, withIdempotency in actionOperationHelpers.ts).
  * Helper arguments are narrowed from this map, while operation metadata is generated from the
  * same source. A newly capable action therefore cannot compile until it joins this inventory, and
  * the contract regression test verifies that every inventoried action publishes the matching
@@ -956,7 +956,7 @@ class IMessageLocationInvalidTargetError extends Error {
 }
 
 /**
- * Everything actionOperations.ts uses from this file, apart from UNSUPPORTED_RCS_ACTION_ERRORS and
+ * Everything the action operation files use from this file, apart from UNSUPPORTED_RCS_ACTION_ERRORS and
  * ACTION_OPERATION_ERROR_CAPABILITIES, which are exported where they are defined above.
  */
 export {

@@ -14,7 +14,7 @@ import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 
 // Each operation below reads its chat from chat.db before it calls its helper. It goes on only
 // when the row is exactly the chat the request names: the same guid (letter case included),
-// service "iMessage", and the right style as a number. actionOperations.ts makes that check with
+// service "iMessage", and the right style as a number. The action operation files make that check with
 // isExactIMessageChat (src/data/imessage/exactIMessageChat.ts), at 13 places that each keep their
 // own errors and order of checks. This table pins what the 15 operations answer when that check
 // fails or chat.db cannot be read.

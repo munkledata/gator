@@ -171,7 +171,7 @@ export interface ActionOperationDeps {
  *
  * A body whose send fails calls `lease.retainRejection()` when the send may still have happened.
  * That holds the key, so a retry with the same tempGuid is refused instead of sending again. The
- * bodies below use three different rules for this on purpose, so a new body should copy the rule
+ * action bodies use three different rules for this on purpose, so a new body should copy the rule
  * of the sibling it most resembles:
  * - MessageSender sends (send-message's reply branch, send-contact's iMessage branch and
  *   send-location) hold the key when `messageDispatchMayHaveOccurred(error)` is true.
