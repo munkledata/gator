@@ -1309,10 +1309,10 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     await removeSecureStagingDirectory(stagingRoot, stagedDirectory);
                     stagingCleaned = true;
                 } catch (error) {
-                    // Recursive rm can report a late traversal error after another teardown path
-                    // already removed the directory. A folder that is already gone counts as cleaned;
-                    // one that is still there is left for the age-based sweep, and its bytes are
-                    // released below.
+                    // The removal can fail because another teardown path already removed the folder,
+                    // or because an entry appeared after its check (ENOTEMPTY). A folder that is already
+                    // gone counts as cleaned; one that is still there is left for the age-based sweep,
+                    // and its bytes are released below.
                     try {
                         await inspectSecureStagingDirectory(stagingRoot, tmpDir, stagedDirectory.identity);
                         stagingCleaned = false;

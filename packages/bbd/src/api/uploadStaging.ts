@@ -430,7 +430,7 @@ export class UploadConcurrencyGate {
         }
     }
 
-    /** Called only after `fs.rm` succeeds for a deferred staging directory. */
+    /** Called by the age sweep, only after it has removed a staging folder. */
     async noteStagingPathCleaned(stagingPath: string): Promise<void> {
         const key = await canonicalizeDirectChildPath(stagingPath);
         const release = this.#deferredReleases.get(key);
@@ -548,7 +548,7 @@ export interface UploadStagingSweeperOptions {
 
 /**
  * Lifecycle-owned orphan cleanup. Request-time sweeping remains as a fast opportunistic path, but
- * this timer is the durable backstop: a failed rm is retried even if no client uploads again.
+ * this timer is the durable backstop: a failed removal is retried even if no client uploads again.
  * Each sweep also runs the staging check that guards every attachment send. A failed check is
  * recorded in uploadsBlocked and re-checked on every tick; it never stops Gator from starting.
  * A folder the sweep cannot inspect or delete (for example one holding a stray `.DS_Store`) is only
@@ -884,10 +884,10 @@ export async function stageUploadFile(
 }
 
 /**
- * Materializes the legacy base64/JSON attachment path inside the same Messages-container staging
- * root as multipart uploads. The returned lease preserves the historical handoff boundary: a
- * success or outcome-unknown result remains quota-accounted, while the current retired transport's
- * proven pre-dispatch failure discards it immediately.
+ * Stages one in-memory attachment (legacy JSON attachments, contact cards, locations and scheduled
+ * attachments) inside the same Messages-container staging root as multipart uploads. A success or
+ * outcome-unknown hand-off keeps its bytes counted until the age-based sweep deletes the folder; a
+ * proven pre-dispatch failure discards it at once.
  */
 export class SecureBufferedAttachmentStager implements AttachmentStager {
     readonly #directory: string;

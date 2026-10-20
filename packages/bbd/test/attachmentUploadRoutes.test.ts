@@ -1373,7 +1373,7 @@ test("young entries at the front of a sweep cannot starve an older directory", a
     }
 });
 
-test("failed recursive removals still respect the per-sweep attempt limit", async () => {
+test("failed removals still respect the per-sweep attempt limit", async () => {
     const stagingDir = tmpDir();
     const old = new Date(Date.now() - 60_000);
     let removeCalls = 0;
@@ -1397,6 +1397,97 @@ test("failed recursive removals still respect the per-sweep attempt limit", asyn
         assert.deepEqual(result, { removed: 0, failed: 3 });
         assert.equal(removeCalls, 3);
     } finally {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("an entry added after the sweep's check survives, and handed-off bytes wait for a later sweep", async () => {
+    const stagingDir = fs.realpathSync(tmpDir());
+    const gate = new UploadConcurrencyGate({ minFreeBytes: 0, statDiskAvailableBytes: async () => 1024 * 1024 });
+    const stager = new SecureBufferedAttachmentStager(stagingDir, gate);
+    const sweeperLogger = new CapturingLogger();
+    const sweeper = new UploadStagingSweeper({
+        directory: stagingDir,
+        maxAgeMs: 1_000,
+        uploadGate: gate,
+        logger: sweeperLogger
+    });
+    const originalRmdir = fs.promises.rmdir.bind(fs.promises);
+    try {
+        // A contact card handed to Messages: only the age-based sweep may delete its folder and free its bytes.
+        const lease = await stager.stage("card.vcf", Buffer.from("BEGIN:VCARD"));
+        await lease.prepareForHandoff();
+        await lease.preserve();
+        const folder = path.dirname(lease.filePath);
+        const added = path.join(folder, "added-after-check.txt");
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(folder, old, old);
+
+        // Another process writes a file after the sweep checked the folder and removed card.vcf,
+        // just before the folder itself is removed.
+        let rmdirCalls = 0;
+        mock.method(fs.promises, "rmdir", async (...args: Parameters<typeof fs.promises.rmdir>) => {
+            if (path.resolve(String(args[0])) === folder) {
+                rmdirCalls += 1;
+                fs.writeFileSync(added, "not Gator's");
+            }
+            return await originalRmdir(...args);
+        });
+        await sweeper.runOnce();
+        mock.restoreAll();
+
+        assert.equal(rmdirCalls, 1, "the removal reached rmdir once");
+        assert.equal(fs.readFileSync(added, "utf8"), "not Gator's", "the racing removal leaves the added file alone");
+        assert.deepEqual(fs.readdirSync(folder), ["added-after-check.txt"], "only the checked file was removed");
+        assert.equal(gate.reservedBytes, Buffer.byteLength("BEGIN:VCARD"), "the handed-off bytes stay reserved");
+        assert.equal(gate.stagingObjectCount, 1);
+        assert.equal(sweeper.uploadsBlocked, false);
+        assert.equal(
+            assertUploadLogsSafe(sweeperLogger, [stagingDir]),
+            "warn:upload staging cleanup incomplete; failed_count=1; retry=pending"
+        );
+
+        // A later sweep checks the folder from scratch, as today. The added file is now its one private
+        // regular file, so that sweep deletes it and the folder, and the bytes come back.
+        fs.utimesSync(folder, old, old);
+        await sweeper.runOnce();
+        assert.equal(fs.existsSync(folder), false);
+        assert.equal(gate.reservedBytes, 0);
+        assert.equal(gate.stagingObjectCount, 0);
+        assert.equal(sweeperLogger.calls.length, 1, "the successful later sweep logs nothing");
+    } finally {
+        mock.restoreAll();
+        await sweeper.stop();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("a staging folder already gone when rmdir runs counts as removed, as with fs.rm's force option", async () => {
+    const stagingDir = fs.realpathSync(tmpDir());
+    const gate = new UploadConcurrencyGate({ minFreeBytes: 0, statDiskAvailableBytes: async () => 1024 * 1024 });
+    const stager = new SecureBufferedAttachmentStager(stagingDir, gate);
+    const originalRmdir = fs.promises.rmdir.bind(fs.promises);
+    try {
+        const lease = await stager.stage("photo.jpg", Buffer.from("jpeg"));
+        await lease.prepareForHandoff();
+        await lease.preserve();
+        const folder = path.dirname(lease.filePath);
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(folder, old, old);
+        // Another cleanup removes the now-empty folder between this removal's unlink and its rmdir.
+        mock.method(fs.promises, "rmdir", async (...args: Parameters<typeof fs.promises.rmdir>) => {
+            if (path.resolve(String(args[0])) === folder) fs.rmdirSync(folder);
+            return await originalRmdir(...args);
+        });
+        const swept = await sweepOldStagingDirs(stagingDir, "gator-upload-", 1_000, removedPath =>
+            gate.noteStagingPathCleaned(removedPath)
+        );
+        assert.deepEqual(swept, { removed: 1, failed: 0 });
+        assert.equal(fs.existsSync(folder), false);
+        assert.equal(gate.reservedBytes, 0, "the handed-off bytes come back");
+        assert.equal(gate.stagingObjectCount, 0);
+    } finally {
+        mock.restoreAll();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });

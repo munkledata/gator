@@ -36,7 +36,7 @@ export async function sweepOldStagingDirs(
     const removalCandidates: SecureStagingDirectory[] = [];
     let enumerationFailed = false;
     // Inspect every owned candidate so young or malformed names at the front cannot permanently
-    // hide an old directory. Defer recursive removal until after closing the live directory cursor
+    // hide an old directory. Defer removal until after closing the live directory cursor
     // so deleting entries cannot make iteration skip a later candidate.
     while (true) {
         let entry: Dirent | null;
@@ -66,7 +66,7 @@ export async function sweepOldStagingDirs(
     }
     if (enumerationFailed) return { removed: 0, failed: 1 };
 
-    // Recursive removals remain sequential and capped. A failed removal still consumes the slot
+    // Removals remain sequential and capped. A failed removal still consumes the slot
     // selected during the scan, matching the existing per-tick attempt budget.
     for (const selectedDirectory of removalCandidates) {
         try {
@@ -97,7 +97,7 @@ export async function sweepOldStagingDirs(
     return { removed, failed };
 }
 
-/** One cleanup tick/request handles a finite number of directories without parallel rm fan-out. */
+/** One cleanup tick/request handles a finite number of directories without parallel removals. */
 export const DEFAULT_STAGING_SWEEP_BATCH_SIZE = 64;
 
 // Darwin's O_NOFOLLOW_ANY rejects symlinks in every path component. Node 24 exposes O_NOFOLLOW
@@ -132,7 +132,11 @@ export interface SecureStagingDirectory {
     readonly path: string;
     readonly identity: StagingPathIdentity;
     readonly mtimeMs: number;
-    readonly bytes: number;
+    /**
+     * The folder's one private regular file at the moment of this inspection, or undefined if it was
+     * empty then. A snapshot: inspect again before relying on it.
+     */
+    readonly fileName: string | undefined;
 }
 
 export interface StagedUploadFile extends StagingPathIdentity {
@@ -241,7 +245,7 @@ export async function canonicalizeDirectChildPath(value: string): Promise<string
     return path.join(parent, path.basename(resolved));
 }
 
-async function inspectStagingContents(directoryPath: string): Promise<number> {
+async function inspectStagingContents(directoryPath: string): Promise<string | undefined> {
     const directory = await fs.opendir(directoryPath, { bufferSize: 1 });
     let firstEntry: Dirent | null = null;
     let secondEntry: Dirent | null = null;
@@ -264,13 +268,13 @@ async function inspectStagingContents(directoryPath: string): Promise<number> {
     if (secondEntry) {
         throw new Error("upload staging directory contains an unexpected number of entries");
     }
-    if (!firstEntry) return 0;
+    if (!firstEntry) return undefined;
     if (!firstEntry.isFile() || firstEntry.isSymbolicLink()) {
         throw new Error("upload staging directory contains a nonregular entry");
     }
     const filePath = path.join(directoryPath, firstEntry.name);
-    const file = await identifyStagedUploadFile(filePath);
-    return file.size;
+    await identifyStagedUploadFile(filePath);
+    return firstEntry.name;
 }
 
 export async function inspectSecureStagingDirectory(
@@ -282,11 +286,11 @@ export async function inspectSecureStagingDirectory(
     await assertSecureRootIdentity(root);
     const opened = await openVerifiedDirectory(safePath, expected, "upload staging subdirectory");
     try {
-        const bytes = await inspectStagingContents(safePath);
+        const fileName = await inspectStagingContents(safePath);
         const rechecked = await openVerifiedDirectory(safePath, opened.identity, "upload staging subdirectory");
         await rechecked.handle.close();
         await assertSecureRootIdentity(root);
-        return { path: safePath, identity: opened.identity, mtimeMs: opened.mtimeMs, bytes };
+        return { path: safePath, identity: opened.identity, mtimeMs: opened.mtimeMs, fileName };
     } finally {
         await opened.handle.close();
     }
@@ -322,10 +326,20 @@ export async function removeSecureStagingDirectory(
     root: SecureStagingRoot,
     stagingDirectory: Pick<SecureStagingDirectory, "path" | "identity">
 ): Promise<void> {
-    await inspectSecureStagingDirectory(root, stagingDirectory.path, stagingDirectory.identity);
+    const checked = await inspectSecureStagingDirectory(root, stagingDirectory.path, stagingDirectory.identity);
     await assertSecureStagingDirectory(root, stagingDirectory);
-    await fs.rm(stagingDirectory.path, { recursive: true, force: true });
+    // Delete only what that check saw: its one file, then the folder. rmdir never deletes contents, so
+    // an entry added after the check makes it fail with ENOTEMPTY and the folder waits for a later try.
+    if (checked.fileName !== undefined) {
+        await fs.unlink(path.join(checked.path, checked.fileName)).catch(ignoreAlreadyRemoved);
+    }
+    await fs.rmdir(checked.path).catch(ignoreAlreadyRemoved);
     await assertSecureRootIdentity(root);
+}
+
+/** Something already gone counts as removed, as it did with `fs.rm`'s `force: true`. */
+function ignoreAlreadyRemoved(error: unknown): void {
+    if (!isErrno(error, "ENOENT")) throw error;
 }
 
 export async function touchSecureStagingDirectory(
