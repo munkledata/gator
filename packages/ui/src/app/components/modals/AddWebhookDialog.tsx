@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Box, Button, Checkbox, Group, Modal, Radio, Text, TextInput } from '@mantine/core';
 import { isPublicHttpsUrl } from '@bluebubbles/admin-contract';
 import { webhookEventOptions } from '../../constants';
+import { webhookEventValueToLabel } from '../../utils/GenericUtils';
 import type {
     CreateWebhookInput,
     UpdateWebhookInput,
@@ -68,7 +69,13 @@ export const AddWebhookDialog = ({
     }, [editingWebhook, isOpen]);
 
     const normalizedEventQuery = eventQuery.trim().toLocaleLowerCase();
-    const visibleEventOptions = webhookEventOptions.filter(option =>
+    // A saved webhook can hold an event this menu does not offer: one removed because it never
+    // reaches a webhook, or a name an outside tool saved. Show each as its own checked box, so it
+    // stays saved unless the user unchecks it.
+    const savedOnlyEventOptions = [...new Set(editingWebhook?.events ?? [])]
+        .filter(value => !webhookEventOptions.some(option => option.value === value))
+        .map(value => ({ label: webhookEventValueToLabel(value), value }));
+    const visibleEventOptions = [...webhookEventOptions, ...savedOnlyEventOptions].filter(option =>
         selectedEvents.includes(option.value) || option.label.toLocaleLowerCase().includes(normalizedEventQuery)
     );
 

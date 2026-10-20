@@ -132,6 +132,37 @@ describe("AddWebhookDialog", () => {
         expect(onUpdate.mock.calls[0]?.[1]).not.toHaveProperty("secret");
     });
 
+    test("keeps a saved event the menu does not offer and shows it as a checked box", async () => {
+        const retired: WebhookItem = { ...configuredWebhook, events: ["new-message", "scheduled-message-error"] };
+        const { onUpdate } = setup({ editingWebhook: retired });
+
+        const retiredBox = screen.getByRole("checkbox", { name: "scheduled-message-error (never sent to webhooks)" });
+        expect(retiredBox).toBeChecked();
+        expect(screen.getByText("2 selected")).toBeInTheDocument();
+        await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+        await waitFor(() => expect(onUpdate).toHaveBeenCalledWith(retired.id, {
+            url: retired.url,
+            events: ["new-message", "scheduled-message-error"]
+        }));
+    });
+
+    test("drops a saved event the menu does not offer only after the user unchecks it", async () => {
+        const retired: WebhookItem = { ...configuredWebhook, events: ["new-message", "scheduled-message-error"] };
+        const { onUpdate } = setup({ editingWebhook: retired });
+
+        const retiredBox = screen.getByRole("checkbox", { name: "scheduled-message-error (never sent to webhooks)" });
+        await userEvent.click(retiredBox);
+        expect(retiredBox).not.toBeChecked();
+        expect(screen.getByText("1 selected")).toBeInTheDocument();
+        await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+        await waitFor(() => expect(onUpdate).toHaveBeenCalledWith(retired.id, {
+            url: retired.url,
+            events: ["new-message"]
+        }));
+    });
+
     test("requires and sends a new value only after Replace secret is selected", async () => {
         const { onUpdate } = setup({ editingWebhook: configuredWebhook });
 

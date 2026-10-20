@@ -80,7 +80,9 @@ export const copyToClipboard = async (data: string): Promise<void> => {
     });
 };
 
-export const webhookEventValueToLabel = (value: string) => {
-    const output = webhookEventOptions.filter(e => e.value === value).map(e => e.label);
-    return output && output.length > 0 ? output[0] : 'Unknown';
-};
+/**
+ * The menu label for a saved webhook event. The menu offers every event that reaches a webhook,
+ * so any other saved value is shown by name, marked as never sent to webhooks.
+ */
+export const webhookEventValueToLabel = (value: string): string =>
+    webhookEventOptions.find(option => option.value === value)?.label ?? `${value} (never sent to webhooks)`;

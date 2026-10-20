@@ -37,6 +37,15 @@ describe("WebhooksTable", () => {
         expect(screen.getByText("Not configured")).toBeInTheDocument();
     });
 
+    test("names a saved event the menu does not offer instead of showing Unknown", () => {
+        renderWithProviders(
+            <WebhooksTable webhooks={[{ ...webhooks[0], events: ["new-message", "scheduled-message-error"] }]} />
+        );
+
+        expect(screen.getByText("New Messages, scheduled-message-error (never sent to webhooks)")).toBeInTheDocument();
+        expect(screen.queryByText(/Unknown/)).not.toBeInTheDocument();
+    });
+
     test("says Last delivered means an accepted delivery and where repeated failures show up", () => {
         renderWithProviders(<WebhooksTable webhooks={webhooks} />);
 

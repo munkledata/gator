@@ -186,7 +186,7 @@ describe("webhookEventValueToLabel", () => {
         expect(webhookEventValueToLabel("new-message")).toBe("New Messages");
     });
 
-    it("returns 'Unknown' for an unrecognized value", () => {
-        expect(webhookEventValueToLabel("no-such-event")).toBe("Unknown");
+    it("shows a value the menu does not offer by name, marked as never sent to webhooks", () => {
+        expect(webhookEventValueToLabel("no-such-event")).toBe("no-such-event (never sent to webhooks)");
     });
 });
