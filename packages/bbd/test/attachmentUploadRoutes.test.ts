@@ -23,7 +23,12 @@ import {
     UploadStagingSweeper,
     UploadStagingError
 } from "../src/api/uploadStaging";
-import { sweepOldStagingDirs } from "../src/api/uploadStagingFs";
+import {
+    createSecureStagingDirectory,
+    prepareSecureStagingRoot,
+    removeSecureStagingDirectory,
+    sweepOldStagingDirs
+} from "../src/api/uploadStagingFs";
 import {
     base64EncodedByteLength,
     DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY,
@@ -1486,6 +1491,49 @@ test("a staging folder already gone when rmdir runs counts as removed, as with f
         assert.equal(fs.existsSync(folder), false);
         assert.equal(gate.reservedBytes, 0, "the handed-off bytes come back");
         assert.equal(gate.stagingObjectCount, 0);
+    } finally {
+        mock.restoreAll();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("the staging remover deletes only the file its check saw, so one added before its unlink survives", async () => {
+    const stagingDir = fs.realpathSync(tmpDir());
+    const originalOpendir = fs.promises.opendir.bind(fs.promises);
+    const originalLstat = fs.promises.lstat.bind(fs.promises);
+    try {
+        const root = await prepareSecureStagingRoot(stagingDir);
+        const staged = await createSecureStagingDirectory(root, "gator-upload-");
+        const checkedFile = path.join(staged.path, "photo.jpg");
+        const added = path.join(staged.path, "added-after-check.txt");
+        fs.writeFileSync(checkedFile, "jpeg", { mode: 0o600 });
+
+        // Write a second private file at assertSecureStagingDirectory's folder lstat: the first one after the
+        // check has listed the folder (opendir) and re-checked the root, so after the check, before the unlink.
+        let listed = false;
+        let rootRechecked = false;
+        let additions = 0;
+        mock.method(fs.promises, "opendir", async (...args: Parameters<typeof fs.promises.opendir>) => {
+            const directory = await originalOpendir(...args);
+            if (path.resolve(String(args[0])) === staged.path) listed = true;
+            return directory;
+        });
+        mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
+            const target = path.resolve(String(args[0]));
+            if (listed && target === root.path) rootRechecked = true;
+            if (rootRechecked && target === staged.path && additions === 0) {
+                additions += 1;
+                fs.writeFileSync(added, "not Gator's", { mode: 0o600 });
+            }
+            return await originalLstat(...args);
+        });
+        await assert.rejects(() => removeSecureStagingDirectory(root, staged), { code: "ENOTEMPTY", syscall: "rmdir" });
+        mock.restoreAll();
+
+        assert.equal(additions, 1, "the second file was added once, at the identity re-check");
+        assert.equal(fs.readFileSync(added, "utf8"), "not Gator's", "the file added after the check survives");
+        assert.equal(fs.existsSync(staged.path), true, "the folder stays for a later try");
+        assert.deepEqual(fs.readdirSync(staged.path), ["added-after-check.txt"], "only the checked file was removed");
     } finally {
         mock.restoreAll();
         fs.rmSync(stagingDir, { recursive: true, force: true });

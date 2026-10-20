@@ -330,6 +330,8 @@ export async function removeSecureStagingDirectory(
     await assertSecureStagingDirectory(root, stagingDirectory);
     // Delete only what that check saw: its one file, then the folder. rmdir never deletes contents, so
     // an entry added after the check makes it fail with ENOTEMPTY and the folder waits for a later try.
+    // The unlink works by name, not by inode (Node has no unlinkat), so a swap in the tiny window between
+    // the check and the unlink can still cost one file with that name.
     if (checked.fileName !== undefined) {
         await fs.unlink(path.join(checked.path, checked.fileName)).catch(ignoreAlreadyRemoved);
     }
