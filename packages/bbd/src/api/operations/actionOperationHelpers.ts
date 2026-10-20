@@ -228,13 +228,16 @@ function validateSendAttemptInput(tempGuid: string | undefined, clientAttemptGen
     }
 }
 
-/** The three retry-ledger helpers above, used by the action operation files. */
+/**
+ * The three retry-ledger helpers above, used by sendOperations.ts, imessageSendOperations.ts and
+ * chatOperations.ts.
+ */
 export { requireDurableSendLedger, validateSendAttemptInput, withIdempotency };
 
 /**
- * Made once per buildActionOperations call and shared by the action operation files: the clock, the
- * messaging gateway, the iMessage typing and read-state helpers, and the checks that turn a refused
- * gateway result into the matching error.
+ * Made once per buildActionOperations call and shared by sendOperations.ts, chatOperations.ts and
+ * messageChangeOperations.ts: the clock, the messaging gateway, the iMessage typing and read-state
+ * helpers, and the checks that turn a refused gateway result into the matching error.
  */
 export function createActionHelpers(deps: ActionOperationDeps) {
     const now = deps.now ?? (() => Date.now());
@@ -322,5 +325,8 @@ export function createActionHelpers(deps: ActionOperationDeps) {
     };
 }
 
-/** What createActionHelpers returns. Each action operation file takes the parts it uses. */
+/**
+ * What createActionHelpers returns. sendOperations.ts, chatOperations.ts and
+ * messageChangeOperations.ts each take the parts they use.
+ */
 export type ActionHelpers = ReturnType<typeof createActionHelpers>;
