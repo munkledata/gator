@@ -7,14 +7,20 @@ type IntervalType = Extract<
 >['intervalType'];
 type LabeledOption<Value extends string> = { label: string; value: Value };
 
-// The webhook events a user can subscribe to. This list is HONEST: every value below is
-// actually emitted by the server today — either from the chat.db watcher (new-message /
-// updated-message / message-deleted), an explicit backend emit (message-send-error / new-server),
-// or a live Private-API helper event forwarded to socket + webhook sinks (group / participant / typing /
-// read-status / FaceTime). Events with no producer were removed so the UI can't advertise a
-// subscription that never fires. When a new producer lands (e.g. theme/settings backups in a
-// later batch), add its event back here alongside the emitter — see the guard in
-// constants.test.ts, which fails if a producer-less value creeps back in.
+// The webhook events a user can subscribe to: the "*" wildcard plus every event that bbd really
+// sends to webhooks. All webhook deliveries go through WebhookSubscriber.onEvent
+// (packages/bbd/src/webhooks/WebhookSubscriber.ts), and its callers send exactly these:
+//   new-message, updated-message: the chat.db watcher (bbd serialize/messageFanout.ts) and the
+//     RCS listener (bbd rcs/RcsListener.ts);
+//   message-deleted: the chat.db Recently Deleted watcher (bbd serialize/messageFanout.ts);
+//   message-send-error: failed RCS sends (bbd rcs/composeRcsOutbound.ts);
+//   typing-indicator: Messages helper and RCS typing (bbd private-api/composeHelperEventRelay.ts);
+//   theme-/settings-backup-created/-updated/-deleted: backup saves and deletes
+//     (bbd api/operations/backupOperations.ts).
+// Group, participant, read-status and FaceTime events were removed because nothing sends them, and
+// new-server because it reaches connected apps and phone push only, never webhooks. KNOWN_DEAD in
+// constants.test.ts lists every removed value. To bring one back, wire its producer in bbd first,
+// then re-add its entry here and move it to that test's live list.
 export const webhookEventOptions = [
     {
         label: 'All Events',
@@ -37,50 +43,9 @@ export const webhookEventOptions = [
         value: 'message-send-error'
     },
     {
-        label: 'Group Name Changes',
-        value: 'group-name-change'
-    },
-    {
-        label: 'Group Icon Changes',
-        value: 'group-icon-changed'
-    },
-    {
-        label: 'Group Icon Removal',
-        value: 'group-icon-removed'
-    },
-    {
-        label: 'Participant Removed',
-        value: 'participant-removed'
-    },
-    {
-        label: 'Participant Added',
-        value: 'participant-added'
-    },
-    {
-        label: 'Participant Left',
-        value: 'participant-left'
-    },
-    {
-        label: 'Chat Read Status Change',
-        value: 'chat-read-status-changed'
-    },
-    {
         label: 'Typing Indicators',
         value: 'typing-indicator'
     },
-    {
-        label: 'New Server URL',
-        value: 'new-server'
-    },
-    {
-        label: 'Incoming Facetime Call',
-        value: 'incoming-facetime'
-    },
-    {
-        label: 'FaceTime Call Status Changed (Experimental)',
-        value: 'ft-call-status-changed'
-    },
-    // Producers added in Batch 8 (backup save/delete emit these via buildBackupOperations).
     {
         label: 'Theme Backup Created',
         value: 'theme-backup-created'
