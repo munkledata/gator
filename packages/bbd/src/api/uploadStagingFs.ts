@@ -13,7 +13,7 @@ export async function sweepOldStagingDirs(
     prefix: "gator-upload-" | "gator-icon-",
     maxAgeMs: number,
     onRemoved?: (path: string) => Promise<void> | void,
-    removePath: (path: string) => Promise<void> = defaultRemoveStagingPath,
+    removePath?: (path: string) => Promise<void>,
     maxEntries = DEFAULT_STAGING_SWEEP_BATCH_SIZE
 ): Promise<{ removed: number; failed: number }> {
     const root = await prepareSecureStagingRoot(dir);
@@ -79,7 +79,7 @@ export async function sweepOldStagingDirs(
             // still in progress. Recheck age as well as identity before deleting the selection.
             if (now - stagedDirectory.mtimeMs <= maxAgeMs) continue;
             const stagingPath = stagedDirectory.path;
-            if (removePath === defaultRemoveStagingPath) {
+            if (removePath === undefined) {
                 await removeSecureStagingDirectory(root, stagedDirectory);
             } else {
                 // The injected remover is a deterministic test seam. Identity checks immediately
@@ -95,10 +95,6 @@ export async function sweepOldStagingDirs(
         }
     }
     return { removed, failed };
-}
-
-async function defaultRemoveStagingPath(target: string): Promise<void> {
-    await fs.rm(target, { recursive: true, force: true });
 }
 
 /** One cleanup tick/request handles a finite number of directories without parallel rm fan-out. */
