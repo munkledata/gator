@@ -468,6 +468,24 @@ export class VaultedConfigStore implements ConfigStore {
 
         const recoverablePasswordOnDiskAtOpen = isNonEmpty(disk.password);
         const recoverablePasswordEnvelopeAtOpen = this.#envelopes[LEGACY_PASSWORD_SECRET_SPEC.key] !== undefined;
+        // Builds from 2026-08-30 to 2026-09-09 kept the shared password only as an envelope, and
+        // this build no longer turns that envelope into a verifier. Stop before any Keychain call
+        // and before the vault writes anything, so a bridge release (2.0.17 up to the release
+        // before this change) can still convert it. Those releases share this build's SQL
+        // migrations (v1-v15); a new migration would break this advice, so revisit it then.
+        if (
+            storedSharedPasswordVerifier === null &&
+            !recoverablePasswordOnDiskAtOpen &&
+            recoverablePasswordEnvelopeAtOpen
+        ) {
+            this.#logger.error(
+                "config vault found a shared password saved in an old encrypted form; " +
+                    "result=startup-aborted; recovery=open-once-with-gator-2.0.17"
+            );
+            throw new SecretStorageUnavailableError(
+                "This configuration keeps the shared password in an old encrypted form that this version of Gator no longer converts. The saved shared password was left unchanged. Open this configuration once with Gator 2.0.17 or a later version from before this change, with the login Keychain unlocked, then open this version again."
+            );
+        }
         if (storedSharedPasswordVerifier === null && recoverablePasswordOnDiskAtOpen) {
             const plaintext = disk.password;
             let verifier: string;

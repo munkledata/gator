@@ -410,6 +410,32 @@ Quit the freshly started previous app, then use the restore procedure below with
 pre-upgrade backup and verify every enabled health check before restoring public ingress. Preserve
 the temporary fresh state and the failed post-upgrade state until the rollback is accepted.
 
+### Old configuration databases
+
+Gator no longer converts some credentials that only a few 2026 builds saved. Production finished
+these conversions when it was upgraded on 2026-10-04, so this matters only if you open an older copy
+of `config.db`, for example from an old backup.
+
+**A shared password saved only in its old encrypted form** (by a build from 2026-08-30 to
+2026-09-09). Gator refuses to start, and `bbd.log` shows
+`config vault found a shared password saved in an old encrypted form; result=startup-aborted; recovery=open-once-with-gator-2.0.17`.
+Gator leaves the encrypted password untouched, so the copy can still be converted. Opening it still
+updates its database format and removes the retired zrok token, as any Gator from 2.0.17 on would.
+
+1. Quit Gator and take the [offline application-state backup](#offline-application-state-backup).
+2. Install the newest Gator from 2.0.17 to 2.0.24 that you have, preferably 2.0.24, with the
+   installer command from the rollback steps above. Unlike a rollback, leave this copy in place so
+   that release opens it.
+3. Start it once on the Mac whose login Keychain holds this copy's data key, with the Keychain
+   unlocked, so it converts the password. Quit it, then reinstall the current version.
+4. If that release starts with its saved credentials locked (`bbd.log` shows
+   `config vault data-key acquisition failed` or `config vault unavailable`), set a new shared
+   password in its Settings instead, then quit it and reinstall the current version.
+
+This is the one exception to the rule against running an older Gator on state that a newer one has
+changed. It is safe here because Gator 2.0.17 to 2.0.24 use the same database migrations (v1-v15)
+as this version, and this version left the password untouched.
+
 ## Liveness and optional watchdog health
 
 Gator's built-in **Auto Start** setting controls whether the packaged app is launched at the next
@@ -510,7 +536,7 @@ stays off until you reopen it.
 | `part=` | What Gator was setting up | What to do |
 | --- | --- | --- |
 | `data-folders` | the data folder and `cache/private-temp` | Run the step 2 checks. A common cause is moving `cache` to another disk and leaving a link in its place. |
-| `settings` | `config.db` and the Keychain-protected credentials | `sqlite=SQLITE_BUSY` or `SQLITE_LOCKED`: quit any other Gator, BlueBubbles, database browser or `sqlite3` window that has `config.db` open. `SQLITE_FULL` or `code=ENOSPC`: free disk space. `SQLITE_CORRUPT` or `SQLITE_NOTADB`: follow [Restore or rollback application state](#restore-or-rollback-application-state). `SQLITE_READONLY`, `code=EACCES` or `code=EPERM`: run the step 2 ownership check. No code, right after installing an older Gator: reinstall the newer one, because an older version cannot open newer state ([Install, upgrade, and rollback boundary](#install-upgrade-and-rollback-boundary)). An earlier line that contains `result=startup-aborted` means a check of the saved credentials failed: see [macOS Keychain failure](#macos-keychain-failure). |
+| `settings` | `config.db` and the Keychain-protected credentials | `sqlite=SQLITE_BUSY` or `SQLITE_LOCKED`: quit any other Gator, BlueBubbles, database browser or `sqlite3` window that has `config.db` open. `SQLITE_FULL` or `code=ENOSPC`: free disk space. `SQLITE_CORRUPT` or `SQLITE_NOTADB`: follow [Restore or rollback application state](#restore-or-rollback-application-state). `SQLITE_READONLY`, `code=EACCES` or `code=EPERM`: run the step 2 ownership check. No code, right after installing an older Gator: reinstall the newer one, because an older version cannot open newer state ([Install, upgrade, and rollback boundary](#install-upgrade-and-rollback-boundary)). An earlier line that contains `result=startup-aborted` means a check of the saved credentials failed: see [macOS Keychain failure](#macos-keychain-failure). If that line is `config vault found a shared password saved in an old encrypted form; result=startup-aborted; recovery=open-once-with-gator-2.0.17`, the `config.db` is too old for this version instead: see [Old configuration databases](#old-configuration-databases). |
 | `messages-database` | reading Apple's `chat.db` | A missing or unreadable `chat.db` no longer stops Gator. Run the step 2 checks, then keep the logs and report the line. |
 | `helper` | attachment staging and the Messages helper | Run the step 2 checks. `private-api-ownership` must be a real folder you own. |
 | `send-history` | Contacts and Find My | A damaged or unopenable `send-idempotency.db` or `scheduled-send-idempotency.db` no longer stops Gator: see the `send-idempotency` row under [Gator is running but Service Status shows Degraded or Unhealthy](#gator-is-running-but-service-status-shows-degraded-or-unhealthy). For this part, run the step 2 checks; otherwise keep the logs and report the line. |
@@ -1746,8 +1772,9 @@ step 12 checks.
 Typical signals are a `bbd.log` line that starts with `config vault` (for example
 `config vault unavailable; encrypted credentials could not be loaded`), **Home → Service Status**
 showing `application-database` as Degraded, or a retryable `secret_storage_unavailable` error that
-says "Unlock the macOS login Keychain, then quit and reopen Gator." while saving a credential. During
-that state:
+says "Unlock the macOS login Keychain, then quit and reopen Gator." while saving a credential. (A
+`config vault found a shared password saved in an old encrypted form` line is not a Keychain
+problem: see [Old configuration databases](#old-configuration-databases).) During that state:
 
 - existing ciphertext is preserved;
 - encrypted cloud, push, DDNS, zrok, and SMB credentials may be unavailable for that run;

@@ -1840,6 +1840,80 @@ test(
 );
 
 test(
+    "the real Drizzle-backed vault refuses an old password envelope with the 2.0.17 advice and writes nothing",
+    withDb(async (dbPath, database) => {
+        const sqlite = database.connection.sqlite;
+        new DrizzleConfigStore(database.connection);
+        const dataKey = randomBytes(32).toString("base64");
+        const envelope = wrap("OLD_ENVELOPE_PASSWORD_CANARY", dataKey);
+        sqlite.prepare("INSERT INTO config (key, value) VALUES ('secrets', ?)").run(JSON.stringify({ password: envelope }));
+
+        class RecordingKeychain extends InMemorySecretStore {
+            readonly calls: string[] = [];
+
+            override async available(): Promise<boolean> {
+                this.calls.push("available");
+                return super.available();
+            }
+
+            override async get(account: string): Promise<string | null> {
+                this.calls.push(`get:${account}`);
+                return super.get(account);
+            }
+
+            override async set(account: string, secret: string): Promise<void> {
+                this.calls.push(`set:${account}`);
+                return super.set(account, secret);
+            }
+        }
+        const keychain = new RecordingKeychain();
+        await keychain.set("__bbd_secrets_data_key__", dataKey);
+        keychain.calls.length = 0;
+        const oldServiceReads: string[] = [];
+        const oldService = {
+            get: async (account: string): Promise<string | null> => {
+                oldServiceReads.push(account);
+                return null;
+            }
+        };
+        const readRows = (): unknown[] => sqlite.prepare("SELECT key, value FROM config ORDER BY key").all();
+        const totalChanges = (): number =>
+            (sqlite.prepare("SELECT total_changes() AS value").get() as { value: number }).value;
+        const rowsBefore = readRows();
+        const changesBefore = totalChanges();
+        const logLines: string[] = [];
+        const logger = createConsoleLogger("old-password-envelope-test", {
+            level: "trace",
+            sink: (_level, line) => logLines.push(line)
+        });
+
+        await assert.rejects(
+            VaultedConfigStore.create(new DrizzleConfigStore(database.connection), keychain, logger, oldService),
+            (error: unknown): boolean => {
+                assert.ok(error instanceof SecretStorageUnavailableError);
+                assert.equal(error.status, 503);
+                assert.match(error.message, /Gator 2\.0\.17/);
+                return true;
+            }
+        );
+
+        assert.equal(totalChanges(), changesBefore, "opening the copy writes no row");
+        assert.deepEqual(readRows(), rowsBefore, "every config.db row is unchanged");
+        assert.deepEqual(keychain.calls, [], "the refusal comes before any Keychain probe or read");
+        assert.deepEqual(oldServiceReads, [], "the old Keychain service is not read");
+        assert.equal(logLines.length, 1);
+        assert.match(
+            logLines[0]!,
+            /config vault found a shared password saved in an old encrypted form; result=startup-aborted; recovery=open-once-with-gator-2\.0\.17/
+        );
+        const logged = logLines.join("\n");
+        assert.equal(logged.includes("OLD_ENVELOPE_PASSWORD_CANARY"), false);
+        assert.equal(logged.includes(envelope), false);
+        void dbPath;
+    })
+);
+
+test(
     "the real Drizzle-backed vault migrates and reloads a one-way password verifier",
     withDb(async (dbPath, database) => {
         const password = "PASSWORD_DRIZZLE_VAULT_CANARY_green_falcon";
