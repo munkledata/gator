@@ -54,7 +54,7 @@ test("bbd architecture documentation stays aligned with listener, health, and tr
 
     assert.equal(
         operationModules.length,
-        30,
+        31,
         "README operation-module count must be reviewed after additions/removals"
     );
     assert.match(readme, /Fastify mounts all descriptors; Socket\.IO mounts the compatible subset/);
