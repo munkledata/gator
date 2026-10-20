@@ -104,6 +104,21 @@ test("an existing verifier wins over conflicting recoverable database copies", a
     assert.ok(!JSON.stringify([inner.getConfig(), inner.getSecretsBlob()]).includes(stalePassword));
 });
 
+test("a plaintext password still becomes a verifier when an old password envelope sits beside it", async () => {
+    const password = "PLAINTEXT_BESIDE_canary";
+    const inner = new InMemoryConfigStore({ password });
+    await inner.setConfigAndSecrets({}, { password: "stale-old-envelope" });
+
+    const store = await VaultedConfigStore.create(inner, new InMemorySecretStore(false), silent);
+    const verifier = inner.getSharedPasswordVerifier();
+
+    assert.equal(await store.verifySharedPassword(password), "ok");
+    assert.ok(isCanonicalSharedPasswordVerifier(verifier));
+    assert.equal(inner.getConfig().password, "", "the durable config is redacted");
+    assert.equal(inner.getSecretsBlob().password, undefined, "the old envelope is retired with the plaintext");
+    assert.ok(!JSON.stringify([inner.getConfig(), inner.getSecretsBlob(), verifier]).includes(password));
+});
+
 test("Drizzle commits the verifier in its dedicated private row and deletes it atomically", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gator-shared-password-"));
     const database = new TestApplicationDatabase(path.join(directory, "config.db"));

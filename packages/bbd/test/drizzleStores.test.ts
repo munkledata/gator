@@ -1818,6 +1818,28 @@ test(
 );
 
 test(
+    "a fresh Drizzle database gets the Keychain namespace marker with its first defaults",
+    withDb(async (dbPath, database) => {
+        const sqlite = database.connection.sqlite;
+        const readRow = (key: string): unknown =>
+            (sqlite.prepare("SELECT value FROM config WHERE key = ?").get(key) as { value: unknown } | undefined)
+                ?.value;
+        assert.equal(readRow("config"), undefined, "sanity: a fresh database has no config row yet");
+        assert.equal(readRow("__gator_keychain_namespace_evaluated_v1__"), undefined, "sanity: nor the marker");
+
+        new DrizzleConfigStore(database.connection);
+
+        assert.equal(typeof readRow("config"), "string", "the first open writes the defaults");
+        assert.equal(
+            readRow("__gator_keychain_namespace_evaluated_v1__"),
+            "1",
+            "after a rollback, older releases skip their one-time Keychain import on this database"
+        );
+        void dbPath;
+    })
+);
+
+test(
     "the real Drizzle-backed vault migrates and reloads a one-way password verifier",
     withDb(async (dbPath, database) => {
         const password = "PASSWORD_DRIZZLE_VAULT_CANARY_green_falcon";

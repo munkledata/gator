@@ -2397,6 +2397,84 @@ test("startup and saves touch only the data key in Gator's own Keychain service"
     assert.equal(restarted.sharedPasswordConfigured(), false);
 });
 
+test("a lost Gator data key is copied back from the old service only after it opens every envelope", async () => {
+    const dataKeyAccount = "__bbd_secrets_data_key__";
+    const token = "OLD_SERVICE_COPY_CANARY";
+    const inner = new InMemoryConfigStore({ cloudflareDdnsApiToken: token });
+    const keychain = new InMemorySecretStore();
+    await VaultedConfigStore.create(inner, keychain, silent, { get: async (): Promise<string | null> => null });
+    const originalKey = await keychain.get(dataKeyAccount);
+    assert.ok(originalKey, "sanity: the first start created Gator's data key");
+    const envelopes = inner.getSecretsBlob();
+    assert.ok(envelopes.cloudflareDdnsApiToken, "sanity: the token is now an envelope");
+
+    // A read-only stand-in for the old bluebubbles-server service that records every read.
+    const oldService = (dataKey: string) => {
+        const reads: string[] = [];
+        const reader = {
+            get: async (account: string): Promise<string | null> => {
+                reads.push(account);
+                return account === dataKeyAccount ? dataKey : null;
+            }
+        };
+        return { reads, reader };
+    };
+
+    // (a) Gator's key is gone and the old service holds a key that cannot open the envelope.
+    await keychain.delete(dataKeyAccount);
+    const unprovenKey = oldService(generateDataKey());
+    const unprovenLog = recordingLogger();
+    const unproven = await VaultedConfigStore.create(inner, keychain, unprovenLog.logger, unprovenKey.reader);
+    assert.equal(unproven.secureStorageAvailable, false);
+    assert.equal(unproven.getConfig().cloudflareDdnsApiToken, "");
+    assert.equal(await keychain.get(dataKeyAccount), null, "a key that opens no envelope is never copied");
+    assert.deepEqual(inner.getSecretsBlob(), envelopes, "the envelope is byte-identical");
+    assert.deepEqual(unprovenKey.reads, [dataKeyAccount], "only the data key is read from the old service");
+    assert.match(assertVaultLoggerSafe(unprovenLog.calls, [token]), /config vault data-key acquisition failed/);
+
+    // (b) Gator's key is gone and the old service holds the key that opens every envelope.
+    const provenKey = oldService(originalKey);
+    const copyLog = recordingLogger();
+    const copied = await VaultedConfigStore.create(inner, keychain, copyLog.logger, provenKey.reader);
+    assert.equal(copied.secureStorageAvailable, true);
+    assert.equal(copied.getConfig().cloudflareDdnsApiToken, token);
+    assert.equal(await keychain.get(dataKeyAccount), originalKey, "the proven key is copied into Gator's service");
+    assert.deepEqual(inner.getSecretsBlob(), envelopes);
+    assert.deepEqual(provenKey.reads, [dataKeyAccount]);
+    assert.match(
+        assertVaultLoggerSafe(copyLog.calls, [token, originalKey]),
+        /config vault data key copied into Gator Keychain namespace/
+    );
+
+    // (c) Gator's service holds a different valid key: the proven key replaces it.
+    await keychain.set(dataKeyAccount, generateDataKey());
+    const replacementKey = oldService(originalKey);
+    const replaceLog = recordingLogger();
+    const replaced = await VaultedConfigStore.create(inner, keychain, replaceLog.logger, replacementKey.reader);
+    assert.equal(replaced.secureStorageAvailable, true);
+    assert.equal(replaced.getConfig().cloudflareDdnsApiToken, token);
+    assert.equal(await keychain.get(dataKeyAccount), originalKey, "the wrong Gator key is replaced");
+    assert.deepEqual(inner.getSecretsBlob(), envelopes);
+    assert.deepEqual(replacementKey.reads, [dataKeyAccount]);
+    assert.match(
+        assertVaultLoggerSafe(replaceLog.calls, [token, originalKey]),
+        /config vault data key copied into Gator Keychain namespace/
+    );
+
+    // (d) Both keys are wrong: Gator's item stays exactly as it was.
+    const wrongGatorKey = generateDataKey();
+    await keychain.set(dataKeyAccount, wrongGatorKey);
+    const wrongOldKey = oldService(generateDataKey());
+    const bothWrongLog = recordingLogger();
+    const bothWrong = await VaultedConfigStore.create(inner, keychain, bothWrongLog.logger, wrongOldKey.reader);
+    assert.equal(bothWrong.secureStorageAvailable, false);
+    assert.equal(bothWrong.getConfig().cloudflareDdnsApiToken, "");
+    assert.equal(await keychain.get(dataKeyAccount), wrongGatorKey, "Gator's item is not overwritten");
+    assert.deepEqual(inner.getSecretsBlob(), envelopes);
+    assert.deepEqual(wrongOldKey.reads, [dataKeyAccount]);
+    assert.match(assertVaultLoggerSafe(bothWrongLog.calls, [token]), /config vault data-key acquisition failed/);
+});
+
 test("a password save still succeeds when warming the verifier cache fails, with one warning", async t => {
     const { logger, calls } = recordingLogger();
     const inner = new InMemoryConfigStore({});
