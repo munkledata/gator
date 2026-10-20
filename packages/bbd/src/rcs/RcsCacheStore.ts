@@ -294,11 +294,6 @@ function stringOrUndefined(value: unknown): string | undefined {
     return value;
 }
 
-function classifyRcsConversationBoolean(value: unknown): boolean | undefined {
-    if (typeof value !== "boolean") return undefined;
-    return value;
-}
-
 /** A stored 0/1 flag as a boolean, or undefined for any other stored value. */
 function booleanFromSqliteFlag(value: unknown): boolean | undefined {
     if (value === 0) return false;
@@ -376,105 +371,25 @@ function classifyRcsMessageStatusPair(
     return { status, statusRaw };
 }
 
-function classifyConversationForPersistence(value: unknown): ConversationPersistenceRow | undefined {
-    try {
-        if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
-            return undefined;
-        }
-        const prototype = Object.getPrototypeOf(value) as unknown;
-        if (prototype !== Object.prototype && prototype !== null) return undefined;
-        const record = value as Record<string, unknown>;
-
-        const id = ownDataValue(record, "conversationID");
-        const type = ownDataValue(record, "type");
-        if (!id?.present) return undefined;
-        const conversationID = sourceIdOrUndefined(id.value);
-        if (!conversationID) return undefined;
-        if (!type?.present) return undefined;
-        const conversationType = stringOrUndefined(type.value);
-        if (conversationType === undefined) return undefined;
-
-        const name = ownDataValue(record, "name");
-        const participants = ownDataValue(record, "participants");
-        const isGroup = ownDataValue(record, "isGroup");
-        const snippet = ownDataValue(record, "lastMessageSnippet");
-        const timestamp = ownDataValue(record, "lastMessageTimestampMs");
-        const unread = ownDataValue(record, "unread");
-        if (!name || !participants || !isGroup || !snippet || !timestamp || !unread) return undefined;
-
-        let nameValue = "";
-        if (name.present) {
-            const classified = stringOrUndefined(name.value);
-            if (classified === undefined) return undefined;
-            nameValue = classified;
-        }
-
-        let participantValues: string[] = [];
-        if (participants.present) {
-            const classified = classifyRcsConversationParticipants(participants.value);
-            if (classified === undefined) return undefined;
-            participantValues = classified;
-        }
-
-        let isGroupValue = false;
-        if (isGroup.present) {
-            const classified = classifyRcsConversationBoolean(isGroup.value);
-            if (classified === undefined) return undefined;
-            isGroupValue = classified;
-        }
-
-        let snippetValue = "";
-        if (snippet.present) {
-            const classified = stringOrUndefined(snippet.value);
-            if (classified === undefined) return undefined;
-            snippetValue = classified;
-        }
-
-        let timestampValue = 0;
-        if (timestamp.present) {
-            if (!isNonnegativeSafeInteger(timestamp.value)) {
-                return undefined;
-            }
-            timestampValue = timestamp.value;
-        }
-
-        let unreadValue = false;
-        if (unread.present) {
-            const classified = classifyRcsConversationBoolean(unread.value);
-            if (classified === undefined) return undefined;
-            unreadValue = classified;
-        }
-
-        return {
-            id: conversationID,
-            type: conversationType,
-            name: nameValue ? nameValue : null,
-            participantsJson: JSON.stringify(participantValues),
-            isGroup: isGroupValue ? 1 : 0,
-            snippet: snippetValue ? snippetValue : null,
-            lastTsMs: timestampValue,
-            unread: unreadValue ? 1 : 0
-        };
-    } catch {
-        return undefined;
-    }
-}
-
-function classifyConversationBatchForPersistence(value: unknown): ConversationPersistenceRow[] | undefined {
-    try {
-        if (!Array.isArray(value) || utilTypes.isProxy(value)) return undefined;
-        const rows: ConversationPersistenceRow[] = [];
-        for (let index = 0; index < value.length; index += 1) {
-            const item = Object.getOwnPropertyDescriptor(value, String(index));
-            if (!item || !Object.hasOwn(item, "value")) return undefined;
-            const row = classifyConversationForPersistence(item.value);
-            if (!row) return undefined;
-            rows.push(row);
-        }
-        return rows;
-    } catch {
-        return undefined;
-    }
+/**
+ * The rcs_conversations row for one conversation, as rows have always been stored: an empty name or
+ * snippet becomes NULL and the two flags become 0 or 1. Every caller passes a conversation that was
+ * already checked (see RcsCacheStore.upsertConversation), so only the id is checked again. The id is
+ * the row's key: one that isRcsSourceId refuses could reach SQLite as another conversation's id (a
+ * lone surrogate becomes U+FFFD) and overwrite that row, and no read check could catch it.
+ */
+function conversationRow(conv: RcsSidecarConversation): ConversationPersistenceRow {
+    if (!isRcsSourceId(conv.conversationID)) throw new Error(INVALID_CONVERSATION_SNAPSHOT_MESSAGE);
+    return {
+        id: conv.conversationID,
+        type: conv.type,
+        name: conv.name ? conv.name : null,
+        participantsJson: JSON.stringify(conv.participants),
+        isGroup: conv.isGroup ? 1 : 0,
+        snippet: conv.lastMessageSnippet ? conv.lastMessageSnippet : null,
+        lastTsMs: conv.lastMessageTimestampMs,
+        unread: conv.unread ? 1 : 0
+    };
 }
 
 function classifyPersistedRcsBackfillCursorRow(
@@ -826,17 +741,26 @@ export class RcsCacheStore {
         if (this.#conversationWritesPaused) throw new Error(PAUSED_CONVERSATION_WRITE_MESSAGE);
     }
 
+    /**
+     * Save one conversation, replacing a saved row with the same id. The store checks only the id
+     * again (see conversationRow). A conversation from the sidecar was checked where it entered bbd:
+     * by classifyRcsSidecarConversation (event stream and reconciler lists) or by RcsSender's
+     * create-conversation check (new-chat). bbd builds the others from checked messages (the
+     * listener's stand-in conversation) or from saved rows it has just checked
+     * (repairOrphanedConversations). Every read still checks each saved row.
+     */
     upsertConversation(conv: RcsSidecarConversation): void {
         this.#assertConversationWritesOpen();
-        const row = classifyConversationForPersistence(conv);
-        if (!row) throw new Error(INVALID_CONVERSATION_SNAPSHOT_MESSAGE);
-        this.#upsertConversationRow(row);
+        this.#upsertConversationRow(conversationRow(conv));
     }
 
+    /**
+     * Save a whole conversation list in one transaction. Every id is checked before the first write,
+     * and a failed SQLite write saves none of the list.
+     */
     upsertConversations(convs: readonly RcsSidecarConversation[]): void {
         this.#assertConversationWritesOpen();
-        const rows = classifyConversationBatchForPersistence(convs);
-        if (!rows) throw new Error(INVALID_CONVERSATION_SNAPSHOT_MESSAGE);
+        const rows = convs.map(conv => conversationRow(conv));
         this.#sqlite.transaction(() => {
             for (const row of rows) this.#upsertConversationRow(row);
         })();

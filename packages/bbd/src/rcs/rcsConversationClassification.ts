@@ -14,7 +14,10 @@ function ownDataValue(record: object, key: string): OwnDataValue | null {
     return { present: true, value: descriptor.value };
 }
 
-/** Validate and detach one normalized sidecar conversation before it reaches runtime state. */
+/**
+ * Validate and detach one normalized sidecar conversation before it reaches runtime state.
+ * RcsCacheStore saves what this accepts, checking only the id again.
+ */
 export function classifyRcsSidecarConversation(value: unknown): RcsSidecarConversation | undefined {
     try {
         if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {

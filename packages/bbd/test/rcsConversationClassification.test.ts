@@ -77,7 +77,10 @@ function withoutField(field: string): Record<string, unknown> {
     return value;
 }
 
-/** Conversations the boundary refuses, each with one thing wrong. */
+/**
+ * Conversations the boundary refuses, each with one thing wrong. The cache store does not check
+ * these again when it saves a conversation: it checks only the id.
+ */
 const REFUSED_CONVERSATIONS: [string, unknown][] = [
     ["null", null],
     ["an array", []],
