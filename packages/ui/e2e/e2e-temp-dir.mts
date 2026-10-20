@@ -35,10 +35,12 @@ export function removeE2eTempDir(target: string, tempRoot: string = os.tmpdir())
 
 /**
  * Delete `dir` when this process exits. Normally bbd's own SIGTERM handler stops every service and
- * then calls process.exit. If tsx sends the signal a second time, tsx ends the process early instead.
- * Exit hooks still run then, and nothing is still writing: bbd uses no worker threads and writes its
- * logs and databases synchronously. Node also runs exit hooks when an uncaught error ends the
- * process. Nothing runs after a SIGKILL, so only a SIGKILL leaves the folder behind.
+ * then calls process.exit, so this hook runs; Node also runs it when an uncaught error ends the process.
+ * The folder is left behind when the process is killed instead: by a SIGKILL (Playwright's after 15 s,
+ * or tsx's when the process is too busy to answer tsx's signal check within about 60 ms), or by a
+ * second SIGTERM after bbd's one-time handler has run (tsx hides its own SIGTERM listener, so Node
+ * then stops catching the signal). A delete that the guard refuses or that fails also leaves it, and
+ * the error is printed below.
  */
 export function removeE2eTempDirOnExit(dir: string): void {
     process.once("exit", () => {
