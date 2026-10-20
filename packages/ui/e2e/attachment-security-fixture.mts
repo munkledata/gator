@@ -17,6 +17,7 @@ import type {
 import type { StoredRcsAttachment } from "../../bbd/src/rcs/RcsCacheStore";
 import { rcsAttachmentGuid } from "../../bbd/src/rcs/rcsProviderIdentity";
 import { RcsMediaCache, type RcsMediaSource } from "../../bbd/src/rcs/RcsMediaCache";
+import { removeE2eTempDirOnExit } from "./e2e-temp-dir.mts";
 
 export const ATTACHMENT_SECURITY_FIXTURE_PORT = 43111;
 export const ATTACHMENT_SECURITY_FIXTURE_ORIGIN = `http://127.0.0.1:${ATTACHMENT_SECURITY_FIXTURE_PORT}`;
@@ -210,7 +211,10 @@ const PARENT_PAGE = `<!doctype html>
  */
 export async function startAttachmentSecurityFixture(): Promise<RunningAttachmentSecurityFixture> {
     const app = Fastify({ routerOptions: API_ROUTER_OPTIONS });
-    const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-attachment-browser-"));
+    // Named gator-e2e-… so the shared exit hook (e2e-temp-dir.mts) accepts it. The E2E daemon never
+    // calls close(), so there the hook is what deletes this folder.
+    const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-e2e-attachments-"));
+    removeE2eTempDirOnExit(fixtureDir);
     const imessageDefinitions = makeDefinitions("imessage");
     const rcsDefinitions = makeDefinitions("rcs");
     const imessageLocations = new Map<string, AttachmentLocation>();
