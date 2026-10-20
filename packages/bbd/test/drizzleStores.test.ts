@@ -3674,6 +3674,94 @@ test(
 );
 
 test(
+    "the real Drizzle-backed vault strips a restored retired Zrok token from all three rows and purges it in one start",
+    withDb(async (dbPath, database) => {
+        const sqlite = database.connection.sqlite;
+        const canaries = [
+            "RESTORED_ZROK_CONFIG_CANONICAL_CANARY",
+            "RESTORED_ZROK_CONFIG_ALIAS_CANARY",
+            "RESTORED_ZROK_ENVELOPE_CANONICAL_CANARY",
+            "RESTORED_ZROK_ENVELOPE_ALIAS_CANARY",
+            "RESTORED_ZROK_QUARANTINE_CANARY"
+        ] as const;
+        const writeRow = (key: string, value: unknown): void => {
+            sqlite
+                .prepare(
+                    "INSERT INTO config (key, value) VALUES (?, ?) " +
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                )
+                .run(key, JSON.stringify(value));
+        };
+        const readRow = (key: string): unknown => {
+            const row = sqlite.prepare("SELECT value FROM config WHERE key = ?").get(key) as
+                | { value: string }
+                | undefined;
+            return row === undefined ? undefined : JSON.parse(row.value);
+        };
+        const totalChanges = (): number =>
+            (sqlite.prepare("SELECT total_changes() AS value").get() as { value: number }).value;
+        writeRow("config", {
+            ...DEFAULT_CONFIG,
+            setupState: "complete",
+            zrokToken: canaries[0],
+            zrok_token: canaries[1]
+        });
+        writeRow("secrets", { zrokToken: `v1.${canaries[2]}`, zrok_token: `v1.${canaries[3]}` });
+        writeRow(CONFIG_UNKNOWN_QUARANTINE_KEY, {
+            formatVersion: 1,
+            fields: { keptFutureField: { kept: true }, zrokToken: canaries[4] }
+        });
+
+        class LockedRecordingKeychain extends InMemorySecretStore {
+            readonly reads: string[] = [];
+
+            constructor() {
+                super(false);
+            }
+
+            override async get(account: string): Promise<string | null> {
+                this.reads.push(account);
+                return super.get(account);
+            }
+        }
+        const keychain = new LockedRecordingKeychain();
+        const logLines: string[] = [];
+        const logger = createConsoleLogger("restored-retired-zrok-test", {
+            level: "trace",
+            sink: (_level, line) => logLines.push(line)
+        });
+
+        await VaultedConfigStore.create(new DrizzleConfigStore(database.connection), keychain, logger);
+
+        const config = readRow("config") as Record<string, unknown>;
+        assert.equal(Object.hasOwn(config, "zrokToken"), false);
+        assert.equal(Object.hasOwn(config, "zrok_token"), false);
+        assert.deepEqual(readRow("secrets"), {}, "both envelopes and the purge marker are gone");
+        assert.deepEqual(readRow(CONFIG_UNKNOWN_QUARANTINE_KEY), {
+            formatVersion: 1,
+            fields: { keptFutureField: { kept: true } }
+        });
+        const onDisk = (canary: string): boolean =>
+            [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].some(file => {
+                try {
+                    return fs.readFileSync(file).includes(canary);
+                } catch {
+                    return false;
+                }
+            });
+        for (const canary of canaries) {
+            assert.equal(onDisk(canary), false, `${canary} is purged from the database, WAL and SHM`);
+        }
+        assert.deepEqual(keychain.reads, [], "the locked Keychain is never read");
+        assert.ok(logLines.some(line => line.includes("config vault plaintext purge completed")));
+
+        const changesBefore = totalChanges();
+        await VaultedConfigStore.create(new DrizzleConfigStore(database.connection), keychain, logger);
+        assert.equal(totalChanges(), changesBefore, "a second start writes nothing");
+    })
+);
+
+test(
     "PUSH-CRYPTO-01D keeps a lost rotation acknowledgement exact after a full store restart",
     withDb(async (dbPath, database) => {
         const secrets = new InMemorySecretStore();
