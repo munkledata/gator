@@ -69,8 +69,8 @@ export interface ConfigStore {
 
 /**
  * The raw database store under VaultedConfigStore: DrizzleConfigStore in production,
- * InMemoryConfigStore in tests. Every member is required, so the compiler checks what the vault
- * needs instead of the vault checking at run time.
+ * InMemoryConfigStore in tests. Every member it adds is required, so the compiler checks what the
+ * vault needs instead of the vault checking at run time.
  */
 export interface ConfigPersistence extends ConfigStore {
     /**

@@ -104,8 +104,9 @@ const LEGACY_PASSWORD_SECRET_SPEC: SecretSpec = {
 };
 
 /**
- * Current recoverable secrets. The shared password is never stored as an envelope: it is kept only
- * as a one-way verifier, and its spec above exists only so the vault can blank and retire old copies.
+ * Current recoverable secrets. The shared password is kept only as a one-way verifier. Its spec
+ * above exists so the vault can recognize a shared-password change in a save and blank and retire
+ * the password's old copies; it never stores an envelope.
  */
 const SECRET_SPECS: readonly SecretSpec[] = [
     {
@@ -399,8 +400,9 @@ export class VaultedConfigStore implements ConfigStore {
         // Builds from 2026-08-30 to 2026-09-09 kept the shared password only as an envelope, and
         // this build no longer turns that envelope into a verifier. Stop before any Keychain call
         // and before the vault writes anything, so a bridge release (2.0.17 up to the release
-        // before this change) can still convert it. Those releases share this build's SQL
-        // migrations (v1-v15); a new migration would break this advice, so revisit it then.
+        // before this change) can still convert it. A pending plaintext purge is also left for the
+        // bridge release, which runs it when it opens the copy. Those releases share this build's
+        // SQL migrations (v1-v15); a new migration would break this advice, so revisit it then.
         if (
             storedSharedPasswordVerifier === null &&
             !recoverablePasswordOnDiskAtOpen &&
