@@ -125,7 +125,10 @@ const LEGACY_PASSWORD_SECRET_SPEC: SecretSpec = {
     serialize: asString
 };
 
-/** Current recoverable secrets. The shared password is accepted only as a migration source. */
+/**
+ * Current recoverable secrets. The shared password is never stored as an envelope: it is kept only
+ * as a one-way verifier, and its spec above exists only so the vault can blank and retire old copies.
+ */
 const SECRET_SPECS: readonly SecretSpec[] = [
     {
         key: "fcm.serviceAccount",
@@ -222,8 +225,6 @@ const SECRET_PATCH_KEY_FAMILIES = [
 /** Map internal account identifiers onto a closed set before they reach any log sink. */
 function reviewedSecretLabel(spec: SecretSpec): string {
     switch (spec.key) {
-        case "password":
-            return "shared_auth_credential";
         case "fcm.serviceAccount":
             return "fcm_service_account";
         case "fcm.oauthClientSecret":
@@ -581,7 +582,6 @@ export class VaultedConfigStore implements ConfigStore {
             persistedConfigAtOpen: false,
             evaluated: true
         };
-        const initSecretSpecs = this.#sharedPasswordVerifier === null ? LEGACY_SECRET_SPECS : SECRET_SPECS;
         let namespaceEvaluationPending = !namespaceState.evaluated;
         const encryptedAtOpen = this.#hasStoredEncryptedEnvelopes();
         const soleAuthorityEncryptedAtOpen = this.#hasSoleAuthorityEncryptedEnvelopes(disk);
@@ -619,7 +619,7 @@ export class VaultedConfigStore implements ConfigStore {
         let legacyCandidates = new Map<string, string>();
         if (namespaceEvaluationPending && !encryptedAtOpen) {
             try {
-                legacyCandidates = await this.#readLegacyPerSecretCandidates(disk, initSecretSpecs);
+                legacyCandidates = await this.#readLegacyPerSecretCandidates(disk, SECRET_SPECS);
             } catch (e) {
                 // Do not mint a key or commit the one-way marker when the compatibility inventory
                 // was incomplete. Plaintext remains authoritative and the exact evaluation retries.
@@ -630,7 +630,7 @@ export class VaultedConfigStore implements ConfigStore {
                 return;
             }
 
-            const hasPlaintextCredential = initSecretSpecs.some(spec => isNonEmpty(spec.read(disk)));
+            const hasPlaintextCredential = SECRET_SPECS.some(spec => isNonEmpty(spec.read(disk)));
             if (legacyCandidates.size === 0 && !hasPlaintextCredential) {
                 // Nothing needs a data key. Marking now avoids leaving an unmarked database if key
                 // creation succeeds but a later SQLite write is interrupted.
@@ -678,43 +678,17 @@ export class VaultedConfigStore implements ConfigStore {
         // Process each secret independently. Cross-service compatibility reads were completed as
         // one fail-closed inventory above; this phase only encrypts/hydrates in-memory drafts.
         const results = (
-            await Promise.all(initSecretSpecs.map(spec => this.#initSpec(disk, spec, dataKey, legacyCandidates)))
+            await Promise.all(SECRET_SPECS.map(spec => this.#initSpec(disk, spec, dataKey, legacyCandidates)))
         ).filter((result): result is SecretInitResult => result != null);
         const redactKeys = new Set(results.map(result => result.spec.key));
-        const migratedPlaintext = results.some(result => !result.legacySource);
-        let migratedSharedPasswordVerifier: string | null = null;
-        let migratedSharedPassword: string | undefined;
-        if (this.#sharedPasswordVerifier === null && isNonEmpty(this.#config.password)) {
-            const plaintext = this.#config.password;
-            try {
-                migratedSharedPasswordVerifier = await createSharedPasswordVerifier(plaintext);
-                migratedSharedPassword = plaintext;
-                delete this.#envelopes[LEGACY_PASSWORD_SECRET_SPEC.key];
-                redactKeys.add(LEGACY_PASSWORD_SECRET_SPEC.key);
-                this.#config.password = this.#nextSharedPasswordMarker();
-            } catch (error) {
-                this.#logger.error(
-                    `shared password verifier migration failed; result=startup-aborted; ${formatSafeErrorMetadata(
-                        error
-                    )}`
-                );
-                throw new SecretStorageUnavailableError(
-                    "The saved shared password could not be migrated safely. Existing stored data was preserved; restart to retry or reset the password.",
-                    error
-                );
-            }
-        }
-        const retiredRecoverablePassword =
-            migratedSharedPasswordVerifier !== null &&
-            (recoverablePasswordOnDiskAtOpen || recoverablePasswordEnvelopeAtOpen);
-        const purgeRequired = migratedPlaintext || retiredRecoverablePassword;
+        const purgeRequired = results.some(result => !result.legacySource);
 
-        if (results.length > 0 || namespaceEvaluationPending || migratedSharedPasswordVerifier !== null) {
+        if (results.length > 0 || namespaceEvaluationPending) {
             // #config is hydrated before this full-snapshot write. Re-redact every pre-existing,
             // envelope-backed leaf that was blank on disk, not just the credential migrated during
             // this boot. A failed plaintext migration is deliberately excluded because its disk
             // value remains the only authoritative copy and must never be blanked.
-            for (const spec of initSecretSpecs) {
+            for (const spec of SECRET_SPECS) {
                 if (!isNonEmpty(spec.read(disk)) && this.#envelopes[spec.key] !== undefined) {
                     redactKeys.add(spec.key);
                 }
@@ -729,22 +703,8 @@ export class VaultedConfigStore implements ConfigStore {
                 this.#config,
                 redactKeys,
                 this.#envelopes,
-                namespaceEvaluationPending,
-                migratedSharedPasswordVerifier === null ? undefined : { verifier: migratedSharedPasswordVerifier }
+                namespaceEvaluationPending
             );
-            if (migratedSharedPasswordVerifier !== null) {
-                this.#sharedPasswordVerifier = migratedSharedPasswordVerifier;
-                this.#sharedPasswordAuthority.rotate(migratedSharedPasswordVerifier);
-                if (migratedSharedPassword !== undefined) {
-                    try {
-                        await this.#sharedPasswordAuthority.prime(migratedSharedPassword);
-                    } catch (error) {
-                        this.#logger.warn(
-                            `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
-                        );
-                    }
-                }
-            }
             for (const result of results) {
                 if (result.legacySource) {
                     this.#logger.info(
@@ -1061,43 +1021,19 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     /**
-     * Defer optional cleanup until the caller has received the committed config and can revoke
-     * old sockets/download grants. A durable purge marker makes interruption safe; purge itself is
-     * inserted into the config write chain so its marker-clear write cannot race a later update.
+     * Warm the verifier cache for a newly saved password after the caller has received the
+     * committed config, so the save never waits for the slow derivation.
      */
-    #scheduleCommittedPasswordMaintenance(options: {
-        submittedPassword?: string;
-        purgeRecoverableStorage: boolean;
-    }): void {
-        const submittedPassword = options.submittedPassword;
-        if (submittedPassword !== undefined) {
-            const credentialMaintenance = new Promise<void>(resolve => setImmediate(resolve))
-                .then(async () => {
-                    await this.#sharedPasswordAuthority.prime(submittedPassword);
-                })
-                .catch(error => {
-                    this.#logger.warn(
-                        `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
-                    );
-                });
-            this.#trackBackgroundMaintenance(credentialMaintenance);
-        }
-
-        if (options.purgeRecoverableStorage) {
-            const purgeMaintenance = new Promise<void>(resolve => setImmediate(resolve))
-                .then(async () => {
-                    const purge = this.#writeChain.then(() => this.#retryPendingPlaintextPurge());
-                    this.#writeChain = purge.then(
-                        () => undefined,
-                        () => undefined
-                    );
-                    await purge;
-                })
-                .catch(error => {
-                    this.#logger.warn(`shared password post-commit purge deferred; ${formatSafeErrorMetadata(error)}`);
-                });
-            this.#trackBackgroundMaintenance(purgeMaintenance);
-        }
+    #scheduleCommittedPasswordMaintenance(submittedPassword: string | undefined): void {
+        if (submittedPassword === undefined) return;
+        const credentialMaintenance = new Promise<void>(resolve => setImmediate(resolve))
+            .then(async () => {
+                await this.#sharedPasswordAuthority.prime(submittedPassword);
+            })
+            .catch(error => {
+                this.#logger.warn(`shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`);
+            });
+        this.#trackBackgroundMaintenance(credentialMaintenance);
     }
 
     getConfig(): Config {
@@ -1197,24 +1133,9 @@ export class VaultedConfigStore implements ConfigStore {
         const nextEnvelopes = { ...this.#envelopes };
         const redactKeys = new Set<string>();
         let envelopesChanged = false;
-        const retireRecoverablePasswordStorage = passwordPatched || this.#sharedPasswordVerifier !== null;
-        const recoverablePasswordOnDisk = isNonEmpty(this.#inner.getConfig().password);
-        const recoverablePasswordEnvelope = nextEnvelopes[LEGACY_PASSWORD_SECRET_SPEC.key] !== undefined;
-        const retiredRecoverablePassword =
-            retireRecoverablePasswordStorage && (recoverablePasswordOnDisk || recoverablePasswordEnvelope);
-        if (retireRecoverablePasswordStorage) {
+        // A configured or newly submitted password lives only in its verifier, never in the config row.
+        if (passwordPatched || this.#sharedPasswordVerifier !== null) {
             redactKeys.add(LEGACY_PASSWORD_SECRET_SPEC.key);
-            if (recoverablePasswordEnvelope) {
-                delete nextEnvelopes[LEGACY_PASSWORD_SECRET_SPEC.key];
-                envelopesChanged = true;
-            }
-            if (
-                retiredRecoverablePassword &&
-                nextEnvelopes[PLAINTEXT_PURGE_PENDING_KEY] !== PLAINTEXT_PURGE_PENDING_VALUE
-            ) {
-                nextEnvelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
-                envelopesChanged = true;
-            }
         }
 
         if (!this.#vaulting || !dataKey) {
@@ -1222,14 +1143,8 @@ export class VaultedConfigStore implements ConfigStore {
                 await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, true, {
                     verifier: nextSharedPasswordVerifier
                 });
-            } else if (envelopesChanged) {
-                await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes);
-            } else if (this.#sharedPasswordVerifier !== null) {
-                await this.#persistRedacted(durable, redactKeys);
             } else {
-                // A legacy password/envelope with no verifier remains untouched while its Keychain
-                // authority is unavailable; an unrelated public update cannot destroy it.
-                await this.#inner.setConfig(durable);
+                await this.#persistRedacted(durable, redactKeys);
             }
 
             this.#envelopes = nextEnvelopes;
@@ -1238,12 +1153,8 @@ export class VaultedConfigStore implements ConfigStore {
                 this.#sharedPasswordVerifier = nextSharedPasswordVerifier;
                 if (nextSharedPasswordVerifier === null) this.#sharedPasswordAuthority.clear();
                 else this.#sharedPasswordAuthority.rotate(nextSharedPasswordVerifier);
-                this.#unavailableSecrets.delete(LEGACY_PASSWORD_SECRET_SPEC.key);
             }
-            this.#scheduleCommittedPasswordMaintenance({
-                submittedPassword,
-                purgeRecoverableStorage: retiredRecoverablePassword
-            });
+            this.#scheduleCommittedPasswordMaintenance(submittedPassword);
             return merged;
         }
 
@@ -1313,12 +1224,8 @@ export class VaultedConfigStore implements ConfigStore {
             this.#sharedPasswordVerifier = nextSharedPasswordVerifier;
             if (nextSharedPasswordVerifier === null) this.#sharedPasswordAuthority.clear();
             else this.#sharedPasswordAuthority.rotate(nextSharedPasswordVerifier);
-            this.#unavailableSecrets.delete(LEGACY_PASSWORD_SECRET_SPEC.key);
         }
-        this.#scheduleCommittedPasswordMaintenance({
-            submittedPassword,
-            purgeRecoverableStorage: retiredRecoverablePassword
-        });
+        this.#scheduleCommittedPasswordMaintenance(submittedPassword);
         return merged;
     }
 
