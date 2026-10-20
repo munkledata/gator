@@ -2,15 +2,14 @@ import type { FastifyInstance } from "fastify";
 import type { Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
 import { RcsMediaDispatchGate } from "../rcs/rcsMediaDispatchGate";
+import { mountAttachmentUploadRoute, type AttachmentUploadDeps } from "./attachmentUploadRoutes";
+import { mountGroupIconRoute, type GroupIconRoutesDeps } from "./groupIconRoutes";
 import {
-    mountAttachmentUploadRoute,
     SecureBufferedAttachmentStager,
     stagingSweepAgeMsForUploadTimeout,
-    type AttachmentUploadDeps,
     UploadConcurrencyGate,
     UploadStagingSweeper
-} from "./attachmentUploadRoutes";
-import { mountGroupIconRoute, type GroupIconRoutesDeps } from "./groupIconRoutes";
+} from "./uploadStaging";
 
 export interface AttachmentWriteCompositionOptions {
     /** Messages-container directory readable by the sandboxed helper. */

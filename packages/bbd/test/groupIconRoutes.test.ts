@@ -12,11 +12,7 @@ import {
     type GroupIconImageValidator,
     type ValidatedGroupIcon
 } from "../src/api/groupIconImageValidator";
-import {
-    stageUploadFile,
-    UploadConcurrencyGate,
-    type UploadStagingReservation
-} from "../src/api/attachmentUploadRoutes";
+import { stageUploadFile, UploadConcurrencyGate, type UploadStagingReservation } from "../src/api/uploadStaging";
 import { composeAttachmentWrites } from "../src/api/composeAttachmentWrites";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";

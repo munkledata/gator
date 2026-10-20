@@ -1,4 +1,4 @@
-import { UploadStagingError } from "../api/attachmentUploadRoutes";
+import { UploadStagingError } from "../api/uploadStaging";
 import type { Logger } from "../core/logger";
 import type { HealthStatus } from "../core/lifecycle";
 import { formatSafeErrorMetadata } from "../core/safeError";

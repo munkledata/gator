@@ -11,11 +11,7 @@ import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledM
 import { composeScheduledMessages } from "../src/scheduled/composeScheduledMessages";
 import { buildScheduledOperations } from "../src/api/operations/scheduledOperations";
 import { executeOperation } from "../src/api/execute";
-import {
-    SecureBufferedAttachmentStager,
-    UploadConcurrencyGate,
-    UploadStagingError
-} from "../src/api/attachmentUploadRoutes";
+import { SecureBufferedAttachmentStager, UploadConcurrencyGate, UploadStagingError } from "../src/api/uploadStaging";
 import { MessageDispatchError, MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";

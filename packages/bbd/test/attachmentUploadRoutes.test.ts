@@ -13,14 +13,16 @@ import ts from "typescript";
 import {
     ATTACHMENT_TEXT_MAX_UTF8_BYTES,
     mountAttachmentUploadRoute,
+    type AttachmentUploadDeps
+} from "../src/api/attachmentUploadRoutes";
+import {
     SecureBufferedAttachmentStager,
     stageUploadFile,
-    type AttachmentUploadDeps,
     type UploadStagingReservation,
     UploadConcurrencyGate,
     UploadStagingSweeper,
     UploadStagingError
-} from "../src/api/attachmentUploadRoutes";
+} from "../src/api/uploadStaging";
 import { sweepOldStagingDirs } from "../src/api/uploadStagingFs";
 import {
     base64EncodedByteLength,
@@ -4814,26 +4816,45 @@ test("RCS background and completion failures log no temp guid, media payload, or
 });
 
 test("attachment upload Logger calls have a reviewed one-string-argument AST inventory", () => {
-    const sourcePath = new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url);
-    const source = fs.readFileSync(sourcePath, "utf8");
-    const sourceFile = ts.createSourceFile(sourcePath.pathname, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    // The route and the two staging files it imports. Each file's count pins where its calls live.
+    const sources = [
+        { path: new URL("../src/api/uploadStagingFs.ts", import.meta.url), expectedCalls: 0 },
+        { path: new URL("../src/api/uploadStaging.ts", import.meta.url), expectedCalls: 4 },
+        { path: new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url), expectedCalls: 14 }
+    ];
     const methods = new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
-    const calls: ts.CallExpression[] = [];
-    const visit = (node: ts.Node): void => {
-        if (
-            ts.isCallExpression(node) &&
-            ts.isPropertyAccessExpression(node.expression) &&
-            /logger/.test(node.expression.expression.getText(sourceFile)) &&
-            methods.has(node.expression.name.text)
-        ) {
-            calls.push(node);
-        }
-        ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
+    const calls: Array<{ call: ts.CallExpression; sourceFile: ts.SourceFile }> = [];
+    for (const entry of sources) {
+        const source = fs.readFileSync(entry.path, "utf8");
+        const sourceFile = ts.createSourceFile(
+            entry.path.pathname,
+            source,
+            ts.ScriptTarget.Latest,
+            true,
+            ts.ScriptKind.TS
+        );
+        const callsBefore = calls.length;
+        const visit = (node: ts.Node): void => {
+            if (
+                ts.isCallExpression(node) &&
+                ts.isPropertyAccessExpression(node.expression) &&
+                /logger/.test(node.expression.expression.getText(sourceFile)) &&
+                methods.has(node.expression.name.text)
+            ) {
+                calls.push({ call: node, sourceFile });
+            }
+            ts.forEachChild(node, visit);
+        };
+        visit(sourceFile);
+        assert.equal(
+            calls.length - callsBefore,
+            entry.expectedCalls,
+            `audit every Logger call in ${entry.path.pathname}`
+        );
+    }
 
-    assert.equal(calls.length, 18, "audit every Logger call in attachmentUploadRoutes");
-    for (const call of calls) {
+    assert.equal(calls.length, 18, "audit every Logger call in the upload route and its staging files");
+    for (const { call, sourceFile } of calls) {
         assert.equal(call.arguments.length, 1, `${call.getText(sourceFile)} must receive exactly one argument`);
         assert.doesNotMatch(
             call.arguments[0]!.getText(sourceFile),
@@ -4842,7 +4863,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
         );
     }
     assert.deepEqual(
-        calls.map(call => call.arguments[0]!.getText(sourceFile)),
+        calls.map(({ call, sourceFile }) => call.arguments[0]!.getText(sourceFile)),
         [
             "`upload staging cleanup tick failed; retry=pending; ${formatSafeErrorMetadata(error)}`",
             "`upload staging cleanup incomplete; failed_count=${boundedUploadLogCount(failed)}; retry=pending`",

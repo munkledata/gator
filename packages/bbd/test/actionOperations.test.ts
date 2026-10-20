@@ -29,7 +29,7 @@ import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import { composeSendIdempotency } from "../src/messaging/composeSendIdempotency";
 import type { SendResult } from "../src/messaging/MessageSender";
-import { SecureBufferedAttachmentStager, UploadConcurrencyGate } from "../src/api/attachmentUploadRoutes";
+import { SecureBufferedAttachmentStager, UploadConcurrencyGate } from "../src/api/uploadStaging";
 import { RcsMediaDispatchGate } from "../src/rcs/rcsMediaDispatchGate";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 import { HelperIMessageReactionSender } from "../src/private-api/IMessageReactionSender";

@@ -29,7 +29,7 @@ import {
     stagingUploadClientError,
     UploadConcurrencyGate,
     type UploadStagingReservation
-} from "./attachmentUploadRoutes";
+} from "./uploadStaging";
 import {
     assertSecureStagingDirectory,
     createSecureStagingDirectory,
