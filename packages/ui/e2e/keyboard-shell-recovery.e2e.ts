@@ -26,11 +26,6 @@ const externalLinks = [
         href: EXTERNAL_UI_LINKS.blueBubblesFaq
     },
     {
-        route: "/#/guides",
-        name: "BlueBubbles Web",
-        href: EXTERNAL_UI_LINKS.blueBubblesWeb
-    },
-    {
         route: "/#/notifications",
         name: "Google Cloud Console",
         href: EXTERNAL_UI_LINKS.googleCloudCredentials

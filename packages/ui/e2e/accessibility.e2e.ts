@@ -98,7 +98,7 @@ const ROUTE_KEYBOARD_TARGETS = {
         "button:About Messages app logs",
         "region:Logs table"
     ],
-    guides: ["a:Installation Guide", "a:Documentation & User Guide", "a:FAQ", "a:BlueBubbles Web"],
+    guides: ["a:Installation Guide", "a:Documentation & User Guide", "a:FAQ"],
     settings: [
         "button:About connection settings",
         "select:Connection Mode",
@@ -785,7 +785,7 @@ test("walkthrough controls support an exact keyboard navigation sequence", async
 
     // Start a deterministic natural tab walk from the first resource. The progress indicator is
     // intentionally not focusable; subsequent Tabs visit each useful resource, then Next.
-    const resources = ["Installation Guide", "Documentation & User Guide", "FAQ", "BlueBubbles Web"];
+    const resources = ["Installation Guide", "Documentation & User Guide", "FAQ"];
     await page.getByRole("link", { name: resources[0] }).focus();
     await expect(page.getByRole("link", { name: resources[0] })).toBeFocused();
     for (const resource of resources.slice(1)) {

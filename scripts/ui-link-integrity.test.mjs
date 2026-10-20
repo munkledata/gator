@@ -45,6 +45,17 @@ test('retired Private API installation guides are not advertised', () => {
     }
 });
 
+test('the BlueBubbles Web client, which cannot connect to Gator, is not advertised', () => {
+    assert.equal('blueBubblesWeb' in EXTERNAL_UI_LINKS, false);
+    assert.doesNotMatch(JSON.stringify(EXTERNAL_UI_LINKS), /bluebubbles\.app\/web/u);
+
+    const sharedSource = readFileSync(
+        new URL('../packages/ui/src/app/components/GuideResourceCards.tsx', import.meta.url),
+        'utf8'
+    );
+    assert.doesNotMatch(sharedSource, /blueBubblesWeb|BlueBubbles Web/u);
+});
+
 test('the audited external UI destinations are absolute HTTPS URLs', () => {
     for (const [name, destination] of Object.entries(EXTERNAL_UI_LINKS)) {
         const url = new URL(destination);
@@ -58,14 +69,12 @@ test('the shared guide cards use the exact audited resource destinations', () =>
         {
             blueBubblesInstall: EXTERNAL_UI_LINKS.blueBubblesInstall,
             blueBubblesDocs: EXTERNAL_UI_LINKS.blueBubblesDocs,
-            blueBubblesFaq: EXTERNAL_UI_LINKS.blueBubblesFaq,
-            blueBubblesWeb: EXTERNAL_UI_LINKS.blueBubblesWeb
+            blueBubblesFaq: EXTERNAL_UI_LINKS.blueBubblesFaq
         },
         {
             blueBubblesInstall: 'https://bluebubbles.app/install',
             blueBubblesDocs: 'https://docs.bluebubbles.app',
-            blueBubblesFaq: 'https://bluebubbles.app/faq',
-            blueBubblesWeb: 'https://bluebubbles.app/web'
+            blueBubblesFaq: 'https://bluebubbles.app/faq'
         }
     );
 
@@ -73,7 +82,7 @@ test('the shared guide cards use the exact audited resource destinations', () =>
         new URL('../packages/ui/src/app/components/GuideResourceCards.tsx', import.meta.url),
         'utf8'
     );
-    for (const key of ['blueBubblesInstall', 'blueBubblesDocs', 'blueBubblesFaq', 'blueBubblesWeb']) {
+    for (const key of ['blueBubblesInstall', 'blueBubblesDocs', 'blueBubblesFaq']) {
         assert.match(sharedSource, new RegExp(`EXTERNAL_UI_LINKS\\.${key}\\b`));
     }
     assert.doesNotMatch(sharedSource, /https:\/\//u, 'shared guide destinations must come from the audited manifest');

@@ -26,11 +26,6 @@ export const COMMON_GUIDE_RESOURCES = [
         url: EXTERNAL_UI_LINKS.blueBubblesFaq,
         title: 'FAQ',
         body: 'Check the BlueBubbles FAQ for common client and ecosystem questions. Some server answers describe features or setup options that differ in Gator.'
-    },
-    {
-        url: EXTERNAL_UI_LINKS.blueBubblesWeb,
-        title: 'BlueBubbles Web',
-        body: 'Open the compatible BlueBubbles web client in a browser and connect it to this Gator server after setup. Keep Gator running on the server Mac.'
     }
 ] as const satisfies readonly GuideResource[];
 

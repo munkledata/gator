@@ -349,8 +349,7 @@ test("Guides loads its lazy route with the reviewed external destinations", asyn
     const guides = [
         ["Installation Guide", "https://bluebubbles.app/install"],
         ["Documentation & User Guide", "https://docs.bluebubbles.app"],
-        ["FAQ", "https://bluebubbles.app/faq"],
-        ["BlueBubbles Web", "https://bluebubbles.app/web"]
+        ["FAQ", "https://bluebubbles.app/faq"]
     ] as const;
 
     for (const [name, href] of guides) {
@@ -358,6 +357,7 @@ test("Guides loads its lazy route with the reviewed external destinations", asyn
         await expect(link).toHaveAttribute("href", href);
         await expect(link).toHaveAttribute("target", "_blank");
     }
+    await expect(page.getByRole("link", { name: "BlueBubbles Web" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Source Code" })).toHaveCount(0);
     await expect(page.getByText("Gator is open source", { exact: false })).toHaveCount(0);
     await expect(page.getByText(/donat|sponsor/i)).toHaveCount(0);

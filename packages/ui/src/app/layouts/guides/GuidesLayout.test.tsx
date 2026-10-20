@@ -20,11 +20,6 @@ const GUIDE_MATRIX = [
         title: "FAQ",
         url: "https://bluebubbles.app/faq",
         body: "Check the BlueBubbles FAQ for common client and ecosystem questions. Some server answers describe features or setup options that differ in Gator."
-    },
-    {
-        title: "BlueBubbles Web",
-        url: "https://bluebubbles.app/web",
-        body: "Open the compatible BlueBubbles web client in a browser and connect it to this Gator server after setup. Keep Gator running on the server Mac."
     }
 ] as const;
 
@@ -57,6 +52,7 @@ describe("GuidesLayout", () => {
         expect(grid).toHaveStyle({ marginTop: "calc(0.5rem * var(--mantine-scale))" });
 
         expect(screen.queryByRole("link", { name: "Gator Web" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("link", { name: "BlueBubbles Web" })).not.toBeInTheDocument();
         expect(screen.queryByRole("link", { name: "Source Code" })).not.toBeInTheDocument();
         expect(screen.queryByText("https://docs.bluebubbles.app/private-api")).not.toBeInTheDocument();
         expect(screen.queryByRole("link", { name: /donate|sponsor/i })).not.toBeInTheDocument();

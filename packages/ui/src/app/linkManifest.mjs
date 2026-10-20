@@ -20,7 +20,6 @@ export const EXTERNAL_UI_LINKS = Object.freeze({
     blueBubblesInstall: 'https://bluebubbles.app/install',
     blueBubblesDocs: 'https://docs.bluebubbles.app',
     blueBubblesFaq: 'https://bluebubbles.app/faq',
-    blueBubblesWeb: 'https://bluebubbles.app/web',
     googleCloudCredentials: 'https://console.cloud.google.com/apis/credentials',
     findMyKeyExtractor: 'https://github.com/manonstreet/findmy-key-extractor'
 });

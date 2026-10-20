@@ -96,11 +96,6 @@ const INTRO_RESOURCE_MATRIX = [
         title: "FAQ",
         url: "https://bluebubbles.app/faq",
         body: "Check the BlueBubbles FAQ for common client and ecosystem questions. Some server answers describe features or setup options that differ in Gator."
-    },
-    {
-        title: "BlueBubbles Web",
-        url: "https://bluebubbles.app/web",
-        body: "Open the compatible BlueBubbles web client in a browser and connect it to this Gator server after setup. Keep Gator running on the server Mac."
     }
 ] as const;
 
@@ -165,9 +160,14 @@ describe("walkthrough content", () => {
         expect(screen.queryByRole("link", { name: "Private API Setup Guide" })).not.toBeInTheDocument();
         expect(screen.queryByRole("link", { name: "Source Code" })).not.toBeInTheDocument();
         expect(screen.queryByRole("link", { name: "Gator Web" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("link", { name: "BlueBubbles Web" })).not.toBeInTheDocument();
         expect(screen.queryByRole("link", { name: /donate|sponsor/i })).not.toBeInTheDocument();
+        expect(
+            screen.getByText(/Gator lets you use iMessage on your Android phone through the Gator app\./)
+        ).toBeInTheDocument();
         expect(screen.getByText(/hub for all your connected devices, allowing you/i)).toBeInTheDocument();
         expect(document.body).not.toHaveTextContent("devices; allowing");
+        expect(document.body).not.toHaveTextContent("Android, Web, and PC");
     });
 
     test("renders the legacy Private API boundary without an obsolete setup link", () => {
