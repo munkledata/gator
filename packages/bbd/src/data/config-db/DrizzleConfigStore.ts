@@ -30,7 +30,11 @@ import { FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES } from "../../notificat
 import { isCanonicalFcmPushUuidV4 } from "@bluebubbles/protocol";
 
 const CONFIG_KEY = "config";
-/** Presence is the durable one-way boundary: legacy Keychain compatibility must never rerun. */
+/**
+ * Written once, with the defaults of a fresh database. This build never reads it. Older releases
+ * skip their one-time import of old Keychain items when it is present, so keep writing it in case
+ * of a rollback.
+ */
 const KEYCHAIN_NAMESPACE_EVALUATED_KEY = "__gator_keychain_namespace_evaluated_v1__";
 const KEYCHAIN_NAMESPACE_EVALUATED_VALUE = "1";
 /** Storage-private recovery row for top-level fields unknown to the active config contract. */
@@ -282,8 +286,8 @@ export class DrizzleConfigStore implements ConfigStore {
         this.#database = database;
         this.#db = database.drizzle;
         this.#reportQuarantinedUnknownFields = reportQuarantinedUnknownFields;
-        // Capture provenance before #load writes defaults for a genuinely fresh database. Without
-        // this bit, a locked-Keychain first boot could look like an eligible legacy upgrade later.
+        // Whether the config row existed before this open; only a fresh database gets the
+        // namespace marker.
         this.#persistedConfigAtOpen =
             database.sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(CONFIG_KEY) !== undefined;
         // Inspect raw rows before schema migration can canonicalize the public config. This also
@@ -291,21 +295,6 @@ export class DrizzleConfigStore implements ConfigStore {
         // survived while a retired token representation reappeared later.
         stripRetiredZrokTokenStorageRows(database.sqlite, { deferUnreadableSecrets: true });
         this.#config = this.#load();
-    }
-
-    getKeychainNamespaceMigrationState(): {
-        persistedConfigAtOpen: boolean;
-        evaluated: boolean;
-    } {
-        const marker = this.#database.sqlite
-            .prepare("SELECT 1 FROM config WHERE key = ?")
-            .get(KEYCHAIN_NAMESPACE_EVALUATED_KEY);
-        return {
-            persistedConfigAtOpen: this.#persistedConfigAtOpen,
-            // Presence is intentionally fail-closed. A damaged value must not reopen compatibility
-            // reads against a service that may be owned by a coexisting BlueBubbles installation.
-            evaluated: marker !== undefined
-        };
     }
 
     isRetiredZrokTokenCleanupComplete(): boolean {
@@ -388,16 +377,6 @@ export class DrizzleConfigStore implements ConfigStore {
         return [...webhookEnvelopes, ...deviceRows.map(row => row.pushEncryptionKeyEnvelope)];
     }
 
-    hasExternalSecretEnvelopeStorage(): boolean {
-        return (
-            this.#database.sqlite.prepare("SELECT 1 FROM webhooks WHERE secret_envelope IS NOT NULL LIMIT 1").get() !==
-                undefined ||
-            this.#database.sqlite
-                .prepare("SELECT 1 FROM devices WHERE push_encryption_key_envelope IS NOT NULL LIMIT 1")
-                .get() !== undefined
-        );
-    }
-
     #load(): Config {
         const row = this.#db
             .select(CONFIG_VALUE_READ_PROJECTION)
@@ -469,9 +448,8 @@ export class DrizzleConfigStore implements ConfigStore {
                         .run();
                 }
                 if (!this.#persistedConfigAtOpen) {
-                    // A genuinely fresh DB becomes permanently ineligible for shared-service
-                    // per-secret imports in the SAME transaction that first publishes defaults.
-                    // This survives a later vault read/Keychain failure and reset/relaunch.
+                    // Mark a fresh database in the same transaction that first writes its
+                    // defaults (see KEYCHAIN_NAMESPACE_EVALUATED_KEY).
                     this.#db
                         .insert(configTable)
                         .values({ key: KEYCHAIN_NAMESPACE_EVALUATED_KEY, value: KEYCHAIN_NAMESPACE_EVALUATED_VALUE })
@@ -578,29 +556,20 @@ export class DrizzleConfigStore implements ConfigStore {
     }
 
     async setConfigAndSecrets(patch: ConfigPersistencePatch, blob: Record<string, string>): Promise<Config> {
-        return this.#commitConfigAndSecrets(patch, blob, false, undefined);
-    }
-
-    async setConfigAndSecretsAndMarkKeychainNamespaceEvaluated(
-        patch: ConfigPersistencePatch,
-        blob: Record<string, string>
-    ): Promise<Config> {
-        return this.#commitConfigAndSecrets(patch, blob, true, undefined);
+        return this.#commitConfigAndSecrets(patch, blob, undefined);
     }
 
     async setConfigAndSecretsAndSharedPasswordVerifier(
         patch: ConfigPersistencePatch,
         blob: Record<string, string>,
-        verifier: string | null,
-        markKeychainNamespaceEvaluated = false
+        verifier: string | null
     ): Promise<Config> {
-        return this.#commitConfigAndSecrets(patch, blob, markKeychainNamespaceEvaluated, verifier);
+        return this.#commitConfigAndSecrets(patch, blob, verifier);
     }
 
     #commitConfigAndSecrets(
         patch: ConfigPersistencePatch,
         blob: Record<string, string>,
-        markKeychainNamespaceEvaluated: boolean,
         sharedPasswordVerifier: string | null | undefined
     ): Config {
         const merged = parseConfig({ ...this.#config, ...patch });
@@ -644,13 +613,6 @@ export class DrizzleConfigStore implements ConfigStore {
                         })
                         .run();
                 }
-            }
-            if (markKeychainNamespaceEvaluated) {
-                this.#db
-                    .insert(configTable)
-                    .values({ key: KEYCHAIN_NAMESPACE_EVALUATED_KEY, value: KEYCHAIN_NAMESPACE_EVALUATED_VALUE })
-                    .onConflictDoNothing()
-                    .run();
             }
         });
         commit();

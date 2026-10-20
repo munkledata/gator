@@ -130,8 +130,7 @@ test("Drizzle commits the verifier in its dedicated private row and deletes it a
         await store.setConfigAndSecretsAndSharedPasswordVerifier(
             { password: undefined, acmeEmail: "owner@example.test" },
             { sample: "opaque-envelope" },
-            verifier,
-            true
+            verifier
         );
 
         assert.equal(store.getConfig().password, "");

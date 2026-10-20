@@ -161,12 +161,7 @@ const rawPersisted = (inner: InMemoryConfigStore): string =>
 function withoutEnvelopeWriter(inner: InMemoryConfigStore): ConfigStore {
     return new Proxy(inner, {
         get(target, property) {
-            if (
-                property === "setConfigAndSecrets" ||
-                property === "setConfigAndSecretsAndMarkKeychainNamespaceEvaluated"
-            ) {
-                return undefined;
-            }
+            if (property === "setConfigAndSecrets") return undefined;
             const value: unknown = Reflect.get(target, property, target);
             return typeof value === "function" ? value.bind(target) : value;
         }

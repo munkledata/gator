@@ -35,14 +35,6 @@ export interface PersistedDeviceRecord {
     readonly pushEncryptionKeyEnvelope: unknown | null;
 }
 
-/** Durable provenance used to bound the one-time pre-namespace Keychain compatibility read. */
-export interface KeychainNamespaceMigrationState {
-    /** The canonical config row existed before this store opened and applied defaults. */
-    readonly persistedConfigAtOpen: boolean;
-    /** Namespace compatibility has already been evaluated and must never run again. */
-    readonly evaluated: boolean;
-}
-
 /** Value-free summary of the storage half of the retired Zrok-token cleanup. */
 export interface RetiredZrokTokenStorageStripResult {
     readonly removedConfigFields: number;
@@ -68,14 +60,6 @@ export interface ConfigStore {
      * plaintext, so a restored database cannot be split across incompatible keys.
      */
     getExternalSecretEnvelopes?(): unknown[];
-    /** Whether another table physically contains any envelope, including one superseded by plaintext. */
-    hasExternalSecretEnvelopeStorage?(): boolean;
-    /**
-     * Optional durable boundary for the Gator Keychain namespace migration. Production stores
-     * provide it; stores without it are treated as already evaluated and never consult legacy
-     * compatibility input.
-     */
-    getKeychainNamespaceMigrationState?(): KeychainNamespaceMigrationState;
     /** Whether the retired token's config.db strip and physical purge were durably completed. */
     isRetiredZrokTokenCleanupComplete?(): boolean;
     /** Atomically strip both retired token spellings from every config.db representation. */
@@ -112,23 +96,13 @@ export interface ConfigStore {
      */
     setConfigAndSecrets?(patch: ConfigPersistencePatch, blob: Record<string, string>): Promise<Config>;
     /**
-     * Atomically commit config, encrypted envelopes, and the one-time namespace-evaluated marker.
-     * The marker must never become durable without the envelope/redaction state it authorizes.
-     */
-    setConfigAndSecretsAndMarkKeychainNamespaceEvaluated?(
-        patch: ConfigPersistencePatch,
-        blob: Record<string, string>
-    ): Promise<Config>;
-    /**
      * Atomically update config, encrypted envelopes, and the dedicated password-verifier row. A
-     * null verifier deletes that row. The optional marker belongs to the same transaction so a
-     * one-time legacy Keychain import cannot be acknowledged before its verifier is durable.
+     * null verifier deletes that row.
      */
     setConfigAndSecretsAndSharedPasswordVerifier?(
         patch: ConfigPersistencePatch,
         blob: Record<string, string>,
-        verifier: string | null,
-        markKeychainNamespaceEvaluated?: boolean
+        verifier: string | null
     ): Promise<Config>;
     /** Present only on the composed secure store; raw persistence stores do not authenticate. */
     verifySharedPassword?(presented: string | undefined): Promise<SharedPasswordVerification>;
@@ -160,25 +134,15 @@ export class InMemoryConfigStore implements ConfigStore {
     #config: Config;
     #secrets: Record<string, string> = {};
     #sharedPasswordVerifier: string | null = null;
-    readonly #persistedConfigAtOpen: boolean;
-    #keychainNamespaceEvaluated = false;
     #retiredZrokTokenCleanupComplete: boolean;
     readonly #devices = new Map<string, Device>();
     readonly #devicePushKeyEnvelopes = new Map<string, string>();
 
     constructor(initial?: unknown, options: { retiredZrokTokenCleanupComplete?: boolean } = {}) {
-        this.#persistedConfigAtOpen = initial !== undefined;
         this.#config = initial === undefined ? DEFAULT_CONFIG : parseConfig(initial);
         // This store has no historical SQLite or Keychain namespace. Focused migration tests can
         // explicitly opt into the pending state without changing every ordinary in-memory caller.
         this.#retiredZrokTokenCleanupComplete = options.retiredZrokTokenCleanupComplete ?? true;
-    }
-
-    getKeychainNamespaceMigrationState(): KeychainNamespaceMigrationState {
-        return {
-            persistedConfigAtOpen: this.#persistedConfigAtOpen,
-            evaluated: this.#keychainNamespaceEvaluated
-        };
     }
 
     isRetiredZrokTokenCleanupComplete(): boolean {
@@ -255,30 +219,16 @@ export class InMemoryConfigStore implements ConfigStore {
         return merged;
     }
 
-    async setConfigAndSecretsAndMarkKeychainNamespaceEvaluated(
-        patch: ConfigPersistencePatch,
-        blob: Record<string, string>
-    ): Promise<Config> {
-        const merged = parseConfig({ ...this.#config, ...patch });
-        const nextSecrets = { ...blob };
-        this.#config = merged;
-        this.#secrets = nextSecrets;
-        this.#keychainNamespaceEvaluated = true;
-        return merged;
-    }
-
     async setConfigAndSecretsAndSharedPasswordVerifier(
         patch: ConfigPersistencePatch,
         blob: Record<string, string>,
-        verifier: string | null,
-        markKeychainNamespaceEvaluated = false
+        verifier: string | null
     ): Promise<Config> {
         const merged = parseConfig({ ...this.#config, ...patch });
         const nextSecrets = { ...blob };
         this.#config = merged;
         this.#secrets = nextSecrets;
         this.#sharedPasswordVerifier = verifier;
-        if (markKeychainNamespaceEvaluated) this.#keychainNamespaceEvaluated = true;
         return merged;
     }
 
