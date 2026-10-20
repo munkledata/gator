@@ -1740,6 +1740,42 @@ test("an encrypted-blob write failure persists neither the credential nor siblin
     assert.ok(!rawPersisted(inner).includes("must-not-be-saved@example.test"));
 });
 
+test("a failed startup commit keeps the only plaintext copy, and the next start encrypts it", async () => {
+    class FailingStartupCommitStore extends InMemoryConfigStore {
+        failCommits = true;
+
+        override async setConfigAndSecrets(...args: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>) {
+            if (this.failCommits) throw new Error("synthetic startup commit failure");
+            return super.setConfigAndSecrets(...args);
+        }
+    }
+
+    const canary = "STARTUP_COMMIT_CANARY";
+    const secrets = new InMemorySecretStore();
+    const inner = new FailingStartupCommitStore({ cloudflareDdnsApiToken: canary });
+
+    await assert.rejects(
+        VaultedConfigStore.create(inner, secrets, silent),
+        error => error instanceof SecretStorageUnavailableError && error.status === 503
+    );
+    assert.equal(
+        inner.getConfig().cloudflareDdnsApiToken,
+        canary,
+        "startup aborts before redacting the only plaintext copy"
+    );
+    assert.deepEqual(inner.getSecretsBlob(), {}, "no envelope or purge marker is committed");
+
+    inner.failCommits = false;
+    const retried = await VaultedConfigStore.create(inner, secrets, silent);
+    assert.equal(retried.getConfig().cloudflareDdnsApiToken, canary, "the next start hydrates the token");
+    assert.equal(
+        await storedSecret(inner, secrets, "cloudflareDdnsApiToken"),
+        canary,
+        "the token is now stored as an envelope"
+    );
+    assert.ok(!rawPersisted(inner).includes(canary), "no plaintext copy remains in what is persisted");
+});
+
 test("failed password rotation and clear leave the previous credential intact", async () => {
     class ToggleAtomicFailureStore extends InMemoryConfigStore {
         failAtomicWrites = false;
