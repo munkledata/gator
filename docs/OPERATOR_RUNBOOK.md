@@ -1293,11 +1293,11 @@ Gator-owned root; Zrok enrollment; the Gator app bundle; signing
 identities; Time Machine or offline backups; and operator-installed watchdog/RCS-refresh scripts,
 plists, logs, and counters. If a Gator build from 2026-07-30 to 2026-08-29 ever ran on this Mac, its
 data key also stays in that `bluebubbles-server` service, because Gator never deletes that service's
-items, so a later Gator on the same Mac can still open a `config.db` backup taken before the erase.
-To make such backups unreadable, also delete that one item by hand in Keychain Access (service
-`bluebubbles-server`, account `__bbd_secrets_data_key__`). A watchdog can relaunch Gator and create
-fresh state, so disable an operator-managed watchdog first when the goal is for Gator to remain
-stopped. For the shared Private
+items, so a later Gator on the same Mac can still open a `config.db` backup that uses that key, even
+one taken before the erase. To make such backups unreadable, also delete that one item by hand in
+Keychain Access (service `bluebubbles-server`, account `__bbd_secrets_data_key__`). A watchdog can
+relaunch Gator and create fresh state, so disable an operator-managed watchdog first when the goal
+is for Gator to remain stopped. For the shared Private
 API socket/handshake names, Gator keeps a path-free receipt containing exact filesystem identity and
 the handshake-byte digest. Normal shutdown and privacy erase remove a shared file only while it still
 matches that receipt. Missing, malformed, or mismatched evidence preserves the shared file rather

@@ -307,8 +307,8 @@ export class VaultedConfigStore implements ConfigStore {
         this.#inner = inner;
         this.#secrets = secrets;
         this.#logger = logger;
-        // Read only to recover a lost data key from the old 'bluebubbles-server' service (see
-        // #loadOrCreateDataKey). Production passes it; tests and custom compositions may omit it.
+        // Read only to recover a missing or wrong data key from the old 'bluebubbles-server' service
+        // (see #loadOrCreateDataKey). Production passes it; tests and custom compositions may omit it.
         this.#legacySecrets = legacySecrets;
     }
 
