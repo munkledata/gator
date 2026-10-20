@@ -21,7 +21,10 @@ import { ConfigService, type ConfigEvents } from "./ConfigService";
 export interface ApplicationConfigCompositionOptions {
     readonly directory: string;
     readonly secretStore?: SecretStore;
-    /** Optional read-only pre-namespace compatibility source; never receives writes or deletes. */
+    /**
+     * Optional read-only source for the old data key in the 'bluebubbles-server' service; never
+     * receives writes or deletes.
+     */
     readonly legacySecretStore?: ReadOnlySecretStore;
     readonly logger: Logger;
 }

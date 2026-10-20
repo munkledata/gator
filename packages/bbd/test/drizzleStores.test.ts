@@ -1914,6 +1914,28 @@ test(
 );
 
 test(
+    "the real Drizzle-backed vault leaves an existing database without the namespace marker unmarked",
+    withDb(async (dbPath, database) => {
+        const sqlite = database.connection.sqlite;
+        // An existing row that #load must rewrite, so the open does write the config row.
+        sqlite.prepare("INSERT INTO config (key, value) VALUES ('config', ?)").run(JSON.stringify({ socketPort: 4321 }));
+
+        const inner = new DrizzleConfigStore(database.connection);
+        const vaulted = await VaultedConfigStore.create(inner, new InMemorySecretStore(), silentLogger);
+        await vaulted.setConfig({ password: "MARKER_TEST_PASSWORD_CANARY" });
+
+        assert.equal(inner.getConfig().socketPort, 4321, "sanity: the existing config row was loaded");
+        assert.notEqual(inner.getSharedPasswordVerifier(), null, "sanity: the password save committed");
+        assert.equal(
+            sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get("__gator_keychain_namespace_evaluated_v1__"),
+            undefined,
+            "an older release can still run its one-time Keychain import on this copy"
+        );
+        void dbPath;
+    })
+);
+
+test(
     "the real Drizzle-backed vault migrates and reloads a one-way password verifier",
     withDb(async (dbPath, database) => {
         const password = "PASSWORD_DRIZZLE_VAULT_CANARY_green_falcon";

@@ -1,7 +1,4 @@
-import {
-    GATOR_KEYCHAIN_DATA_KEY_ACCOUNT,
-    GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES
-} from "@bluebubbles/admin-contract";
+import { GATOR_KEYCHAIN_DATA_KEY_ACCOUNT } from "@bluebubbles/admin-contract";
 import { randomUUID } from "node:crypto";
 import {
     createSharedPasswordVerifier,
@@ -51,8 +48,6 @@ const DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES = maximumSecretEnvelopeStorageBytes(
 interface SecretSpec {
     /** Stable id for per-path bookkeeping and mapping onto a reviewed log label. */
     key: string;
-    /** Keychain account name. */
-    account: (typeof GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES)[number];
     /** Read the hydrated value without exposing a stringly-typed object path. */
     read(config: Config): unknown;
     /** True when a patch explicitly addresses this leaf, including an explicit clear. */
@@ -63,22 +58,6 @@ interface SecretSpec {
     redact(config: ConfigPersistenceSnapshot): void;
     /** Config value -> opaque stored string. */
     serialize(v: unknown): string;
-    /**
-     * Optional sanity check on a value read back from LEGACY keychain storage, before we trust it.
-     *
-     * Exists because the old keychain path could silently truncate: `security` caps the value at
-     * 128 base64 chars (96 raw bytes) and still exits 0, so a large secret became a valid-looking
-     * prefix. For a JSON-object secret that prefix is unparseable, which is a reliable tell. Without
-     * this, migrating a truncated fragment would overwrite the good plaintext and destroy the
-     * credential. Defaults to "any non-empty string is plausible".
-     */
-    isPlausible?(s: string): boolean;
-}
-
-interface SecretInitResult {
-    spec: SecretSpec;
-    /** True when the value came from the old per-secret Keychain layout. */
-    legacySource: boolean;
 }
 
 const asString = (v: unknown): string => (typeof v === "string" ? v : String(v));
@@ -113,7 +92,6 @@ function serializeServiceAccount(value: unknown): string {
 
 const LEGACY_PASSWORD_SECRET_SPEC: SecretSpec = {
     key: "password",
-    account: "password",
     read: config => config.password,
     hasOwnPatch: patch => hasOwnDataPath(patch, ["password"]),
     hydrateSerialized: (config, serialized) => {
@@ -132,7 +110,6 @@ const LEGACY_PASSWORD_SECRET_SPEC: SecretSpec = {
 const SECRET_SPECS: readonly SecretSpec[] = [
     {
         key: "fcm.serviceAccount",
-        account: "notifications.fcm.serviceAccount",
         read: config => config.notifications.fcm.serviceAccount,
         hasOwnPatch: patch => hasOwnDataPath(patch, ["notifications", "fcm", "serviceAccount"]),
         hydrateSerialized: (config, serialized) => {
@@ -142,23 +119,10 @@ const SECRET_SPECS: readonly SecretSpec[] = [
             config.notifications.fcm.serviceAccount = undefined;
         },
         // The service account is usually a parsed object (sometimes a raw JSON string).
-        serialize: serializeServiceAccount,
-        // A service account is a JSON object. A truncated legacy keychain value cannot parse, so
-        // this rejects exactly the corruption the old 96-byte ceiling produced. On prod the stored
-        // fragment cut off mid-`client_email`, and without this check migrating it would have
-        // replaced the real 1.7KB key with 96 bytes of nothing.
-        isPlausible: s => {
-            try {
-                const parsed: unknown = JSON.parse(s);
-                return parsed !== null && typeof parsed === "object" && "private_key" in parsed;
-            } catch {
-                return false;
-            }
-        }
+        serialize: serializeServiceAccount
     },
     {
         key: "fcm.oauthClientSecret",
-        account: "notifications.fcm.oauthClientSecret",
         read: config => config.notifications.fcm.oauthClientSecret,
         hasOwnPatch: patch => hasOwnDataPath(patch, ["notifications", "fcm", "oauthClientSecret"]),
         hydrateSerialized: (config, serialized) => {
@@ -171,7 +135,6 @@ const SECRET_SPECS: readonly SecretSpec[] = [
     },
     {
         key: "webpush.vapidPrivateKey",
-        account: "notifications.webpush.vapidPrivateKey",
         read: config => config.notifications.webpush.vapidPrivateKey,
         hasOwnPatch: patch => hasOwnDataPath(patch, ["notifications", "webpush", "vapidPrivateKey"]),
         hydrateSerialized: (config, serialized) => {
@@ -184,7 +147,6 @@ const SECRET_SPECS: readonly SecretSpec[] = [
     },
     {
         key: "cloudflareDdnsApiToken",
-        account: "cloudflareDdnsApiToken",
         read: config => config.cloudflareDdnsApiToken,
         hasOwnPatch: patch => hasOwnDataPath(patch, ["cloudflareDdnsApiToken"]),
         hydrateSerialized: (config, serialized) => {
@@ -197,7 +159,6 @@ const SECRET_SPECS: readonly SecretSpec[] = [
     },
     {
         key: "messageBackupSmbPassword",
-        account: "messageBackupSmbPassword",
         read: config => config.messageBackupSmbPassword,
         hasOwnPatch: patch => hasOwnDataPath(patch, ["messageBackupSmbPassword"]),
         hydrateSerialized: (config, serialized) => {
@@ -341,10 +302,9 @@ export class VaultedConfigStore implements ConfigStore {
         this.#inner = inner;
         this.#secrets = secrets;
         this.#logger = logger;
-        // Direct/custom compositions historically seeded per-secret values in their own store.
-        // Keep that Gator-owned compatibility path through a read-only view. Production passes the
-        // separate read-only shared-service reader explicitly.
-        this.#legacySecrets = legacySecrets ?? Object.freeze({ get: (account: string) => secrets.get(account) });
+        // Read only to recover a lost data key from the old 'bluebubbles-server' service (see
+        // #loadOrCreateDataKey). Production passes it; tests and custom compositions may omit it.
+        this.#legacySecrets = legacySecrets;
     }
 
     #sealSharedSecret(plaintext: string): string {
@@ -377,7 +337,7 @@ export class VaultedConfigStore implements ConfigStore {
         }
     }
 
-    /** Build the store and run the one-time migration / hydration. */
+    /** Build the store: encrypt plaintext credentials found on disk and hydrate the rest. */
     static async create(
         inner: ConfigStore,
         secrets: SecretStore,
@@ -516,7 +476,6 @@ export class VaultedConfigStore implements ConfigStore {
                 hydrated,
                 new Set([LEGACY_PASSWORD_SECRET_SPEC.key]),
                 nextEnvelopes,
-                false,
                 { verifier }
             );
 
@@ -544,7 +503,6 @@ export class VaultedConfigStore implements ConfigStore {
                 this.#config,
                 new Set([LEGACY_PASSWORD_SECRET_SPEC.key]),
                 nextEnvelopes,
-                false,
                 { verifier: storedSharedPasswordVerifier }
             );
             this.#envelopes = nextEnvelopes;
@@ -576,25 +534,7 @@ export class VaultedConfigStore implements ConfigStore {
             this.#logger.warn("retired Zrok credential cleanup deferred; plaintext purge remains pending");
         }
 
-        const namespaceState = this.#inner.getKeychainNamespaceMigrationState?.() ?? {
-            // A store without the durable capability is never allowed to consult cross-application
-            // compatibility input. This preserves the old injectable/test boundary fail-closed.
-            persistedConfigAtOpen: false,
-            evaluated: true
-        };
-        let namespaceEvaluationPending = !namespaceState.evaluated;
-        const encryptedAtOpen = this.#hasStoredEncryptedEnvelopes();
         const soleAuthorityEncryptedAtOpen = this.#hasSoleAuthorityEncryptedEnvelopes(disk);
-
-        // #load on the inner store persists defaults, so a fresh database would look established on
-        // its second boot. Commit the one-way marker BEFORE any Keychain early-return to ensure a
-        // locked first boot or reset/relaunch can never become eligible to read another app's items.
-        if (namespaceEvaluationPending && !namespaceState.persistedConfigAtOpen && !encryptedAtOpen) {
-            await this.#persistRedactedAndSecrets(disk, new Set<string>(), this.#envelopes, true);
-            namespaceEvaluationPending = false;
-            this.#logger.info("config vault Gator Keychain namespace initialized");
-        }
-
         let available = false;
         try {
             available = await this.#secrets.available();
@@ -616,30 +556,6 @@ export class VaultedConfigStore implements ConfigStore {
             return;
         }
 
-        let legacyCandidates = new Map<string, string>();
-        if (namespaceEvaluationPending && !encryptedAtOpen) {
-            try {
-                legacyCandidates = await this.#readLegacyPerSecretCandidates(disk, SECRET_SPECS);
-            } catch (e) {
-                // Do not mint a key or commit the one-way marker when the compatibility inventory
-                // was incomplete. Plaintext remains authoritative and the exact evaluation retries.
-                this.#vaulting = false;
-                this.#logger.error(
-                    `config vault legacy namespace inventory failed; migration deferred; ${formatSafeErrorMetadata(e)}`
-                );
-                return;
-            }
-
-            const hasPlaintextCredential = SECRET_SPECS.some(spec => isNonEmpty(spec.read(disk)));
-            if (legacyCandidates.size === 0 && !hasPlaintextCredential) {
-                // Nothing needs a data key. Marking now avoids leaving an unmarked database if key
-                // creation succeeds but a later SQLite write is interrupted.
-                await this.#persistRedactedAndSecrets(disk, new Set<string>(), this.#envelopes, true);
-                namespaceEvaluationPending = false;
-                this.#logger.info("config vault legacy Keychain namespace evaluated; imported=0");
-            }
-        }
-
         // Load or mint the single data key. Everything else is ciphertext in the inner store, so
         // this is the ONLY keychain item — and at 44 base64 chars it is one of the few things the
         // CLI can actually hold.
@@ -647,7 +563,6 @@ export class VaultedConfigStore implements ConfigStore {
         try {
             // A legacy data key is safe to consider only when ciphertext genuinely depends on it,
             // because it must authenticate every sole-authority envelope before publication.
-            // Unlike per-secret values, it receives no authority from mere shared-service presence.
             dataKey = await this.#loadOrCreateDataKey(soleAuthorityEncryptedAtOpen, disk);
             this.#dataKey = dataKey;
         } catch (e) {
@@ -675,57 +590,30 @@ export class VaultedConfigStore implements ConfigStore {
         }
         this.#vaulting = true;
 
-        // Process each secret independently. Cross-service compatibility reads were completed as
-        // one fail-closed inventory above; this phase only encrypts/hydrates in-memory drafts.
-        const results = (
-            await Promise.all(SECRET_SPECS.map(spec => this.#initSpec(disk, spec, dataKey, legacyCandidates)))
-        ).filter((result): result is SecretInitResult => result != null);
-        const redactKeys = new Set(results.map(result => result.spec.key));
-        const purgeRequired = results.some(result => !result.legacySource);
+        // Encrypt each credential that is still plaintext on disk, and hydrate the others from
+        // their envelopes.
+        const redactKeys = new Set<string>();
+        for (const spec of SECRET_SPECS) {
+            if (this.#initSpec(disk, spec, dataKey)) redactKeys.add(spec.key);
+        }
+        if (redactKeys.size === 0) return;
 
-        if (results.length > 0 || namespaceEvaluationPending) {
-            // #config is hydrated before this full-snapshot write. Re-redact every pre-existing,
-            // envelope-backed leaf that was blank on disk, not just the credential migrated during
-            // this boot. A failed plaintext migration is deliberately excluded because its disk
-            // value remains the only authoritative copy and must never be blanked.
-            for (const spec of SECRET_SPECS) {
-                if (!isNonEmpty(spec.read(disk)) && this.#envelopes[spec.key] !== undefined) {
-                    redactKeys.add(spec.key);
-                }
+        // #config is hydrated before this full-snapshot write. Re-redact every pre-existing,
+        // envelope-backed leaf that was blank on disk, not just the credential migrated during this
+        // boot. A failed plaintext migration is deliberately excluded because its disk value remains
+        // the only authoritative copy and must never be blanked.
+        for (const spec of SECRET_SPECS) {
+            if (!isNonEmpty(spec.read(disk)) && this.#envelopes[spec.key] !== undefined) {
+                redactKeys.add(spec.key);
             }
-            if (purgeRequired) {
-                this.#envelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
-            }
-            // The ciphertext and its redacted public config are one durable unit. A legacy source is
-            // only ever read: the pre-namespace BlueBubbles-compatible service remains read-only
-            // forever, and Gator's own service never held per-secret items.
-            await this.#persistRedactedAndSecrets(
-                this.#config,
-                redactKeys,
-                this.#envelopes,
-                namespaceEvaluationPending
-            );
-            for (const result of results) {
-                if (result.legacySource) {
-                    this.#logger.info(
-                        `config vault legacy credential migrated; kind=${reviewedSecretLabel(result.spec)}`
-                    );
-                }
-            }
-            if (namespaceEvaluationPending) {
-                this.#logger.info(
-                    `config vault legacy Keychain namespace evaluated; imported=${String(
-                        results.filter(result => result.legacySource).length
-                    )}`
-                );
-            }
-            let purgeCompleted = true;
-            if (purgeRequired) purgeCompleted = await this.#retryPendingPlaintextPurge();
-            if (purgeRequired && !purgeCompleted) {
-                this.#logger.warn("config vault commit completed; plaintext purge remains pending");
-            } else {
-                this.#logger.info("config vault migration completed");
-            }
+        }
+        this.#envelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
+        // The ciphertext and its redacted public config are one durable unit.
+        await this.#persistRedactedAndSecrets(this.#config, redactKeys, this.#envelopes);
+        if (await this.#retryPendingPlaintextPurge()) {
+            this.#logger.info("config vault migration completed");
+        } else {
+            this.#logger.warn("config vault commit completed; plaintext purge remains pending");
         }
     }
 
@@ -734,15 +622,6 @@ export class VaultedConfigStore implements ConfigStore {
         for (const spec of LEGACY_SECRET_SPECS) {
             if (this.#envelopes[spec.key] !== undefined) this.#unavailableSecrets.add(spec.key);
         }
-    }
-
-    /** Physical envelope evidence blocks broad per-secret compatibility, even if supersedable. */
-    #hasStoredEncryptedEnvelopes(): boolean {
-        return (
-            Object.keys(this.#envelopes).some(key => key !== PLAINTEXT_PURGE_PENDING_KEY) ||
-            (this.#inner.hasExternalSecretEnvelopeStorage?.() ??
-                (this.#inner.getExternalSecretEnvelopes?.().length ?? 0) > 0)
-        );
     }
 
     /** True only when at least one envelope needs its historical key to remain recoverable. */
@@ -882,30 +761,6 @@ export class VaultedConfigStore implements ConfigStore {
         }
     }
 
-    /**
-     * Inventory the old shared service exactly once for an established, pre-envelope Gator DB.
-     * Every operation is a read; rejected/accepted items remain untouched for a coexisting owner.
-     */
-    async #readLegacyPerSecretCandidates(disk: Config, specs: readonly SecretSpec[]): Promise<Map<string, string>> {
-        const reader = this.#legacySecrets;
-        if (!reader) return new Map();
-
-        const entries = await Promise.all(
-            specs.map(async spec => {
-                if (isNonEmpty(spec.read(disk))) return null;
-                const stored = await reader.get(spec.account);
-                if (stored == null || stored.length === 0) return null;
-                const plausible = spec.isPlausible ? spec.isPlausible(stored) : true;
-                if (!plausible) {
-                    this.#logger.error(`config vault legacy credential rejected; kind=${reviewedSecretLabel(spec)}`);
-                    return null;
-                }
-                return [spec.key, stored] as const;
-            })
-        );
-        return new Map(entries.filter((entry): entry is readonly [string, string] => entry !== null));
-    }
-
     /** Encrypt + record an envelope in memory. Caller persists the blob. */
     #putEnvelope(spec: SecretSpec, serialized: string, dataKey: string): string {
         const envelope = wrap(serialized, dataKey);
@@ -913,14 +768,12 @@ export class VaultedConfigStore implements ConfigStore {
         return envelope;
     }
 
-    /** Migrate-or-hydrate one secret during init. Returns its migration work when ciphertext and
-     *  redaction must be committed together, else null. Mutates this.#config to hold the value. */
-    async #initSpec(
-        disk: Config,
-        spec: SecretSpec,
-        dataKey: string,
-        legacyCandidates: ReadonlyMap<string, string>
-    ): Promise<SecretInitResult | null> {
+    /**
+     * Encrypt one plaintext credential found on disk, or hydrate it from its envelope. Returns true
+     * when the plaintext moved into an envelope and its config leaf must be redacted in the same
+     * write. Mutates this.#config to hold the value.
+     */
+    #initSpec(disk: Config, spec: SecretSpec, dataKey: string): boolean {
         const diskVal = spec.read(disk);
         if (isNonEmpty(diskVal)) {
             // Plaintext on disk → encrypt, verify it decrypts back, then mark for redaction.
@@ -935,7 +788,7 @@ export class VaultedConfigStore implements ConfigStore {
                     throw new Error("envelope round-trip mismatch");
                 }
                 spec.hydrateSerialized(this.#config, serialized);
-                return { spec, legacySource: false };
+                return true;
             } catch (e) {
                 this.#logger.error(
                     `config vault migration encryption failed; kind=${reviewedSecretLabel(spec)}; ${formatSafeErrorMetadata(
@@ -944,11 +797,11 @@ export class VaultedConfigStore implements ConfigStore {
                 );
                 if (previousEnvelope === undefined) delete this.#envelopes[spec.key];
                 else this.#envelopes[spec.key] = previousEnvelope;
-                return null; // plaintext preserved on disk + in memory — no loss
+                return false; // plaintext preserved on disk + in memory — no loss
             }
         }
 
-        // Disk blank → prefer an envelope from a previous run.
+        // Disk blank → hydrate from the envelope a previous run saved, if there is one.
         const envelope = this.#envelopes[spec.key];
         if (envelope) {
             try {
@@ -961,17 +814,8 @@ export class VaultedConfigStore implements ConfigStore {
                     `config vault hydration failed; kind=${reviewedSecretLabel(spec)}; ${formatSafeErrorMetadata(e)}`
                 );
             }
-            return null;
         }
-
-        // No envelope → accept only the already-inventoried, one-time read-only compatibility copy.
-        const stored = legacyCandidates.get(spec.key);
-        if (stored !== undefined) {
-            this.#putEnvelope(spec, stored, dataKey);
-            spec.hydrateSerialized(this.#config, stored);
-            return { spec, legacySource: true };
-        }
-        return null;
+        return false;
     }
 
     /** Persist a copy of `hydrated` with the `redactKeys` secret leaves blanked (others kept). */
@@ -1140,7 +984,7 @@ export class VaultedConfigStore implements ConfigStore {
 
         if (!this.#vaulting || !dataKey) {
             if (passwordPatched) {
-                await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, true, {
+                await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, {
                     verifier: nextSharedPasswordVerifier
                 });
             } else {
@@ -1209,7 +1053,7 @@ export class VaultedConfigStore implements ConfigStore {
         }
 
         if (passwordPatched) {
-            await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, true, {
+            await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, {
                 verifier: nextSharedPasswordVerifier
             });
         } else if (envelopesChanged) {
@@ -1243,7 +1087,6 @@ export class VaultedConfigStore implements ConfigStore {
         hydrated: ConfigPersistenceSnapshot,
         redactKeys: Set<string>,
         envelopes: Record<string, string>,
-        markKeychainNamespaceEvaluated = false,
         sharedPasswordUpdate?: { verifier: string | null }
     ): Promise<void> {
         const redacted: ConfigPersistenceSnapshot = clone(hydrated);
@@ -1263,22 +1106,12 @@ export class VaultedConfigStore implements ConfigStore {
                         "The configuration store cannot atomically persist the shared-password verifier. Existing stored data was preserved."
                     );
                 }
-                await write.call(
-                    this.#inner,
-                    redacted,
-                    envelopes,
-                    sharedPasswordUpdate.verifier,
-                    markKeychainNamespaceEvaluated
-                );
+                await write.call(this.#inner, redacted, envelopes, sharedPasswordUpdate.verifier);
             } else {
-                const write = markKeychainNamespaceEvaluated
-                    ? this.#inner.setConfigAndSecretsAndMarkKeychainNamespaceEvaluated
-                    : this.#inner.setConfigAndSecrets;
+                const write = this.#inner.setConfigAndSecrets;
                 if (!write) {
                     throw new SecretStorageUnavailableError(
-                        markKeychainNamespaceEvaluated
-                            ? "The configuration store cannot atomically finalize the Gator Keychain namespace. Existing stored data was preserved."
-                            : "The configuration store cannot atomically persist encrypted credentials. Existing stored data was preserved."
+                        "The configuration store cannot atomically persist encrypted credentials. Existing stored data was preserved."
                     );
                 }
                 await write.call(this.#inner, redacted, envelopes);

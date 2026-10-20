@@ -42,8 +42,8 @@ export interface RendererLogEntry {
 export const GATOR_KEYCHAIN_SERVICE = "com.gator.server" as const;
 
 /**
- * Pre-namespace compatibility input used only while upgrading an established Gator config DB.
- * Gator must never write to or delete from this service: stock BlueBubbles may coexist and own it.
+ * Read only to recover Gator's data key if its own item is missing or wrong (see
+ * VaultedConfigStore #loadOrCreateDataKey). Gator never writes to or deletes from this service.
  */
 export const GATOR_LEGACY_KEYCHAIN_READ_ONLY_SERVICE = "bluebubbles-server" as const;
 

@@ -412,9 +412,9 @@ the temporary fresh state and the failed post-upgrade state until the rollback i
 
 ### Old configuration databases
 
-Gator no longer converts some credentials that only a few 2026 builds saved. Production finished
-these conversions when it was upgraded on 2026-10-04, so this matters only if you open an older copy
-of `config.db`, for example from an old backup.
+Gator no longer converts two kinds of credentials that only a few 2026 builds saved. Production's own
+`config.db` is past both, so this matters only if you open an older copy of `config.db`, for example
+from an old backup.
 
 **A shared password saved only in its old encrypted form** (by a build from 2026-08-30 to
 2026-09-09). Gator refuses to start, and `bbd.log` shows
@@ -435,6 +435,12 @@ updates its database format and removes the retired zrok token, as any Gator fro
 This is the one exception to the rule against running an older Gator on state that a newer one has
 changed. It is safe here because Gator 2.0.17 to 2.0.24 use the same database migrations (v1-v15)
 as this version, and this version left the password untouched.
+
+**Credentials kept only in the old `bluebubbles-server` Keychain service** (a `config.db` from
+before 2026-07-30). Gator starts, but those credentials (for example the Firebase OAuth client
+secret or the Cloudflare token) are blank: enter them again in Settings. To bring them back instead,
+take a copy that no Gator newer than 2.0.24 has opened and open it once with a release from 2.0.17
+to 2.0.24, as in steps 1 to 3 above, on the Mac whose login Keychain holds those items.
 
 ## Liveness and optional watchdog health
 
@@ -1285,8 +1291,13 @@ Settings); the legacy
 certificate/key paths, Find My import sources, and exported message backups when they are outside a
 Gator-owned root; Zrok enrollment; the Gator app bundle; signing
 identities; Time Machine or offline backups; and operator-installed watchdog/RCS-refresh scripts,
-plists, logs, and counters. A watchdog can relaunch Gator and create fresh state, so disable an
-operator-managed watchdog first when the goal is for Gator to remain stopped. For the shared Private
+plists, logs, and counters. If a Gator build from 2026-07-30 to 2026-08-29 ever ran on this Mac, its
+data key also stays in that `bluebubbles-server` service, because Gator never deletes that service's
+items, so a later Gator on the same Mac can still open a `config.db` backup taken before the erase.
+To make such backups unreadable, also delete that one item by hand in Keychain Access (service
+`bluebubbles-server`, account `__bbd_secrets_data_key__`). A watchdog can relaunch Gator and create
+fresh state, so disable an operator-managed watchdog first when the goal is for Gator to remain
+stopped. For the shared Private
 API socket/handshake names, Gator keeps a path-free receipt containing exact filesystem identity and
 the handshake-byte digest. Normal shutdown and privacy erase remove a shared file only while it still
 matches that receipt. Missing, malformed, or mismatched evidence preserves the shared file rather

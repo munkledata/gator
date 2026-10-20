@@ -268,14 +268,14 @@ export class LegacyMacKeychainSecretReader implements ReadOnlySecretStore {
     async get(account: string): Promise<string | null> {
         const r = await runSecurity(["find-generic-password", "-w", "-s", this.#service, "-a", account]);
         if (r.code === 44) return null;
-        // Another app can own the compatibility item and store a larger/raw value. Treat that as
-        // ineligible input rather than making the entire one-time Gator inventory retry forever.
+        // An item larger than the read limit cannot be the data key, the only item Gator reads
+        // here; treat it as missing.
         if (r.code === -1 && r.stderr === OUTPUT_LIMIT_ERROR) return null;
         if (r.code !== 0) throw new Error(`legacy keychain get failed (${r.code}): ${r.stderr.trim()}`);
         const b64 = r.stdout.replace(/\n$/, "");
         // The old Gator CLI path could truncate an oversized encoded value at exactly 128
-        // characters and still report success. That boundary is indistinguishable from a genuine
-        // 96-byte value, so compatibility import skips it and lets the owner re-enter the secret.
+        // characters and still report success. Gator reads only its much shorter data key here, so
+        // a value at that boundary cannot be it; treat it as missing.
         if (b64.length === MAX_B64_CHARS) return null;
         return decodeCanonicalStoredSecret(b64);
     }

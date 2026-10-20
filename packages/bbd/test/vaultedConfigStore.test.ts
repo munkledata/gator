@@ -1668,27 +1668,23 @@ test("retired Zrok completion retries after a final-marker failure and remains i
     assert.equal(await secrets.peek("zrok_token"), "RETIRED_MARKER_ALIAS_CANARY", "the item is left alone");
 });
 
-test("shared legacy Keychain compatibility never reads retired Zrok token accounts", async () => {
-    const sharedReads: string[] = [];
-    const sharedLegacyReader = {
+test("startup never reads a credential from the old bluebubbles-server Keychain service", async () => {
+    const oldServiceReads: string[] = [];
+    const oldService = {
         get: async (account: string): Promise<string | null> => {
-            sharedReads.push(account);
-            return account === "zrokToken" || account === "zrok_token"
-                ? "SHARED_BLUEBUBBLES_ZROK_CANARY"
-                : null;
+            oldServiceReads.push(account);
+            return `OLD_SERVICE_${account}_CANARY`;
         }
     };
+    const inner = new InMemoryConfigStore({});
 
-    await VaultedConfigStore.create(
-        new InMemoryConfigStore({}),
-        new InMemorySecretStore(),
-        silent,
-        sharedLegacyReader
-    );
+    const store = await VaultedConfigStore.create(inner, new InMemorySecretStore(), silent, oldService);
 
-    assert.ok(sharedReads.length > 0, "the focused fixture exercised shared legacy inventory");
-    assert.equal(sharedReads.includes("zrokToken"), false);
-    assert.equal(sharedReads.includes("zrok_token"), false);
+    assert.deepEqual(oldServiceReads, [], "no account is read from the old service");
+    assert.equal(store.getConfig().cloudflareDdnsApiToken, "");
+    assert.equal(store.sharedPasswordConfigured(), false);
+    assert.deepEqual(inner.getSecretsBlob(), {});
+    assert.ok(!rawPersisted(inner).includes("OLD_SERVICE_"));
 });
 
 test("final metadata, tutorial, and Zrok-enable tombstones cross ordinary and atomic Vault writes", async () => {
@@ -2089,21 +2085,6 @@ test("migrating and clearing a secret never ask the Keychain to delete anything"
     assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "");
 });
 
-// The migration path off the old keychain layout, and the guard that stops a value truncated by
-// the old 96-byte ceiling from overwriting a good credential.
-test("migrates a legacy keychain secret into an envelope and leaves the read-only source alone", async () => {
-    const secrets = new InMemorySecretStore();
-    await secrets.set("cloudflareDdnsApiToken", "legacy-token");
-    const inner = new InMemoryConfigStore({}); // disk blank — the value only exists in the keychain
-    const store = await VaultedConfigStore.create(inner, secrets, silent);
-
-    assert.equal(store.getConfig().cloudflareDdnsApiToken, "legacy-token", "hydrated from the keychain");
-    assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), "legacy-token", "now an envelope");
-    // With no separate reader, the vault reads this store's per-secret items through a read-only
-    // view, the same way production reads the old shared service. A source is never deleted.
-    assert.equal(await secrets.get("cloudflareDdnsApiToken"), "legacy-token", "the read-only source is untouched");
-});
-
 test("a failed plaintext purge is durably retried on restart", async () => {
     class FlakyCompactionStore extends InMemoryConfigStore {
         compactionAttempts = 0;
@@ -2152,82 +2133,6 @@ test("a failed plaintext purge is durably retried on restart", async () => {
     await assertSharedPasswordProtected(hydratedRestart, inner, password);
     assert.equal(inner.compactionAttempts, 2, "a cleared marker does not trigger another purge");
     assert.ok(!rawPersisted(inner).includes(password));
-});
-
-test("a failed legacy migration keeps the only Keychain copy recoverable", async () => {
-    class FailingAtomicStore extends InMemoryConfigStore {
-        failAtomicWrites = true;
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            if (this.failAtomicWrites) throw new Error("atomic persistence unavailable");
-            return super.setConfigAndSecrets(patch, blob);
-        }
-
-        override async setConfigAndSecretsAndMarkKeychainNamespaceEvaluated(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecretsAndMarkKeychainNamespaceEvaluated"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecretsAndMarkKeychainNamespaceEvaluated"]>[1]
-        ) {
-            if (this.failAtomicWrites) throw new Error("atomic persistence unavailable");
-            return super.setConfigAndSecretsAndMarkKeychainNamespaceEvaluated(patch, blob);
-        }
-    }
-    const secrets = new InMemorySecretStore();
-    await secrets.set("cloudflareDdnsApiToken", "LEGACY_PERSIST_FAILURE_CANARY");
-    const inner = new FailingAtomicStore({});
-
-    await assert.rejects(
-        VaultedConfigStore.create(inner, secrets, silent),
-        error => error instanceof SecretStorageUnavailableError && error.status === 503
-    );
-
-    assert.equal(
-        await secrets.get("cloudflareDdnsApiToken"),
-        "LEGACY_PERSIST_FAILURE_CANARY",
-        "a failed migration leaves the read-only source in place"
-    );
-    assert.deepEqual(inner.getSecretsBlob(), {});
-    assert.ok(!rawPersisted(inner).includes("LEGACY_PERSIST_FAILURE_CANARY"));
-
-    inner.failAtomicWrites = false;
-    const retried = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(retried.getConfig().cloudflareDdnsApiToken, "LEGACY_PERSIST_FAILURE_CANARY");
-    assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), "LEGACY_PERSIST_FAILURE_CANARY");
-    assert.equal(
-        await secrets.get("cloudflareDdnsApiToken"),
-        "LEGACY_PERSIST_FAILURE_CANARY",
-        "a successful retry leaves the read-only source in place"
-    );
-});
-
-test("clearing a migrated secret neither deletes nor resurrects its read-only legacy source", async () => {
-    class NoDeleteSecrets extends InMemorySecretStore {
-        deleteAttempts = 0;
-
-        override async delete(): Promise<void> {
-            this.deleteAttempts += 1;
-            throw new Error("legacy cleanup unavailable");
-        }
-    }
-
-    const secrets = new NoDeleteSecrets();
-    await secrets.set("cloudflareDdnsApiToken", "legacy-token");
-    const inner = new InMemoryConfigStore({});
-    const store = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.ok(inner.getSecretsBlob()["cloudflareDdnsApiToken"], "legacy migration committed an authoritative envelope");
-
-    await store.setConfig({ cloudflareDdnsApiToken: "" } as never);
-
-    assert.equal(store.getConfig().cloudflareDdnsApiToken, "");
-    assert.equal(inner.getSecretsBlob()["cloudflareDdnsApiToken"], undefined, "the clear drops the envelope");
-    assert.equal(await secrets.get("cloudflareDdnsApiToken"), "legacy-token", "the source item is untouched");
-    assert.equal(secrets.deleteAttempts, 0, "no Keychain delete is attempted");
-    // The one-time legacy inventory already ran on the first boot, so a restart cannot import the
-    // untouched source again.
-    const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "", "the cleared credential stays cleared");
 });
 
 test("an explicit blank leaves a stale per-secret Keychain item alone", async () => {
@@ -2492,36 +2397,6 @@ test("a password save still succeeds when warming the verifier cache fails, with
         ["shared password verifier cache priming deferred; code=EIO"]
     );
     await assertSharedPasswordProtected(store, inner, "PRIMING_FAILURE_PASSWORD_CANARY");
-});
-
-test("REFUSES a legacy keychain value that was truncated by the old 96-byte limit", async () => {
-    const secrets = new InMemorySecretStore();
-    // Exactly what prod holds: a real ~1.7KB service account cut to 96 bytes by the CLI. Prod's
-    // key order is project_id, client_email, private_key, so the cut lands mid-client_email and
-    // the fragment is unparseable JSON — which is precisely the tell isPlausible relies on.
-    const real = JSON.stringify({
-        project_id: "bluegreengatorapps-35710",
-        client_email: "firebase-adminsdk-fbsvc@bluegreengatorapps-35710.iam.gserviceaccount.com",
-        private_key: `-----BEGIN PRIVATE KEY-----\n${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw".repeat(
-            40
-        )}\n-----END PRIVATE KEY-----\n`
-    });
-    assert.ok(real.length > 1500, "fixture is the real shape");
-    const truncated = real.slice(0, 96);
-    assert.throws(() => JSON.parse(truncated), "sanity: the fragment is not valid JSON");
-    await secrets.set("notifications.fcm.serviceAccount", truncated);
-    const inner = new InMemoryConfigStore({}); // disk blank
-    const store = await VaultedConfigStore.create(inner, secrets, silent);
-
-    // The fragment must NOT be adopted. Adopting it would encrypt and persist 96 bytes of garbage
-    // as if it were the real key — the data-loss trap.
-    assert.equal(store.getConfig().notifications.fcm.serviceAccount, undefined, "fragment rejected");
-    assert.equal(await storedSecret(inner, secrets, "fcm.serviceAccount"), null, "no envelope made from it");
-    assert.equal(
-        await secrets.get("notifications.fcm.serviceAccount"),
-        truncated,
-        "the rejected read-only compatibility source is preserved for its owner"
-    );
 });
 
 test("a mixed startup migration keeps every hydrated credential redacted", async () => {
@@ -2882,7 +2757,7 @@ test("vault logging accepts only reviewed strings and never private error or cre
         assert.match(lines, /config vault unavailable;/);
     });
 
-    await t.test("data-key and legacy keychain read failures expose only safe classifications", async () => {
+    await t.test("data-key read failures expose only safe classifications", async () => {
         const dataKeyFailure = hostileError("EIO", "data-key-read-family-canary");
         class ThrowingDataKeyReadStore extends InMemorySecretStore {
             override async get(account: string): Promise<string | null> {
@@ -2902,26 +2777,6 @@ test("vault logging accepts only reviewed strings and never private error or cre
         assert.match(
             assertVaultLoggerSafe(dataKeyLog.calls, ["data-key-read-family-canary"]),
             /config vault data-key acquisition failed; code=EIO/
-        );
-
-        const legacyReadFailure = hostileError("EACCES", "legacy-read-family-canary");
-        class ThrowingLegacyReadStore extends InMemorySecretStore {
-            override async get(account: string): Promise<string | null> {
-                if (account === "cloudflareDdnsApiToken") throw legacyReadFailure;
-                return super.get(account);
-            }
-        }
-
-        const legacyLog = recordingLogger();
-        const legacyStore = await VaultedConfigStore.create(
-            new InMemoryConfigStore({}),
-            new ThrowingLegacyReadStore(),
-            legacyLog.logger
-        );
-        assert.equal(legacyStore.getConfig().cloudflareDdnsApiToken, "");
-        assert.match(
-            assertVaultLoggerSafe(legacyLog.calls, ["legacy-read-family-canary"]),
-            /config vault legacy namespace inventory failed; migration deferred; code=EACCES/
         );
     });
 
@@ -3055,39 +2910,6 @@ test("vault logging accepts only reviewed strings and never private error or cre
         assert.match(
             assertVaultLoggerSafe(calls, [plaintext, envelope]),
             /config vault data-key acquisition failed; details=omitted/
-        );
-    });
-
-    await t.test("legacy migration outcomes use closed labels instead of account identifiers", async () => {
-        const migratedLog = recordingLogger();
-        const legacySecrets = new InMemorySecretStore();
-        await legacySecrets.set("cloudflareDdnsApiToken", PRIVATE_LOG_CANARIES[0]);
-        const migrated = await VaultedConfigStore.create(
-            new InMemoryConfigStore({}),
-            legacySecrets,
-            migratedLog.logger
-        );
-        assert.equal(migrated.getConfig().cloudflareDdnsApiToken, PRIVATE_LOG_CANARIES[0]);
-        assert.match(
-            assertVaultLoggerSafe(migratedLog.calls),
-            /config vault legacy credential migrated; kind=cloudflare_ddns_api_token/
-        );
-
-        const rejectedLog = recordingLogger();
-        const truncatedSecrets = new InMemorySecretStore();
-        await truncatedSecrets.set(
-            "notifications.fcm.serviceAccount",
-            `{"private_key":"${PRIVATE_LOG_CANARIES[0]}`
-        );
-        const rejected = await VaultedConfigStore.create(
-            new InMemoryConfigStore({}),
-            truncatedSecrets,
-            rejectedLog.logger
-        );
-        assert.equal(rejected.getConfig().notifications.fcm.serviceAccount, undefined);
-        assert.match(
-            assertVaultLoggerSafe(rejectedLog.calls),
-            /config vault legacy credential rejected; kind=fcm_service_account/
         );
     });
 });
