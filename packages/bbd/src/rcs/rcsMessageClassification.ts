@@ -161,7 +161,10 @@ export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSide
     }
 }
 
-/** Validate and detach the optional full reaction snapshot carried beside a message. */
+/**
+ * Validate and detach the optional full reaction snapshot carried beside a message.
+ * RcsCacheStore.replaceReactions saves what this accepts, checking only the message id again.
+ */
 export function classifyRcsSidecarReactionSnapshot(value: unknown): ClassifiedRcsSidecarReactionSnapshot | undefined {
     try {
         const record = plainRecord(value);

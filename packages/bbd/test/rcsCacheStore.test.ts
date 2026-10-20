@@ -1308,14 +1308,8 @@ test("RcsCacheStore rolls back the message and every attachment when a later att
     });
 });
 
-test("RcsCacheStore validates and atomically replaces reaction snapshots", () => {
+test("replaceReactions swaps the whole snapshot in one transaction and stores a repeated pair once", () => {
     withStorePath((store, dbPath) => {
-        const privateCanary = "PRIVATE_RCS_REACTION_CANARY_1a9c";
-        const validReaction = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
-            sender: "+1555",
-            emoji: "👍",
-            ...overrides
-        });
         const snapshot = (): string[] =>
             store
                 .getReactions("kept")
@@ -1327,90 +1321,8 @@ test("RcsCacheStore validates and atomically replaces reaction snapshots", () =>
             { sender: "me", emoji: "❤️" }
         ]);
 
-        const assertInvalid = (messageId: unknown, reactions: unknown): void => {
-            assert.throws(
-                () => store.replaceReactions(messageId, reactions),
-                error =>
-                    error instanceof Error &&
-                    error.message === "invalid RCS reaction snapshot" &&
-                    !error.message.includes(privateCanary)
-            );
-            assert.deepEqual(snapshot(), original, "a rejected snapshot leaves the complete prior state intact");
-        };
-
-        for (const malformed of [
-            null,
-            {},
-            [null],
-            [[]],
-            [{ sender: "+1555" }],
-            [{ emoji: "👍" }],
-            [validReaction({ emoji: "" })],
-            [validReaction({ emoji: 7 })],
-            [validReaction({ sender: 7 })],
-            [validReaction({ emoji: "new" }), validReaction({ sender: 7 })]
-        ]) {
-            assertInvalid("kept", malformed);
-        }
-        assertInvalid("", [validReaction()]);
-        assertInvalid(7, [validReaction()]);
-        assertInvalid("kept", new Proxy([validReaction()], {}));
-        assertInvalid("kept", Object.assign(new Array(1), { length: 1 }));
-        assertInvalid("kept", [Object.create(validReaction())]);
-
-        let knownAccessorReads = 0;
-        const knownAccessor = validReaction();
-        Object.defineProperty(knownAccessor, "emoji", {
-            enumerable: true,
-            get: () => {
-                knownAccessorReads++;
-                throw new Error(privateCanary);
-            }
-        });
-        assertInvalid("kept", [knownAccessor]);
-        assert.equal(knownAccessorReads, 0, "known accessors are rejected without evaluation");
-
-        let memberProxyReads = 0;
-        const memberProxy = new Proxy(validReaction(), {
-            get: () => {
-                memberProxyReads++;
-                throw new Error(privateCanary);
-            },
-            getPrototypeOf: () => {
-                memberProxyReads++;
-                throw new Error(privateCanary);
-            },
-            getOwnPropertyDescriptor: () => {
-                memberProxyReads++;
-                throw new Error(privateCanary);
-            }
-        });
-        assertInvalid("kept", [memberProxy]);
-        assert.equal(memberProxyReads, 0, "member Proxies are rejected before their traps can run");
-
-        let arrayAccessorReads = 0;
-        const arrayAccessor: unknown[] = [];
-        Object.defineProperty(arrayAccessor, "0", {
-            enumerable: true,
-            get: () => {
-                arrayAccessorReads++;
-                throw new Error(privateCanary);
-            }
-        });
-        assertInvalid("kept", arrayAccessor);
-        assert.equal(arrayAccessorReads, 0, "array accessors are rejected without evaluation");
-
-        let additiveReads = 0;
-        const additive = validReaction({ sender: "me", emoji: "😂" });
-        Object.defineProperty(additive, "unrelated", {
-            enumerable: true,
-            get: () => {
-                additiveReads++;
-                throw new Error(privateCanary);
-            }
-        });
-        store.replaceReactions("kept", [additive, additive]);
-        assert.equal(additiveReads, 0, "unrelated additive fields are ignored without evaluation");
+        const repeated = { sender: "me", emoji: "😂" };
+        store.replaceReactions("kept", [repeated, repeated]);
         assert.deepEqual(snapshot(), ["me:😂"], "valid duplicate pairs retain the established collapse behavior");
 
         store.replaceReactions("kept", []);

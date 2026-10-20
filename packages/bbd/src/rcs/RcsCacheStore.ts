@@ -271,18 +271,6 @@ interface AdmittedRcsBackfillCursorRow {
     backfilledComplete: number;
 }
 
-interface OwnDataValue {
-    present: boolean;
-    value?: unknown;
-}
-
-function ownDataValue(record: Record<string, unknown>, key: string): OwnDataValue | null {
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-    if (!descriptor) return { present: false };
-    if (!Object.hasOwn(descriptor, "value")) return null;
-    return { present: true, value: descriptor.value };
-}
-
 /** The value when it passes isRcsSourceId (a conversation, message or media id), otherwise undefined. */
 function sourceIdOrUndefined(value: unknown): string | undefined {
     if (!isRcsSourceId(value)) return undefined;
@@ -497,40 +485,6 @@ function classifyPersistedRcsAttachmentRow(
 function classifyRcsReactionEmoji(value: unknown): string | undefined {
     if (typeof value !== "string" || value.length === 0) return undefined;
     return value;
-}
-
-function classifyReactionSnapshot(
-    messageId: unknown,
-    value: unknown
-): { messageId: string; reactions: RcsSidecarReaction[] } | undefined {
-    try {
-        const classifiedMessageId = sourceIdOrUndefined(messageId);
-        if (!classifiedMessageId) return undefined;
-        if (!Array.isArray(value) || utilTypes.isProxy(value)) return undefined;
-
-        const reactions: RcsSidecarReaction[] = [];
-        for (let index = 0; index < value.length; index += 1) {
-            const item = Object.getOwnPropertyDescriptor(value, String(index));
-            if (!item || !Object.hasOwn(item, "value")) return undefined;
-            const member = item.value;
-            if (typeof member !== "object" || member === null || Array.isArray(member) || utilTypes.isProxy(member)) {
-                return undefined;
-            }
-            const prototype = Object.getPrototypeOf(member) as unknown;
-            if (prototype !== Object.prototype && prototype !== null) return undefined;
-            const record = member as Record<string, unknown>;
-            const emoji = ownDataValue(record, "emoji");
-            const sender = ownDataValue(record, "sender");
-            if (!emoji?.present || !sender?.present) return undefined;
-            const classifiedEmoji = classifyRcsReactionEmoji(emoji.value);
-            const classifiedSender = stringOrUndefined(sender.value);
-            if (!classifiedEmoji || classifiedSender === undefined) return undefined;
-            reactions.push({ emoji: classifiedEmoji, sender: classifiedSender });
-        }
-        return { messageId: classifiedMessageId, reactions };
-    } catch {
-        return undefined;
-    }
 }
 
 /** A stored attachment plus the message it belongs to (Prompt 6's media route needs the pair). */
@@ -1619,19 +1573,22 @@ export class RcsCacheStore {
     /**
      * Replace a message's stored reaction snapshot wholesale (delete-then-insert). Called AFTER the
      * listener has diffed the incoming snapshot against {@link getReactions}, so the next frame
-     * diffs against this state. Validate the complete replacement first, then keep deletion and all
-     * inserts in one transaction so a bad row or SQLite failure cannot publish a partial snapshot.
+     * diffs against this state. The store checks only the message id again: every caller passes a
+     * list that classifyRcsSidecarReactionSnapshot accepted, for a message the caller has just saved
+     * through upsertMessage or upsertMessageFromSweep. The id is checked before the delete, because
+     * one that isRcsSourceId refuses could reach SQLite as another message's id (a lone surrogate
+     * becomes U+FFFD) and delete that message's reactions. Deletion and all inserts share one
+     * transaction, so a SQLite failure cannot publish a partial snapshot, and a repeated
+     * (sender, emoji) pair is stored once.
      */
-    replaceReactions(messageId: unknown, reactions: unknown): void {
-        const classified = classifyReactionSnapshot(messageId, reactions);
-        if (!classified) throw new Error(INVALID_REACTION_SNAPSHOT_MESSAGE);
-
+    replaceReactions(messageId: string, reactions: readonly RcsSidecarReaction[]): void {
+        if (!isRcsSourceId(messageId)) throw new Error(INVALID_REACTION_SNAPSHOT_MESSAGE);
         this.#sqlite.transaction(() => {
-            this.#db.delete(rcsReactionsTable).where(eq(rcsReactionsTable.messageId, classified.messageId)).run();
-            for (const reaction of classified.reactions) {
+            this.#db.delete(rcsReactionsTable).where(eq(rcsReactionsTable.messageId, messageId)).run();
+            for (const reaction of reactions) {
                 this.#db
                     .insert(rcsReactionsTable)
-                    .values({ messageId: classified.messageId, sender: reaction.sender, emoji: reaction.emoji })
+                    .values({ messageId, sender: reaction.sender, emoji: reaction.emoji })
                     .onConflictDoNothing()
                     .run();
             }

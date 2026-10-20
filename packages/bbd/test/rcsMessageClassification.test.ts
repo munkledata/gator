@@ -35,7 +35,7 @@ const ACCEPTED_LISTS: [string, unknown[]][] = [
     ["the same pair twice", [reaction(), reaction()]]
 ];
 
-/** Reaction lists the boundary refuses, each with one thing wrong. */
+/** Reaction lists the boundary refuses, each with one thing wrong. The cache store does not check these again. */
 const REFUSED_LISTS: [string, unknown][] = [
     ["null", null],
     ["an object", {}],
