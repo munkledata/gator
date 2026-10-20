@@ -10,11 +10,14 @@ import type { DdnsFetch } from "../../bbd/src/networking/CloudflareDdns";
 import { startAttachmentSecurityFixture } from "./attachment-security-fixture.mts";
 import { createStatsChatDbFixture } from "./stats-chat-db-fixture.mts";
 import { E2E_LOCAL_TOKEN, E2E_UI_SESSION } from "./auth-fixture.mts";
+import { removeE2eTempDirOnExit } from "./e2e-temp-dir.mts";
 
 /**
  * E2E daemon launcher — boots the REAL bbd composition root the way the Electron shell
  * does (env-injected paths), but against throwaway temp dirs so nothing touches the real
  * ~/Library. Run via tsx by playwright.config.ts's webServer; Playwright waits on /api/v1/ping.
+ * Playwright stops it with SIGTERM (gracefulShutdown in playwright.config.ts): bbd's own handler
+ * stops every service and exits, and the exit hook below then deletes the temp folder.
  *
  * Auth mirrors the hardened shell boundary: Playwright injects a separate unprivileged
  * renderer session at the network layer, while privileged fixture calls receive the local-admin
@@ -70,7 +73,9 @@ class E2ePermissions extends MacPermissions {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// Deleted when this process exits (see e2e-temp-dir.mts); a SIGKILL can still leave it behind.
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-e2e-"));
+removeE2eTempDirOnExit(dir);
 // The Messages and FaceTime containers come from this throwaway home rather than the real one:
 // Gator's upload staging folder and the helpers' socket and handshake files belong inside them.
 // Socket paths here would be longer than macOS allows, which does not matter: this daemon never
