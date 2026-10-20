@@ -197,7 +197,8 @@ back to the last-good version.
   `RcsSender` (outbound routing), `rcsMapping`/`rcsReactions` (RCS ↔ v1/iMessage shapes),
   `RcsCacheStore`.
 - **`packages/bbd/src/api/operations/`** — `rcsOperations` (admin pairing/reauth/status),
-  and the RCS branches in `readOperations`/`actionOperations` (guid prefix `RCS;-;`).
+  and the RCS branches in `readOperations`, `sendOperations`, `chatOperations` and
+  `messageChangeOperations` (guid prefix `RCS;-;`).
 - **`packages/ui/`** — the "Google Messages (RCS)" dashboard page (pairing + reauth).
 - RCS rides the frozen v1 API with `RCS;-;<id>` chat guids and `service:"RCS"`, so the RN
   app serves/sends RCS through its existing pipeline; `query-messages` stays iMessage-only.

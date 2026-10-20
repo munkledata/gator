@@ -1,7 +1,9 @@
 /**
- * What the action operation files share: the dependencies they are built from (ActionOperationDeps),
- * the three retry-ledger helpers, and createActionHelpers, which buildActionOperations calls once to
- * make the messaging gateway and the small helpers several of the files use.
+ * What actionOperations.ts and the four feature files (sendOperations.ts, imessageSendOperations.ts,
+ * chatOperations.ts and messageChangeOperations.ts) share: the dependencies they are built from
+ * (ActionOperationDeps), the three retry-ledger helpers, and createActionHelpers, which
+ * buildActionOperations calls once to make the messaging gateway and the small helpers that three
+ * of the feature files use.
  */
 import { BridgeUnavailableError } from "../execute";
 import type { MessageSender, SendResult } from "../../messaging/MessageSender";

@@ -1,6 +1,7 @@
 /**
  * The six send operations: send-message, new-chat, send-attachment, send-contact, send-location and
- * send-reaction. buildActionOperations (actionOperations.ts) registers them first.
+ * send-reaction. buildActionOperations (actionOperations.ts) lists them first, and
+ * composeOperationRegistry.ts registers that list.
  */
 import { z } from "zod";
 import { MESSAGE_PART_INDEX_MAX, type ContactCardV1 } from "@bluebubbles/protocol";

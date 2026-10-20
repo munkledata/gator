@@ -337,7 +337,7 @@ interface TimedRcsResponse {
 
 /**
  * The outbound RCS action router's sidecar client — the counterpart to {@link MessageSender}
- * for epoch-qualified `RCS;-;` chats. `actionOperations` branches on the chat-guid prefix and
+ * for epoch-qualified `RCS;-;` chats. `MessagingGateway` branches on the chat-guid prefix and
  * calls this instead of the iMessage `MessageSender` (whose behavior is untouched). Every call
  * is a thin, bearer-authenticated POST onto the loopback sidecar, bounded by a per-class timeout,
  * scoped to the admitted provider epoch, and wrapped into typed {@link RcsSendError}s (see `#post`).

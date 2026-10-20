@@ -956,8 +956,10 @@ class IMessageLocationInvalidTargetError extends Error {
 }
 
 /**
- * Everything the action operation files use from this file, apart from UNSUPPORTED_RCS_ACTION_ERRORS and
- * ACTION_OPERATION_ERROR_CAPABILITIES, which are exported where they are defined above.
+ * Everything the six action files use from this file, apart from UNSUPPORTED_RCS_ACTION_ERRORS and
+ * ACTION_OPERATION_ERROR_CAPABILITIES, which are exported where they are defined above. The six are
+ * actionOperations.ts, actionOperationHelpers.ts and the four feature files (sendOperations.ts,
+ * imessageSendOperations.ts, chatOperations.ts and messageChangeOperations.ts).
  */
 export {
     RCS_EXAMPLE_CHAT_GUID,
