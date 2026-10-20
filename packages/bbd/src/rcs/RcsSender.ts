@@ -2,7 +2,8 @@ import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import { readBoundedResponseText } from "../networking/outboundRequest";
 import type { RcsSidecarConversation } from "./rcsTypes";
-import { isRcsProviderEpoch, isRcsSourceId, RCS_PROVIDER_EPOCH_HEADER } from "./rcsProviderIdentity";
+import { isRcsProviderEpoch, RCS_PROVIDER_EPOCH_HEADER } from "./rcsProviderIdentity";
+import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 
 /**
  * The narrow slice of {@link RcsSidecarService} the sender needs — just the loopback base URL
@@ -181,51 +182,6 @@ function classifySendResponse(value: unknown, requestedTmpID?: string): Classifi
     const type = Object.hasOwn(value, "type") ? value.type : "";
     if (typeof type !== "string") return undefined;
     return { kind: "accepted", outcome: { status: SEND_STATUS_SUCCESS, tmpID, type } };
-}
-
-function classifyConversationResponse(value: unknown): RcsSidecarConversation | undefined {
-    if (!isJsonRecord(value)) return undefined;
-    const conversationID = value.conversationID;
-    const type = value.type;
-    const name = value.name;
-    const participants = value.participants;
-    const isGroup = value.isGroup;
-    const lastMessageSnippet = value.lastMessageSnippet;
-    const lastMessageTimestampMs = value.lastMessageTimestampMs;
-    const unread = value.unread;
-    if (!isRcsSourceId(conversationID)) return undefined;
-    if (typeof type !== "string" || typeof name !== "string" || typeof lastMessageSnippet !== "string") {
-        return undefined;
-    }
-    if (!Array.isArray(participants) || !participants.every(participant => typeof participant === "string")) {
-        return undefined;
-    }
-    if (typeof isGroup !== "boolean" || typeof unread !== "boolean") return undefined;
-    if (
-        typeof lastMessageTimestampMs !== "number" ||
-        !Number.isSafeInteger(lastMessageTimestampMs) ||
-        lastMessageTimestampMs < 0
-    ) {
-        return undefined;
-    }
-    if (Object.hasOwn(value, "latestMessageID") && typeof value.latestMessageID !== "string") return undefined;
-    if (Object.hasOwn(value, "status") && typeof value.status !== "string") return undefined;
-    if (Object.hasOwn(value, "providerEpoch") && !isRcsProviderEpoch(value.providerEpoch)) return undefined;
-
-    const conversation: RcsSidecarConversation = {
-        conversationID,
-        type,
-        name,
-        participants: [...participants],
-        isGroup,
-        lastMessageSnippet,
-        lastMessageTimestampMs,
-        unread
-    };
-    if (typeof value.latestMessageID === "string") conversation.latestMessageID = value.latestMessageID;
-    if (typeof value.status === "string") conversation.status = value.status;
-    if (isRcsProviderEpoch(value.providerEpoch)) conversation.providerEpoch = value.providerEpoch;
-    return conversation;
 }
 
 function classifyReactionResponse(value: unknown): RcsReactionOutcome | undefined {
@@ -980,7 +936,7 @@ export class RcsSender {
                         `RCS create-conversation failed (HTTP ${res.status})${detail}`
                     );
                 }
-                const conversation = classifyConversationResponse(await this.#readJsonOwned(pending));
+                const conversation = classifyRcsSidecarConversation(await this.#readJsonOwned(pending));
                 if (!conversation) throw invalidRcsResponse();
                 return conversation;
             } finally {

@@ -697,11 +697,10 @@ export class RcsCacheStore {
 
     /**
      * Save one conversation, replacing a saved row with the same id. The store checks only the id
-     * again (see conversationRow). A conversation from the sidecar was checked where it entered bbd:
-     * by classifyRcsSidecarConversation (event stream and reconciler lists) or by RcsSender's
-     * create-conversation check (new-chat). bbd builds the others from checked messages (the
-     * listener's stand-in conversation) or from saved rows it has just checked
-     * (repairOrphanedConversations). Every read still checks each saved row.
+     * again (see conversationRow). A conversation from the sidecar was checked where it entered bbd,
+     * by classifyRcsSidecarConversation (event stream, reconciler lists and new-chat). bbd builds
+     * the others from checked messages (the listener's stand-in conversation) or from saved rows it
+     * has just checked (repairOrphanedConversations). Every read still checks each saved row.
      */
     upsertConversation(conv: RcsSidecarConversation): void {
         this.#assertConversationWritesOpen();

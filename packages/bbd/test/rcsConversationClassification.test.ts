@@ -8,12 +8,12 @@ import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import { RcsListener } from "../src/rcs/RcsListener";
 import { classifyRcsSidecarConversation } from "../src/rcs/rcsConversationClassification";
 
-// classifyRcsSidecarConversation checks each conversation the RCS sidecar sends (stream frames and
-// the reconciler's conversation lists) before bbd uses it. This file tests its rules for every field
-// the cache store saves, and one test checks that the store saves and reads back each listed
-// conversation the boundary accepts. The cache store, the sender and the message classifier accept
-// a conversation id only when isRcsSourceId does, so the boundary uses the same rule: the store
-// never refuses a conversation the boundary let through for its id.
+// classifyRcsSidecarConversation checks each conversation the RCS sidecar sends (stream frames, the
+// reconciler's conversation lists and the conversation new-chat creates) before bbd uses it. This
+// file tests its rules for every field the cache store saves, and one test checks that the store
+// saves and reads back each listed conversation the boundary accepts. The cache store, the sender
+// and the message classifier accept a conversation id only when isRcsSourceId does, so the boundary
+// uses the same rule: the store never refuses a conversation the boundary let through for its id.
 
 const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
 

@@ -15,8 +15,9 @@ function ownDataValue(record: object, key: string): OwnDataValue | null {
 }
 
 /**
- * Validate and detach one normalized sidecar conversation before it reaches runtime state.
- * RcsCacheStore saves what this accepts, checking only the id again.
+ * Validate and detach one normalized sidecar conversation before it reaches runtime state: an
+ * event-stream frame, a member of the reconciler's conversation lists, or the conversation new-chat
+ * creates. RcsCacheStore saves what this accepts, checking only the id again.
  */
 export function classifyRcsSidecarConversation(value: unknown): RcsSidecarConversation | undefined {
     try {
