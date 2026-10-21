@@ -45,23 +45,10 @@ type MessageBackupUiAction =
     | { type: 'status-snapshot'; activity: BackupActivity; runs: MessageBackupRun[] }
     | { type: 'activity'; activity: BackupActivity };
 
-type RunningStatusEvent = Extract<MessageBackupStatusEvent, { state: 'running' }>;
-type TerminalStatusEvent = Extract<MessageBackupStatusEvent, { state: 'success' | 'failed' }>;
-
-type BufferedRunEvents = {
-    latestRunning?: RunningStatusEvent;
-    terminal?: TerminalStatusEvent;
-};
-
 type ActionLease = {
     token: number;
-    kind: ActionKind;
-    truthRevisionAtStart: number;
     visibleTimer: ReturnType<typeof setTimeout> | null;
     visibleExpired: boolean;
-    bufferedByRunId: Map<string, BufferedRunEvents>;
-    statusObservedRunIds: Set<string>;
-    statusCompletedRunIds: Set<string>;
 };
 
 type StatusLease = {
@@ -183,19 +170,13 @@ const socketTransition = (
     };
 };
 
-const bufferRunEvent = (lease: ActionLease, data: MessageBackupStatusEvent): boolean => {
-    const runId = runIdOf(data.runId);
-    if (runId === null) return false;
-    if (!lease.bufferedByRunId.has(runId) && lease.bufferedByRunId.size >= 8) return false;
-    const buffered = lease.bufferedByRunId.get(runId) ?? {};
-    if (data.state === 'running') {
-        if (!buffered.terminal) buffered.latestRunning = data;
-    } else {
-        buffered.terminal = data;
-    }
-    lease.bufferedByRunId.set(runId, buffered);
-    return data.state === 'success' || data.state === 'failed';
-};
+/**
+ * True while the field still shows this click's own 'starting' state. Any socket event or status read
+ * that the field applies replaces it, except an idle status read, which keeps it (see commitStatusSnapshot)
+ * but may still refresh the run history.
+ */
+const startingOwnedBy = (current: BackupActivity, lease: ActionLease | null): boolean =>
+    lease !== null && current.kind === 'starting' && current.token === lease.token;
 
 const fmtBytes = (n?: number): string => {
     if (!n) return '0 B';
@@ -313,38 +294,12 @@ export const MessageBackupField = (): React.JSX.Element => {
         [commitActivity]
     );
 
-    const replayBufferedRun = useCallback(
-        (lease: ActionLease, runId: string | null): boolean => {
-            if (runId === null) return false;
-            const buffered = lease.bufferedByRunId.get(runId);
-            lease.bufferedByRunId.delete(runId);
-            if (!buffered) return false;
-            if (buffered.latestRunning) applySocketEvent(buffered.latestRunning);
-            return buffered.terminal ? applySocketEvent(buffered.terminal) : false;
-        },
-        [applySocketEvent]
-    );
-
     const commitStatusSnapshot = useCallback((result: MessageBackupStatusResult): void => {
-        const pendingAction = actionLease.current;
         const currentActivity = activity.current;
         let nextActivity = activityFromStatus(result, currentActivity);
-
-        if (pendingAction?.kind === 'run') {
-            const reportedRunId = result.running ? runIdOf(result.runId) : null;
-            if (reportedRunId !== null) pendingAction.statusObservedRunIds.add(reportedRunId);
-            if (!result.running) {
-                for (const observedRunId of pendingAction.statusObservedRunIds) {
-                    pendingAction.statusCompletedRunIds.add(observedRunId);
-                }
-            }
-
-            if (!result.running && !result.testing) {
-                if (currentActivity.kind === 'starting' && currentActivity.token === pendingAction.token) {
-                    // An idle snapshot cannot decide an admitted request that has not answered yet.
-                    nextActivity = currentActivity;
-                }
-            }
+        if (!result.running && !result.testing && startingOwnedBy(currentActivity, actionLease.current)) {
+            // An idle snapshot cannot decide an admitted request that has not answered yet.
+            nextActivity = currentActivity;
         }
 
         if (nextActivity !== currentActivity) {
@@ -409,13 +364,11 @@ export const MessageBackupField = (): React.JSX.Element => {
             if (!mounted.current) return;
             const data = parseMessageBackupStatusEvent(raw);
             if (data === null) return;
-            const pendingAction = actionLease.current;
-            if (pendingAction?.kind === 'run') {
-                // Until the POST identifies its run, even identified socket events may belong to
-                // an older run. Quarantine a bounded set and replay only the matching run later.
-                if (bufferRunEvent(pendingAction, data)) void refreshStatus();
-                return;
-            }
+            // bbd sends each event to its primary, TLS and tunnel Socket.IO servers. This page holds one
+            // connection to one of them, which delivers the events in the order bbd sent them, and bbd
+            // runs one backup at a time, so the newest event always describes the newest run. Apply each
+            // event as it comes, even while 'Back up now' still waits for its reply: that reply comes
+            // back another way (the shell bridge) and often arrives later.
             if (applySocketEvent(data)) void refreshStatus();
         };
         onEvent(AdminDashboardEvents.messageBackupStatus.name, onStatus);
@@ -485,24 +438,14 @@ export const MessageBackupField = (): React.JSX.Element => {
         )
             return null;
         const token = ++nextLeaseToken.current;
-        const lease: ActionLease = {
-            token,
-            kind,
-            truthRevisionAtStart: truthRevision.current,
-            visibleTimer: null,
-            visibleExpired: false,
-            bufferedByRunId: new Map(),
-            statusObservedRunIds: new Set(),
-            statusCompletedRunIds: new Set()
-        };
+        const lease: ActionLease = { token, visibleTimer: null, visibleExpired: false };
         actionLease.current = lease;
         statusRegionRef.current?.focus({ preventScroll: true });
         dispatchUi({ type: 'action-start', token: lease.token, kind });
         if (kind === 'run') {
-            // Starting is token-owned operational truth. Advancing the revision here fences any
-            // status GET admitted before this request without treating its eventual answer as new.
+            // 'starting' belongs to this click's token. Committing it advances the truth revision, so a
+            // status read sent before the click is thrown away instead of overwriting it.
             commitActivity({ kind: 'starting', token });
-            lease.truthRevisionAtStart = truthRevision.current;
         }
         lease.visibleTimer = setTimeout(() => {
             if (!mounted.current || actionLease.current?.token !== lease.token) return;
@@ -558,30 +501,6 @@ export const MessageBackupField = (): React.JSX.Element => {
         }
     };
 
-    const clearOwnedStarting = (lease: ActionLease): void => {
-        const current = activity.current;
-        if (current.kind === 'starting' && current.token === lease.token) {
-            commitActivity({ kind: 'idle' });
-        }
-    };
-
-    const applyRunResult = (lease: ActionLease, runId: string | null, phase: string): boolean => {
-        const current = activity.current;
-        if (runId !== null && lease.statusCompletedRunIds.has(runId)) {
-            lease.bufferedByRunId.delete(runId);
-            return false;
-        }
-        if (current.kind === 'running') {
-            if (current.runId !== null && runId !== null && current.runId !== runId) return false;
-            if (current.runId !== null || runId === null) return true;
-            commitActivity({ ...current, runId });
-            return true;
-        }
-        if (current.kind === 'terminal' || current.kind === 'testing') return false;
-        commitActivity({ kind: 'running', runId, phase });
-        return true;
-    };
-
     const backupNow = async (): Promise<void> => {
         const lease = beginAction('run');
         if (!lease) return;
@@ -589,15 +508,15 @@ export const MessageBackupField = (): React.JSX.Element => {
             const result = await adminContractClient.runMessageBackupNow();
             if (!mounted.current || actionLease.current?.token !== lease.token) return;
 
-            const timelyOutcome = !lease.visibleExpired && truthRevision.current === lease.truthRevisionAtStart;
+            // Once a socket event or a status read has replaced this click's 'starting' state, the reply
+            // no longer changes the shown state: it travels separately and may be older than what they
+            // showed, and the status read that follows every reply (see finishAction) settles the field.
+            const replyIsNewest = startingOwnedBy(activity.current, lease);
+            // A reply that comes before the 4 s notice gets its toast; a later one gets none.
+            const timely = !lease.visibleExpired;
             if (result.busy === 'connection-test') {
-                if (
-                    activity.current.kind === 'idle' ||
-                    (activity.current.kind === 'starting' && activity.current.token === lease.token)
-                ) {
-                    commitActivity({ kind: 'testing' });
-                }
-                if (timelyOutcome) {
+                if (replyIsNewest) commitActivity({ kind: 'testing' });
+                if (timely) {
                     showErrorToast({
                         id: 'msg-backup',
                         duration: 5000,
@@ -605,10 +524,8 @@ export const MessageBackupField = (): React.JSX.Element => {
                     });
                 }
             } else if (result.alreadyRunning || result.busy === 'backup') {
-                const runId = runIdOf(result.runId);
-                const accepted = applyRunResult(lease, runId, 'working');
-                if (accepted) replayBufferedRun(lease, runId);
-                if (timelyOutcome) {
+                if (replyIsNewest) commitActivity({ kind: 'running', runId: runIdOf(result.runId), phase: 'working' });
+                if (timely) {
                     showErrorToast({
                         id: 'msg-backup',
                         duration: 5000,
@@ -616,25 +533,22 @@ export const MessageBackupField = (): React.JSX.Element => {
                     });
                 }
             } else if (result.started) {
-                const runId = runIdOf(result.runId);
-                const accepted = applyRunResult(lease, runId, 'mounting');
-                if (accepted) replayBufferedRun(lease, runId);
-                if (timelyOutcome) {
+                if (replyIsNewest) commitActivity({ kind: 'running', runId: runIdOf(result.runId), phase: 'mounting' });
+                if (timely) {
                     showSuccessToast({ id: 'msg-backup', duration: 4000, description: 'Backup started' });
                 }
             } else {
-                clearOwnedStarting(lease);
-                if (timelyOutcome) {
+                if (replyIsNewest) commitActivity({ kind: 'idle' });
+                if (timely) {
                     showErrorToast({ id: 'msg-backup', duration: 6000, description: 'The backup did not start' });
                 }
             }
-            lease.bufferedByRunId.clear();
         } catch {
             if (!mounted.current || actionLease.current?.token !== lease.token) return;
-            // A late failure is still reported, unless newer status already shows what happened.
-            const outcomeStillCurrent = truthRevision.current === lease.truthRevisionAtStart;
-            clearOwnedStarting(lease);
-            if (outcomeStillCurrent) {
+            // A failure is still reported, even late, unless a socket event or a status read already
+            // showed what happened (for example, the run's progress).
+            if (startingOwnedBy(activity.current, lease)) {
+                commitActivity({ kind: 'idle' });
                 showErrorToast({
                     id: 'msg-backup',
                     duration: 6000,

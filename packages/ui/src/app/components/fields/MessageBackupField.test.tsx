@@ -951,7 +951,7 @@ describe("MessageBackupField", () => {
         expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(2); // initial snapshot + deliberately hung timeout reconciliation
     });
 
-    test("a pending run quarantines old events and replays only its matching run", async () => {
+    test("progress shows while Back up now waits for its reply, and the reply never rolls it back", async () => {
         vi.useFakeTimers();
         const pendingRun = deferred<any>();
         const hungReconciliation = deferred<any>();
@@ -966,172 +966,121 @@ describe("MessageBackupField", () => {
         const [, statusHandler] = vi
             .mocked(onEvent)
             .mock.calls.find(([eventName]) => eventName === "message-backup-status")!;
+        // bbd finishes one run before it starts the next, so an earlier run (for example a scheduled
+        // one that started while the confirmation dialog was open) ends before the clicked run starts.
+        act(() => statusHandler(runningEvent("run-A", { copied: 9, total: 9 })));
+        expect(screen.getByText("Backing up… copying attachments (9 of 9)")).toBeInTheDocument();
         act(() => {
-            statusHandler(runningEvent("run-A", { copied: 9, total: 9 }));
             statusHandler(failedEvent("run-A"));
-            statusHandler({
-                state: "failed",
-                trigger: "manual",
-                error: MESSAGE_BACKUP_FAILURE_MESSAGE
-            });
             statusHandler(runningEvent("run-B", { copied: 2, total: 3 }));
         });
-        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
-
-        runNowPromise = null;
-        await act(async () => {
-            pendingRun.resolve({ started: true, alreadyRunning: false, runId: "run-B" });
-            await vi.advanceTimersByTimeAsync(0);
-        });
-
-        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-        expect(screen.getByText(/Backing up… copying attachments \(2 of 3\)/)).toBeInTheDocument();
-        expect(screen.queryByText(/Backing up… mounting/)).not.toBeInTheDocument();
-        expect(showSuccessToast).toHaveBeenCalledWith(expect.objectContaining({ description: "Backup started" }));
-        expect(showErrorToast).not.toHaveBeenCalled();
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(2); // initial status + deliberately hung terminal reconciliation
-    });
-
-    test("status-confirmed completion cannot be resurrected by its delayed start response", async () => {
-        vi.useFakeTimers();
-        const pendingRun = deferred<any>();
-        const finalReconciliation = deferred<any>();
-        runNowPromise = pendingRun.promise;
-        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
-        await act(async () => {
-            await vi.advanceTimersByTimeAsync(0);
-        });
-
-        statusPromiseQueue = [
-            Promise.resolve({
-                running: true,
-                testing: false,
-                runId: "run-B",
-                nextDueAt: null,
-                runs: []
-            }),
-            Promise.resolve({
-                running: false,
-                testing: false,
-                runId: null,
-                nextDueAt: null,
-                runs: []
-            }),
-            finalReconciliation.promise
-        ];
-        fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
-        const [, statusHandler] = vi
-            .mocked(onEvent)
-            .mock.calls.find(([eventName]) => eventName === "message-backup-status")!;
-        await act(async () => {
-            // The terminal is quarantined. Its reconcile may identify B, but must not replay it.
-            statusHandler(successEvent("run-B"));
-            await Promise.resolve();
-        });
-        expect(screen.getByText("Backing up… working")).toBeInTheDocument();
-
-        await act(async () => {
-            // A second terminal queues the authoritative idle snapshot after running B.
-            statusHandler(successEvent("run-B"));
-            await Promise.resolve();
-        });
-        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
-        expect(screen.getByText("No backups yet.")).toBeInTheDocument();
-
-        runNowPromise = null;
-        await act(async () => {
-            pendingRun.resolve({ started: true, alreadyRunning: false, runId: "run-B" });
-            await vi.advanceTimersByTimeAsync(0);
-        });
-
-        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
-        expect(screen.getByText("No backups yet.")).toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled();
-        expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
+        expect(screen.getByText("Backing up… copying attachments (2 of 3)")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Back up now" })).toBeDisabled();
         expect(showSuccessToast).not.toHaveBeenCalled();
+
+        runNowPromise = null;
+        await act(async () => {
+            pendingRun.resolve({ started: true, alreadyRunning: false, runId: "run-B" });
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        // The reply is older than the progress on screen, so it must not reset it to 'mounting'.
+        // It came before the 4 s notice, so it still gets its toast.
+        expect(screen.getByText("Backing up… copying attachments (2 of 3)")).toBeInTheDocument();
+        expect(screen.queryByText(/Backing up… mounting/)).not.toBeInTheDocument();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ description: "Backup started" })
+        );
         expect(showErrorToast).not.toHaveBeenCalled();
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(4); // initial + running B + idle completion + hung final reconcile
+        // initial + the hung read after run A's finish event (the read after the reply queues behind it)
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(2);
     });
 
-    test("a very late B response cannot resurrect B after status advanced through C and idle", async () => {
+    test.each([
+        {
+            label: "already running",
+            reply: { started: false, alreadyRunning: true, busy: "backup", runId: "run-A" },
+            toast: "A backup is already running"
+        },
+        {
+            label: "busy with a connection test",
+            reply: { started: false, alreadyRunning: false, busy: "connection-test" },
+            toast: "A connection test is already running"
+        },
+        {
+            label: "did not start",
+            reply: { started: false, alreadyRunning: false },
+            toast: "The backup did not start"
+        }
+    ])("a reply that started no run keeps the progress that already showed ($label)", async ({ reply, toast }) => {
         vi.useFakeTimers();
         const pendingRun = deferred<any>();
-        const finalReconciliation = deferred<any>();
+        const hungReconciliation = deferred<any>();
         runNowPromise = pendingRun.promise;
         renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
         await act(async () => {
             await vi.advanceTimersByTimeAsync(0);
         });
 
-        statusPromiseQueue = [
-            Promise.resolve({
-                running: true,
-                testing: false,
-                runId: "run-B",
-                nextDueAt: null,
-                runs: []
-            }),
-            Promise.resolve({
-                running: true,
-                testing: false,
-                runId: "run-C",
-                nextDueAt: null,
-                runs: []
-            }),
-            Promise.resolve({
-                running: false,
-                testing: true,
-                runId: null,
-                nextDueAt: null,
-                runs: []
-            }),
-            Promise.resolve({
-                running: false,
-                testing: false,
-                runId: null,
-                nextDueAt: null,
-                runs: []
-            }),
-            finalReconciliation.promise
-        ];
+        statusPromise = hungReconciliation.promise;
         fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
         const [, statusHandler] = vi
             .mocked(onEvent)
             .mock.calls.find(([eventName]) => eventName === "message-backup-status")!;
+        // A run's progress arrives while the reply is still on its way, and replaces this click's
+        // 'starting' state.
+        act(() => statusHandler(runningEvent("run-A", { copied: 2, total: 3 })));
+        expect(screen.getByText("Backing up… copying attachments (2 of 3)")).toBeInTheDocument();
 
-        for (const terminalRunId of ["run-B", "run-C", "run-C", "run-B"]) {
-            await act(async () => {
-                statusHandler(successEvent(terminalRunId));
-                await vi.advanceTimersByTimeAsync(0);
-            });
-        }
-        expect(screen.getByText("No backups yet.")).toBeInTheDocument();
-
+        runNowPromise = null;
         await act(async () => {
-            await vi.advanceTimersByTimeAsync(4000);
+            pendingRun.resolve(reply);
+            await vi.advanceTimersByTimeAsync(0);
         });
-        expect(screen.getByRole("alert")).toHaveTextContent(ACTION_PENDING_NOTICE);
+
+        // The reply must not change the progress on screen. It came before the 4 s notice, so it
+        // still gets its own toast.
+        expect(screen.getByText("Backing up… copying attachments (2 of 3)")).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
         expect(screen.getByRole("button", { name: "Back up now" })).toBeDisabled();
-        fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
-        fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toEqual([
-            ["POST", "/api/v1/message-backup/run"]
-        ]);
+        expect(showErrorToast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ description: toast }));
+        expect(showSuccessToast).not.toHaveBeenCalled();
+        // initial + the hung read that follows the reply
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(2);
+    });
 
-        runNowPromise = null;
+    test("a failed start reply stays quiet when its run's progress already showed", async () => {
+        vi.useFakeTimers();
+        const pendingRun = deferred<any>();
+        const hungReconciliation = deferred<any>();
+        runNowPromise = pendingRun.promise;
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
         await act(async () => {
-            pendingRun.resolve({ started: true, alreadyRunning: false, runId: "run-B" });
             await vi.advanceTimersByTimeAsync(0);
         });
 
-        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
-        expect(screen.getByText("No backups yet.")).toBeInTheDocument();
-        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-        expect(showSuccessToast).not.toHaveBeenCalled();
+        statusPromise = hungReconciliation.promise;
+        fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
+        const [, statusHandler] = vi
+            .mocked(onEvent)
+            .mock.calls.find(([eventName]) => eventName === "message-backup-status")!;
+        act(() => statusHandler(runningEvent("run-B", { phase: "mounting" })));
+        expect(screen.getByText("Backing up… mounting")).toBeInTheDocument();
+
+        // For example, the answer is lost on its way back through the shell after bbd started the run.
+        const lostDetail = "LOST_RUN_REPLY_CANARY /Users/private";
+        runNowPromise = null;
+        await act(async () => {
+            pendingRun.reject(new Error(lostDetail));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(screen.getByText("Backing up… mounting")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Back up now" })).toBeDisabled();
         expect(showErrorToast).not.toHaveBeenCalled();
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
-        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(6); // initial + B + C + testing + idle + hung final reconcile
+        expect(showSuccessToast).not.toHaveBeenCalled();
+        expect(document.body).not.toHaveTextContent(lostDetail);
     });
 
     test.each([
