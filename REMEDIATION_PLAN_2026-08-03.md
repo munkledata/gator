@@ -503,6 +503,12 @@ passed the complete required CI graph on those exact commits.
   focused UI suite passes 41/41; both package typechecks and lints pass. The historical
   repository-wide Node 24 backend checkpoint for that slice passed
   1,806/1,806.
+  **Changed by B8-57 (recorded 2026-10-21):** the dashboard no longer holds back run-ID-correlated
+  socket events while a run request is pending; they apply as they arrive. bbd runs one backup at a
+  time and sends each run's events in a fixed order to its primary, TLS and tunnel Socket.IO servers,
+  and each dashboard page holds one connection to one of them, which delivers them in that order. A
+  late run reply replaces only that click's own token-owned starting state, so completed runs still
+  cannot be resurrected by delayed responses.
 - **FEATURE-05:** the UI no longer advertises a nonexistent event cache. Remaining controls use typed
   RCS-media info/clear operations; a generation barrier prevents cleared entries from being restored
   by queued work and already-open streams remain safe after unlink. Backend adapter, failure, UI, and
