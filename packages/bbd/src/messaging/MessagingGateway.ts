@@ -159,6 +159,13 @@ export interface MessagingGatewayDependencies {
     cacheRcsConversation?: (conversation: RcsSidecarConversation) => void;
     /** Shared capacity for every in-memory RCS media relay. */
     mediaDispatchGate?: { acquire(encodedBytes: number): () => void };
+    /**
+     * Mint a short Google-shaped tmpID for one RCS send and keep the attempt envelope it stands for
+     * (RcsCacheStore.mintOutboundTmpId). Undefined, or any failure, sends the envelope itself.
+     */
+    mintRcsShortTmpId?: (input: { providerEpoch: string; conversationId: string; correlation: string }) =>
+        | string
+        | undefined;
     /** Report a detached RCS media failure using the caller's temporary message identity. */
     onRcsSendError?: (
         tempGuid: string,
@@ -352,6 +359,17 @@ interface PreparedRcsMediaDispatchAttempt {
  * exceptions and response shapes remain at the operation boundary.
  */
 export function createMessagingGateway(deps: MessagingGatewayDependencies): MessagingGateway {
+    /**
+     * The tmpID an RCS send carries: a short Google-shaped id the RCS cache keeps for this attempt,
+     * which Google echoes, or the attempt envelope itself when none can be minted.
+     */
+    const wireTmpIdFor = (envelope: string, providerEpoch: string, conversationId: string): string => {
+        try {
+            return deps.mintRcsShortTmpId?.({ providerEpoch, conversationId, correlation: envelope }) ?? envelope;
+        } catch {
+            return envelope;
+        }
+    };
     const admitRcs = (): RcsAdmission => {
         if (!deps.rcsEnabled()) {
             return { kind: "unavailable", reason: "rcs-disabled-or-unwired" };
@@ -441,7 +459,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             text: input.text ?? "",
             fileName: input.name,
             mimeType: input.mimeType,
-            tmpID: correlation.wireTmpId,
+            tmpID: wireTmpIdFor(correlation.wireTmpId, admission.providerEpoch, conversationId),
             providerEpoch: admission.providerEpoch,
             prepareDataBase64: async (assertCurrent, signal) => {
                 if (input.dispatchReservation) {
@@ -580,7 +598,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                             await admission.transport.sendText(
                                 conversationId,
                                 input.text ?? "",
-                                correlation.wireTmpId,
+                                wireTmpIdFor(correlation.wireTmpId, admission.providerEpoch, conversationId),
                                 admission.providerEpoch
                             );
                             return {
@@ -668,7 +686,11 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 await admission.transport.sendText(
                                     conversation.conversationID,
                                     input.message,
-                                    correlation.wireTmpId,
+                                    wireTmpIdFor(
+                                        correlation.wireTmpId,
+                                        admission.providerEpoch,
+                                        conversation.conversationID
+                                    ),
                                     admission.providerEpoch
                                 );
                             }

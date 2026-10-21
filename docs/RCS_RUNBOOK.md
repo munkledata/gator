@@ -253,8 +253,13 @@ the ops-relevant summary of what the server half now does.
   `retryable: false` instead of sending the picture twice. A key reused for different content
   returns `409 idempotency_key_reused`.
 - Each admitted RCS send receives one server-owned UUID attempt identity. BBD combines that identity
-  with the logical `tempGuid` inside the sidecar's opaque `tmpID`, then decodes the echoed value from
-  outbound status frames. The sidecar atomically stamps each live message event with the paired
+  with the logical `tempGuid` in an attempt envelope. The sidecar's `tmpID` is a short Google-shaped
+  id (`tmp_` and 12 random digits), which Google echoes like its own; `rcs.db` keeps the envelope it
+  stands for in `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves
+  the echoed id from outbound frames. If that table cannot be written, the send carries the envelope
+  itself, as before. A later frame naming the exact attempt of the same send replaces its bare
+  stored temp id, never a different send's correlation, and that counts as a change the app hears
+  about. The sidecar atomically stamps each live message event with the paired
   phone's persisted destination-registration UUID as `phoneID` (with a legacy/QR source-id fallback);
   the first valid `(phoneID, messageID)` correlation is stored in `rcs.db`, so later status-only
   frames and a BBD restart retain the same attempt identity without racing `/status`.
@@ -323,10 +328,13 @@ socket/webhook/FCM DTOs. A crash after Google accepts `/send` but before BBD per
 correlated message frame is still unprovable because the sidecar has no durable outbound spool or
 acknowledgement containing the real message id. Correlation follows the cache's 90-day/50,000-message
 retention bounds, so an exceptionally late status after its row is pruned falls back to a non-exact
-socket/webhook event rather than risking cross-attempt FCM deduplication. A paired phone must also
-prove that Google accepts and echoes the encoded `tmpID` for text and media at the supported length
-boundary, and that the matching FCM error reaches the app. Do not treat host mocks as that
-native/service evidence.
+socket/webhook event rather than risking cross-attempt FCM deduplication. Short `tmpID` rows follow
+the same age and count bounds and are cleared on unpair or a new pairing. A paired phone must also
+prove that Google echoes the short `tmpID` for text and media, and that the matching FCM error reaches
+the app: each of our own frames logs `tmpIdShape=none|short-resolved|short-unknown|envelope|other`
+(never the id). `short-resolved` is a short id this server minted, `short-unknown` one it did not
+(for example a send made on the phone itself), so a phone session can count how often the echo of
+our own sends comes back. Do not treat host mocks as that native/service evidence.
 
 ### Recovering idempotency capacity
 

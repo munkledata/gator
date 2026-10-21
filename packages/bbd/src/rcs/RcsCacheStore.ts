@@ -26,6 +26,8 @@ import { classifyRcsSidecarMessageCore, RCS_MESSAGE_STATUSES } from "./rcsMessag
 import { statusRank } from "./rcsGap";
 import {
     exactRcsAttemptCorrelation,
+    isRcsShortTmpId,
+    mintRcsShortTmpId,
     parseRcsAttemptCorrelation,
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
@@ -272,6 +274,26 @@ function sourceIdOrUndefined(value: unknown): string | undefined {
     if (!isRcsSourceId(value)) return undefined;
     return value;
 }
+
+/** Whether a stored correlation names one exact attempt (a v2 envelope), not just a temp id. */
+function isExactCorrelation(value: string | null): boolean {
+    return value !== null && exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(value)) !== undefined;
+}
+
+/**
+ * Whether `incoming` names the exact attempt of the same send `stored` knew only by its temp id: a
+ * stored value without an attempt id and the same tempGuid. Anything else is a different send.
+ */
+function refinesStoredCorrelation(stored: string, incoming: string): boolean {
+    const before = parseRcsAttemptCorrelation(stored);
+    const after = exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(incoming));
+    return (
+        before !== undefined && before.attemptGuid === undefined && after !== undefined && after.tempGuid === before.tempGuid
+    );
+}
+
+/** Tries before minting gives up; a 12-digit collision is already vanishingly rare. */
+const OUTBOUND_TMP_ID_MINT_TRIES = 3;
 
 function stringOrUndefined(value: unknown): string | undefined {
     if (typeof value !== "string") return undefined;
@@ -871,7 +893,11 @@ export class RcsCacheStore {
                 .from(rcsMessagesTable)
                 .where(eq(rcsMessagesTable.id, msg.messageID))
                 .get();
-            const incomingCorrelation = msg.senderIsMe && parseRcsAttemptCorrelation(msg.tmpID) ? msg.tmpID : undefined;
+            const incomingWire = msg.senderIsMe
+                ? this.resolveOutboundTmpId(msg.tmpID, msg.conversationID, msg.providerEpoch)
+                : undefined;
+            const incomingCorrelation =
+                incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
             const incomingPhoneId =
                 msg.senderIsMe && isBoundedRcsPhoneId(msg.phoneID) && msg.phoneID.length > 0 ? msg.phoneID : undefined;
             const storedCorrelation = existing?.outboundCorrelation ?? undefined;
@@ -890,11 +916,21 @@ export class RcsCacheStore {
                     // atomically stamped frame; a separate /status observation could race events.
                     retainedCorrelation = incomingCorrelation ?? null;
                     retainedCorrelationPhoneId = incomingCorrelation ? incomingPhoneId : null;
-                } else if (!retainedCorrelation && incomingCorrelation) {
+                } else if (
+                    incomingCorrelation &&
+                    (!retainedCorrelation || refinesStoredCorrelation(retainedCorrelation, incomingCorrelation))
+                ) {
+                    // The first correlation stays, except that a later frame naming the exact attempt of
+                    // the same send replaces its bare temp id. A different send never replaces it.
                     retainedCorrelation = incomingCorrelation;
                     retainedCorrelationPhoneId = incomingPhoneId;
                 }
             }
+            // The app learns the attempt only from a message event, so newly learning it is a change.
+            const correlationLearned =
+                existing != null &&
+                !isExactCorrelation(storedPairIsValid ? storedCorrelation! : null) &&
+                isExactCorrelation(retainedCorrelation);
             const row = {
                 id: msg.messageID,
                 convId: msg.conversationID,
@@ -959,9 +995,87 @@ export class RcsCacheStore {
                     })
                     .run();
             }
-            const changed = existing != null && (existing.status !== row.status || existing.text !== row.text);
+            const changed =
+                existing != null && (existing.status !== row.status || existing.text !== row.text || correlationLearned);
             return { isNew: existing == null, changed };
         })();
+    }
+
+    /**
+     * Mint a short Google-shaped tmpID for one outbound send and keep the attempt envelope it stands
+     * for, bound to this pairing and conversation. Returns undefined (send the envelope itself)
+     * when the cache is not bound to `providerEpoch`, the input is not an attempt envelope (one that
+     * names an attempt id), or the write fails.
+     */
+    mintOutboundTmpId(
+        input: { providerEpoch: string; conversationId: string; correlation: string },
+        mint: () => string = mintRcsShortTmpId
+    ): string | undefined {
+        if (
+            !isRcsProviderEpoch(input.providerEpoch) ||
+            !sourceIdOrUndefined(input.conversationId) ||
+            parseRcsAttemptCorrelation(input.correlation)?.attemptGuid === undefined
+        ) {
+            return undefined;
+        }
+        try {
+            return this.#sqlite.transaction((): string | undefined => {
+                const boundEpoch = this.#sqlite
+                    .prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'")
+                    .pluck()
+                    .get();
+                if (boundEpoch !== input.providerEpoch) return undefined;
+                const insert = this.#sqlite.prepare(
+                    `INSERT OR IGNORE INTO rcs_outbound_tmp_ids
+                         (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
+                     VALUES (?, ?, ?, ?, ?)`
+                );
+                const createdAt = this.#retentionNow();
+                for (let attempt = 0; attempt < OUTBOUND_TMP_ID_MINT_TRIES; attempt++) {
+                    const tmpId = mint();
+                    if (!isRcsShortTmpId(tmpId)) return undefined;
+                    const added = insert.run(
+                        tmpId,
+                        input.providerEpoch,
+                        input.conversationId,
+                        input.correlation,
+                        createdAt
+                    ).changes;
+                    if (added === 1) return tmpId;
+                }
+                return undefined;
+            })();
+        } catch {
+            return undefined;
+        }
+    }
+
+    /**
+     * The attempt envelope a short tmpID stands for, only inside the pairing the cache is bound to
+     * (and the frame's own pairing, when it names one) and the conversation it was sent in. Any other
+     * tmpID passes through unchanged. Read-only and fail-soft: a short id that is unknown, or that
+     * cannot be looked up, gives undefined, and the frame is still stored.
+     */
+    resolveOutboundTmpId(
+        tmpId: string | undefined,
+        conversationId: string,
+        frameProviderEpoch?: string
+    ): string | undefined {
+        if (!isRcsShortTmpId(tmpId)) return tmpId;
+        try {
+            const correlation = this.#sqlite
+                .prepare(
+                    `SELECT correlation FROM rcs_outbound_tmp_ids
+                     WHERE tmp_id = ? AND conv_id = ?
+                       AND provider_epoch = (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')
+                       AND (? IS NULL OR provider_epoch = ?)`
+                )
+                .pluck()
+                .get(tmpId, conversationId, frameProviderEpoch ?? null, frameProviderEpoch ?? null);
+            return typeof correlation === "string" ? correlation : undefined;
+        } catch {
+            return undefined;
+        }
     }
 
     getMessage(id: string): CachedRcsSidecarMessage | undefined {
@@ -1160,6 +1274,32 @@ export class RcsCacheStore {
                         dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
                     }
 
+                    // Short tmp ids follow the message rules: a future time is pulled back to now, then
+                    // ids older than the window, or beyond the newest maxMessages, go.
+                    this.#sqlite
+                        .prepare(
+                            `UPDATE rcs_outbound_tmp_ids
+                         SET created_at_ms = ?
+                         WHERE typeof(created_at_ms) = 'integer'
+                           AND created_at_ms > ?`
+                        )
+                        .run(now, now);
+                    dependentRowsRemoved += this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_outbound_tmp_ids
+                         WHERE typeof(created_at_ms) <> 'integer' OR created_at_ms < ?`
+                        )
+                        .run(cutoff).changes;
+                    dependentRowsRemoved += this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id IN (
+                             SELECT tmp_id FROM rcs_outbound_tmp_ids
+                             ORDER BY created_at_ms DESC, tmp_id DESC
+                             LIMIT -1 OFFSET ?
+                         )`
+                        )
+                        .run(this.#maxMessages).changes;
+
                     const conversationsRemoved = this.#sqlite
                         .prepare(
                             `DELETE FROM rcs_conversations
@@ -1282,6 +1422,8 @@ export class RcsCacheStore {
             // only mean something within one pairing. The file swap below would drop them too, but
             // if that swap fails, this emptied file stays in use.
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
+            // Short tmp ids belong to the old pairing too.
+            this.#sqlite.prepare("DELETE FROM rcs_outbound_tmp_ids").run();
 
             return {
                 conversationsRemoved,

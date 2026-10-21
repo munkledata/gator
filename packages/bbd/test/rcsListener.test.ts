@@ -3940,3 +3940,174 @@ test("RcsListener bounds shutdown with one aggregate timeout for unfinished owne
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: a short tmp id echo gives the app the exact attempt, also on a failed send", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-short-echo-"));
+    const sentAttempt = "55555555-5555-4555-8555-555555555555";
+    const failedAttempt = "66666666-6666-4666-8666-666666666666";
+    const sentEnvelope = createRcsAttemptCorrelation("temp-short-sent", sentAttempt, 6).wireTmpId;
+    const failedEnvelope = createRcsAttemptCorrelation("temp-short-failed", failedAttempt, 2).wireTmpId;
+    const lines = [
+        msgLine({
+            messageID: "out-short",
+            senderIsMe: true,
+            sender: "me",
+            tmpID: "tmp_000000000091",
+            phoneID: "test-phone",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE"
+        }),
+        msgLine({
+            messageID: "out-short-failed",
+            senderIsMe: true,
+            sender: "me",
+            tmpID: "tmp_000000000092",
+            phoneID: "test-phone",
+            status: "failed",
+            statusRaw: "OUTGOING_FAILED_GENERIC"
+        })
+    ];
+    const h = runFixture(lines, dir, silent, cache => {
+        cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+        const mint = (correlation: string, tmpId: string) =>
+            cache.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation }, () => tmpId);
+        assert.equal(mint(sentEnvelope, "tmp_000000000091"), "tmp_000000000091");
+        assert.equal(mint(failedEnvelope, "tmp_000000000092"), "tmp_000000000092");
+    });
+    try {
+        await waitFor(() => h.sendErrors.length === 1 && h.emitted.some(entry => entry.event === "new-message"));
+        const created = h.emitted.find(entry => entry.event === "new-message")!.data as Record<string, unknown>;
+        assert.equal(created["tempGuid"], "temp-short-sent");
+        assert.equal(created["attemptGuid"], sentAttempt);
+        assert.equal(created["clientAttemptGeneration"], 6);
+        assert.equal(Object.hasOwn(created, "tmpID"), false);
+        assert.equal(h.sendErrors[0]?.guid, "temp-short-failed");
+        assert.equal(h.sendErrors[0]?.attemptGuid, failedAttempt);
+        assert.equal(h.sendErrors[0]?.clientAttemptGeneration, 2);
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: our own frames log only the shape of their tmp id", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-tmpid-shape-"));
+    const envelope = createRcsAttemptCorrelation("temp-shape", "77777777-7777-4777-8777-777777777777", 1).wireTmpId;
+    const outbound = (messageID: string, tmpID?: string) =>
+        msgLine({
+            messageID,
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "test-phone",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE",
+            ...(tmpID === undefined ? {} : { tmpID })
+        });
+    const capture = makeRcsLogCapture();
+    const h = runFixture(
+        [
+            outbound("out-none"),
+            outbound("out-ours", "tmp_000000000077"),
+            outbound("out-theirs", "tmp_000000000078"),
+            outbound("out-envelope", envelope),
+            outbound("out-other", "legacy-temp-shape")
+        ],
+        dir,
+        capture.logger,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
+                () => "tmp_000000000077"
+            );
+        }
+    );
+    try {
+        await waitFor(() => h.cache.getMessage("out-other") !== undefined);
+        const shapes = capture.entries
+            .map(entry => /; tmpIdShape=([a-z-]+)$/.exec(entry.message)?.[1])
+            .filter((shape): shape is string => shape !== undefined);
+        assert.deepEqual(shapes, ["none", "short-resolved", "short-unknown", "envelope", "other"]);
+        const retained = capture.entries.map(entry => entry.message).join("\n");
+        for (const id of ["tmp_000000000077", "tmp_000000000078", envelope, "legacy-temp-shape"]) {
+            assert.equal(retained.includes(id), false, "the tmp id itself never reaches the log");
+        }
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a failed frame keeps its exact attempt from a short tmp id even when the cache write fails", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-short-write-failure-"));
+    const failedAttempt = "12121212-1212-4212-8212-121212121212";
+    const envelope = createRcsAttemptCorrelation("temp-write-failure", failedAttempt, 3).wireTmpId;
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-write-failure",
+                senderIsMe: true,
+                sender: "me",
+                tmpID: "tmp_000000000093",
+                phoneID: "test-phone",
+                status: "failed",
+                statusRaw: "OUTGOING_FAILED_GENERIC"
+            })
+        ],
+        dir,
+        silent,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
+                () => "tmp_000000000093"
+            );
+            cache.upsertMessage = () => {
+                throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+            };
+        }
+    );
+    try {
+        await waitFor(() => h.sendErrors.length === 1);
+        assert.equal(h.sendErrors[0]?.guid, "temp-write-failure");
+        assert.equal(h.sendErrors[0]?.attemptGuid, failedAttempt);
+        assert.equal(h.sendErrors[0]?.clientAttemptGeneration, 3);
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: learning a send's exact attempt later is fanned out to the app", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-late-attempt-"));
+    const lateAttempt = "34343434-3434-4434-8434-343434343434";
+    const envelope = createRcsAttemptCorrelation("temp-late", lateAttempt, 2).wireTmpId;
+    const frame = (tmpID: string) =>
+        msgLine({
+            messageID: "out-late",
+            senderIsMe: true,
+            sender: "me",
+            tmpID,
+            phoneID: "test-phone",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE"
+        });
+    const h = runFixture([frame("temp-late"), frame("tmp_000000000094")], dir, silent, cache => {
+        cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+        cache.mintOutboundTmpId(
+            { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
+            () => "tmp_000000000094"
+        );
+    });
+    try {
+        await waitFor(() => h.emitted.some(entry => entry.event === "updated-message"));
+        const updated = h.emitted.find(entry => entry.event === "updated-message")!.data as Record<string, unknown>;
+        assert.equal(updated["tempGuid"], "temp-late");
+        assert.equal(updated["attemptGuid"], lateAttempt);
+        assert.equal(updated["clientAttemptGeneration"], 2);
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+

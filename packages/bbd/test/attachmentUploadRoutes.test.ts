@@ -485,6 +485,7 @@ interface BuildOpts {
     password?: string;
     rcs?: { fetchImpl: typeof fetch; mediaPreparationTimeoutMs?: number };
     onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
+    mintRcsShortTmpId?: AttachmentUploadDeps["mintRcsShortTmpId"];
     idempotency?: IdempotencyCache<SendResult>;
     rcsActive?: () => boolean;
     rcsReady?: () => boolean;
@@ -562,6 +563,7 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         rcsReady: opts.rcsReady,
         rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
+        mintRcsShortTmpId: opts.mintRcsShortTmpId,
         idempotency: opts.idempotency ?? (narrowIMessageFixture ? new IdempotencyCache<SendResult>() : undefined),
         auth,
         logger: opts.routeLogger ?? logger,
@@ -5479,3 +5481,46 @@ test("auth: missing credentials do not consume the two presented failures before
         await app.close();
     }
 });
+
+test("an RCS upload reaches the sidecar with the cache's short tmp id", async () => {
+    const stagingDir = tmpDir();
+    const tmpIds: string[] = [];
+    const minted: Array<{ conversationId: string; correlation: string }> = [];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { tmpID: string };
+        tmpIds.push(body.tmpID);
+        return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+        });
+    }) as typeof fetch;
+    const app = await buildApp({
+        rcs: { fetchImpl },
+        stagingDir,
+        idempotency: new IdempotencyCache<SendResult>(),
+        mintRcsShortTmpId: input => {
+            minted.push(input);
+            return "tmp_000000000031";
+        }
+    });
+    try {
+        const response = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(
+                { chatGuid: RCS_UPLOAD_CHAT_GUID, tempGuid: "tmp-short-upload", clientAttemptGeneration: "1" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
+        });
+        assert.equal(response.statusCode, 200);
+        await waitUntil("the sidecar request", () => tmpIds.length === 1);
+        assert.deepEqual(tmpIds, ["tmp_000000000031"]);
+        assert.equal(minted[0]?.conversationId, "conv-1");
+        assert.ok(minted[0]?.correlation.startsWith("gator-rcs-attempt-v2:"), "the envelope it stands for");
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+

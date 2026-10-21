@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import {
     RCS_ATTEMPT_GUID_MAX_CHARS,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX,
@@ -25,6 +25,9 @@ const MAX_V2_WIRE_TMP_ID_CHARS =
     1 +
     MAX_ENCODED_TEMP_GUID_CHARS;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+/** Google Messages' own temporary-id shape for an outbound send (libgm: `tmp_%012d`). */
+const RCS_SHORT_TMP_ID_PATTERN = /^tmp_[0-9]{12}$/;
+const RCS_SHORT_TMP_ID_SPACE = 1_000_000_000_000;
 
 /** Confirmed RCS sends remain replayable for the same 90-day horizon as cached correlation rows. */
 export const RCS_SEND_ATTEMPT_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -117,12 +120,28 @@ export function createRcsAttemptCorrelation(
     };
 }
 
+/** Whether a tmpID has Google's own short shape (`tmp_` and 12 digits). */
+export function isRcsShortTmpId(value: unknown): value is `tmp_${string}` {
+    return typeof value === "string" && RCS_SHORT_TMP_ID_PATTERN.test(value);
+}
+
+/**
+ * A fresh Google-shaped tmpID for one outbound send. Google echoes ids of its own shape reliably,
+ * unlike the long correlation envelope, so the server sends this and keeps the envelope it stands
+ * for in the RCS cache (see RcsCacheStore.mintOutboundTmpId).
+ */
+export function mintRcsShortTmpId(): string {
+    return `tmp_${randomInt(0, RCS_SHORT_TMP_ID_SPACE).toString().padStart(12, "0")}`;
+}
+
 /**
  * Decode a sidecar tmpID. Plain bounded values remain compatible legacy temp ids; malformed values
  * in the reserved namespace fail closed so they are never mistaken for an exact attempt identity.
+ * A short Google-shaped id is never a legacy temp id: only the RCS cache can resolve it.
  */
 export function parseRcsAttemptCorrelation(value: unknown): RcsAttemptCorrelation | undefined {
     if (typeof value !== "string" || value.length === 0) return undefined;
+    if (isRcsShortTmpId(value)) return undefined;
     if (!value.startsWith(RCS_ATTEMPT_RESERVED_PREFIX)) {
         return validTempGuid(value) ? { tempGuid: value } : undefined;
     }

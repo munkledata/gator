@@ -34,6 +34,7 @@ export type AttachmentWriteRouteOptions = Pick<
     | "rcsReady"
     | "rcsProviderEpoch"
     | "onRcsSendError"
+    | "mintRcsShortTmpId"
     | "idempotency"
     | "auth"
 > &

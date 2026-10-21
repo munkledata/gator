@@ -667,6 +667,43 @@ test("send-message on an RCS guid sends one attempt envelope and keeps the app t
     }
 });
 
+test("send-message on an RCS guid sends the cache's short tmp id when it mints one", async () => {
+    const { calls, fetchImpl } = makeFetch(call => ({
+        json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], messageID: "", type: "RCS" }
+    }));
+    const idempotency = new IdempotencyCache<SendResult>();
+    const minted: Array<{ conversationId: string; correlation: string }> = [];
+    const { by } = setup({
+        fetchImpl,
+        idempotency,
+        cache: {
+            upsertConversation: () => undefined,
+            mintOutboundTmpId: input => {
+                minted.push(input);
+                return "tmp_000000000041";
+            }
+        }
+    });
+    try {
+        const sent = await executeOperation(
+            by("send-message"),
+            {
+                input: { chatGuid: RCS_CHAT_GUID, text: "short", tempGuid: "temp-op-short", clientAttemptGeneration: 1 },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        assert.equal(sent.status, 200);
+        assert.equal(calls[0]!.body?.["tmpID"], "tmp_000000000041");
+        assert.equal(minted[0]?.conversationId, "conv1");
+        assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-op-short");
+        assert.equal((sent.data as SendResult).guid, "temp-op-short", "the app still gets its own temp guid back");
+    } finally {
+        idempotency.close();
+    }
+});
+
 test("send-message on an iMessage guid still hits the MessageSender unchanged (regression)", async () => {
     const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
     const { transport, by } = setup({ fetchImpl });
@@ -1118,6 +1155,61 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
         assert.equal(correlation?.clientAttemptGeneration, 2);
         assert.equal((r.data as { clientAttemptGeneration?: number }).clientAttemptGeneration, 2);
         assert.equal(Object.hasOwn(r.data as object, "tmpID"), false);
+    } finally {
+        idempotency.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("new-chat's first message carries the cache's short tmp id", async () => {
+    const conv: RcsSidecarConversation = {
+        conversationID: "conv-new-short",
+        providerEpoch: PROVIDER_EPOCH,
+        type: "RCS",
+        name: "",
+        participants: ["+15559998877"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 0,
+        unread: false
+    };
+    const { calls, fetchImpl } = makeFetch(call =>
+        call.url.endsWith("/conversations")
+            ? { json: conv }
+            : { json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], messageID: "", type: "RCS" } }
+    );
+    const minted: Array<{ conversationId: string; correlation: string }> = [];
+    const cache: RcsChatCache = {
+        upsertConversation: () => undefined,
+        mintOutboundTmpId: input => {
+            minted.push(input);
+            return "tmp_000000000051";
+        }
+    };
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-short-"));
+    const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+    try {
+        const { by } = setup({ fetchImpl, cache, idempotency: idempotency.send as IdempotencyCache<SendResult> });
+        const r = await executeOperation(
+            by("new-chat"),
+            {
+                input: {
+                    addresses: ["+15559998877"],
+                    message: "hello",
+                    service: "RCS",
+                    providerEpoch: PROVIDER_EPOCH,
+                    tempGuid: "new-chat-short",
+                    clientAttemptGeneration: 1
+                },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        assert.equal(r.status, 200);
+        assert.equal(calls.find(c => c.url.endsWith("/send"))?.body?.["tmpID"], "tmp_000000000051");
+        assert.equal(minted[0]?.conversationId, "conv-new-short", "minted for the conversation it sends to");
+        assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "new-chat-short");
     } finally {
         idempotency.close();
         await fs.rm(directory, { recursive: true, force: true });

@@ -12,6 +12,7 @@ import type {
 } from "./rcsTypes";
 import {
     exactRcsAttemptCorrelation,
+    isRcsShortTmpId,
     parseRcsAttemptCorrelation,
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
@@ -1010,7 +1011,12 @@ export class RcsListener implements Service {
             return;
         }
         const providerEpoch = msg.providerEpoch;
-        const incomingAttempt = msg.senderIsMe ? parseRcsAttemptCorrelation(msg.tmpID) : undefined;
+        // A short tmpID is looked up read-only first, so even a frame whose cache write fails below
+        // still knows its exact attempt.
+        const incomingWire = msg.senderIsMe
+            ? this.#deps.cache.resolveOutboundTmpId(msg.tmpID, msg.conversationID, providerEpoch)
+            : undefined;
+        const incomingAttempt = msg.senderIsMe ? parseRcsAttemptCorrelation(incomingWire) : undefined;
         let isNew: boolean;
         let changed: boolean;
         try {
@@ -1042,7 +1048,10 @@ export class RcsListener implements Service {
                 `fromMe=${msg.senderIsMe === true}; attachmentCount=${retainedLogCount(
                     msg.attachments?.length ?? 0
                 )}; ` +
-                `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}`
+                `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}` +
+                // Our own frames also say which tmpID shape Google echoed, so a phone session can
+                // measure how often a send's attempt comes back. The id itself is never logged.
+                (msg.senderIsMe ? `; tmpIdShape=${tmpIdShapeLabel(msg.tmpID, incomingWire)}` : "")
         );
 
         // Track the app + attempt identities for this OUTBOUND message so a later status-only
@@ -1150,7 +1159,13 @@ export class RcsListener implements Service {
             const cachedMessage = this.#cachedMessageForFanout(msg);
             const recoveredAttempt =
                 cachedMessage.outboundAttempt ??
-                (msg.senderIsMe ? exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(msg.tmpID)) : undefined);
+                (msg.senderIsMe
+                    ? exactRcsAttemptCorrelation(
+                          parseRcsAttemptCorrelation(
+                              this.#deps.cache.resolveOutboundTmpId(msg.tmpID, msg.conversationID, providerEpoch)
+                          )
+                      )
+                    : undefined);
             if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID, providerEpoch), recoveredAttempt)) {
                 return;
             }
@@ -1601,6 +1616,20 @@ export class RcsListener implements Service {
 function positiveSafeInteger(value: number, name: string): number {
     if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer`);
     return value;
+}
+
+/**
+ * A fixed label for the shape of an outbound frame's tmpID: a short id this server minted
+ * (`short-resolved`), another short id such as one Google or the phone minted (`short-unknown`), the
+ * long envelope, anything else, or none.
+ */
+function tmpIdShapeLabel(
+    tmpId: unknown,
+    resolved: string | undefined
+): "none" | "short-resolved" | "short-unknown" | "envelope" | "other" {
+    if (typeof tmpId !== "string" || tmpId.length === 0) return "none";
+    if (isRcsShortTmpId(tmpId)) return resolved === undefined ? "short-unknown" : "short-resolved";
+    return parseRcsAttemptCorrelation(tmpId)?.attemptGuid !== undefined ? "envelope" : "other";
 }
 
 function retainedLogCount(value: number): number {

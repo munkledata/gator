@@ -73,9 +73,15 @@ export interface ChatBackReader {
     isMessageEligibleForUnsend?(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean;
 }
 
-/** The narrow cache slice `new-chat` needs to persist a freshly created RCS conversation. */
+/**
+ * The narrow cache slice RCS sends need: `new-chat` persists a freshly created conversation, and
+ * every send may mint a short Google-shaped tmpID (RcsCacheStore.mintOutboundTmpId).
+ */
 export interface RcsChatCache {
     upsertConversation(conv: RcsSidecarConversation): void;
+    mintOutboundTmpId?(input: { providerEpoch: string; conversationId: string; correlation: string }):
+        | string
+        | undefined;
 }
 
 export interface ActionOperationDeps {
@@ -248,6 +254,7 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
         rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation),
+        mintRcsShortTmpId: input => deps.rcsCache?.mintOutboundTmpId?.(input),
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });

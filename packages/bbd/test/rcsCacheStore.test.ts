@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { RcsCacheStore, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
-import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import { createRcsAttemptCorrelation, isRcsShortTmpId } from "../src/rcs/rcsAttemptCorrelation";
 import {
     rcsAttachmentsTable,
     rcsConversationsTable,
@@ -3504,3 +3504,367 @@ test("replaceReactions refuses a message id that isRcsSourceId refuses and delet
         assert.deepEqual(store.getReactions(lookAlike), saved);
     });
 });
+
+// ---- short tmp ids (Google's own `tmp_` shape) minted for this server's sends ----
+
+const SHORT_ATTEMPT = "33333333-3333-4333-8333-333333333333";
+
+function withBoundStore(
+    fn: (store: RcsCacheStore, dbPath: string) => void,
+    options: ConstructorParameters<typeof RcsCacheStore>[1] = {}
+): void {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-tmpid-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath, options);
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        fn(store, dbPath);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+test("a short tmp id echo restores the exact attempt it was minted for", () => {
+    withBoundStore(store => {
+        const created = createRcsAttemptCorrelation("temp-short", SHORT_ATTEMPT, 3);
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: created.wireTmpId
+        });
+        assert.ok(isRcsShortTmpId(tmpId), "the wire id has Google's own shape");
+
+        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
+
+        const exact = { tempGuid: "temp-short", attemptGuid: SHORT_ATTEMPT, clientAttemptGeneration: 3 };
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), exact);
+        assert.deepEqual(store.getMessage("m1")?.outboundAttempt, exact);
+    });
+});
+
+test("a short tmp id resolves only in the conversation and pairing it was minted for", () => {
+    withBoundStore((store, dbPath) => {
+        const created = createRcsAttemptCorrelation("temp-scoped", SHORT_ATTEMPT, 1);
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: created.wireTmpId
+        });
+        store.upsertMessage(msg({ messageID: "m-other-conv", conversationID: "conv2", tmpID: tmpId, phoneID: "phone-A" }));
+        assert.equal(store.getOutboundAttempt("m-other-conv", "phone-A"), undefined);
+
+        // A row an older build left behind after an unpair carries the old pairing.
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare(
+                `INSERT INTO rcs_outbound_tmp_ids (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
+                 VALUES ('tmp_000000000042', ?, 'conv1', ?, 1)`
+            ).run(REPLACEMENT_PROVIDER_EPOCH, created.wireTmpId);
+        } finally {
+            raw.close();
+        }
+        store.upsertMessage(msg({ messageID: "m-stale", tmpID: "tmp_000000000042", phoneID: "phone-A" }));
+        assert.equal(store.getOutboundAttempt("m-stale", "phone-A"), undefined);
+    });
+});
+
+test("short tmp ids are minted only for the pairing the cache is bound to, and never reused", () => {
+    withStore(store => {
+        const created = createRcsAttemptCorrelation("temp-unbound", SHORT_ATTEMPT, 1);
+        assert.equal(
+            store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId }),
+            undefined,
+            "an unbound cache mints nothing"
+        );
+    });
+    withBoundStore(store => {
+        const created = createRcsAttemptCorrelation("temp-bound", SHORT_ATTEMPT, 1);
+        assert.equal(
+            store.mintOutboundTmpId({
+                providerEpoch: REPLACEMENT_PROVIDER_EPOCH,
+                conversationId: "conv1",
+                correlation: created.wireTmpId
+            }),
+            undefined,
+            "another pairing mints nothing"
+        );
+        assert.equal(
+            store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: "not-an-envelope" }),
+            undefined,
+            "only a real attempt envelope is kept"
+        );
+        const ids = ["tmp_000000000001", "tmp_000000000001", "tmp_000000000002"];
+        const first = store.mintOutboundTmpId(
+            { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId },
+            () => ids.shift()!
+        );
+        const second = store.mintOutboundTmpId(
+            { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId },
+            () => ids.shift()!
+        );
+        assert.equal(first, "tmp_000000000001");
+        assert.equal(second, "tmp_000000000002", "a taken id is never handed out twice");
+    });
+});
+
+test("retention forgets old short tmp ids and keeps their number bounded", () => {
+    const mintAt = (store: RcsCacheStore) => () =>
+        store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-retained", SHORT_ATTEMPT, 1).wireTmpId
+        });
+    const keptIds = (dbPath: string): Set<unknown> => {
+        const raw = new Database(dbPath, { readonly: true });
+        try {
+            return new Set(raw.prepare("SELECT tmp_id FROM rcs_outbound_tmp_ids").pluck().all());
+        } finally {
+            raw.close();
+        }
+    };
+    // The age rule alone: plenty of room under the cap.
+    let clock = 10_000;
+    withBoundStore(
+        (store, dbPath) => {
+            const mint = mintAt(store);
+            const tooOld = mint();
+            clock = 12_000;
+            const recent = mint();
+            store.runRetention();
+            assert.deepEqual(keptIds(dbPath), new Set([recent]), `older than the window: ${tooOld}`);
+        },
+        { now: () => clock, retentionMs: 1_000, maxMessages: 100 }
+    );
+    // The cap alone: nothing is old, and the newest by time survive.
+    let tick = 10_000;
+    withBoundStore(
+        (store, dbPath) => {
+            const mint = mintAt(store);
+            const ids: Array<string | undefined> = [];
+            for (let i = 0; i < 4; i++) {
+                tick += 1;
+                ids.push(mint());
+            }
+            store.runRetention();
+            assert.deepEqual(keptIds(dbPath), new Set(ids.slice(2)), "the two newest ids survive");
+        },
+        { now: () => tick, retentionMs: 60_000, maxMessages: 2 }
+    );
+    // A host clock set back: a future time is pulled back to now, so the id still ages out.
+    let clock2 = 100_000;
+    withBoundStore(
+        (store, dbPath) => {
+            const tmpId = mintAt(store)();
+            clock2 = 10_000;
+            store.runRetention();
+            assert.deepEqual(keptIds(dbPath), new Set([tmpId]), "fresh once its time is pulled back");
+            clock2 = 20_000;
+            store.runRetention();
+            assert.deepEqual(keptIds(dbPath), new Set(), "then it ages out like any other");
+        },
+        { now: () => clock2, retentionMs: 1_000, maxMessages: 100 }
+    );
+});
+
+test("unpair and a new pairing forget every short tmp id", () => {
+    withBoundStore(store => {
+        const created = createRcsAttemptCorrelation("temp-forgotten", SHORT_ATTEMPT, 1);
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: created.wireTmpId
+        });
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
+
+        const again = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: created.wireTmpId
+        });
+        store.clearForUnpair();
+        store.upsertMessage(msg({ messageID: "m2", tmpID: again, phoneID: "phone-A" }));
+        assert.equal(store.getOutboundAttempt("m2", "phone-A"), undefined);
+    });
+});
+
+test("an unpair whose database swap fails still forgets every short tmp id", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-tmpid-swap-failure-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
+    const originalRenameSync = fs.renameSync;
+    const originalRenameDescriptor = Object.getOwnPropertyDescriptor(fs, "renameSync");
+    assert.ok(originalRenameDescriptor);
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath);
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-swap", SHORT_ATTEMPT, 1).wireTmpId
+        });
+        assert.ok(isRcsShortTmpId(tmpId));
+        Object.defineProperty(fs, "renameSync", {
+            ...originalRenameDescriptor,
+            value: ((...args: Parameters<typeof fs.renameSync>) => {
+                const source = path.basename(String(args[0]));
+                const destination = path.resolve(String(args[1]));
+                if (source.startsWith(".rcs.db-reset-") && destination === canonicalDbPath) {
+                    throw new Error("injected database rotation failure");
+                }
+                return Reflect.apply(originalRenameSync, fs, args);
+            }) as typeof fs.renameSync
+        });
+
+        assert.throws(() => store?.clearForUnpair(), /injected database rotation failure/);
+        const raw = new Database(dbPath, { readonly: true });
+        try {
+            assert.equal(
+                raw.prepare("SELECT COUNT(*) FROM rcs_outbound_tmp_ids").pluck().get(),
+                0,
+                "the emptied file that stays in use keeps no short tmp id"
+            );
+        } finally {
+            raw.close();
+        }
+    } finally {
+        Object.defineProperty(fs, "renameSync", originalRenameDescriptor);
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a later exact correlation upgrades only the same send's bare temp id, and counts as a change", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ tmpID: "temp-exact", phoneID: "phone-A" }));
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), { tempGuid: "temp-exact" });
+        const exact = createRcsAttemptCorrelation("temp-exact", SHORT_ATTEMPT, 4);
+        assert.deepEqual(
+            store.upsertMessage(msg({ tmpID: exact.wireTmpId, phoneID: "phone-A" })),
+            { isNew: false, changed: true },
+            "the app must hear about the attempt"
+        );
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), {
+            tempGuid: "temp-exact",
+            attemptGuid: SHORT_ATTEMPT,
+            clientAttemptGeneration: 4
+        });
+        const other = createRcsAttemptCorrelation("temp-exact", "44444444-4444-4444-8444-444444444444", 5);
+        assert.deepEqual(store.upsertMessage(msg({ tmpID: other.wireTmpId, phoneID: "phone-A" })), {
+            isNew: false,
+            changed: false
+        });
+        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, SHORT_ATTEMPT, "never another exact one");
+
+        store.upsertMessage(msg({ messageID: "m2", tmpID: "temp-first", phoneID: "phone-A" }));
+        const unrelated = createRcsAttemptCorrelation("temp-second", SHORT_ATTEMPT, 1);
+        store.upsertMessage(msg({ messageID: "m2", tmpID: unrelated.wireTmpId, phoneID: "phone-A" }));
+        assert.deepEqual(store.getOutboundAttempt("m2", "phone-A"), { tempGuid: "temp-first" }, "never a different send");
+
+        const v1Attempt = "99999999-9999-4999-8999-999999999999";
+        const v1 = createRcsAttemptCorrelation("temp-v1", v1Attempt);
+        store.upsertMessage(msg({ messageID: "m3", tmpID: v1.wireTmpId, phoneID: "phone-A" }));
+        const v2 = createRcsAttemptCorrelation("temp-v1", SHORT_ATTEMPT, 1);
+        store.upsertMessage(msg({ messageID: "m3", tmpID: v2.wireTmpId, phoneID: "phone-A" }));
+        assert.equal(store.getOutboundAttempt("m3", "phone-A")?.attemptGuid, v1Attempt, "an envelope with an attempt stays");
+    });
+});
+
+test("a short tmp id that cannot be looked up never stops a frame from being stored", () => {
+    withBoundStore((store, dbPath) => {
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
+        } finally {
+            raw.close();
+        }
+        assert.doesNotThrow(() => store.upsertMessage(msg({ tmpID: "tmp_000000000055", phoneID: "phone-A" })));
+        assert.equal(store.getMessage("m1")?.text, "hi");
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
+        assert.equal(store.resolveOutboundTmpId("tmp_000000000055", "conv1"), undefined);
+    });
+});
+
+test("a short tmp id resolves only for a frame from the pairing it was minted in", () => {
+    withBoundStore(store => {
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-frame-epoch", SHORT_ATTEMPT, 1).wireTmpId
+        });
+        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A", providerEpoch: REPLACEMENT_PROVIDER_EPOCH }));
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
+        store.upsertMessage(msg({ messageID: "m2", tmpID: tmpId, phoneID: "phone-A", providerEpoch: PROVIDER_EPOCH }));
+        assert.equal(store.getOutboundAttempt("m2", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
+    });
+});
+
+test("a short tmp id echo in a sweep page restores the exact attempt too", () => {
+    withBoundStore(store => {
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-sweep", SHORT_ATTEMPT, 2).wireTmpId
+        });
+        store.upsertMessageFromSweep(msg({ messageID: "500", tmpID: tmpId, phoneID: "phone-A" }));
+        assert.deepEqual(store.getOutboundAttempt("500", "phone-A"), {
+            tempGuid: "temp-sweep",
+            attemptGuid: SHORT_ATTEMPT,
+            clientAttemptGeneration: 2
+        });
+    });
+});
+
+test("rcs.db gets the short tmp id table and its index, in a new file and in an upgraded older one", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-tmpid-schema-"));
+    const newPath = path.join(dir, "new.db");
+    const upgradedPath = path.join(dir, "upgraded.db");
+    try {
+        const legacy = new Database(upgradedPath);
+        legacy.exec(
+            `CREATE TABLE rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );`
+        );
+        legacy.close();
+        new RcsCacheStore(newPath).close();
+        new RcsCacheStore(upgradedPath).close();
+        for (const dbPath of [newPath, upgradedPath]) {
+            const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                assert.deepEqual(
+                    (raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string; type: string; pk: number }>).map(
+                        column => [column.name, column.type, column.pk]
+                    ),
+                    [
+                        ["tmp_id", "TEXT", 1],
+                        ["provider_epoch", "TEXT", 0],
+                        ["conv_id", "TEXT", 0],
+                        ["correlation", "TEXT", 0],
+                        ["created_at_ms", "INTEGER", 0]
+                    ],
+                    path.basename(dbPath)
+                );
+                assert.equal(
+                    raw
+                        .prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_rcs_outbound_tmp_ids_created'")
+                        .pluck()
+                        .get(),
+                    "CREATE INDEX idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms)"
+                );
+            } finally {
+                raw.close();
+            }
+            assertOlderBuildsCanOpen(dbPath);
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+

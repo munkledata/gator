@@ -15,6 +15,7 @@ import { messageDispatchMayHaveOccurred, type MessageSender, type SendResult } f
 import { idempotencyFingerprint } from "../messaging/idempotencyFingerprint";
 import {
     createMessagingGateway,
+    type MessagingGatewayDependencies,
     type MessagingStagedAttachmentAdmission,
     type MessagingStagedRcsDispatchAttempt
 } from "../messaging/MessagingGateway";
@@ -442,6 +443,8 @@ export interface AttachmentUploadDeps {
         attemptGuid?: string,
         clientAttemptGeneration?: number
     ) => void;
+    /** Short Google-shaped tmpIDs for RCS uploads (RcsCacheStore.mintOutboundTmpId). */
+    mintRcsShortTmpId?: MessagingGatewayDependencies["mintRcsShortTmpId"];
     /**
      * Dedup cache keyed by the client `tempGuid` (share the action ops' instance). The app's
      * outgoing-queue retries an upload under the SAME tempGuid — if the first attempt actually
@@ -496,6 +499,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
         rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         mediaDispatchGate: rcsMediaDispatchGate,
+        mintRcsShortTmpId: deps.mintRcsShortTmpId,
         onRcsSendError: deps.onRcsSendError
     });
     const configuredTimeout = deps.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;

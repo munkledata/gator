@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
     createRcsAttemptCorrelation,
     exactRcsAttemptCorrelation,
+    isRcsShortTmpId,
+    mintRcsShortTmpId,
     parseRcsAttemptCorrelation,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX
 } from "../src/rcs/rcsAttemptCorrelation";
@@ -83,3 +85,28 @@ test("RCS attempt creation mints only absent ids and rejects supplied identities
     );
     assert.throws(() => createRcsAttemptCorrelation("temp", ATTEMPT_A, 1.5), /must be an integer/);
 });
+
+test("short tmp ids have Google's own shape and are minted at random", () => {
+    const minted = new Set(Array.from({ length: 200 }, () => mintRcsShortTmpId()));
+    for (const tmpId of minted) {
+        assert.match(tmpId, /^tmp_[0-9]{12}$/);
+        assert.equal(isRcsShortTmpId(tmpId), true);
+    }
+    assert.ok(minted.size > 190, "ids do not repeat in practice");
+    for (const other of ["tmp_123", "tmp_1234567890123", "TMP_123456789012", "tmp-123456789012", "", 7, null]) {
+        assert.equal(isRcsShortTmpId(other), false, String(other));
+    }
+});
+
+test("a short tmp id is never read as a legacy temp id; the cache resolves it", () => {
+    assert.equal(parseRcsAttemptCorrelation("tmp_123456789012"), undefined);
+    // Ordinary legacy values and the long envelopes still parse as before.
+    assert.deepEqual(parseRcsAttemptCorrelation("temp-legacy"), { tempGuid: "temp-legacy" });
+    const created = createRcsAttemptCorrelation("temp-short", ATTEMPT_A, 2);
+    assert.deepEqual(parseRcsAttemptCorrelation(created.wireTmpId), {
+        tempGuid: "temp-short",
+        attemptGuid: ATTEMPT_A,
+        clientAttemptGeneration: 2
+    });
+});
+

@@ -4,6 +4,7 @@ import { createConsoleLogger } from "../src/core/logger";
 import { createMessagingGateway } from "../src/messaging/MessagingGateway";
 import { RcsSender, RcsSendError, type RcsSidecarSource } from "../src/rcs/RcsSender";
 import { rcsChatGuid } from "../src/rcs/rcsMapping";
+import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 
 const logger = createConsoleLogger("messaging-gateway-test", { level: "fatal" });
 const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
@@ -437,3 +438,93 @@ test("maximum provider chat IDs reach RCS unchanged and oversized encoded IDs ne
     if (accepted.kind === "ready") await accepted.dispatch();
     assert.deepEqual(calls, [conversationID]);
 });
+
+/** A sidecar stub that records each request's tmpID. */
+function recordingFetch(tmpIds: string[]): typeof fetch {
+    return (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { tmpID: string };
+        tmpIds.push(body.tmpID);
+        return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+        });
+    }) as typeof fetch;
+}
+
+function shortIdGateway(tmpIds: string[], mint: (input: { conversationId: string; correlation: string }) => string | undefined) {
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
+        logger,
+        fetchImpl: recordingFetch(tmpIds)
+    });
+    const minted: Array<{ providerEpoch: string; conversationId: string; correlation: string }> = [];
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage transport");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH,
+        mediaDispatchGate: { acquire: () => () => undefined },
+        mintRcsShortTmpId: input => {
+            minted.push(input);
+            return mint(input);
+        }
+    });
+    return { gateway, minted };
+}
+
+test("an RCS text send carries the cache's short tmp id, or its envelope when none is minted", async () => {
+    const tmpIds: string[] = [];
+    let mint: () => string | undefined = () => "tmp_000000000007";
+    const { gateway, minted } = shortIdGateway(tmpIds, () => mint());
+    const send = async (tempGuid: string): Promise<void> => {
+        const admission = gateway.admitTextSend({
+            chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+            text: "hi",
+            tempGuid,
+            clientAttemptGeneration: 1
+        });
+        assert.equal(admission.kind, "ready");
+        if (admission.kind === "ready") await admission.dispatch();
+    };
+
+    await send("temp-short");
+    assert.equal(tmpIds[0], "tmp_000000000007");
+    assert.equal(minted[0]?.providerEpoch, PROVIDER_EPOCH);
+    assert.equal(minted[0]?.conversationId, "conversation-a");
+    assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-short");
+
+    mint = () => undefined;
+    await send("temp-envelope");
+    assert.equal(parseRcsAttemptCorrelation(tmpIds[1])?.tempGuid, "temp-envelope");
+
+    mint = () => {
+        throw new Error("cache unavailable");
+    };
+    await send("temp-throws");
+    assert.equal(parseRcsAttemptCorrelation(tmpIds[2])?.tempGuid, "temp-throws", "a failing cache never blocks a send");
+});
+
+test("an RCS picture send carries the cache's short tmp id", async () => {
+    const tmpIds: string[] = [];
+    const { gateway, minted } = shortIdGateway(tmpIds, () => "tmp_000000000008");
+    const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
+    assert.equal(admission.kind === "ready" ? admission.transport : "", "rcs");
+    if (admission.kind !== "ready" || admission.transport !== "rcs") return;
+
+    const attempt = admission.dispatch({
+        name: "photo.jpg",
+        mimeType: "image/jpeg",
+        encodedBytes: 4,
+        tempGuid: "temp-picture",
+        clientAttemptGeneration: 1,
+        loadDataBase64: async () => "QQ=="
+    });
+    await attempt.outcome;
+    await attempt.preparation;
+    assert.deepEqual(tmpIds, ["tmp_000000000008"]);
+    assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-picture");
+});
+

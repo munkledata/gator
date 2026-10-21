@@ -24,7 +24,7 @@ import {
  * 5. RcsCacheStore runs createOrUpgradeRcsSchema inside one IMMEDIATE transaction.
  * 6. RcsCacheStore checks the files again. If any step after opening fails, it closes the file.
  *
- * rcsTables.ts describes six of the nine tables for Drizzle queries. A new column in one of those
+ * rcsTables.ts describes six of the ten tables for Drizzle queries. A new column in one of those
  * six needs adding in three places: there, in the CREATE TABLE text below, and in an upgrade step
  * for files that already exist. A test in rcsCacheStore.test.ts compares the columns on disk with
  * rcsTables.ts, for a new file and for an upgraded older one.
@@ -110,7 +110,7 @@ export function enableWalMode(sqlite: Database.Database): void {
  * RcsCacheStore calls this inside one IMMEDIATE transaction, so two processes starting together
  * take turns, and if any step throws, none of its changes are kept. The steps, in order:
  *
- * 1. CREATE TABLE IF NOT EXISTS for every table.
+ * 1. CREATE TABLE IF NOT EXISTS for every table (and the short tmp id table's own index).
  * 2. ensureExactRcsIndexes creates each missing index and rebuilds one whose definition is wrong.
  * 3. Older files get the cached_at_ms columns (existing rows are stamped with the time
  *    retentionNow returns) and the two outbound-correlation columns.
@@ -182,7 +182,20 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
              -- Ids (no content) of messages retention removed, so a later sweep does not store them
              -- again. ensureExactRcsIndexes checks only its own index list, and an older Gator
              -- ignores an extra table.
-             CREATE TABLE IF NOT EXISTS rcs_expired_messages (msg_id TEXT PRIMARY KEY);`
+             CREATE TABLE IF NOT EXISTS rcs_expired_messages (msg_id TEXT PRIMARY KEY);
+             -- Short Google-shaped tmp ids this server sent for its own messages, each with the
+             -- pairing and conversation it was sent in and the attempt envelope it stands for, so an
+             -- echoed short id restores the exact attempt. A lookup outside its pairing and
+             -- conversation finds nothing, which also covers rows an older build left after an
+             -- unpair: an older Gator ignores this table and its index, and never clears or prunes them.
+             CREATE TABLE IF NOT EXISTS rcs_outbound_tmp_ids (
+                 tmp_id         TEXT PRIMARY KEY,
+                 provider_epoch TEXT    NOT NULL,
+                 conv_id        TEXT    NOT NULL,
+                 correlation    TEXT    NOT NULL,
+                 created_at_ms  INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);`
     );
     ensureExactRcsIndexes(sqlite);
     const migratedAt = retentionNow();
