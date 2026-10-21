@@ -15,7 +15,8 @@ const { requestMock, requestJsonDocumentMock, isAdminRouteBridgeAvailableMock } 
     requestJsonDocumentMock: vi.fn(),
     isAdminRouteBridgeAvailableMock: vi.fn<() => boolean>(() => true)
 }));
-vi.mock("lib/apiClient", () => ({
+vi.mock("lib/apiClient", async importOriginal => ({
+    ApiError: (await importOriginal<typeof import("lib/apiClient")>()).ApiError,
     apiClient: { request: requestMock, requestJsonDocument: requestJsonDocumentMock },
     isAdminRouteBridgeAvailable: isAdminRouteBridgeAvailableMock
 }));
@@ -24,6 +25,7 @@ vi.mock("app/utils/ToastUtils", () => ({
     showErrorToast: vi.fn()
 }));
 
+import { ApiError } from "lib/apiClient";
 import { API_READ_VISIBLE_TIMEOUT_MS, ApiLayout } from "./ApiLayout";
 import { DARK_SEMANTIC_COLORS } from "../../../theme";
 import { showErrorToast, showSuccessToast } from "../../utils/ToastUtils";
@@ -103,7 +105,9 @@ function installFakeDaemon(): void {
             const id = decodeURIComponent(path.slice("/api/v1/webhook/".length));
             const before = serverWebhooks.length;
             serverWebhooks = serverWebhooks.filter(webhook => webhook.id !== id);
-            return { removed: serverWebhooks.length !== before };
+            // Like the real daemon, an unknown id is a 404, never { removed: false }.
+            if (serverWebhooks.length === before) throw new ApiError("no such webhook", 404, "webhook_not_found");
+            return { removed: true };
         }
         throw new Error(`Unexpected request: ${method} ${path}`);
     });

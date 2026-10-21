@@ -85,7 +85,7 @@ describe("ScheduledMessagesApi", () => {
         expect(requestMock).not.toHaveBeenCalled();
     });
 
-    it("propagates a shared unhydrated-response rejection without a raw fallback", async () => {
+    it("propagates a shared-client rejection without a raw fallback", async () => {
         const failure = new Error("shared query-chats rejected an unhydrated response");
         queryChatsMock.mockRejectedValue(failure);
 

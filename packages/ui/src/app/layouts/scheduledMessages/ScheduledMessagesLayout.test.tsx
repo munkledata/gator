@@ -60,7 +60,7 @@ let createAppliesBeforeFailure: boolean;
 let deleteAllFailure: Error | null;
 let deleteAllGate: Promise<void> | null;
 let updateFailure: Error | null;
-let removedFalseIds: Set<string>;
+let contractViolationIds: Set<string>;
 
 function installFakeDaemon(): void {
     requestMock.mockImplementation(async (method: string, path: string, data?: unknown) => {
@@ -106,10 +106,17 @@ function installFakeDaemon(): void {
         }
         if (method === "DELETE" && path.startsWith("/api/v1/scheduled-message/")) {
             const id = decodeURIComponent(path.slice("/api/v1/scheduled-message/".length));
-            if (removedFalseIds.has(id)) return { removed: false };
+            // Answer as the real daemon does: { removed: true }, a 404 for an unknown id, or a 500 when
+            // its answer fails its own output check.
+            if (contractViolationIds.has(id)) {
+                throw new ApiError("operation returned an invalid response", 500, "contract_violation");
+            }
             const before = serverMessages.length;
             serverMessages = serverMessages.filter(message => message.id !== id);
-            return { removed: serverMessages.length !== before };
+            if (serverMessages.length === before) {
+                throw new ApiError("no such scheduled message", 404, "scheduled_message_not_found");
+            }
+            return { removed: true };
         }
         throw new Error(`Unexpected request: ${method} ${path}`);
     });
@@ -126,7 +133,7 @@ beforeEach(() => {
     deleteAllFailure = null;
     deleteAllGate = null;
     updateFailure = null;
-    removedFalseIds = new Set();
+    contractViolationIds = new Set();
     installFakeDaemon();
 });
 
@@ -642,8 +649,8 @@ describe("ScheduledMessagesLayout", () => {
         expect(screen.getByText("Scheduled Messages (26)")).toBeInTheDocument();
     });
 
-    test("removed:false is a failure: it keeps the row and never shows success", async () => {
-        removedFalseIds.add(UUID_ONE);
+    test("a delete the daemon cannot confirm keeps the row and never shows success", async () => {
+        contractViolationIds.add(UUID_ONE);
         renderWithProviders(<ScheduledMessagesLayout />);
         await screen.findByText("Pending hello");
         vi.mocked(showSuccessToast).mockClear();
@@ -653,7 +660,7 @@ describe("ScheduledMessagesLayout", () => {
         await waitFor(() => expect(showErrorToast).toHaveBeenCalled());
         expect(screen.getByText("Pending hello")).toBeInTheDocument();
         expect(showErrorToast).toHaveBeenCalledWith({
-            description: "The delete result could not be confirmed. Review the current list before trying again."
+            description: "Could not delete scheduled message: operation returned an invalid response"
         });
         expect(showSuccessToast).not.toHaveBeenCalled();
     });
