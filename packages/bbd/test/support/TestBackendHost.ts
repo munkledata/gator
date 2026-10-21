@@ -5,6 +5,7 @@ import Database from "better-sqlite3";
 
 import type { Contact } from "@bluebubbles/admin-contract";
 
+import type { OperationRegistry } from "../../src/api/registry";
 import { startBbdBackend, type BackendOptions, type RunningBackend } from "../../src/backend";
 import type { AvatarSize, ContactsSource } from "../../src/contacts/ContactsService";
 import { createConsoleLogger } from "../../src/core/logger";
@@ -174,6 +175,7 @@ export class TestBackendHost {
     readonly #logger: NonNullable<BackendOptions["logger"]>;
     #running: RunningBackend | null = null;
     #scheduledMessageTick: (() => Promise<number>) | null = null;
+    #operationRegistry: OperationRegistry | null = null;
     #closed = false;
 
     private constructor(options: TestBackendHostOptions) {
@@ -229,6 +231,13 @@ export class TestBackendHost {
 
     get privateApiHomeDir(): string {
         return path.join(this.#rootPath, "private-api-home");
+    }
+
+    /** The running daemon's live operation registry, for tests that check what it serves. */
+    get operationRegistry(): OperationRegistry {
+        const registry = this.#operationRegistry;
+        if (!this.#running || !registry) throw new Error("test backend host is not running");
+        return registry;
     }
 
     /** Host-owned folder destination paired with the opt-in synthetic Message Backup fixture. */
@@ -302,6 +311,7 @@ export class TestBackendHost {
         }
         if (this.#messageBackupFixture) this.#seedMessageBackupFixture();
         let scheduledMessageTick: (() => Promise<number>) | null = null;
+        let operationRegistry: OperationRegistry | null = null;
         const running = await startBbdBackend({
             userDataPath: this.#rootPath,
             messagesDir: this.messagesDir,
@@ -314,6 +324,9 @@ export class TestBackendHost {
             scheduledMessageNow: this.#scheduledMessageNow,
             captureScheduledMessageTick: tick => {
                 scheduledMessageTick = tick;
+            },
+            captureOperationRegistry: registry => {
+                operationRegistry = registry;
             },
             fcmFetch: this.#fcmFetch,
             fcmSign: this.#fcmSign,
@@ -340,7 +353,12 @@ export class TestBackendHost {
             await running.stop();
             throw new Error("test backend host scheduler trigger was not captured");
         }
+        if (!operationRegistry) {
+            await running.stop();
+            throw new Error("test backend host operation registry was not captured");
+        }
         this.#scheduledMessageTick = scheduledMessageTick;
+        this.#operationRegistry = operationRegistry;
         this.#running = running;
     }
 
@@ -418,6 +436,7 @@ export class TestBackendHost {
         const running = this.#running;
         this.#running = null;
         this.#scheduledMessageTick = null;
+        this.#operationRegistry = null;
         await running?.stop();
     }
 

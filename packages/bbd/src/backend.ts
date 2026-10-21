@@ -26,6 +26,7 @@ import { DeletionObservationStore } from "./data/config-db/DeletionObservationSt
 import { DeletionObservationCoordinator } from "./data/imessage/DeletionObservationCoordinator";
 import { isExactIMessageChat } from "./data/imessage/exactIMessageChat";
 import type { AutoStartRuntimeReconciler } from "./api/operations/runtimeStatusOperations";
+import type { OperationRegistry } from "./api/registry";
 import type { ShellSettings } from "./host-platform/shellSettings";
 import type { BackupExcluder } from "./host-platform/backupExclusion";
 import type { ContactsPermissions, ContactsSource } from "./contacts/composeContacts";
@@ -91,6 +92,11 @@ export interface BackendOptions {
      * the trigger until `startBbdBackend()` resolves. Production callers omit this seam.
      */
     captureScheduledMessageTick?: (tick: () => Promise<number>) => void;
+    /**
+     * Test-only: receive the live operation registry so a test can check what this daemon serves.
+     * The callback must only keep the reference. Production callers omit this seam.
+     */
+    captureOperationRegistry?: (registry: OperationRegistry) => void;
     /** Contacts adapter (production defaults to the native macOS address book source). */
     contactsSource?: ContactsSource;
     /** Host-permission adapter (production defaults to the native macOS permission source). */
@@ -250,6 +256,8 @@ async function composeAndStartBackend(
     // A test harness can retain one exact composed Scheduler trigger. Snapshot the setter before
     // the first await so later caller mutation cannot replace its generation owner during boot.
     const captureScheduledMessageTick = options.captureScheduledMessageTick;
+    // Snapshot the test-only registry capture before the first await for the same reason.
+    const captureOperationRegistry = options.captureOperationRegistry;
     // Capture the paired test adapter before the first await so later caller mutation cannot split
     // request transport from the resolver that bounds it. Production omits the pair entirely.
     const webPushTestAdapter = options.webPushTestAdapter;
@@ -453,6 +461,9 @@ async function composeAndStartBackend(
             urlPreview,
             attachZrokAvailability
         } = operationRuntime;
+        // Later composition steps keep adding to this same registry, so a test that reads it after
+        // boot sees every operation the daemon serves.
+        captureOperationRegistry?.(registry);
 
         progress.part = "scheduled-messages";
         const domainWorkflows = composeBackendDomainWorkflows({
