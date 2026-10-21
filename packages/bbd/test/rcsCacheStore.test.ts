@@ -1551,7 +1551,7 @@ test("repairOrphanedConversations handles a thread where every message is outbou
     });
 });
 
-// ---- Phase 2: forward-currency tables (watermarks + ingest journal) ----
+// ---- Phase 2: forward-currency tables (watermarks; the ingest journal is retired) ----
 
 test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-seed-"));
@@ -1772,9 +1772,6 @@ test("rcs.db keeps the rows older Gator builds read: new file, reopen, retention
 
         // 2. Roll back: Gator 2.0.27 numbers its first message on this file.
         assert.equal(journalLikeOlderBuild(dbPath, "1"), 1);
-        store = new RcsCacheStore(dbPath, options);
-        assert.equal(store.currentSeq(), 1, "the frozen copy numbers messages as this store still does");
-        store.close();
 
         // 3. Roll forward again. Opening the file changes nothing, and retention removes the older
         // build's journal row together with its message.
@@ -1809,59 +1806,6 @@ test("rcs.db keeps the rows older Gator builds read: new file, reopen, retention
         store?.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
-});
-
-test("bumpIngestSeq moves a message to the head without duplicating it", () => {
-    withStore(store => {
-        store.upsertMessage(msg({ messageID: "m1" }));
-        store.upsertMessage(msg({ messageID: "m2" }));
-        const s1 = store.bumpIngestSeq("m1");
-        const s2 = store.bumpIngestSeq("m2");
-        assert.equal(s1, 1);
-        assert.equal(s2, 2);
-
-        // A status change on m1 must resurface it — new information a client still needs — but
-        // as a MOVE, not a second row: seq is UNIQUE, one message occupies one slot.
-        const s1b = store.bumpIngestSeq("m1");
-        assert.equal(s1b, 3, "re-journalling assigns a fresh head seq");
-        assert.deepEqual(
-            store.listIngestedSince(0),
-            [
-                { msgId: "m2", seq: 2 },
-                { msgId: "m1", seq: 3 }
-            ],
-            "m1 moved to the head; it did not duplicate"
-        );
-        assert.equal(store.currentSeq(), 3);
-    });
-});
-
-test("listIngestedSince pages forward with no gaps and no repeats", () => {
-    withStore(store => {
-        for (let i = 1; i <= 10; i += 1) {
-            store.upsertMessage(msg({ messageID: `m${i}` }));
-            store.bumpIngestSeq(`m${i}`);
-        }
-
-        const seen: string[] = [];
-        let cursor = 0;
-        for (;;) {
-            const page = store.listIngestedSince(cursor, 3);
-            if (page.length === 0) break;
-            for (const row of page) {
-                assert.ok(row.seq > cursor, "a page must never return anything at or before the cursor");
-                seen.push(row.msgId);
-            }
-            cursor = page[page.length - 1]!.seq;
-        }
-        assert.equal(seen.length, 10, "every message surfaced exactly once across the pages");
-        assert.equal(new Set(seen).size, 10, "no repeats");
-        assert.deepEqual(
-            seen,
-            Array.from({ length: 10 }, (_, i) => `m${i + 1}`),
-            "in learn order"
-        );
-    });
 });
 
 test("advanceWatermark only ever moves forward, and ignores non-numeric ids", () => {

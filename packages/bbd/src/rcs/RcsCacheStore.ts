@@ -36,7 +36,6 @@ import {
     enableWalMode,
     prepareSqliteChild,
     prepareSqlitePath,
-    projectRcsGeneration,
     type PreparedSqlitePath
 } from "./rcsCacheSchema";
 
@@ -85,13 +84,11 @@ const INVALID_CONVERSATION_SNAPSHOT_MESSAGE = "invalid RCS conversation snapshot
 const PAUSED_CONVERSATION_WRITE_MESSAGE = "RCS conversation cache writes are paused";
 const INVALID_MESSAGE_SNAPSHOT_MESSAGE = "invalid RCS message snapshot";
 const INVALID_REACTION_SNAPSHOT_MESSAGE = "invalid RCS reaction snapshot";
-const INVALID_INGEST_SEQUENCE_METADATA_MESSAGE = "invalid RCS ingest sequence metadata";
 const INVALID_BACKFILL_CURSOR_STATE_MESSAGE = "invalid RCS backfill cursor state";
 const INVALID_RCS_PHONE_EPOCH_RESET_MESSAGE = "invalid RCS phone epoch reset";
 const INVALID_RCS_FORWARD_WATERMARK_MESSAGE = "invalid RCS forward watermark";
 const INVALID_RCS_DISCOVERY_PROBE_MESSAGE = "invalid RCS discovery probe";
 const INVALID_RCS_SWEEP_RESULT_MESSAGE = "invalid RCS sweep result";
-const INVALID_RCS_INGEST_JOURNAL_MESSAGE = "invalid RCS ingest journal entry";
 // Empty means "identity unknown" and would suppress the reconciler's fail-closed epoch reset.
 const INVALID_PERSISTED_RCS_PHONE_ID = "\u0000";
 const ADMITTED_RCS_CONVERSATION_IDENTITY_SQL = sql<boolean>`
@@ -176,9 +173,9 @@ const ADMITTED_RCS_MESSAGE_DIRECTION_SQL = sql<boolean>`
 // parent-message join (used by getAttachments and getAttachment) apply all seven by spreading the
 // list into and(...). Other message reads apply fewer of these checks or none, for example
 // repairOrphanedConversations' three shorter lists, the existing-row reads in
-// #upsertClassifiedMessage and upsertMessageFromSweep, getOutboundAttempt, listIngestedSince and
-// the startup seeding SQL in seedForwardState (rcsCacheSchema.ts). Adding the missing checks there
-// would change which rows those reads accept.
+// #upsertClassifiedMessage and upsertMessageFromSweep, getOutboundAttempt and the startup seeding
+// SQL in seedForwardState (rcsCacheSchema.ts). Adding the missing checks there would change which
+// rows those reads accept.
 const ADMITTED_RCS_MESSAGE_ROW_CHECKS = [
     ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
     ADMITTED_RCS_MESSAGE_TYPE_SQL,
@@ -332,21 +329,6 @@ type AdmittedRcsMessageType = "SMS" | "MMS" | "RCS";
 function classifyRcsMessageType(value: unknown): AdmittedRcsMessageType | undefined {
     if (value === "SMS" || value === "MMS" || value === "RCS") return value;
     return undefined;
-}
-
-function projectRcsIngestMetadataHead(value: unknown): number | undefined {
-    if (typeof value !== "string" || value.length === 0) return undefined;
-    if (value === "0") return 0;
-    const firstCharacter = value.charAt(0);
-    if (firstCharacter < "1" || firstCharacter > "9" || /[^0-9]/.test(value)) return undefined;
-    const parsed = Number(value);
-    if (!Number.isSafeInteger(parsed) || String(parsed) !== value) return undefined;
-    return parsed;
-}
-
-function projectPersistedRcsIngestSequence(value: unknown): number | undefined {
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return undefined;
-    return value;
 }
 
 function classifyRcsMessageStatusPair(
@@ -606,7 +588,7 @@ export class RcsCacheStore {
     #db: BetterSQLite3Database;
     /**
      * The raw handle, for transactions and for SQL written by hand rather than through Drizzle, for
-     * example retention, the local erase and the journal counter.
+     * example retention and the local erase.
      */
     #sqlite: Database.Database;
     #owner: OwnerOnlySqliteHandle;
@@ -1278,9 +1260,9 @@ export class RcsCacheStore {
 
     /**
      * Shared all-or-nothing logical erase and physical scrub for unpair and observed phone changes.
-     * The journal generation changes and its sequence returns to zero, so no previous epoch cursor
-     * can be mistaken for current history. The replacement database optionally carries the new
-     * phone and provider-epoch markers in the same atomic pathname swap.
+     * The replacement database is a new file, so it gets fresh generation and seq rows from
+     * seedForwardState, and it optionally carries the new phone and provider-epoch markers in the
+     * same atomic pathname swap.
      */
     #clearSessionData(identity?: { phoneId: string; providerEpoch: string }): RcsCacheClearResult {
         this.start();
@@ -1300,9 +1282,6 @@ export class RcsCacheStore {
             // only mean something within one pairing. The file swap below would drop them too, but
             // if that swap fails, this emptied file stays in use.
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
-
-            this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)").run(randomUUID());
-            this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seq', '0')").run();
 
             return {
                 conversationsRemoved,
@@ -1600,103 +1579,6 @@ export class RcsCacheStore {
             .values(row)
             .onConflictDoUpdate({ target: rcsCursorTable.convId, set: row })
             .run();
-    }
-
-    // ---- forward currency: the ingest journal ----
-
-    /** The uuid minted for THIS `rcs.db` file. A client whose stored value differs must reset. */
-    generation(): string {
-        const row = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as
-            { v: unknown } | undefined;
-        return projectRcsGeneration(row?.v);
-    }
-
-    /** Current journal head. A client that has seen this seq is fully caught up. */
-    currentSeq(): number {
-        const metadataRow = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").get() as
-            { v: unknown } | undefined;
-        const metadataHead = projectRcsIngestMetadataHead(metadataRow?.v);
-        if (metadataHead === undefined) {
-            throw new Error(INVALID_INGEST_SEQUENCE_METADATA_MESSAGE);
-        }
-        const journalRow = this.#sqlite
-            .prepare(
-                `SELECT MAX(seq) AS seq
-                 FROM rcs_ingest_log
-                 WHERE typeof(seq) = 'integer'
-                   AND seq >= 1
-                   AND seq <= ?`
-            )
-            .get(Number.MAX_SAFE_INTEGER) as { seq: unknown } | undefined;
-        const journalHead = projectPersistedRcsIngestSequence(journalRow?.seq) ?? 0;
-        return Math.max(metadataHead, journalHead);
-    }
-
-    /**
-     * Record that we learned something about `msgId`, returning its new seq.
-     *
-     * MOVES an already-journalled message to the head rather than duplicating it: a status change
-     * (sent → delivered → read) is new information a client still needs, and `seq` is UNIQUE so a
-     * message can only occupy one slot. Callers gate this on the upsert actually reporting
-     * `isNew || changed`, so a re-delivered duplicate — the common case, since socket and FCM both
-     * carry the same message — does not churn the journal or drag old rows to the head.
-     */
-    bumpIngestSeq(msgId: string): number {
-        const admittedMsgId = sourceIdOrUndefined(msgId);
-        if (!admittedMsgId) throw new Error(INVALID_RCS_INGEST_JOURNAL_MESSAGE);
-        return this.#sqlite.transaction(() => {
-            const current = this.currentSeq();
-            if (current === Number.MAX_SAFE_INTEGER) {
-                throw new RangeError("RCS ingest sequence exhausted");
-            }
-            const next = current + 1;
-            this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seq', ?)").run(String(next));
-            this.#sqlite
-                .prepare(
-                    `INSERT INTO rcs_ingest_log (msg_id, seq) VALUES (?, ?)
-                     ON CONFLICT(msg_id) DO UPDATE SET seq = excluded.seq`
-                )
-                .run(admittedMsgId, next);
-            return next;
-        })();
-    }
-
-    /**
-     * Message ids learned after `seq`, oldest-first, at most `limit`. The ordering is by `seq`,
-     * not by timestamp — the point of the journal is "the order this server learned things",
-     * which is the only order a resumable cursor can rely on.
-     */
-    listIngestedSince(seq: number, limit = 500): { msgId: string; seq: number }[] {
-        const cursor = nonnegativeSafeInteger(seq, "seq");
-        const pageLimit = nonnegativeSafeInteger(limit, "limit");
-        const rows = this.#sqlite
-            .prepare(
-                `SELECT log.msg_id AS msgId, log.seq AS seq, message.conv_id AS convId
-                 FROM rcs_ingest_log AS log
-                 INNER JOIN rcs_messages AS message ON message.id = log.msg_id
-                 WHERE log.seq > ?
-                   AND typeof(log.seq) = 'integer'
-                   AND log.seq >= 1
-                   AND log.seq <= 9007199254740991
-                   AND typeof(log.msg_id) = 'text'
-                   AND log.msg_id <> ''
-                   AND typeof(message.id) = 'text'
-                   AND message.id <> ''
-                   AND typeof(message.conv_id) = 'text'
-                   AND message.conv_id <> ''
-                 ORDER BY log.seq ASC
-                 LIMIT ?`
-            )
-            .all(cursor, pageLimit) as { msgId: unknown; seq: unknown; convId: unknown }[];
-        const admitted: { msgId: string; seq: number }[] = [];
-        for (const row of rows) {
-            const identity = classifyRcsMessageIdentity(row.msgId, row.convId);
-            const admittedSeq = projectPersistedRcsIngestSequence(row.seq);
-            if (identity && admittedSeq !== undefined) {
-                admitted.push({ msgId: identity.messageID, seq: admittedSeq });
-            }
-        }
-        return admitted;
     }
 
     // ---- forward currency: per-conversation watermarks ----
