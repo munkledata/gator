@@ -1644,3 +1644,45 @@ interface TableColumnForTest {
     name: string;
     notnull: number;
 }
+
+test("hasRecordedAttempt is false for a new key and true once the key has run", async () => {
+    const cache = new IdempotencyCache<number>();
+    try {
+        assert.equal(cache.hasRecordedAttempt("upload-a", "request"), false);
+        assert.equal(await cache.run("upload-a", "request", async () => 1), 1);
+        assert.equal(cache.hasRecordedAttempt("upload-a", "request"), true);
+        assert.equal(cache.hasRecordedAttempt("upload-b", "request"), false);
+    } finally {
+        cache.close();
+    }
+});
+
+test("hasRecordedAttempt reports a mismatched request so run() can refuse it at once", async () => {
+    const cache = new IdempotencyCache<number>();
+    try {
+        await cache.run("upload-a", "request", async () => 1);
+        assert.equal(cache.hasRecordedAttempt("upload-a", "a different request"), true);
+        await assert.rejects(
+            cache.run("upload-a", "a different request", async () => 2),
+            IdempotencyCacheError
+        );
+    } finally {
+        cache.close();
+    }
+});
+
+test("hasRecordedAttempt sees a durable record that is not in this cache's memory", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "idempotency-recorded-"));
+    const dbPath = path.join(dir, "idempotency.db");
+    const writer = new IdempotencyCache<number>({ persistence: new SqliteIdempotencyStore<number>(dbPath) });
+    const reader = new IdempotencyCache<number>({ persistence: new SqliteIdempotencyStore<number>(dbPath) });
+    try {
+        assert.equal(reader.hasRecordedAttempt("upload-a", "request"), false);
+        assert.equal(await writer.run("upload-a", "request", async () => 1), 1);
+        assert.equal(reader.hasRecordedAttempt("upload-a", "request"), true, "found through the durable store");
+    } finally {
+        writer.close();
+        reader.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

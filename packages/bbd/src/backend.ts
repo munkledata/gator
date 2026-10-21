@@ -720,6 +720,7 @@ async function composeAndStartBackend(
             beginExternalAdmissionStop: () =>
                 stopBackendExternalAdmission({
                     urlPreview: urlPreview.service,
+                    rcsMediaDispatch: attachmentWrites.rcsMediaDispatchGate,
                     listeners: [httpService, tls.service, tunnelApi.service]
                 }),
             revokeScheduledMessageTick: compositionGuard.revokeScheduledMessageTick,

@@ -19,6 +19,7 @@ import {
 } from "../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
 import { createRcsAttemptCorrelation, RCS_SEND_ATTEMPT_REPLAY_TTL_MS } from "../rcs/rcsAttemptCorrelation";
+import type { RcsMediaDispatchReservation } from "../rcs/rcsMediaDispatchGate";
 
 /** Minimal extension → MIME map for RCS media send (the sidecar requires a non-empty mimeType). */
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -245,6 +246,11 @@ export interface MessagingStagedRcsAttachmentInput {
     clientAttemptGeneration?: number;
     /** Encoded payload bytes reserved before the staged file is read into memory. */
     encodedBytes: number;
+    /**
+     * Media capacity the caller already waited for. Preparation takes it over instead of acquiring
+     * its own; the caller gives it back if preparation never starts.
+     */
+    dispatchReservation?: RcsMediaDispatchReservation;
     loadDataBase64(signal?: AbortSignal): Promise<string>;
     onBackgroundSendError?: (error: unknown, retryable: boolean) => void;
     onBackgroundCompletionError?: (error: unknown) => void;
@@ -326,6 +332,7 @@ interface PreparedRcsMediaDispatchInput {
     name: string;
     mimeType: string;
     encodedBytes: number;
+    dispatchReservation?: RcsMediaDispatchReservation;
     loadDataBase64(signal?: AbortSignal): Promise<string>;
     text?: string;
     tempGuid?: string;
@@ -437,9 +444,13 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             tmpID: correlation.wireTmpId,
             providerEpoch: admission.providerEpoch,
             prepareDataBase64: async (assertCurrent, signal) => {
-                const dispatchGate = deps.mediaDispatchGate;
-                if (!dispatchGate) throw new Error("RCS media dispatch capacity is unavailable");
-                releaseDispatch = dispatchGate.acquire(input.encodedBytes);
+                if (input.dispatchReservation) {
+                    releaseDispatch = input.dispatchReservation.take();
+                } else {
+                    const dispatchGate = deps.mediaDispatchGate;
+                    if (!dispatchGate) throw new Error("RCS media dispatch capacity is unavailable");
+                    releaseDispatch = dispatchGate.acquire(input.encodedBytes);
+                }
                 assertCurrent();
                 return input.loadDataBase64(signal);
             },
@@ -765,6 +776,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 name: input.name,
                                 mimeType: input.mimeType,
                                 encodedBytes: input.encodedBytes,
+                                dispatchReservation: input.dispatchReservation,
                                 loadDataBase64: signal => input.loadDataBase64(signal),
                                 text: input.text,
                                 tempGuid: input.tempGuid,

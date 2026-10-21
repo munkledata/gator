@@ -255,6 +255,7 @@ test("backend admission stop aborts a live preview before beginning listener dra
     try {
         await stopBackendExternalAdmission({
             urlPreview: proxy.service,
+            rcsMediaDispatch: { close() {} },
             listeners: [listener, noOpListener]
         });
         const response = await responsePending;

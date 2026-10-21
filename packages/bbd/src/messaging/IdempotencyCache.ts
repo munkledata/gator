@@ -586,6 +586,21 @@ export class IdempotencyCache<T> {
     }
 
     /**
+     * Whether `run` would answer this key from a recorded attempt (a replay, a join of work in
+     * flight, or a retained unknown outcome) instead of starting new work. Like `run`, the lookup may
+     * drop an expired or stale record. A lookup failure answers true so the caller goes straight to
+     * `run`, which reports it.
+     */
+    hasRecordedAttempt(key: string, fingerprint: string): boolean {
+        try {
+            if (this.#existingFor(key, fingerprint)) return true;
+            return this.#persistence?.lookup(key, this.#now()) !== undefined;
+        } catch {
+            return true;
+        }
+    }
+
+    /**
      * Promote a persisted provisional acknowledgement after another durable subsystem (for example,
      * the scheduled-send store) has recorded its terminal success. An unproved promotion performs no
      * fallback write; a pre-commit failure therefore leaves the provisional row nonexpiring, while an

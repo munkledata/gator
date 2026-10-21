@@ -11,6 +11,16 @@ export const RCS_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY = 1;
 /** Charge the encoded payload held by bbd/Undici; one maximum-sized RCS file fits exactly. */
 export const DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES = 4 * Math.ceil(RCS_MEDIA_MAX_BYTES / 3);
+/**
+ * Uploads that may wait for the media slot in production. A multi-file share used to fail every
+ * file but one with a retryable 503 while the first was still being relayed to Google.
+ */
+export const RCS_MEDIA_DISPATCH_QUEUE_MAX_WAITERS = 4;
+/**
+ * Longest one upload waits for the slot. Gator's uploader gives up on a response after 60 s, so a
+ * refusal must reach it well before that.
+ */
+export const RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS = 40_000;
 
 function positiveSafeInteger(value: number, name: string): number {
     if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${name} must be a positive safe integer`);
@@ -51,6 +61,44 @@ export class RcsMediaDispatchError extends Error {
 export interface RcsMediaDispatchGateOptions {
     maxConcurrent?: number;
     maxEncodedBytes?: number;
+    /** Uploads that may wait for capacity in arrival order; 0 (the default) refuses at once. */
+    maxWaiters?: number;
+    /** Longest one upload waits before it is refused as busy. */
+    maxWaitMs?: number;
+}
+
+/** Capacity held for one upload until its sender takes it over, or until it is given back. */
+export interface RcsMediaDispatchReservation {
+    /** Hand the capacity to the sender, who must call the returned release. Allowed once. */
+    take(): () => void;
+    /** Give the capacity back unless the sender took it. Safe to call more than once. */
+    release(): void;
+}
+
+interface RcsMediaDispatchWaiter {
+    readonly encodedBytes: number;
+    admit(): void;
+    refuse(error: unknown): void;
+}
+
+function busyError(): RcsMediaDispatchError {
+    return new RcsMediaDispatchError("rcs_dispatch_busy", "RCS media dispatch capacity is temporarily exhausted");
+}
+
+function reservationFor(release: () => void): RcsMediaDispatchReservation {
+    let held = true;
+    return {
+        take: () => {
+            if (!held) throw new Error("RCS media dispatch reservation is no longer held");
+            held = false;
+            return release;
+        },
+        release: () => {
+            if (!held) return;
+            held = false;
+            release();
+        }
+    };
 }
 
 /**
@@ -59,12 +107,20 @@ export interface RcsMediaDispatchGateOptions {
  * The normal upload gate is released once request staging ends so a slow Google relay cannot block
  * iMessage uploads. This separate gate instead owns the encoded in-memory payload until sendMedia
  * settles, including its timeout/failure paths.
+ *
+ * Uploads may wait for capacity in arrival order ({@link reserve}), up to `maxWaiters` of them for at
+ * most `maxWaitMs` each; immediate callers ({@link acquire}) never pass a waiting upload. Shutdown
+ * {@link close}s the gate, which turns away everyone waiting and every later caller.
  */
 export class RcsMediaDispatchGate {
     readonly #maxConcurrent: number;
     readonly #maxEncodedBytes: number;
+    readonly #maxWaiters: number;
+    readonly #maxWaitMs: number;
+    readonly #waiters: RcsMediaDispatchWaiter[] = [];
     #active = 0;
     #reservedEncodedBytes = 0;
+    #closed = false;
 
     constructor(options: RcsMediaDispatchGateOptions = {}) {
         this.#maxConcurrent = positiveSafeInteger(
@@ -75,6 +131,8 @@ export class RcsMediaDispatchGate {
             options.maxEncodedBytes ?? DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES,
             "maxEncodedBytes"
         );
+        this.#maxWaiters = nonNegativeSafeInteger(options.maxWaiters ?? 0, "maxWaiters");
+        this.#maxWaitMs = positiveSafeInteger(options.maxWaitMs ?? RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS, "maxWaitMs");
     }
 
     get active(): number {
@@ -85,7 +143,72 @@ export class RcsMediaDispatchGate {
         return this.#reservedEncodedBytes;
     }
 
+    /** Uploads currently waiting for capacity. */
+    get waiting(): number {
+        return this.#waiters.length;
+    }
+
+    /** Charge capacity now or refuse as busy; never passes an upload that is already waiting. */
     acquire(encodedBytes: number): () => void {
+        this.#assertWithinBudget(encodedBytes);
+        if (this.#closed || this.#waiters.length > 0 || !this.#fits(encodedBytes)) throw busyError();
+        return this.#charge(encodedBytes);
+    }
+
+    /**
+     * Reserve capacity for one upload, waiting in arrival order while it is busy. Rejects as busy
+     * when the line is full, after `maxWaitMs`, or once the gate is closed, and with the signal's
+     * reason when the caller gives up first.
+     */
+    reserve(encodedBytes: number, signal?: AbortSignal): Promise<RcsMediaDispatchReservation> {
+        try {
+            this.#assertWithinBudget(encodedBytes);
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        if (!this.#closed && this.#waiters.length === 0 && this.#fits(encodedBytes)) {
+            return Promise.resolve(reservationFor(this.#charge(encodedBytes)));
+        }
+        if (this.#closed || this.#waiters.length >= this.#maxWaiters) return Promise.reject(busyError());
+        return new Promise<RcsMediaDispatchReservation>((resolve, reject) => {
+            const leave = (): void => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", onAbort);
+                const index = this.#waiters.indexOf(waiter);
+                if (index >= 0) this.#waiters.splice(index, 1);
+            };
+            const waiter: RcsMediaDispatchWaiter = {
+                encodedBytes,
+                admit: () => {
+                    leave();
+                    resolve(reservationFor(this.#charge(encodedBytes)));
+                },
+                refuse: error => {
+                    leave();
+                    reject(error);
+                    // The next upload may fit now that this one has left the front of the line.
+                    this.#admitWaiting();
+                }
+            };
+            const onAbort = (): void => waiter.refuse(signal?.reason);
+            const timer = setTimeout(() => waiter.refuse(busyError()), this.#maxWaitMs);
+            timer.unref?.();
+            signal?.addEventListener("abort", onAbort, { once: true });
+            this.#waiters.push(waiter);
+        });
+    }
+
+    /**
+     * Turn away everyone waiting and every later caller (shutdown). Taken capacity drains as usual.
+     * A closed gate stays closed: the daemon never restarts in place, the shell starts a new process.
+     */
+    close(): void {
+        this.#closed = true;
+        for (const waiter of this.#waiters.slice()) waiter.refuse(busyError());
+    }
+
+    #assertWithinBudget(encodedBytes: number): void {
         nonNegativeSafeInteger(encodedBytes, "encodedBytes");
         if (encodedBytes > this.#maxEncodedBytes) {
             throw new RcsMediaDispatchError(
@@ -93,13 +216,13 @@ export class RcsMediaDispatchGate {
                 "RCS media exceeds the background dispatch byte budget"
             );
         }
-        if (this.#active >= this.#maxConcurrent || this.#reservedEncodedBytes > this.#maxEncodedBytes - encodedBytes) {
-            throw new RcsMediaDispatchError(
-                "rcs_dispatch_busy",
-                "RCS media dispatch capacity is temporarily exhausted"
-            );
-        }
+    }
 
+    #fits(encodedBytes: number): boolean {
+        return this.#active < this.#maxConcurrent && this.#reservedEncodedBytes <= this.#maxEncodedBytes - encodedBytes;
+    }
+
+    #charge(encodedBytes: number): () => void {
         this.#active += 1;
         this.#reservedEncodedBytes += encodedBytes;
         let released = false;
@@ -108,6 +231,16 @@ export class RcsMediaDispatchGate {
             released = true;
             this.#active -= 1;
             this.#reservedEncodedBytes -= encodedBytes;
+            this.#admitWaiting();
         };
+    }
+
+    /** Let waiting uploads in, first come first served, while the first in line fits. */
+    #admitWaiting(): void {
+        while (!this.#closed) {
+            const next = this.#waiters[0];
+            if (!next || !this.#fits(next.encodedBytes)) return;
+            next.admit();
+        }
     }
 }

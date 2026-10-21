@@ -1,7 +1,11 @@
 import type { FastifyInstance } from "fastify";
 import type { Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
-import { RcsMediaDispatchGate } from "../rcs/rcsMediaDispatchGate";
+import {
+    RCS_MEDIA_DISPATCH_QUEUE_MAX_WAITERS,
+    RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS,
+    RcsMediaDispatchGate
+} from "../rcs/rcsMediaDispatchGate";
 import { mountAttachmentUploadRoute, type AttachmentUploadDeps } from "./attachmentUploadRoutes";
 import { mountGroupIconRoute, type GroupIconRoutesDeps } from "./groupIconRoutes";
 import {
@@ -46,7 +50,12 @@ export interface AttachmentWriteComposition {
 export function composeAttachmentWrites(options: AttachmentWriteCompositionOptions): AttachmentWriteComposition {
     const uploadGate = new UploadConcurrencyGate(options.uploadConcurrency);
     const stager = new SecureBufferedAttachmentStager(options.stagingDirectory, uploadGate);
-    const rcsMediaDispatchGate = new RcsMediaDispatchGate();
+    // Uploads of one multi-file share wait their turn for the single media slot instead of being
+    // refused while the previous file is still being relayed to Google.
+    const rcsMediaDispatchGate = new RcsMediaDispatchGate({
+        maxWaiters: RCS_MEDIA_DISPATCH_QUEUE_MAX_WAITERS,
+        maxWaitMs: RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS
+    });
     const sweeper = new UploadStagingSweeper({
         directory: options.stagingDirectory,
         maxAgeMs: stagingSweepAgeMsForUploadTimeout(options.uploadTimeoutMs),

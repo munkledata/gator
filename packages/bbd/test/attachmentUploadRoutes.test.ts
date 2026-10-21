@@ -3952,6 +3952,278 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
     }
 });
 
+function rcsTurnApp(options: { maxWaitMs?: number } = {}) {
+    const sidecar = controlledSidecarFetch();
+    const rcsMediaDispatchGate = new RcsMediaDispatchGate({
+        maxConcurrent: 1,
+        maxEncodedBytes: 64,
+        maxWaiters: 2,
+        maxWaitMs: options.maxWaitMs ?? 60_000
+    });
+    // One ordinary upload slot, so an iMessage upload can only pass if a waiting RCS file returned it.
+    const uploadGate = new UploadConcurrencyGate(1);
+    const stagingDir = tmpDir();
+    return { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir };
+}
+
+function rcsUpload(app: FastifyInstance, chatGuid: string, tempGuid: string) {
+    return app.inject({
+        method: "POST",
+        url: URL_,
+        headers: uploadHeaders(),
+        payload: chatGuid.startsWith("RCS;")
+            ? multipartBody({ chatGuid, tempGuid }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+            : imageUploadBody({ chatGuid, tempGuid }, SMALL_PNG)
+    });
+}
+
+test("a second RCS upload waits for its media turn instead of being refused", async () => {
+    const { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir } = rcsTurnApp();
+    const idempotency = new IdempotencyCache<SendResult>();
+    const app = await buildApp({
+        rcs: { fetchImpl: sidecar.impl },
+        stagingDir,
+        uploadGate,
+        rcsMediaDispatchGate,
+        narrowIMessageFixture: true,
+        idempotency,
+        onRcsSendError: () => {}
+    });
+    try {
+        const first = await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-turn-1");
+        assert.equal(first.statusCode, 200);
+        assert.equal(sidecar.pending.length, 1);
+
+        const second = rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-turn-2");
+        await waitUntil("the second upload waits for its turn", () => rcsMediaDispatchGate.waiting === 1);
+        assert.equal(sidecar.pending.length, 1, "nothing is sent while it waits");
+        assert.equal(idempotency.size, 1, "a waiting upload has no idempotency record yet");
+
+        const imessage = await rcsUpload(app, "iMessage;-;+1555", "tmp-turn-imessage");
+        assert.equal(imessage.statusCode, 200, "a waiting RCS file does not hold the only upload slot");
+
+        sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
+        const secondResponse = await within("the waiting upload's turn", second);
+        assert.equal(secondResponse.statusCode, 200);
+        assert.equal(sidecar.pending.length, 2, "each file reaches the sidecar exactly once");
+        sidecar.pending[1]!.resolve(successfulRcsResponseForCall(sidecar.calls[1]));
+        await waitUntil("both relays released their capacity", () => rcsMediaDispatchGate.active === 0);
+        assert.equal(rcsMediaDispatchGate.waiting, 0);
+    } finally {
+        rcsMediaDispatchGate.close();
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("a retry of an RCS upload that is still being relayed is answered at once, without waiting", async () => {
+    const { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir } = rcsTurnApp();
+    const app = await buildApp({
+        rcs: { fetchImpl: sidecar.impl },
+        stagingDir,
+        uploadGate,
+        rcsMediaDispatchGate,
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: () => {}
+    });
+    try {
+        const first = await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-retry-1");
+        assert.equal(first.statusCode, 200);
+        assert.equal(rcsMediaDispatchGate.active, 1, "the first file is still being relayed");
+
+        const retry = await within("the replayed retry", rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-retry-1"), 2_000);
+        assert.equal(retry.statusCode, 200);
+        assert.deepEqual(retry.json().data, first.json().data, "the retry replays the first result");
+        assert.equal(rcsMediaDispatchGate.waiting, 0, "a recorded attempt never waits in line");
+        assert.equal(sidecar.pending.length, 1, "the file is sent once");
+    } finally {
+        rcsMediaDispatchGate.close();
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("an RCS upload that waits past the limit is refused as busy and leaves no record", async () => {
+    const { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir } = rcsTurnApp({ maxWaitMs: 30 });
+    const app = await buildApp({
+        rcs: { fetchImpl: sidecar.impl },
+        stagingDir,
+        uploadGate,
+        rcsMediaDispatchGate,
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: () => {}
+    });
+    try {
+        assert.equal((await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-late-1")).statusCode, 200);
+        const late = await within(
+            "the refusal at the wait limit",
+            rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-late-2"),
+            2_000
+        );
+        assert.equal(late.statusCode, 503);
+        assert.equal(late.json().error.type, "rcs_dispatch_busy");
+        assert.equal(late.json().error.retryable, true);
+        assert.equal(sidecar.pending.length, 1);
+        assert.equal(rcsMediaDispatchGate.waiting, 0);
+
+        sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
+        await waitUntil("the first relay released its capacity", () => rcsMediaDispatchGate.active === 0);
+        const retry = await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-late-2");
+        assert.equal(retry.statusCode, 200, "the refused key left no record behind");
+        assert.equal(sidecar.pending.length, 2);
+    } finally {
+        rcsMediaDispatchGate.close();
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("an RCS upload whose client hangs up while waiting is never sent", async () => {
+    const { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir } = rcsTurnApp();
+    const app = await buildApp({
+        rcs: { fetchImpl: sidecar.impl },
+        stagingDir,
+        uploadGate,
+        rcsMediaDispatchGate,
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: () => {}
+    });
+    let upload: ReturnType<typeof startPartialUpload> | undefined;
+    try {
+        await app.listen({ port: 0, host: "127.0.0.1" });
+        assert.equal((await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-hangup-1")).statusCode, 200);
+
+        upload = startPartialUpload(
+            app,
+            multipartBody(
+                { chatGuid: RCS_UPLOAD_CHAT_GUID, tempGuid: "tmp-hangup-2" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
+        );
+        upload.request.end();
+        await waitUntil("the second upload waits for its turn", () => rcsMediaDispatchGate.waiting === 1);
+        upload.request.destroy();
+        await waitUntil("the abandoned upload left the line", () => rcsMediaDispatchGate.waiting === 0, 3_000);
+
+        sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
+        await waitUntil("the first relay released its capacity", () => rcsMediaDispatchGate.active === 0);
+        assert.equal(sidecar.pending.length, 1, "the abandoned file was never sent");
+        await waitUntil("the abandoned upload's staging was removed", () => stagedUploadDirs(stagingDir).length === 0);
+
+        const retry = await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-hangup-2");
+        assert.equal(retry.statusCode, 200, "the abandoned key left no record behind");
+        assert.equal(sidecar.pending.length, 2);
+    } finally {
+        rcsMediaDispatchGate.close();
+        upload?.request.destroy();
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("an RCS upload refused after its wait gives its turn back", async () => {
+    const { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir } = rcsTurnApp();
+    let rcsOn = true;
+    const app = await buildApp({
+        rcs: { fetchImpl: sidecar.impl },
+        stagingDir,
+        uploadGate,
+        rcsMediaDispatchGate,
+        rcsActive: () => rcsOn,
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: () => {}
+    });
+    try {
+        assert.equal((await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-readmit-1")).statusCode, 200);
+        const waiting = rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-readmit-2");
+        await waitUntil("the second upload waits for its turn", () => rcsMediaDispatchGate.waiting === 1);
+
+        // RCS is switched off while it waits: admitted again after its turn, it is refused.
+        rcsOn = false;
+        sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
+        const refused = await within("the refusal after the wait", waiting);
+        assert.equal(refused.statusCode, 503);
+        assert.equal(refused.json().error.type, "rcs_unavailable", "admitted again after the wait");
+        assert.equal(sidecar.pending.length, 1, "the refused file was never sent");
+        await waitUntil("the refused upload gave its turn back", () => rcsMediaDispatchGate.active === 0);
+
+        rcsOn = true;
+        assert.equal((await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-readmit-3")).statusCode, 200);
+        assert.equal(sidecar.pending.length, 2);
+    } finally {
+        rcsMediaDispatchGate.close();
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("production composition lets RCS uploads wait for the media slot", async () => {
+    const stagingDir = tmpDir();
+    const attachmentWrites = composeAttachmentWrites({
+        stagingDirectory: stagingDir,
+        uploadConcurrency: 1,
+        uploadTimeoutMs: 60_000,
+        logger: new CapturingLogger()
+    });
+    const gate = attachmentWrites.rcsMediaDispatchGate;
+    try {
+        const first = await gate.reserve(4);
+        const second = gate.reserve(4);
+        assert.equal(gate.waiting, 1, "a second upload waits instead of being refused");
+        first.release();
+        (await second).release();
+        assert.equal(gate.active, 0);
+    } finally {
+        gate.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("closing the media gate at shutdown refuses an RCS upload that is waiting", async () => {
+    const { sidecar, rcsMediaDispatchGate, uploadGate, stagingDir } = rcsTurnApp();
+    const app = await buildApp({
+        rcs: { fetchImpl: sidecar.impl },
+        stagingDir,
+        uploadGate,
+        rcsMediaDispatchGate,
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: () => {}
+    });
+    try {
+        assert.equal((await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-close-1")).statusCode, 200);
+        const waiting = rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-close-2");
+        await waitUntil("the second upload waits for its turn", () => rcsMediaDispatchGate.waiting === 1);
+
+        rcsMediaDispatchGate.close();
+        const refused = await within("the refusal at shutdown", waiting, 2_000);
+        assert.equal(refused.statusCode, 503);
+        assert.equal(refused.json().error.type, "rcs_dispatch_busy");
+        assert.equal(sidecar.pending.length, 1);
+    } finally {
+        rcsMediaDispatchGate.close();
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
 test("RCS background failure reports and releases dispatch count and bytes for retry", async () => {
     const sidecar = controlledSidecarFetch();
     const rcsMediaDispatchGate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 64 });
@@ -5012,6 +5284,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             "`attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`",
             "`attachment RCS preparation handoff failed; reservation=released; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`",
+            "`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background send failed; retryable=${retryable}; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background completion failed; ${formatSafeErrorMetadata(error)}`",
             '"could not refresh attachment staging handoff time"',
@@ -5020,8 +5293,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             "`attachment staging cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`",
             "`attachment staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging reservation release failed; ${formatSafeErrorMetadata(error)}`",
-            "`attachment staging deferral failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
-            "`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`"
+            "`attachment staging deferral failed; folder=retained; ${formatSafeErrorMetadata(error)}`"
         ],
         "each retained log has fixed context plus reviewed bounded metadata"
     );

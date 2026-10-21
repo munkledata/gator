@@ -29,7 +29,8 @@ import {
     base64EncodedByteLength,
     RCS_MEDIA_MAX_BYTES,
     RcsMediaDispatchError,
-    RcsMediaDispatchGate
+    RcsMediaDispatchGate,
+    type RcsMediaDispatchReservation
 } from "../rcs/rcsMediaDispatchGate";
 import { IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES } from "../private-api/IMessageAttachmentUploader";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
@@ -680,6 +681,36 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     })
                 );
         }
+        // Returned once: early by a staged RCS upload before it waits for its media turn (a queued
+        // RCS file must never hold up iMessage uploads), otherwise in `finally`.
+        let pendingUploadSlotRelease: (() => Promise<void>) | null = releaseUploadSlot;
+        const returnUploadSlot = async (): Promise<void> => {
+            const release = pendingUploadSlotRelease;
+            pendingUploadSlotRelease = null;
+            if (!release) return;
+            await release().catch(error =>
+                logSafely(() =>
+                    deps.logger.warn(`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`)
+                )
+            );
+        };
+        // Media capacity this request waited for; handed to the sender, or given back in `finally`.
+        let rcsDispatchReservation: RcsMediaDispatchReservation | undefined;
+        const waitForRcsDispatchTurn = async (encodedBytes: number): Promise<RcsMediaDispatchReservation> => {
+            // Body listeners are gone by now, so watch for the client hanging up while it waits
+            // ("Cancel Sending" closes the connection): a file nobody waits for is not sent later.
+            const hangUp = new AbortController();
+            const onHangUp = (): void => {
+                if (!reply.raw.writableEnded) hangUp.abort(new UploadAbortedError());
+            };
+            reply.raw.once("close", onHangUp);
+            if (request.raw.socket?.destroyed === true) onHangUp();
+            try {
+                return await rcsMediaDispatchGate.reserve(encodedBytes, hangUp.signal);
+            } finally {
+                reply.raw.off("close", onHangUp);
+            }
+        };
 
         const fields: Record<string, string> = {};
         let tmpDir: string | undefined;
@@ -1013,6 +1044,24 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     routedAdmission = preflight.admission;
                 }
 
+                // Dedup a retried upload by tempGuid: a retry whose FIRST attempt dispatched but lost
+                // its ack replays that ack (no duplicate picture); a replay skips dispatch entirely, so
+                // this request's freshly-staged temp file is simply swept by `finally` (deferCleanup
+                // stays false on the replay path).
+                const fingerprint = idempotencyFingerprint("send-attachment-upload", {
+                    chatGuid,
+                    ...(voiceUpload ? { voiceUpload: true } : {}),
+                    name,
+                    subject,
+                    text,
+                    selectedMessageGuid,
+                    partIndex,
+                    sendViaRcs,
+                    mimeType,
+                    size: stagedFile?.size,
+                    sha256: stagedFile?.sha256
+                });
+
                 let rcsMediaBytes = 0;
                 // Pre-flights for an RCS-routed upload (an RCS;-; guid can never fall through to
                 // iMessage). Repeat after staging so a live disable/restart during body receipt also
@@ -1042,6 +1091,28 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         };
                         break upload;
                     }
+                    // The one media slot may still be relaying an earlier file to Google. A new
+                    // upload waits for it in arrival order, as long as the gate allows, instead of
+                    // being refused at once. Waiting before the idempotency reservation means a
+                    // refusal, a hang-up or a crash while waiting leaves no record behind. A key that
+                    // already has a recorded attempt never waits: its replay, join or retained
+                    // unknown outcome is answered from that record exactly as before.
+                    const recordedAttempt =
+                        tempGuid !== undefined && deps.idempotency?.hasRecordedAttempt(tempGuid, fingerprint) === true;
+                    if (!recordedAttempt) {
+                        await returnUploadSlot();
+                        rcsDispatchReservation = await waitForRcsDispatchTurn(base64EncodedByteLength(rcsMediaBytes));
+                        // The wait can outlast a disable, an unpair or a sidecar restart: admit again.
+                        const readmitted = admitStagedUpload(chatGuid);
+                        if ("response" in readmitted) {
+                            response = readmitted.response;
+                            break upload;
+                        }
+                        if (readmitted.admission.transport !== "rcs") {
+                            throw new Error("RCS upload routing invariant failed");
+                        }
+                        routedAdmission = readmitted.admission;
+                    }
                 }
 
                 const uploadedPath = filePath;
@@ -1061,6 +1132,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                 tempGuid,
                                 clientAttemptGeneration,
                                 encodedBytes: base64EncodedByteLength(rcsMediaBytes),
+                                dispatchReservation: rcsDispatchReservation,
                                 loadDataBase64: async signal => {
                                     if (!stagedDirectory || !stagedFile) {
                                         throw new Error("staged RCS file identity is unavailable");
@@ -1153,23 +1225,6 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     return result;
                 };
 
-                // Dedup a retried upload by tempGuid: a retry whose FIRST attempt dispatched but lost
-                // its ack replays that ack (no duplicate picture); a replay skips dispatch entirely, so
-                // this request's freshly-staged temp file is simply swept by `finally` (deferCleanup
-                // stays false on the replay path).
-                const fingerprint = idempotencyFingerprint("send-attachment-upload", {
-                    chatGuid,
-                    ...(voiceUpload ? { voiceUpload: true } : {}),
-                    name,
-                    subject,
-                    text,
-                    selectedMessageGuid,
-                    partIndex,
-                    sendViaRcs,
-                    mimeType,
-                    size: stagedFile?.size,
-                    sha256: stagedFile?.sha256
-                });
                 const result =
                     tempGuid && deps.idempotency
                         ? await deps.idempotency.run(tempGuid, fingerprint, dispatch)
@@ -1278,6 +1333,8 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 }
             }
         } finally {
+            // A no-op once the sender took it over; otherwise the next waiting upload gets its turn.
+            rcsDispatchReservation?.release();
             clearTimeout(uploadTimer);
             request.raw.off("aborted", onClientAbort);
             request.raw.off("close", onClientClose);
@@ -1362,11 +1419,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         );
                 }
             }
-            await releaseUploadSlot().catch(error =>
-                logSafely(() =>
-                    deps.logger.warn(`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`)
-                )
-            );
+            await returnUploadSlot();
         }
 
         // Request-owned staging is gone before the response unless logical RCS authority settled
