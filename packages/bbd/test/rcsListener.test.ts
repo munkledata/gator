@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { RcsListener, RCS_ALERT_EVENT } from "../src/rcs/RcsListener";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
@@ -1850,7 +1851,7 @@ test("RcsListener rejects malformed conversation and ready frames without droppi
     }
 });
 
-test("RcsListener logging omits private cache, bookkeeping, reaction, and synthetic-conversation details", async () => {
+test("RcsListener logging omits private cache, reaction, and synthetic-conversation details", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-cache-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const capture = makeRcsLogCapture();
@@ -1865,7 +1866,7 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         lastMessageTimestampMs: 1,
         unread: false
     });
-    for (const suffix of ["cache", "bookkeeping", "reaction-read", "reaction-write"]) {
+    for (const suffix of ["cache", "attachment", "reaction-read", "reaction-write"]) {
         cache.upsertConversation(conv(suffix));
     }
 
@@ -1873,11 +1874,6 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
     cache.upsertMessage = message => {
         if (message.messageID.endsWith("-cache")) throw rcsPrivateError("cache upsert private failure", "EACCES");
         return realUpsertMessage(message);
-    };
-    const realBumpIngestSeq = cache.bumpIngestSeq.bind(cache);
-    cache.bumpIngestSeq = messageId => {
-        if (messageId.endsWith("-bookkeeping")) throw rcsPrivateError("bookkeeping private failure");
-        return realBumpIngestSeq(messageId);
     };
     const realGetReactions = cache.getReactions.bind(cache);
     cache.getReactions = messageId => {
@@ -1910,7 +1906,7 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         });
     const lines = [
         privateMessage("cache"),
-        privateMessage("bookkeeping", {
+        privateMessage("attachment", {
             attachments: [
                 {
                     mediaID: RCS_PRIVATE_LOG_CANARIES[6],
@@ -1957,7 +1953,7 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         await waitFor(() => capture.entries.some(entry => entry.message.includes("synthetic conversation persist")));
         assert.ok(
             emitted.some(entry => entry.data.text === RCS_PRIVATE_LOG_CANARIES[4]),
-            "bookkeeping and synthetic persistence failures do not change the fanned-out product DTO"
+            "synthetic persistence failures do not change the fanned-out product DTO"
         );
         assert.ok(
             emitted.some(entry => entry.data.associatedMessageGuid != null),
@@ -1966,10 +1962,6 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         assertReviewedRcsLogs(capture, [
             { level: "debug", message: "rcs-listener: stream opened; event=events" },
             { level: "error", message: "rcs-listener: cache message upsert failed; code=EACCES errno=5" },
-            {
-                level: "warn",
-                message: "rcs-listener: forward-currency bookkeeping failed; errno=5"
-            },
             {
                 level: "info",
                 message:
@@ -2003,6 +1995,42 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         ]);
     } finally {
         await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener stores and fans out live messages without writing the ingest journal", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-no-journal-"));
+    const capture = makeRcsLogCapture();
+    const h = runFixture(
+        [msgLine({ messageID: "j1", text: "first" }), msgLine({ messageID: "j1", text: "edited" })],
+        dir,
+        capture.logger
+    );
+    try {
+        await waitFor(() => h.emitted.length >= 2);
+        assert.deepEqual(
+            h.emitted.map(entry => entry.event),
+            ["new-message", "updated-message"]
+        );
+        assert.equal(h.cache.getMessage("j1")?.text, "edited");
+        assert.deepEqual(
+            capture.entries.filter(entry => entry.level === "warn" || entry.level === "error"),
+            []
+        );
+
+        await h.stop();
+        h.cache.close();
+        const raw = new Database(path.join(dir, "rcs.db"), { readonly: true });
+        try {
+            assert.equal(raw.prepare("SELECT COUNT(*) FROM rcs_ingest_log").pluck().get(), 0);
+            assert.equal(raw.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").pluck().get(), "0");
+        } finally {
+            raw.close();
+        }
+    } finally {
+        await h.stop();
+        h.cache.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

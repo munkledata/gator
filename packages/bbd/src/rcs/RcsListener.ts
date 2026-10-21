@@ -1028,31 +1028,13 @@ export class RcsListener implements Service {
             return;
         }
 
-        // FORWARD-CURRENCY BOOKKEEPING: the journal says "we learned this, at this position", which
-        // is what lets a client ask for everything since N instead of having to have been
-        // connected at the instant.
-        //
         // DELIBERATELY NO WATERMARK HERE. The watermark means "a sweep has proven we hold every
         // message up to this id", and one live frame proves nothing about the ids beneath it: after
         // an outage, or a reconnect replay that is only partial, message 201 can arrive while
         // 101..200 were never stored. Raising the watermark to 201 here hid that gap from the
         // reconciler for good. Leaving it alone means discovery sees the phone ahead of it and
         // sweeps, and that sweep stops as soon as it reads back into messages we already hold.
-        //
-        // Gated on `isNew || changed` so the common re-delivery — socket and FCM both carrying the
-        // same message — neither churns the journal nor drags an old row back to the head. Wrapped
-        // because bookkeeping must never be able to break message fanout: a message that arrives
-        // and is not journalled is recoverable by the sweep, but a throw here would drop it
-        // entirely, which is the failure mode this whole plan exists to remove.
-        if (isNew || changed) {
-            try {
-                this.#deps.cache.bumpIngestSeq(msg.messageID);
-            } catch (e) {
-                this.#deps.logger.warn(
-                    `rcs-listener: forward-currency bookkeeping failed; ${formatSafeErrorMetadata(e)}`
-                );
-            }
-        }
+
         // Keep only reviewed booleans and bounded shape counts. Message/conversation ids, the
         // user-controlled frame type, text, reaction content, and media identifiers stay out.
         this.#deps.logger.info(
