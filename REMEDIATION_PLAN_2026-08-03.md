@@ -3739,6 +3739,12 @@ of this remediation checklist or its totals.
 
 ### [x] CONTRACT-01 — Establish shared typed contracts — P1, L, [dev]
 
+**Reversal (2026-10-21, B8-67/68, owner decision 13).** The 'strict browser guards' part of this
+item is reversed. The dashboard trusts its own daemon's output check (`execute.ts:447-463`), which
+`packages/bbd/test/adminDashboardSchemas.test.ts` proves for every dashboard route. The pilot is
+done: the chat picker, scheduled-message and webhook methods in `client.ts` now trust that check.
+The rest follows in B8-68.
+
 **Progress snapshot (2026-08-26):** 57 dashboard operations use shared contracts and feature-level
 generic JSON requests are at zero. The UI envelope/method type copies, the first shared Scheduled
 Messages event descriptor, the exact frozen seven-name dashboard event registry, and the central
