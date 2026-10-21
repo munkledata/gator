@@ -488,6 +488,15 @@ an external watchdog, create and review a host-owned implementation against all 
    cleanup; a port number does not prove process ownership.
 5. Keep the watchdog log owner-only and record only timestamps and fixed health states—never URLs
    containing grants, passwords, configuration rows, tokens, or raw daemon output.
+6. Count the app as gone only when two checks at least 25 seconds apart both find no main process:
+   Gator's own Full Restart and its Terminal restart briefly have none. Reopen it only when no
+   process from the app bundle is left, nothing answers on its port, and its state folder exists. A
+   missing state folder means an erase or a restore is under way, and opening the app would create
+   fresh state.
+7. Bound every recovery: stop after a few reopens a day, with one fixed log line that asks for a
+   person. A watchdog that also restarts a hung app must give a newly started app a few minutes
+   before failed probes count, signal one exact main process at most once with `SIGTERM`, and never
+   escalate to `SIGKILL`.
 
 For an installed per-user watchdog, this read-only check shows whether `launchd` knows the job and
 whether recent probes failed. Substitute the deployed label and log path.
@@ -507,6 +516,10 @@ threshold, observe the expected failed-probe count and bounded restart, and conf
 response plus every enabled service afterward. Keep the process identifier and private paths out of
 shared evidence. If automatic recovery fails or flaps, disable the watchdog, resume/reopen Gator
 manually, and treat that result as a release blocker rather than increasing kill scope.
+
+A watchdog that only reopens a missing app, and never stops or signals a process, is accepted with
+a quit drill instead: quit the app normally, observe the empty checks and one bounded reopen, then
+confirm a fresh liveness response plus every enabled service.
 
 ## Gator won't start
 
@@ -1616,6 +1629,10 @@ Run the commands below in bash (type `bash` first in each Terminal window). Befo
 - Leave entries that already work, such as Full Disk Access and Accessibility, alone.
 - Never click Don't Allow by reflex: on a Mac that boots with AMFI off, it can most likely be undone
   only in another window.
+- Turn off every operator-installed watchdog so that it stays off across both restarts. For a
+  per-user `launchd` job, run `launchctl disable`, then `launchctl bootout`. It must not open Gator
+  before step 6 or during step 11. Turn it back on after step 12 (`launchctl enable`, then
+  `launchctl bootstrap`).
 
 **Answer card.** It applies to any macOS dialog during the window, even before step 7. Read the
 title first. Prompts raised inside Messages may also appear as coming from Gator.
