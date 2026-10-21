@@ -749,3 +749,68 @@ test("the log holds only fixed lines, timestamps and counts", () => {
         );
     }
 });
+
+test("deploy order: PROD_OPS.md pauses the watchdog before stop.sh and rollback.sh and resumes it after verify.sh", () => {
+    const prodOps = fs.readFileSync(path.join(repositoryRoot, "docs/PROD_OPS.md"), "utf8");
+    const start = prodOps.indexOf("\n## 0. ");
+    const end = prodOps.indexOf("\n## 1. ", start);
+    const next = prodOps.indexOf("\n## 2. ", end);
+    assert.ok(start >= 0 && end > start && next > end, "PROD_OPS.md must have sections 0, 1 and 2");
+    // Only the lines of the ```bash blocks count, because they are what gets pasted. Each line keeps
+    // its position in the file and the block it belongs to.
+    const commands = [...prodOps.matchAll(/^```bash\n([\s\S]*?)^```$/gm)].flatMap((block, number) => {
+        let offset = block.index + "```bash\n".length;
+        return block[1].split("\n").map(line => {
+            const command = { line: line.trim(), at: offset, block: number };
+            offset += line.length + 1;
+            return command;
+        });
+    });
+    const inSection0 = commands.filter(({ at }) => at > start && at < end);
+    const positions = (list, predicate) => list.filter(({ line }) => predicate(line)).map(({ at }) => at);
+    const pause = "launchctl bootout gui/$(id -u)/com.gator.reopen";
+    const enable = "launchctl enable gui/$(id -u)/com.gator.reopen";
+    const resume = "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist";
+    const pauses = positions(inSection0, line => line === pause);
+    const resumes = positions(inSection0, line => line === resume);
+    const [stop] = positions(inSection0, line => line.startsWith("bash stop.sh "));
+    const [verify] = positions(inSection0, line => line.startsWith("bash verify.sh "));
+    const [rollback] = positions(inSection0, line =>
+        / ~\/\.gator-deploy-<version>\/rollback\.sh <version>$/.test(line)
+    );
+    const step12 = prodOps.indexOf("**12. ", start);
+    assert.ok(stop && verify && rollback && verify < step12 && step12 < rollback, "section 0 must keep its steps");
+    // Paused before Gator is stopped, and not turned back on until verify.sh has run (step 9).
+    assert.ok(pauses[0] < stop, "pause the reopen watchdog before bash stop.sh");
+    assert.deepEqual(
+        resumes.filter(at => at < verify),
+        [],
+        "nothing may turn the reopen watchdog back on before bash verify.sh"
+    );
+    assert.ok(
+        resumes.some(at => at > verify && at < step12),
+        "turn the reopen watchdog back on in step 9, after bash verify.sh"
+    );
+    // A rollback pauses it again first, and turns it back on afterwards.
+    assert.ok(
+        pauses.some(at => at > step12 && at < rollback),
+        "pause the reopen watchdog in step 12, before rollback.sh"
+    );
+    assert.ok(
+        resumes.some(at => at > rollback),
+        "turn the reopen watchdog back on after rollback.sh"
+    );
+    // Every resume, in any section, first clears a disable left by launchctl disable.
+    for (const command of commands.filter(({ line }) => line === resume)) {
+        const before = commands[commands.indexOf(command) - 1];
+        assert.ok(
+            before?.block === command.block && before?.line === enable,
+            `launchctl enable must come right before the bootstrap at offset ${command.at}`
+        );
+    }
+    assert.ok(!prodOps.slice(start, end).includes("com.gator.watchdog"), "section 0 must not name the retired job");
+    const section1 = prodOps.slice(end, next);
+    for (const file of ["gator-reopen.sh", "com.gator.reopen.plist"]) {
+        assert.ok(section1.includes(`](ops/watchdog/${file})`), `section 1 must link docs/ops/watchdog/${file}`);
+    }
+});

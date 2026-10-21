@@ -241,8 +241,8 @@ test("the historical watchdog is quarantined and cannot be mistaken for an insta
 
     assert.doesNotMatch(runbook, /Before installing a derived copy/);
     assert.doesNotMatch(sourceAt("docs/PROD_OPS.md"), /versioned copy: `docs\/ops\/gator-watchdog\.sh`/);
-    // PROD_OPS.md still describes the old host watchdog. It must send readers to the runbook's
-    // watchdog rules, not suggest that the old one can be turned back on after a small change.
+    // PROD_OPS.md describes the host's reopen watchdog. It must send readers to the runbook's
+    // watchdog rules, never suggest that the retired one can be turned back on after a small change.
     assert.doesNotMatch(sourceAt("docs/PROD_OPS.md"), /before turning the watchdog back on/);
     assert.match(sourceAt("docs/PROD_OPS.md"), /\]\(OPERATOR_RUNBOOK\.md#liveness-and-optional-watchdog-health\)/);
 });

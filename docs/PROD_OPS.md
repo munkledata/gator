@@ -7,7 +7,7 @@
 > containment, log-handling, and release boundaries.
 
 Operational notes for the production Gator host. Section 0 is this host's current deploy routine
-for local builds. The other notes cover the auto-relaunch watchdog, Caddy access logging, and the
+for local builds. The other notes cover the reopen watchdog, Caddy access logging, and the
 public landing page. These live **on the prod Mac**, not in the app build, so they survive app
 reinstalls and are managed here.
 
@@ -209,7 +209,8 @@ lines (with the real version):
   GATOR_WATCHDOG_DISABLED_CONFIRMED="yes"
 ```
 
-`yes` is true on this host only because step 5 shows the watchdog is not loaded. Check the copy:
+`yes` is true on this host only because step 5 pauses the reopen watchdog and checks that launchd
+no longer has it. Check the copy:
 `bash -n "$HOME/Gator-$VERSION-backup.sh"` must print nothing, and
 `grep -n 'gator-state-backups\|="yes"' "$HOME/Gator-$VERSION-backup.sh"` must print exactly your
 two changed lines.
@@ -244,17 +245,24 @@ ditto -x -k Gator-$VERSION.zip stage
 
 ```bash
 cat /Applications/Gator.app/Contents/Resources/gator-build-metadata.json
-launchctl print gui/$(id -u)/com.gator.watchdog
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+tail -n 3 ~/Library/Logs/gator-reopen.log
 stat -f %z ~/Library/Logs/Gator/startup-error.log
 ps -axww -o pid=,comm= | awk '$2 == "/Applications/Gator.app/Contents/MacOS/Gator" {print $1}'
 ```
 
-The four lines show, in order:
+The lines show, in order:
 
 - the version installed now;
-- the watchdog job: `launchctl` must fail, because the watchdog stays unloaded;
+- the reopen watchdog (section 1): `state = not running` (it runs for a moment every 30 s), a
+  `runs` count and `last exit code = 0`;
+- its last log lines: the newest should be `gator=healthy`. If it is anything else, find out why
+  before deploying (section 1);
 - the size of `startup-error.log`: note it for step 9;
 - the Gator main PID: expect exactly one.
+
+Until the reopen watchdog is installed (section 1), the lines of this routine that name it fail or
+do nothing: go on.
 
 Also note what the dashboard's Google Messages (RCS) page shows now, Paired and Connected or not,
 and run the RCS log command from step 9, so that step 9 can tell a deploy problem from RCS trouble
@@ -262,8 +270,17 @@ that was already there. The log's times are UTC (`date -u` prints the time now i
 from the last few minutes means RCS is already having trouble, such as one of Google's 401 bursts,
 which log repeated `RCS cookies expired` lines.
 
-If the watchdog is loaded, boot it out first (section 1), because it could reopen Gator during the
-swap.
+Then pause the reopen watchdog, because it would reopen Gator while steps 6 to 8 keep it stopped:
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.reopen
+launchctl print gui/$(id -u)/com.gator.reopen
+```
+
+The second line must fail with `Could not find service`. If the second line does not fail, run the
+block again, and do not go on to step 6 until it fails. The watchdog stays off until the end of
+step 9, or until the next login. If the deploy stops early and you open the old app again, turn the
+watchdog back on with the last block of step 9 once Gator answers.
 
 **6. Stop Gator (production Mac).** Gator is offline from here until step 8 opens it again.
 
@@ -286,9 +303,14 @@ bash backup.sh
 ```
 
 Wait for `Stopped-state backup verified and published`. If it prints anything else, do not swap:
-start the old app again with `open /Applications/Gator.app` and look into the error first. The copy
-holds the Google Messages sign-in session and Gator's saved credentials, so keep it on this Mac
-and delete it in step 13.
+start the old app again with `open /Applications/Gator.app`, turn the reopen watchdog back on with
+the last block of step 9 once Gator answers, and look into the error first. The copy holds the
+Google Messages sign-in session and Gator's saved credentials, so keep it on this Mac and delete it
+in step 13.
+
+One exception: if `backup.sh` here or `swap.sh` in step 8 refuses because Gator runs again, and
+the reopen log (`tail -n 3 ~/Library/Logs/gator-reopen.log`) shows `reopened`, the pause was
+missed: run step 5's pause block, take the new PID from step 5's `ps` line, and go back to step 6.
 
 **8. Swap (production Mac).**
 
@@ -313,7 +335,8 @@ source) are right. Two more checks protect Gator's privacy grants, with these re
 Then it moves the old app to `rollback/`, moves the new app into `/Applications`, checks it again
 and opens it. Note the UTC time on its `opening at` line. If it stops before that line, Gator is
 still stopped: if `/Applications/Gator.app` is still the old version, start it with
-`open /Applications/Gator.app`; if it is already the new one, roll back (step 12).
+`open /Applications/Gator.app` and, once it answers, turn the reopen watchdog back on with the last
+block of step 9; if it is already the new one, roll back (step 12).
 
 **Emergency ad-hoc deploy.** Only when no signed build can be made (the build Mac or its key is
 lost, the certificate has expired, or Apple's timestamp service is down on a day a fix must go
@@ -356,6 +379,21 @@ that its network code reaches Google.
 ```bash
 grep -E 'Temporary listen error|Fatal listen error|Could not connect with the saved session|Initial conversation snapshot failed|RCS cookies expired' ~/Library/Logs/Gator/bbd.log | tail -5
 ```
+
+Then turn the reopen watchdog back on (production Mac):
+
+```bash
+launchctl enable gui/$(id -u)/com.gator.reopen
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
+sleep 5
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+tail -n 2 ~/Library/Logs/gator-reopen.log
+```
+
+Want `runs = 1` or more and `last exit code = 0`, and a newest log line of `gator=healthy`. If
+`launchctl print` says `Could not find service`, the watchdog is still off: run the block again,
+and if it fails twice, see section 1. The first line undoes a `launchctl disable` (section 1) and
+is harmless otherwise.
 
 **10. Look at the privacy grants and send a test message (Gator window, then the phone).** Only
 look; change nothing.
@@ -420,10 +458,13 @@ git tag -a "production/<YYYY-MM-DD>-$VERSION" "$COMMIT" -m "Gator $VERSION as in
 git push gator master "production/<YYYY-MM-DD>-$VERSION"
 ```
 
-**12. Roll back (production Mac), only if the new version must come out.** In both places, use the
-version being backed out (the one installed now, not the one to go back to):
+**12. Roll back (production Mac), only if the new version must come out.** The first line pauses
+the reopen watchdog, as in step 5; it prints an error, which is harmless, if the watchdog is already
+paused (a rollback during step 8 or 9). In both places on the second line, use the version being
+backed out (the one installed now, not the one to go back to):
 
 ```bash
+launchctl bootout gui/$(id -u)/com.gator.reopen
 bash ~/.gator-deploy-<version>/rollback.sh <version>
 ```
 
@@ -435,6 +476,21 @@ folder alone. If the older app cannot start because the newer one changed its da
 Do the same if the dashboard misbehaves after going back to an older Electron (for example from
 2.0.17's Electron 44 to 2.0.16's Electron 42): an older Chromium may not read the browser data a
 newer one wrote. Gator's own databases are not affected by that.
+
+Turn the reopen watchdog back on once Gator answers again (the older app, or the newer one if
+rollback.sh refused): first
+`curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 http://127.0.0.1:1235/api/v1/ping` must
+print `200`. If you need the restore block, leave the watchdog off until the restore is done.
+
+```bash
+launchctl enable gui/$(id -u)/com.gator.reopen
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
+sleep 5
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+tail -n 2 ~/Library/Logs/gator-reopen.log
+```
+
+Want the same as at the end of step 9.
 
 Going back from a signed build to an ad-hoc one (2.0.18 or older) makes macOS treat Gator as a
 different app, so any grant made for the signed build, such as Contacts (or Automation, if it was
@@ -451,7 +507,12 @@ Mac:
 
 ```bash
 rm -rf ~/.gator-deploy-<version> "$HOME/Library/Application Support/gator-state-backups/pre-<version>-<time>"
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'runs|last exit code'
 ```
+
+The second line shows that the reopen watchdog is on again: want a `runs` count and
+`last exit code = 0`. If it says `Could not find service`, turn it back on with the last block of
+step 9.
 
 On the build Mac:
 
@@ -464,77 +525,254 @@ every later deploy, not a leftover.
 
 ---
 
-## 1. Gator auto-relaunch watchdog
+## 1. Reopen watchdog
 
-> **Status on this host (2026-10-10):** the watchdog was disabled and not loaded at the 2026-10-04
-> install, and was still off for the 2026-10-10 deploy. Keep any watchdog off during a deploy: it
-> could reopen Gator in the middle of the swap (section 0). Do not turn this watchdog back on as it
-> is. Its restart also kills whatever still listens on port 1235, which the runbook's watchdog rules
-> forbid. Its ping says `localhost`, which can mean the IPv6 address `::1`, but Gator listens on
-> IPv4 only. If automatic restart is wanted again, write a new one that follows
-> [Liveness and optional watchdog health](OPERATOR_RUNBOOK.md#liveness-and-optional-watchdog-health)
-> and pings `http://127.0.0.1:1235/api/v1/ping`.
+> **Status on this host (2026-10-21):** not installed yet. Until it is, section 0's lines that name
+> it fail harmlessly. The 2026-07 `com.gator.watchdog` is disabled and not loaded.
 
-**Why it exists:** Gator has no built-in auto-start. If it quits, the user logs out, or it
-crashes, it stays down until someone reopens it (this caused a multi-hour outage on 2026-07-08).
-The watchdog reopens it automatically within ~30 seconds.
+**Why it exists:** Gator restarts its own background service when that service crashes (at most
+5 times a minute), but nothing reopens Gator itself. If Gator quits or crashes, or the Mac restarts,
+it stays down until someone opens it; on 2026-07-08 that caused an outage of several hours. The
+reopen watchdog checks at login and every 30 seconds, and opens Gator again when it is gone. Gator's
+own **Auto Start** setting stays at **Do Not Auto Start**: the watchdog's check at login already
+starts Gator, and one thing that starts Gator is easier to reason about than two.
 
-**What it is:** a LaunchAgent that runs a tiny script every 30 s. The script:
+It follows
+[Liveness and optional watchdog health](OPERATOR_RUNBOOK.md#liveness-and-optional-watchdog-health).
+It replaces the 2026-07 `com.gator.watchdog`, which killed whatever listened on port 1235 and pinged
+`localhost`, which can mean the IPv6 address `::1`, while Gator listens on IPv4 only. That one stays
+retired; its repository copy is the quarantined marker `docs/ops/gator-watchdog.sh`.
 
-1. Relaunches Gator if its **process is gone** (the original behavior), and
-2. Since 2026-07-23, also probes the daemon with `curl http://localhost:1235/api/v1/ping`
-   (unauthenticated; 1235 is this host's configured `socketPort`, code default 1234) and
-   **restarts a running-but-hung Gator** after **3 consecutive** failed probes (~90 s), so a
-   momentary stall under load doesn't cause flapping. The failure counter lives in
-   `/tmp/gator-watchdog.fails` (auto-resets on success and on reboot). The restart is
-   TERM → wait 5 s → KILL, then kills any orphaned listener still holding port 1235 (a
-   hard-killed shell can strand a hung daemon helper on the port, which would make every
-   relaunch fail to bind) before reopening the app.
+**What it does.** Each check does one of these:
 
-Verified 2026-07-23 by `SIGSTOP`-ing the daemon helper on prod: the watchdog logged 3 probe
-failures and restored a healthy daemon.
+1. **Gator is gone** (no `/Applications/Gator.app/Contents/MacOS/Gator` process of this user) on two
+   checks at least 25 s apart: it opens `/Applications/Gator.app`. It does so only when no other
+   process from the app is left, nothing answers on port 1235, and Gator's data folder exists. One
+   empty check is not enough, because Gator's own **Full Restart** has no main process for a moment.
+2. **Gator runs:** it pings `http://127.0.0.1:1235/api/v1/ping` (5 s limit, exact answer
+   `{"status":200,"message":"Success","data":{"pong":true}}`) and notes in its log whether Gator
+   answers. That is information only: it never stops, signals or reopens a Gator that runs.
+   `gator=not-answering` is normal for about a minute after Gator opens; if it lasts, see
+   [Gator won't start](OPERATOR_RUNBOOK.md#gator-wont-start).
+3. **Limits:** at most 3 reopens in 24 hours. When that limit or a missing data folder stops it, it
+   writes one `needs-a-person` line and does nothing more. After more than 90 s without a check (a
+   restart of the Mac, a login, a pause, the Mac asleep) it counts a missing Gator afresh, but the
+   reopens keep counting until they are 24 hours old or you reset the counts (**Reset its counts**,
+   below).
 
-| Piece                                       | Path                                                                                                               |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| LaunchAgent                                 | `~/Library/LaunchAgents/com.gator.watchdog.plist`                                                                  |
-| Script                                      | `~/bin/gator-watchdog.sh` (historical host file; the repository path is now a quarantined, non-installable marker) |
-| Log (one line per relaunch / probe failure) | `~/Library/Logs/gator-watchdog.log`                                                                                |
+| Piece                 | Repository file                                                                 | On the production Mac                                                      |
+| --------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Script                | [docs/ops/watchdog/gator-reopen.sh](ops/watchdog/gator-reopen.sh)               | `~/bin/gator-reopen.sh` (0600; launchd runs it with `/bin/bash`)           |
+| LaunchAgent           | [docs/ops/watchdog/com.gator.reopen.plist](ops/watchdog/com.gator.reopen.plist) | `~/Library/LaunchAgents/com.gator.reopen.plist` (label `com.gator.reopen`) |
+| Log, fixed lines only |                                                                                 | `~/Library/Logs/gator-reopen.log` (0600)                                   |
+| Counts                |                                                                                 | `~/Library/Application Support/gator-reopen/state` (0600, folder 0700)     |
 
-**Check it's active:**
+The log and the counts hold no secrets, and Gator never reads them. **Erase All Local Gator Data**
+leaves all four alone.
 
-```bash
-launchctl print gui/$(id -u)/com.gator.watchdog | grep -E "state|run interval"
-tail ~/Library/Logs/gator-watchdog.log      # see when it last relaunched Gator
-```
-
-**Disable it — temporarily (until next login):**
-
-```bash
-launchctl bootout gui/$(id -u)/com.gator.watchdog
-```
-
-**Disable it — permanently** (bootout + remove the plist so it doesn't reload at login):
+**Install (once).** Gator must be running and answering, and **Auto Start** must be **Do Not Auto
+Start**. On the build Mac, in the repository at the commit that has these files:
 
 ```bash
-launchctl bootout gui/$(id -u)/com.gator.watchdog 2>/dev/null
-rm ~/Library/LaunchAgents/com.gator.watchdog.plist
-# optional: rm ~/bin/gator-watchdog.sh
+PROD=bubbles@192.168.1.11
+ssh "$PROD" "mkdir -m 700 ~/.gator-reopen-install"
+scp docs/ops/watchdog/gator-reopen.sh docs/ops/watchdog/com.gator.reopen.plist docs/ops/deploy/stop.sh "$PROD:.gator-reopen-install/"
+shasum -a 256 docs/ops/watchdog/gator-reopen.sh docs/ops/watchdog/com.gator.reopen.plist docs/ops/deploy/stop.sh
 ```
 
-**Re-enable it** only after replacing the old script, as the status note at the top of this section
-says:
+On the production Mac (`ssh bubbles@192.168.1.11`, then `bash`), look first:
 
 ```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.watchdog.plist
+cd ~/.gator-reopen-install
+shasum -a 256 gator-reopen.sh com.gator.reopen.plist stop.sh
+id -u
+curl -s --max-time 5 http://127.0.0.1:1235/api/v1/ping; echo
+launchctl print gui/$(id -u)/com.gator.watchdog
+ls -l ~/Library/LaunchAgents/com.gator.server.plist
+ls -l ~/bin ~/Library/LaunchAgents ~/Library/Logs/gator-watchdog.log
 ```
 
-**Change how often it checks:** edit `StartInterval` (seconds) in the plist, then bootout +
-bootstrap (above).
+Want: the same three sums as on the build Mac; `501` (the script and its LaunchAgent are written for
+this account, so stop if it is anything else); exactly
+`{"status":200,"message":"Success","data":{"pong":true}}`; the `launchctl print` line and the
+`com.gator.server.plist` listing both fail (the old watchdog is not loaded and Auto Start is off);
+and, among the files listed, the five old watchdog files that the next block deletes:
+`com.gator.watchdog.plist`, `gator-watchdog.log`, `gator-watchdog.sh`,
+`gator-watchdog.sh.bak-2026-07-23` and `gator-watchdog.sh.bak-20260727`. Then delete exactly those
+five and install the new watchdog:
 
-**Test the hung-daemon path** (causes ~2 min of downtime — the point is to watch the recovery):
-`kill -STOP` the daemon helper (the PID listening on 1235, via `lsof -nP -iTCP:1235 -sTCP:LISTEN`),
-then watch `~/Library/Logs/gator-watchdog.log` — expect three "daemon ping failed (n/3)" lines
-followed by a restart line, and a healthy ping within ~2.5 min.
+```bash
+rm ~/Library/LaunchAgents/com.gator.watchdog.plist ~/Library/Logs/gator-watchdog.log
+rm ~/bin/gator-watchdog.sh ~/bin/gator-watchdog.sh.bak-2026-07-23 ~/bin/gator-watchdog.sh.bak-20260727
+ls ~/bin ~/Library/LaunchAgents ~/Library/Logs | grep -F gator-watchdog
+install -m 600 gator-reopen.sh ~/bin/gator-reopen.sh
+install -m 600 com.gator.reopen.plist ~/Library/LaunchAgents/com.gator.reopen.plist
+plutil -lint ~/Library/LaunchAgents/com.gator.reopen.plist
+bash -n ~/bin/gator-reopen.sh && echo "script parses"
+launchctl enable gui/$(id -u)/com.gator.reopen
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
+sleep 5
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|run interval|runs|last exit code'
+tail -n 3 ~/Library/Logs/gator-reopen.log
+ls -l ~/Library/Logs/gator-reopen.log "$HOME/Library/Application Support/gator-reopen/state"
+ls -ld "$HOME/Library/Application Support/gator-reopen"
+```
+
+Want: nothing from the `ls … | grep` line (the old files are gone), `OK` from `plutil`,
+`script parses`, `run interval = 30 seconds`, `runs = 1`, `last exit code = 0`, the log lines
+`… gator-reopen: watching` and `… gator-reopen: gator=healthy`, `-rw-------` for the log and
+`state`, and `drwx------` for their folder. macOS may show a "Background Items Added" notice (the
+item may be called `bash`): that is this job; leave it allowed in **System Settings → General →
+Login Items & Extensions**. launchd keeps the old label disabled in its override database; that is
+harmless. Keep the install folder for the acceptance drill below.
+
+**Check it.**
+
+```bash
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|run interval|runs|last exit code'
+tail -n 20 ~/Library/Logs/gator-reopen.log
+```
+
+Log lines (UTC). The word after `ping=` is `refused` (nothing listens on 1235), `timeout` (no answer
+in 5 s), `wrong-answer`, `no-answer` or `ok`.
+
+| Line                                            | Meaning                                                                 | What to do                                                                                                                     |
+| ----------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `watching`                                      | the first check after a restart of the Mac, a login, a pause or a reset | nothing                                                                                                                        |
+| `gator=healthy`                                 | Gator answers (written when this becomes true)                          | nothing                                                                                                                        |
+| `gator=not-answering; ping=…`                   | Gator runs but does not answer (written when this becomes true)         | nothing in the first minute after Gator opens; if it lasts, see [Gator won't start](OPERATOR_RUNBOOK.md#gator-wont-start)      |
+| `gator=not-running`                             | the first check that found no Gator                                     | nothing; the next check decides                                                                                                |
+| `reopened; reopens-in-24h=N`                    | it opened Gator                                                         | at 3, find out why Gator keeps going down                                                                                      |
+| `reopen-failed; open-exit=N`                    | `open` failed; this counts toward the limit                             | check that `/Applications/Gator.app` is there                                                                                  |
+| `waiting; reason=gator-processes-still-exiting` | Gator is gone, but one of its processes is left                         | see **A Gator process is left**                                                                                                |
+| `waiting; reason=port-in-use; ping=…`           | Gator is gone, but something answers on port 1235                       | same                                                                                                                           |
+| `waiting; reason=more-than-one-gator`           | two Gator main processes                                                | quit both, then open Gator once                                                                                                |
+| `needs-a-person; reason=too-many-reopens`       | 3 reopens in 24 hours                                                   | find the cause in `~/Library/Logs/Gator/bbd.log` and `startup-error.log`, fix it, open Gator, and reset the counts             |
+| `needs-a-person; reason=no-gator-data-folder`   | Gator's data folder is missing (an erase or a restore)                  | finish the restore, or after an erase uninstall the watchdog; once the folder is back, the next check may open Gator by itself |
+| `check-failed; reason=process-list`             | `ps` failed                                                             | if it repeats, look into it                                                                                                    |
+
+**A Gator process is left.** If a `waiting` line is the newest one for more than 2 minutes, an old
+Gator process, usually its daemon (a `Gator Helper` whose parent is now 1), may still be holding
+port 1235. The watchdog never signals a process, so look yourself:
+
+```bash
+lsof -nP -iTCP:1235 -sTCP:LISTEN
+ps -axww -o pid=,ppid=,comm= | grep -F /Applications/Gator.app/
+```
+
+If what is left is an old `Gator Helper` with parent 1: run `kill -TERM <its PID>`; only if that
+same PID is still there 30 s later, `kill -KILL <its PID>`. The watchdog opens Gator at its next
+check.
+
+**Pause it** whenever Gator must stay closed: deploys (section 0 does this), the runbook's backup
+and restore blocks, or quitting Gator on purpose. A pause lasts until you turn the watchdog back on,
+or until the next login:
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.reopen
+```
+
+To turn it back on, use the same block as at the end of section 0's step 9:
+
+```bash
+launchctl enable gui/$(id -u)/com.gator.reopen
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
+sleep 5
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+tail -n 2 ~/Library/Logs/gator-reopen.log
+```
+
+Want `runs = 1` or more and `last exit code = 0`, and, while Gator runs, a newest log line of
+`gator=healthy`. If `launchctl print` says `Could not find service`, run the block again. If it
+fails twice, check that the plist is there and valid
+(`plutil -lint ~/Library/LaunchAgents/com.gator.reopen.plist`) and that **System Settings →
+General → Login Items & Extensions** still allows the item (it may be called `bash`).
+
+For the [AMFI-on window](OPERATOR_RUNBOOK.md#one-time-amfi-on-window-for-privacy-grants), or
+anything else that restarts the Mac while Gator must stay closed, keep it off across restarts with
+the block below. Afterwards turn it back on with the same block as at the end of section 0's
+step 9; its first line undoes the `disable`.
+
+```bash
+launchctl disable gui/$(id -u)/com.gator.reopen
+launchctl bootout gui/$(id -u)/com.gator.reopen
+```
+
+When a restore puts Gator's data folder back, the very next check may open Gator, so keep the
+watchdog paused until the restore is done, as the runbook's restore blocks require. Before **Erase
+All Local Gator Data**, uninstall it (**Uninstall**, below). If you forget, it finds no data folder
+and writes `needs-a-person; reason=no-gator-data-folder` instead of opening Gator, which would
+create fresh state.
+
+**Reset its counts** after fixing whatever made it stop. Pause it first, because a check that is
+running would write the old counts back:
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.reopen
+rm "$HOME/Library/Application Support/gator-reopen/state"
+launchctl enable gui/$(id -u)/com.gator.reopen
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
+sleep 5
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+tail -n 2 ~/Library/Logs/gator-reopen.log
+```
+
+Want the same as when turning it back on.
+
+**Changing Gator's port.** The watchdog pings port 1235, like the deploy scripts and Caddy. With
+another port every ping says `refused`: the log shows `gator=not-answering; ping=refused` while
+Gator runs, but reopening still works. Update the script first anyway: pause the watchdog, change
+`PING_URL` in `docs/ops/watchdog/gator-reopen.sh` and in its test, install that copy as in
+**Install**, change the port, and turn the watchdog back on.
+
+**After a restart of the Mac** nothing runs until someone unlocks FileVault at the keyboard and
+logs in; the watchdog cannot help at that screen. About 30 s after login it opens Gator.
+
+**Uninstall.**
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.reopen
+rm ~/Library/LaunchAgents/com.gator.reopen.plist ~/bin/gator-reopen.sh
+rm -r "$HOME/Library/Application Support/gator-reopen"
+launchctl print gui/$(id -u)/com.gator.reopen
+```
+
+The last line must fail. The log stays until you delete it.
+
+**Acceptance drill** (after installing, and after any change to the script; about 5 minutes, with
+Gator offline for about 1 minute). Record Gator's version and commit (`gator-build-metadata.json`),
+`sw_vers`, port 1235, the two watchdog `shasum -a 256` values, the thresholds (two empty checks at
+least 25 s apart; at most 3 reopens in 24 hours), the UTC times and the log lines. Leave process
+IDs and private paths out of the record.
+
+1. In a second ssh window: `tail -f ~/Library/Logs/gator-reopen.log`.
+2. Quit Gator the way deploy step 6 does, with the reviewed `stop.sh` copied at install. The first
+   line prints Gator's main PID; pass it to the second:
+
+    ```bash
+    ps -axww -o pid=,comm= | awk '$2 == "/Applications/Gator.app/Contents/MacOS/Gator" {print $1}'
+    bash ~/.gator-reopen-install/stop.sh <PID from the first line>
+    ```
+
+    Want `all Gator processes exited`. Someone at the Mac may instead quit from Gator's menu bar
+    icon. Never stop Gator by name or by port, and never with `osascript`.
+
+3. Expect `gator=not-running`; about 25 to 60 s later `reopened; reopens-in-24h=1`; maybe
+   `gator=not-answering; ping=refused`; then `gator=healthy`. Then check the local ping, the
+   public ping from the build Mac, **Home → Service Status**, the Google Messages page and one
+   test message from the phone.
+4. Reset the counts with the **Reset its counts** block, so that the drill's reopen does not use up
+   the day's limit. The log then shows `watching` and `gator=healthy`.
+5. Remove the install folder: `cd ~ && rm -r ~/.gator-reopen-install`.
+
+If Gator is not back within 2 minutes, or the log shows anything else, remove the watchdog with
+the **Uninstall** block above. A pause ends at the next login, and section 0's resume blocks would
+undo a `launchctl disable`. Then open Gator with `open /Applications/Gator.app` and treat it as a
+blocker, as the runbook says; never widen what the watchdog may do.
+
+**History.** The 2026-07 `com.gator.watchdog` (`~/bin/gator-watchdog.sh`) was verified on
+2026-07-23 by suspending the daemon; its recovery relied on killing whatever held port 1235. It was
+disabled at the 2026-10-04 install and stays retired.
 
 ---
 
@@ -773,6 +1011,9 @@ ssh bubbles@100.88.163.43 'cd ~/Library/Application\ Support/gator-server; \
 **If you ever see a non-zero count**, the plaintext is lingering in stale pages. Purge it with the
 daemon STOPPED (a VACUUM in WAL mode needs a checkpoint _after_ it, or the main file keeps the old
 bytes — this was a real bug fixed in 2.0.15):
+
+With the reopen watchdog installed, pause it first (section 1) and turn it back on afterwards with
+the block at the end of section 0's step 9.
 
 ```bash
 osascript -e 'quit app "Gator"'      # stop first, then:
