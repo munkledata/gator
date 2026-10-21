@@ -244,6 +244,20 @@ const expectedCall = (operation: OperationRoute, body?: unknown): { method: stri
     ...(body === undefined ? {} : { body })
 });
 
+/**
+ * What one transport call puts on the wire. Both real transports send `JSON.stringify(body ?? {})`,
+ * so the argument count and the body's JSON text decide the request bytes. Unlike a deep
+ * comparison, the JSON text also pins key order.
+ */
+type WireCall = { method: string; path: string; arity: number; json?: string };
+
+const wireCall = (call: { method: string; path: string; body?: unknown }): WireCall => ({
+    method: call.method,
+    path: call.path,
+    arity: "body" in call ? 3 : 2,
+    ...("body" in call ? { json: JSON.stringify(call.body) } : {})
+});
+
 /** Mirror the browser client's deliberately prototype-free record snapshots in trusted fixtures. */
 function detachedFixture(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(detachedFixture);
@@ -2473,9 +2487,16 @@ test("browser client derives every migrated route from the descriptor map and va
         ":id",
         encodeURIComponent(UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE.id)
     );
-    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
-    const client = createAdminContractClient(async (method, path, body) => {
-        calls.push({ method, path, ...(body === undefined ? {} : { body }) });
+    const calls: WireCall[] = [];
+    // Record the wire text at call time: the real transports serialize the body synchronously too.
+    const client = createAdminContractClient(async (...args) => {
+        const [method, path] = args;
+        calls.push({
+            method,
+            path,
+            arity: args.length,
+            ...(args.length === 3 ? { json: JSON.stringify(args[2]) } : {})
+        });
         let routePath = path;
         if (path === deleteWebhookPath) routePath = AdminDashboardOperations.deleteWebhook.path;
         if (path === updateWebhookPath) routePath = AdminDashboardOperations.updateWebhook.path;
@@ -2608,7 +2629,7 @@ test("browser client derives every migrated route from the descriptor map and va
     assertDetachedEqual(await client.syncCloudflareDdns(), CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE);
     assertDetachedEqual(await client.activateLan(), ACTIVATE_LAN_SUCCESS_FIXTURE);
     assertDetachedEqual(await client.startZrok(), START_ZROK_READY_FIXTURE);
-    assertPlainDataEqual(calls, [
+    assert.deepEqual(calls, [
         expectedCall(AdminDashboardOperations.getConfig),
         expectedCall(AdminDashboardOperations.getConfigSnapshot),
         expectedCall(AdminDashboardOperations.updateConfig, UPDATE_CONFIG_INPUT_FIXTURE),
@@ -2710,7 +2731,7 @@ test("browser client derives every migrated route from the descriptor map and va
         expectedCall(AdminDashboardOperations.syncCloudflareDdns, {}),
         expectedCall(AdminDashboardOperations.activateLan, {}),
         expectedCall(AdminDashboardOperations.startZrok, {})
-    ]);
+    ].map(wireCall));
 });
 
 test("statistics snapshots are exact, relational, detached, and non-reflective", async () => {
