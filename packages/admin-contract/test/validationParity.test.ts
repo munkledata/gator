@@ -4,12 +4,10 @@ import {
     createAdminContractClient,
     IssueDeviceCredentialInputSchema,
     ListDeviceCredentialsResultSchema,
-    QUERY_CHATS_RESULT_FIXTURE,
     RevokeDeviceCredentialInputSchema,
     RevokeDeviceCredentialResultSchema,
     SanitizedConfigResultSchema,
     SANITIZED_CONFIG_FIXTURE,
-    SchedulingChatsResultSchema,
     type IssueDeviceCredentialInput,
     type RevokeDeviceCredentialInput
 } from "../src/index";
@@ -195,66 +193,5 @@ test("every config response field agrees between the browser boundary and server
         "unreviewed"
     ]) {
         await agree({ ...SANITIZED_CONFIG_FIXTURE, [forbidden]: "fixture" }, `forbidden config field ${forbidden}`);
-    }
-});
-
-test("scheduling chat rows (get-chats) agree between browser and server, including every optional field", async () => {
-    const chat = QUERY_CHATS_RESULT_FIXTURE.chats[0]!;
-    const handle = chat.participants[0]!;
-    const epoch = `gpe1_${"A".repeat(43)}`;
-    // Valid and invalid samples for every optional field. `lastMessage` is never requested by the
-    // picker, so both sides must reject it.
-    const OPTIONAL_SAMPLES: Record<string, unknown[]> = {
-        providerEpoch: [
-            epoch,
-            `gpe1_${"A".repeat(42)}Q`,
-            `gpe1_${"A".repeat(42)}B`,
-            `gpe1_${"A".repeat(42)}`,
-            `gpe2_${"A".repeat(43)}`,
-            "",
-            null,
-            1
-        ],
-        backgroundChannelGuid: ["background-guid", "", null, 1, {}],
-        lastReadMessageTimestamp: [1_800_000_000_200, 0, -1, 0.5, Number.POSITIVE_INFINITY, null, "1"],
-        lastMessage: [null, {}]
-    };
-    // A new server field without samples fails here, so the browser check cannot drift unnoticed.
-    for (const key of Object.keys(SchedulingChatsResultSchema.shape.chats.element.shape)) {
-        assert.ok(
-            Object.hasOwn(chat, key) || Object.hasOwn(OPTIONAL_SAMPLES, key),
-            `add parity samples for new get-chats field ${key}`
-        );
-    }
-    const cases = [
-        ...mutations({ chats: [chat] }),
-        ...mutations(chat).map(c => ({ chats: [c] })),
-        ...mutations(handle).map(h => ({ chats: [{ ...chat, participants: [h] }] })),
-        ...Object.entries(OPTIONAL_SAMPLES).flatMap(([key, values]) =>
-            values.map(value => ({ chats: [{ ...chat, [key]: value }] }))
-        ),
-        {
-            chats: [
-                {
-                    ...chat,
-                    guid: `RCS;-;g1.${epoch}.Z3JvdXA`,
-                    providerEpoch: epoch,
-                    participants: [{ ...handle, service: "RCS" }]
-                }
-            ]
-        }
-    ];
-    for (const value of cases) {
-        const accepted = await createAdminContractClient(async () => value)
-            .queryChats()
-            .then(
-                () => true,
-                () => false
-            );
-        assert.equal(
-            accepted,
-            SchedulingChatsResultSchema.safeParse(value).success,
-            JSON.stringify(value).slice(0, 300)
-        );
     }
 });

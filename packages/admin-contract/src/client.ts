@@ -119,17 +119,14 @@ import {
     FIREBASE_SETUP_MISSING_CLIENT_MESSAGE,
     FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE,
     FIREBASE_SETUP_START_FAILED_MESSAGE,
-    isCanonicalBase64,
     isCanonicalGloballyPublicIpv4,
     isCanonicalLanServerAddress,
-    isCanonicalRcsProviderEpoch,
     isBoundedAbsoluteFindMyImportPath,
     isCredentialFreeHttpsUrl,
     isGoogleFirebaseConsentUrl,
     isBoundedRcsPhoneId,
     isRcsPairingEmoji,
     isRcsLastPhoneResponse,
-    isPublicHttpsUrl,
     isWebhookDeletionId,
     KEEP_AWAKE_RUNTIME_STATES,
     MESSAGE_BACKUP_ID_MAX_LENGTH,
@@ -1508,163 +1505,6 @@ const isTestMessageBackupConnectionResult: RuntimeGuard<TestMessageBackupConnect
     value.root.length >= 1 &&
     value.root.trim().length > 0;
 
-const isWebhookEvents = (value: unknown): value is string[] =>
-    Array.isArray(value) &&
-    value.length <= 64 &&
-    isDenseArray(value, (event): event is string => isBoundedString(event, 128) && event.length >= 1);
-
-const isWebhookInputUrl = (value: unknown): value is string =>
-    isBoundedString(value, 2_048) && value.length >= 1 && isPublicHttpsUrl(value);
-
-const isLegacyWebhookOutputUrl = (value: unknown): value is string => {
-    if (!isString(value) || value.length < 1 || value.length > 2_048) return false;
-    try {
-        new URL(value);
-        return true;
-    } catch {
-        return false;
-    }
-};
-
-const isWebhookResult: RuntimeGuard<WebhookResult> = (value): value is WebhookResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["id", "url", "events", "createdAt", "lastUsedAt", "secretConfigured"]) &&
-    isWebhookDeletionId(value.id) &&
-    isLegacyWebhookOutputUrl(value.url) &&
-    isWebhookEvents(value.events) &&
-    isNonNegativeSafeInteger(value.createdAt) &&
-    (value.lastUsedAt === null || isNonNegativeSafeInteger(value.lastUsedAt)) &&
-    isBoolean(value.secretConfigured);
-
-const isListWebhooksResult: RuntimeGuard<ListWebhooksResult> = (value): value is ListWebhooksResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["webhooks"]) && isDenseArray(value.webhooks, isWebhookResult);
-
-const isCreateWebhookInput: RuntimeGuard<CreateWebhookInput> = (value): value is CreateWebhookInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["url"], ["events", "secret"]) &&
-    isWebhookInputUrl(value.url) &&
-    (value.events === undefined || isWebhookEvents(value.events)) &&
-    (value.secret === undefined || (isBoundedString(value.secret, 4_096) && value.secret.length >= 1));
-
-const isUpdateWebhookInput: RuntimeGuard<UpdateWebhookInput> = (value): value is UpdateWebhookInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["id"], ["url", "events", "secret"]) &&
-    isWebhookDeletionId(value.id) &&
-    (value.url === undefined || isWebhookInputUrl(value.url)) &&
-    (value.events === undefined || isWebhookEvents(value.events)) &&
-    (value.secret === undefined ||
-        value.secret === null ||
-        (isBoundedString(value.secret, 4_096) && value.secret.length >= 1)) &&
-    (value.url !== undefined || value.events !== undefined || value.secret !== undefined);
-
-const isDeleteWebhookInput: RuntimeGuard<DeleteWebhookInput> = (value): value is DeleteWebhookInput =>
-    isRecord(value) && hasExactOwnKeys(value, ["id"]) && isWebhookDeletionId(value.id);
-
-const isDeleteWebhookResult: RuntimeGuard<DeleteWebhookResult> = (value): value is DeleteWebhookResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["removed"]) && value.removed === true;
-
-type SchedulingChat = SchedulingChatsResult["chats"][number];
-type SchedulingHandle = SchedulingChat["participants"][number];
-
-const isSchedulingHandle: RuntimeGuard<SchedulingHandle> = (value): value is SchedulingHandle =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["address", "country", "uncanonicalizedId", "service"]) &&
-    isString(value.address) &&
-    (value.country === null || isString(value.country)) &&
-    (value.uncanonicalizedId === null || isString(value.uncanonicalizedId)) &&
-    (value.service === null || isString(value.service));
-
-const isSchedulingChat: RuntimeGuard<SchedulingChat> = (value): value is SchedulingChat =>
-    isRecord(value) &&
-    hasExactOwnKeys(
-        value,
-        ["guid", "chatIdentifier", "displayName", "style", "isArchived", "groupId", "participants"],
-        ["backgroundChannelGuid", "lastReadMessageTimestamp", "providerEpoch"]
-    ) &&
-    isString(value.guid) &&
-    (value.providerEpoch === undefined || isCanonicalRcsProviderEpoch(value.providerEpoch)) &&
-    (value.chatIdentifier === null || isString(value.chatIdentifier)) &&
-    (value.displayName === null || isString(value.displayName)) &&
-    (value.style === null || (isNumber(value.style) && Number.isFinite(value.style))) &&
-    isBoolean(value.isArchived) &&
-    (value.groupId === null || isString(value.groupId)) &&
-    isDenseArray(value.participants, isSchedulingHandle) &&
-    (value.backgroundChannelGuid === undefined ||
-        value.backgroundChannelGuid === null ||
-        isString(value.backgroundChannelGuid)) &&
-    (value.lastReadMessageTimestamp === undefined ||
-        value.lastReadMessageTimestamp === null ||
-        (isNumber(value.lastReadMessageTimestamp) && Number.isFinite(value.lastReadMessageTimestamp)));
-
-const isSchedulingChatsResult: RuntimeGuard<SchedulingChatsResult> = (value): value is SchedulingChatsResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["chats"]) && isDenseArray(value.chats, isSchedulingChat);
-
-const SCHEDULED_MESSAGE_UUID = /^[0-9a-f]{8}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{12}$/i;
-const isScheduledMessageMethod = (value: unknown): boolean =>
-    value === "private-api" || value === "apple-script" || value === "narrow-attachment";
-const isScheduledMessageIntervalType = (value: unknown): boolean =>
-    value === "hourly" || value === "daily" || value === "weekly" || value === "monthly" || value === "yearly";
-
-const isScheduledMessageScheduleInput = (value: unknown): boolean => {
-    if (!isRecord(value)) return false;
-    if (value.type === "once") return hasExactOwnKeys(value, ["type"]);
-    return (
-        value.type === "recurring" &&
-        hasExactOwnKeys(value, ["type", "interval", "intervalType"]) &&
-        isNumber(value.interval) &&
-        Number.isInteger(value.interval) &&
-        value.interval > 0 &&
-        isScheduledMessageIntervalType(value.intervalType)
-    );
-};
-
-function hasValidScheduledMessageFidelity(value: Record<string, unknown>, allowAttachmentRemoval: boolean): boolean {
-    const name = value.attachmentName;
-    const data = value.attachmentData;
-    const preserves = name === undefined && data === undefined;
-    const removes = allowAttachmentRemoval && name === null && data === null;
-    const replaces = isString(name) && name.length >= 1 && isString(data) && isCanonicalBase64(data);
-    if (!preserves && !removes && !replaces) return false;
-    return (
-        value.method !== "apple-script" ||
-        !(name || value.subject || value.effectId || value.selectedMessageGuid || value.partIndex !== undefined)
-    );
-}
-
-const isCreateScheduledMessageInput: RuntimeGuard<CreateScheduledMessageInput> = (
-    value: unknown
-): value is CreateScheduledMessageInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(
-        value,
-        ["chatGuid", "text", "scheduledFor"],
-        [
-            "schedule",
-            "subject",
-            "method",
-            "effectId",
-            "selectedMessageGuid",
-            "partIndex",
-            "attachmentName",
-            "attachmentData"
-        ]
-    ) &&
-    isString(value.chatGuid) &&
-    isString(value.text) &&
-    isNumber(value.scheduledFor) &&
-    Number.isInteger(value.scheduledFor) &&
-    value.scheduledFor > 0 &&
-    (value.schedule === undefined || isScheduledMessageScheduleInput(value.schedule)) &&
-    (value.subject === undefined || isString(value.subject)) &&
-    (value.method === undefined || isScheduledMessageMethod(value.method)) &&
-    (value.effectId === undefined || isString(value.effectId)) &&
-    (value.selectedMessageGuid === undefined || isString(value.selectedMessageGuid)) &&
-    (value.partIndex === undefined || (isNumber(value.partIndex) && Number.isInteger(value.partIndex))) &&
-    (value.attachmentName === undefined || (isString(value.attachmentName) && value.attachmentName.length >= 1)) &&
-    (value.attachmentData === undefined ||
-        (isString(value.attachmentData) && isCanonicalBase64(value.attachmentData))) &&
-    hasValidScheduledMessageFidelity(value, false);
-
 function isScheduledMessagePathId(value: unknown): value is string {
     if (!isString(value) || value.length < 1 || value === "." || value === "..") return false;
     try {
@@ -1674,128 +1514,6 @@ function isScheduledMessagePathId(value: unknown): value is string {
         return false;
     }
 }
-
-const isUpdateScheduledMessageInput: RuntimeGuard<UpdateScheduledMessageInput> = (
-    value: unknown
-): value is UpdateScheduledMessageInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(
-        value,
-        ["id"],
-        [
-            "chatGuid",
-            "text",
-            "scheduledFor",
-            "schedule",
-            "subject",
-            "method",
-            "effectId",
-            "selectedMessageGuid",
-            "partIndex",
-            "attachmentName",
-            "attachmentData"
-        ]
-    ) &&
-    isScheduledMessagePathId(value.id) &&
-    (value.chatGuid === undefined || isString(value.chatGuid)) &&
-    (value.text === undefined || isString(value.text)) &&
-    (value.scheduledFor === undefined ||
-        (isNumber(value.scheduledFor) && Number.isInteger(value.scheduledFor) && value.scheduledFor > 0)) &&
-    (value.schedule === undefined || isScheduledMessageScheduleInput(value.schedule)) &&
-    (value.subject === undefined || isString(value.subject)) &&
-    (value.method === undefined || isScheduledMessageMethod(value.method)) &&
-    (value.effectId === undefined || isString(value.effectId)) &&
-    (value.selectedMessageGuid === undefined || isString(value.selectedMessageGuid)) &&
-    (value.partIndex === undefined || (isNumber(value.partIndex) && Number.isInteger(value.partIndex))) &&
-    (value.attachmentName === undefined ||
-        value.attachmentName === null ||
-        (isString(value.attachmentName) && value.attachmentName.length >= 1)) &&
-    (value.attachmentData === undefined ||
-        value.attachmentData === null ||
-        (isString(value.attachmentData) && isCanonicalBase64(value.attachmentData))) &&
-    hasValidScheduledMessageFidelity(value, true);
-
-const isScheduledMessageSchedule = (value: unknown): boolean =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["type"], ["interval", "intervalType"]) &&
-    (value.type === "once" || value.type === "recurring") &&
-    (value.interval === undefined ||
-        (isNumber(value.interval) && Number.isInteger(value.interval) && value.interval > 0)) &&
-    (value.intervalType === undefined ||
-        value.intervalType === "hourly" ||
-        value.intervalType === "daily" ||
-        value.intervalType === "weekly" ||
-        value.intervalType === "monthly" ||
-        value.intervalType === "yearly");
-
-const isScheduledMessageResult: RuntimeGuard<ScheduledMessageResult> = (value): value is ScheduledMessageResult => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(
-            value,
-            ["id", "chatGuid", "text", "scheduledFor", "status"],
-            [
-                "schedule",
-                "subject",
-                "method",
-                "effectId",
-                "selectedMessageGuid",
-                "partIndex",
-                "sentAt",
-                "attachmentName",
-                "error"
-            ]
-        )
-    )
-        return false;
-    return (
-        isString(value.id) &&
-        SCHEDULED_MESSAGE_UUID.test(value.id) &&
-        isString(value.chatGuid) &&
-        isString(value.text) &&
-        isNumber(value.scheduledFor) &&
-        Number.isInteger(value.scheduledFor) &&
-        value.scheduledFor >= 0 &&
-        (value.status === "pending" ||
-            value.status === "sending" ||
-            value.status === "sent" ||
-            value.status === "failed") &&
-        (value.schedule === undefined || isScheduledMessageSchedule(value.schedule)) &&
-        (value.subject === undefined || value.subject === null || isString(value.subject)) &&
-        (value.method === undefined ||
-            value.method === null ||
-            value.method === "private-api" ||
-            value.method === "apple-script") &&
-        (value.effectId === undefined || value.effectId === null || isString(value.effectId)) &&
-        (value.selectedMessageGuid === undefined ||
-            value.selectedMessageGuid === null ||
-            isString(value.selectedMessageGuid)) &&
-        (value.partIndex === undefined ||
-            value.partIndex === null ||
-            (isNumber(value.partIndex) && Number.isInteger(value.partIndex))) &&
-        (value.sentAt === undefined ||
-            value.sentAt === null ||
-            (isNumber(value.sentAt) && Number.isInteger(value.sentAt) && value.sentAt >= 0)) &&
-        (value.attachmentName === undefined || value.attachmentName === null || isString(value.attachmentName)) &&
-        (value.error === undefined || isString(value.error))
-    );
-};
-
-const isListScheduledMessagesResult: RuntimeGuard<ListScheduledMessagesResult> = (
-    value
-): value is ListScheduledMessagesResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["scheduledMessages"]) &&
-    isDenseArray(value.scheduledMessages, isScheduledMessageResult);
-
-const isDeleteScheduledMessageInput: RuntimeGuard<DeleteScheduledMessageInput> = (
-    value
-): value is DeleteScheduledMessageInput => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, ["id"]) || !isScheduledMessagePathId(value.id)) {
-        return false;
-    }
-    return true;
-};
 
 const RCS_STATUS_BOOLEAN_KEYS = ["available", "enabled", "running", "paired", "connected"] as const;
 const RCS_STATUS_BASE_KEYS = [...RCS_STATUS_BOOLEAN_KEYS, "state"] as const;
@@ -2030,14 +1748,30 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
 }
 
 /**
- * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. This browser
- * boundary enforces the same closed wire shapes with small guards, avoiding the cost of shipping
- * the complete schema engine in the dashboard's initial bundle.
+ * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. The daemon also
+ * checks every successful answer against its route's own output schema before sending it, which
+ * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So the chat
+ * picker, scheduled-message and webhook methods only shape their requests and return the daemon's
+ * answer. The other methods still check their answers with the small guards above for now.
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
 type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
 
 export function createAdminContractClient(transport: AdminContractTransport) {
+    // The transport has already turned an error envelope into a rejection, so these calls only send
+    // the request and return the daemon's data.
+    const callWithoutBody = async <T>(operation: DashboardRoute, path: string = operation.path): Promise<T> =>
+        (await transport(operation.method, path)) as T;
+    const callWithBody = async <T>(
+        operation: DashboardRoute,
+        body: unknown,
+        path: string = operation.path
+    ): Promise<T> => (await transport(operation.method, path, body)) as T;
+    /** "", "." and ".." cannot name an item in a URL ("." and ".." are resolved away), so they never get that far. */
+    const itemPath = (operation: DashboardRoute, id: unknown, isSafeId: (value: unknown) => value is string) => {
+        if (!isSafeId(id)) throw new AdminContractViolationError(`${operation.name} input`);
+        return operation.path.replace(":id", encodeURIComponent(id));
+    };
     const checkedRequest = async <T>(
         operation: DashboardRoute,
         guard: RuntimeGuard<T>,
@@ -2254,82 +1988,48 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             isTestMessageBackupConnectionResult,
             checkedPlainDataValue
         ),
-        listWebhooks: noBody(AdminDashboardRoutes.listWebhooks, isListWebhooksResult, checkedPlainDataValue),
+        listWebhooks: () => callWithoutBody<ListWebhooksResult>(AdminDashboardRoutes.listWebhooks),
         queryChats: () =>
-            checkedRequest(AdminDashboardRoutes.queryChats, isSchedulingChatsResult, checkedPlainDataValue, {
-                with: ["participants"]
-            }),
-        listScheduledMessages: noBody(
-            AdminDashboardRoutes.listScheduledMessages,
-            isListScheduledMessagesResult,
-            checkedPlainDataValue
-        ),
-        createScheduledMessage: strictInput(
-            AdminDashboardRoutes.createScheduledMessage,
-            isCreateScheduledMessageInput,
-            isScheduledMessageResult,
-            checkedPlainDataValue
-        ),
+            callWithBody<SchedulingChatsResult>(AdminDashboardRoutes.queryChats, { with: ["participants"] }),
+        listScheduledMessages: () =>
+            callWithoutBody<ListScheduledMessagesResult>(AdminDashboardRoutes.listScheduledMessages),
+        createScheduledMessage: (input: CreateScheduledMessageInput) =>
+            callWithBody<ScheduledMessageResult>(AdminDashboardRoutes.createScheduledMessage, input),
         async updateScheduledMessage(input: UpdateScheduledMessageInput): Promise<ScheduledMessageResult> {
             const operation = AdminDashboardRoutes.updateScheduledMessage;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isUpdateScheduledMessageInput, input);
-            const { id, ...body } = detached;
-            const path = operation.path.replace(":id", encodeURIComponent(id));
-            const result = checkedPlainDataValue(
-                operation.name,
-                isScheduledMessageResult,
-                await transport(operation.method, path, body)
-            );
+            // The id is copied before the call; the body keeps the caller's key order.
+            const { id, ...body } = input;
+            const path = itemPath(operation, id, isScheduledMessagePathId);
+            const result = await callWithBody<ScheduledMessageResult>(operation, body, path);
             if (result.id !== id) throw new AdminContractViolationError(operation.name);
             return result;
         },
-        createWebhook: strictInput(
-            AdminDashboardRoutes.createWebhook,
-            isCreateWebhookInput,
-            isWebhookResult,
-            checkedPlainDataValue
-        ),
+        createWebhook: (input: CreateWebhookInput) =>
+            callWithBody<WebhookResult>(AdminDashboardRoutes.createWebhook, input),
         async updateWebhook(input: UpdateWebhookInput): Promise<WebhookResult> {
             const operation = AdminDashboardRoutes.updateWebhook;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isUpdateWebhookInput, input);
+            const id = input.id;
+            const path = itemPath(operation, id, isWebhookDeletionId);
             const body: Omit<UpdateWebhookInput, "id"> = {};
-            if (detached.url !== undefined) body.url = detached.url;
-            if (detached.events !== undefined) body.events = detached.events;
-            if (detached.secret !== undefined) body.secret = detached.secret;
-            const path = operation.path.replace(":id", encodeURIComponent(detached.id));
-            const result = checkedPlainDataValue(
-                operation.name,
-                isWebhookResult,
-                await transport(operation.method, path, body)
-            );
-            if (result.id !== detached.id) throw new AdminContractViolationError(operation.name);
+            if (input.url !== undefined) body.url = input.url;
+            if (input.events !== undefined) body.events = input.events;
+            if (input.secret !== undefined) body.secret = input.secret;
+            const result = await callWithBody<WebhookResult>(operation, body, path);
+            if (result.id !== id) throw new AdminContractViolationError(operation.name);
             return result;
         },
         async deleteWebhook(input: DeleteWebhookInput): Promise<DeleteWebhookResult> {
             const operation = AdminDashboardRoutes.deleteWebhook;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isDeleteWebhookInput, input);
-            const path = operation.path.replace(":id", encodeURIComponent(detached.id));
-            return checkedPlainDataValue(
-                operation.name,
-                isDeleteWebhookResult,
-                await transport(operation.method, path)
-            );
+            const path = itemPath(operation, input.id, isWebhookDeletionId);
+            return callWithoutBody<DeleteWebhookResult>(operation, path);
         },
         async deleteScheduledMessage(input: DeleteScheduledMessageInput): Promise<DeleteScheduledMessageResult> {
             const operation = AdminDashboardRoutes.deleteScheduledMessage;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isDeleteScheduledMessageInput, input);
-            const path = operation.path.replace(":id", encodeURIComponent(detached.id));
-            return checkedPlainDataValue(
-                operation.name,
-                isDeleteWebhookResult,
-                await transport(operation.method, path)
-            );
+            const path = itemPath(operation, input.id, isScheduledMessagePathId);
+            return callWithoutBody<DeleteScheduledMessageResult>(operation, path);
         },
-        deleteAllScheduledMessages: noBody<DeleteAllScheduledMessagesResult>(
-            AdminDashboardRoutes.deleteAllScheduledMessages,
-            isPurgeDevicesResult,
-            checkedPlainDataValue
-        ),
+        deleteAllScheduledMessages: () =>
+            callWithoutBody<DeleteAllScheduledMessagesResult>(AdminDashboardRoutes.deleteAllScheduledMessages),
         reauthRcsCookies: strictInput(
             AdminDashboardRoutes.reauthRcsCookies,
             isRcsCookieInput,

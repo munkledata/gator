@@ -2338,6 +2338,27 @@ test("simple client wrappers preserve Promise timing, extraction, arity, and fre
                 const method = throwingClient.queryChats;
                 return method();
             }
+        ],
+        [
+            "listWebhooks",
+            () => {
+                const method = throwingClient.listWebhooks;
+                return method();
+            }
+        ],
+        [
+            "listScheduledMessages",
+            () => {
+                const method = throwingClient.listScheduledMessages;
+                return method();
+            }
+        ],
+        [
+            "deleteAllScheduledMessages",
+            () => {
+                const method = throwingClient.deleteAllScheduledMessages;
+                return method();
+            }
         ]
     ] as const) {
         let pending: Promise<unknown> | undefined;
@@ -2579,25 +2600,25 @@ test("browser client derives every migrated route from the descriptor map and va
     assertDetachedEqual(await client.runMessageBackupNow(), MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE);
     assertDetachedEqual(await client.getMessageBackupStatus(), MESSAGE_BACKUP_STATUS_FIXTURE);
     assertDetachedEqual(await client.testMessageBackupConnection(), MESSAGE_BACKUP_TEST_CONNECTION_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.listWebhooks(), LIST_WEBHOOKS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.createWebhook(CREATE_WEBHOOK_INPUT_FIXTURE), WEBHOOK_FIXTURE);
-    assertDetachedEqual(await client.updateWebhook(UPDATE_WEBHOOK_INPUT_FIXTURE), UPDATED_WEBHOOK_FIXTURE);
-    assertDetachedEqual(await client.deleteWebhook({ id: webhookId }), DELETE_WEBHOOK_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.queryChats(), QUERY_CHATS_RESULT_FIXTURE);
-    assertDetachedEqual(await client.listScheduledMessages(), LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(await client.listWebhooks(), LIST_WEBHOOKS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.createWebhook(CREATE_WEBHOOK_INPUT_FIXTURE), WEBHOOK_FIXTURE);
+    assert.deepEqual(await client.updateWebhook(UPDATE_WEBHOOK_INPUT_FIXTURE), UPDATED_WEBHOOK_FIXTURE);
+    assert.deepEqual(await client.deleteWebhook({ id: webhookId }), DELETE_WEBHOOK_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.queryChats(), QUERY_CHATS_RESULT_FIXTURE);
+    assert.deepEqual(await client.listScheduledMessages(), LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
+    assert.deepEqual(
         await client.createScheduledMessage(CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE),
         SCHEDULED_MESSAGE_FIXTURE
     );
-    assertDetachedEqual(
+    assert.deepEqual(
         await client.updateScheduledMessage(UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE),
         UPDATED_SCHEDULED_MESSAGE_FIXTURE
     );
-    assertDetachedEqual(
+    assert.deepEqual(
         await client.deleteScheduledMessage(DELETE_SCHEDULED_MESSAGE_INPUT_FIXTURE),
         DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE
     );
-    assertDetachedEqual(await client.deleteAllScheduledMessages(), DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.deleteAllScheduledMessages(), DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
     assertDetachedEqual(
         await client.reauthRcsCookies({ cookies: "  SID=raw-cookie; HSID=raw-cookie  " }),
         RCS_REAUTH_COOKIES_STAGED_FIXTURE
@@ -3741,16 +3762,16 @@ test("chat query schemas preserve legacy parsing and narrow the scheduling hydra
     }
 });
 
-test("scheduled chat query sends fixed fresh hydration and returns detached data", async () => {
+test("scheduled chat query sends a fixed fresh hydration body on every call", async () => {
     const callSnapshots: unknown[][] = [];
     const requestBodies: Array<{ with: string[] }> = [];
-    const mutable = structuredClone(QUERY_CHATS_RESULT_FIXTURE);
+    const response = structuredClone(QUERY_CHATS_RESULT_FIXTURE);
     const client = createAdminContractClient(async (...args) => {
         callSnapshots.push(structuredClone(args));
         const body = args[2] as { with: string[] };
         requestBodies.push(body);
         body.with.push("transport-mutation");
-        return mutable;
+        return response;
     });
 
     assert.equal(client.queryChats.length, 0);
@@ -3758,11 +3779,9 @@ test("scheduled chat query sends fixed fresh hydration and returns detached data
     assert.ok(firstPending instanceof Promise);
     const first = await firstPending;
     const second = await client.queryChats();
-    mutable.chats[0]!.displayName = "changed-after-return";
-    mutable.chats[0]!.participants[0]!.address = "changed-after-return";
 
-    assertDetachedEqual(first, QUERY_CHATS_RESULT_FIXTURE);
-    assertDetachedEqual(second, QUERY_CHATS_RESULT_FIXTURE);
+    assert.deepEqual(first, QUERY_CHATS_RESULT_FIXTURE);
+    assert.deepEqual(second, QUERY_CHATS_RESULT_FIXTURE);
     assert.deepEqual(callSnapshots, [
         [AdminDashboardRoutes.queryChats.method, AdminDashboardRoutes.queryChats.path, QUERY_CHATS_INPUT_FIXTURE],
         [AdminDashboardRoutes.queryChats.method, AdminDashboardRoutes.queryChats.path, QUERY_CHATS_INPUT_FIXTURE]
@@ -3776,75 +3795,6 @@ test("scheduled chat query sends fixed fresh hydration and returns detached data
     }) as never).queryChats();
     assert.ok(rejection instanceof Promise);
     await assert.rejects(rejection, reason => reason === synchronousFailure);
-});
-
-test("scheduled chat query rejects malformed and hostile graphs without reflecting them", async () => {
-    const chat = QUERY_CHATS_RESULT_FIXTURE.chats[0]!;
-    const handle = chat.participants[0]!;
-    const sparseChats: unknown[] = [];
-    sparseChats[1] = chat;
-    const sparseParticipants: unknown[] = [];
-    sparseParticipants[1] = handle;
-    const malformed: unknown[] = [
-        {},
-        { chats: {} },
-        { chats: [{ ...chat, participants: undefined }] },
-        { chats: [{ ...chat, lastMessage: null }] },
-        { chats: [{ ...chat, privateCanary: "PRIVATE_CHAT_RESULT" }] },
-        { chats: [{ ...chat, participants: [{ ...handle, service: 42 }] }] },
-        { chats: [{ ...chat, participants: [{ ...handle, privateCanary: "PRIVATE_CHAT_RESULT" }] }] },
-        { chats: [{ ...chat, style: Number.POSITIVE_INFINITY }] },
-        { chats: [{ ...chat, lastReadMessageTimestamp: Number.NEGATIVE_INFINITY }] },
-        { chats: sparseChats },
-        { chats: [{ ...chat, participants: sparseParticipants }] },
-        { ...QUERY_CHATS_RESULT_FIXTURE, privateCanary: "PRIVATE_CHAT_RESULT" }
-    ];
-
-    let getterReads = 0;
-    const accessorChat = Object.defineProperty({ ...chat }, "displayName", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_CHAT_GETTER";
-        }
-    });
-    const nonEnumerable = structuredClone(QUERY_CHATS_RESULT_FIXTURE);
-    Object.defineProperty(nonEnumerable.chats[0]!, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_CHAT_NONENUMERABLE"
-    });
-    const customPrototype = Object.assign(
-        Object.create({ privateCanary: "PRIVATE_CHAT_PROTOTYPE" }),
-        QUERY_CHATS_RESULT_FIXTURE
-    );
-    const cyclic: { chats: unknown[] } = { chats: [] };
-    cyclic.chats.push(cyclic);
-    const hostile: unknown[] = [
-        { chats: [accessorChat] },
-        nonEnumerable,
-        customPrototype,
-        {
-            ...QUERY_CHATS_RESULT_FIXTURE,
-            [Symbol("PRIVATE_CHAT_SYMBOL")]: true
-        },
-        new Proxy(structuredClone(QUERY_CHATS_RESULT_FIXTURE), {
-            ownKeys() {
-                throw new Error("PRIVATE_CHAT_PROXY");
-            }
-        }),
-        cyclic
-    ];
-
-    for (const value of [...malformed, ...hostile]) {
-        const error = await createAdminContractClient(async () => value)
-            .queryChats()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "get-chats");
-        assert.equal(error.message, "The server returned an invalid response for get-chats");
-        assert.doesNotMatch(error.message, /PRIVATE_CHAT/);
-    }
-    assert.equal(getterReads, 0, "chat accessors are rejected without being evaluated");
 });
 
 test("scheduled mutation schemas preserve legacy coercion, stripping, and fidelity rules", () => {
@@ -4037,7 +3987,7 @@ test("scheduled mutation schemas preserve legacy coercion, stripping, and fideli
     );
 });
 
-test("scheduled list is producer-accurate, no-body, exact, detached, and non-reflective", async () => {
+test("scheduled list is producer-accurate and sends no body", async () => {
     assert.deepEqual(AdminDashboardRoutes.listScheduledMessages, {
         name: "list-scheduled-messages",
         method: "GET",
@@ -4074,104 +4024,35 @@ test("scheduled list is producer-accurate, no-body, exact, detached, and non-ref
     );
 
     const calls: unknown[][] = [];
-    const mutable = structuredClone(LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
+    const response = structuredClone(LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
     const client = createAdminContractClient(async (...args) => {
         calls.push(args);
-        return mutable;
+        return response;
     });
-    const snapshot = await client.listScheduledMessages();
-    mutable.scheduledMessages[0]!.text = "changed-after-return";
-    mutable.scheduledMessages.push({ ...SCHEDULED_MESSAGE_FIXTURE, id: "00000000-0000-0000-0000-000000000000" });
-    assertDetachedEqual(snapshot, LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
+    const listed = await client.listScheduledMessages();
+    assert.deepEqual(listed, LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
     assert.deepEqual(
         calls,
         [[AdminDashboardRoutes.listScheduledMessages.method, AdminDashboardRoutes.listScheduledMessages.path]],
         "list uses exactly two transport arguments and no request body"
     );
-
-    for (const malformed of [
-        {},
-        { scheduledMessages: {} },
-        { scheduledMessages: [{ ...SCHEDULED_MESSAGE_FIXTURE, id: "not-a-uuid" }] },
-        { scheduledMessages: [{ ...SCHEDULED_MESSAGE_FIXTURE, scheduledFor: -1 }] },
-        { scheduledMessages: [{ ...SCHEDULED_MESSAGE_FIXTURE, scheduledFor: 1.5 }] },
-        { scheduledMessages: [{ ...SCHEDULED_MESSAGE_FIXTURE, status: "cancelled" }] },
-        { scheduledMessages: [{ ...SCHEDULED_MESSAGE_FIXTURE, privateCanary: "PRIVATE_SCHEDULED_LIST" }] },
-        { scheduledMessages: [{ ...SCHEDULED_MESSAGE_FIXTURE, schedule: { type: "once", privateCanary: true } }] },
-        { ...LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE, privateCanary: "PRIVATE_SCHEDULED_LIST" }
-    ]) {
-        const error = await createAdminContractClient(async () => malformed)
-            .listScheduledMessages()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "list-scheduled-messages");
-        assert.equal(error.message, "The server returned an invalid response for list-scheduled-messages");
-        assert.equal(error.message.includes("PRIVATE_SCHEDULED_LIST"), false);
-    }
-
-    let getterReads = 0;
-    const accessorOutput = Object.defineProperty({}, "scheduledMessages", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return [SCHEDULED_MESSAGE_FIXTURE];
-        }
-    });
-    const customPrototypeOutput = Object.assign(
-        Object.create({ privateCanary: "PRIVATE_SCHEDULED_LIST_PROTOTYPE" }),
-        LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE
-    );
-    const symbolOutput = {
-        ...LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE,
-        [Symbol("PRIVATE_SCHEDULED_LIST_SYMBOL")]: true
-    };
-    const nonEnumerableOutput = { ...LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE };
-    Object.defineProperty(nonEnumerableOutput, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_SCHEDULED_LIST_NONENUMERABLE"
-    });
-    const sparseMessages: unknown[] = [];
-    sparseMessages[1] = SCHEDULED_MESSAGE_FIXTURE;
-    for (const hostile of [
-        accessorOutput,
-        customPrototypeOutput,
-        symbolOutput,
-        nonEnumerableOutput,
-        { scheduledMessages: sparseMessages },
-        new Proxy(
-            { ...LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_SCHEDULED_LIST_PROXY");
-                }
-            }
-        )
-    ]) {
-        const error = await createAdminContractClient(async () => hostile)
-            .listScheduledMessages()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "list-scheduled-messages");
-        assert.equal(error.message, "The server returned an invalid response for list-scheduled-messages");
-        assert.equal(error.message.includes("PRIVATE_SCHEDULED_LIST"), false);
-    }
-    assert.equal(getterReads, 0, "list accessors are rejected without being evaluated");
 });
 
-test("scheduled mutation client uses exact detached transports and rejects hostile graphs privately", async () => {
+test("scheduled mutation client sends exact transports and binds updates to the requested id", async () => {
     const updatePath = AdminDashboardRoutes.updateScheduledMessage.path.replace(
         ":id",
         encodeURIComponent(UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE.id)
     );
     const calls: unknown[][] = [];
-    const mutableCreated = structuredClone(SCHEDULED_MESSAGE_FIXTURE);
-    const mutableUpdated = structuredClone(UPDATED_SCHEDULED_MESSAGE_FIXTURE);
+    const createdResponse = structuredClone(SCHEDULED_MESSAGE_FIXTURE);
+    const updatedResponse = structuredClone(UPDATED_SCHEDULED_MESSAGE_FIXTURE);
     const client = createAdminContractClient(async (...args) => {
-        calls.push(args);
+        // Copy at call time: the real transports serialize the body then, too.
+        calls.push(structuredClone(args));
         const [method, path] = args;
-        if (method === AdminDashboardRoutes.createScheduledMessage.method) return mutableCreated;
+        if (method === AdminDashboardRoutes.createScheduledMessage.method) return createdResponse;
         if (method === AdminDashboardRoutes.updateScheduledMessage.method && path === updatePath) {
-            return mutableUpdated;
+            return updatedResponse;
         }
         throw new Error("unexpected scheduled-message transport call");
     });
@@ -4186,10 +4067,8 @@ test("scheduled mutation client uses exact detached transports and rejects hosti
     updateInput.text = "changed-after-call";
     const updated = await updatePending;
 
-    mutableCreated.text = "changed-after-return";
-    mutableUpdated.text = "changed-after-return";
-    assertDetachedEqual(created, SCHEDULED_MESSAGE_FIXTURE);
-    assertDetachedEqual(updated, UPDATED_SCHEDULED_MESSAGE_FIXTURE);
+    assert.deepEqual(created, SCHEDULED_MESSAGE_FIXTURE);
+    assert.deepEqual(updated, UPDATED_SCHEDULED_MESSAGE_FIXTURE);
     assertPlainDataEqual(
         calls,
         [
@@ -4204,7 +4083,7 @@ test("scheduled mutation client uses exact detached transports and rejects hosti
                 { text: UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE.text }
             ]
         ],
-        "create sends a detached body and update keeps its id in the URL only"
+        "create sends its body as it was at call time and update keeps its id in the URL only"
     );
 
     const mismatched = {
@@ -4217,192 +4096,22 @@ test("scheduled mutation client uses exact detached transports and rejects hosti
     assert.ok(mismatch instanceof AdminContractViolationError);
     assert.equal(mismatch.operation, "update-scheduled-message");
 
-    const invalidInputs: ReadonlyArray<
-        readonly [
-            string,
-            (candidate: ReturnType<typeof createAdminContractClient>, input: never) => Promise<unknown>,
-            unknown
-        ]
-    > = [
-        [
-            "create-scheduled-message",
-            (candidate, input) => candidate.createScheduledMessage(input),
-            { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, privateCanary: "PRIVATE_CREATE_INPUT" }
-        ],
-        [
-            "create-scheduled-message",
-            (candidate, input) => candidate.createScheduledMessage(input),
-            { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, payload: { chatGuid: "legacy" } }
-        ],
-        [
-            "create-scheduled-message",
-            (candidate, input) => candidate.createScheduledMessage(input),
-            { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, scheduledFor: "1800000000000" }
-        ],
-        [
-            "create-scheduled-message",
-            (candidate, input) => candidate.createScheduledMessage(input),
-            { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, schedule: { type: "once", interval: 2 } }
-        ],
-        [
-            "create-scheduled-message",
-            (candidate, input) => candidate.createScheduledMessage(input),
-            { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, attachmentName: "only-name.bin" }
-        ],
-        [
-            "update-scheduled-message",
-            (candidate, input) => candidate.updateScheduledMessage(input),
-            { ...UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, id: "." }
-        ],
-        [
-            "update-scheduled-message",
-            (candidate, input) => candidate.updateScheduledMessage(input),
-            { ...UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, message: "legacy browser field" }
-        ],
-        [
-            "update-scheduled-message",
-            (candidate, input) => candidate.updateScheduledMessage(input),
-            { ...UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, attachmentName: null }
-        ],
-        [
-            "update-scheduled-message",
-            (candidate, input) => candidate.updateScheduledMessage(input),
-            { ...UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, method: "apple-script", partIndex: 0 }
-        ]
-    ];
-    for (const [operation, invoke, input] of invalidInputs) {
-        let transportCalls = 0;
-        const error = await invoke(
-            createAdminContractClient(async () => {
-                transportCalls += 1;
-                return SCHEDULED_MESSAGE_FIXTURE;
-            }),
-            input as never
-        ).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, `${operation} input`);
-        assert.equal(error.message, `The server returned an invalid response for ${operation} input`);
-        assert.doesNotMatch(error.message, /PRIVATE_CREATE_INPUT|legacy browser field/);
-        assert.equal(transportCalls, 0, `${operation} rejects invalid input before transport`);
-    }
-
-    let inputGetterReads = 0;
-    const accessorCreateInput = { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE };
-    Object.defineProperty(accessorCreateInput, "chatGuid", {
-        enumerable: true,
-        get() {
-            inputGetterReads += 1;
-            return "PRIVATE_SCHEDULED_INPUT_ACCESSOR";
-        }
-    });
-    const nonEnumerableCreateInput = { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE };
-    Object.defineProperty(nonEnumerableCreateInput, "privateCanary", { value: true, enumerable: false });
-    const symbolCreateInput = {
-        ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE,
-        [Symbol("PRIVATE_SCHEDULED_INPUT_SYMBOL")]: true
-    };
-    const customPrototypeCreateInput = Object.assign(
-        Object.create({ privateCanary: true }),
-        CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE
-    );
-    for (const hostileInput of [
-        accessorCreateInput,
-        new Proxy(
-            { ...CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_SCHEDULED_INPUT_PROXY");
-                }
-            }
-        ),
-        nonEnumerableCreateInput,
-        symbolCreateInput,
-        customPrototypeCreateInput
-    ]) {
-        let transportCalls = 0;
-        const error = await createAdminContractClient(async () => {
-            transportCalls += 1;
-            return SCHEDULED_MESSAGE_FIXTURE;
-        })
-            .createScheduledMessage(hostileInput as never)
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "create-scheduled-message input");
-        assert.equal(transportCalls, 0);
-    }
-    assert.equal(inputGetterReads, 0, "input accessors are rejected without being evaluated");
-
-    const accessorUpdateInput = { ...UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE };
-    Object.defineProperty(accessorUpdateInput, "text", {
-        enumerable: true,
-        get() {
-            inputGetterReads += 1;
-            return "PRIVATE_SCHEDULED_UPDATE_ACCESSOR";
-        }
-    });
-    let updateTransportCalls = 0;
-    const accessorUpdateError = await createAdminContractClient(async () => {
-        updateTransportCalls += 1;
-        return UPDATED_SCHEDULED_MESSAGE_FIXTURE;
+    // URL parsing resolves "." away, so this update would go to PUT /api/v1/scheduled-message/ and could
+    // not name the message. The browser refuses it before sending.
+    let transportCalls = 0;
+    const unsafeId = await createAdminContractClient(async () => {
+        transportCalls += 1;
+        return SCHEDULED_MESSAGE_FIXTURE;
     })
-        .updateScheduledMessage(accessorUpdateInput as never)
+        .updateScheduledMessage({ ...UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE, id: "." })
         .catch(reason => reason as Error);
-    assert.ok(accessorUpdateError instanceof AdminContractViolationError);
-    assert.equal(accessorUpdateError.operation, "update-scheduled-message input");
-    assert.equal(inputGetterReads, 0);
-    assert.equal(updateTransportCalls, 0);
-
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({}, "id", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return SCHEDULED_MESSAGE_FIXTURE.id;
-        }
-    });
-    const nonEnumerableOutput = { ...SCHEDULED_MESSAGE_FIXTURE };
-    Object.defineProperty(nonEnumerableOutput, "privateCanary", { value: true, enumerable: false });
-    const symbolOutput = {
-        ...SCHEDULED_MESSAGE_FIXTURE,
-        [Symbol("PRIVATE_SCHEDULED_OUTPUT_SYMBOL")]: true
-    };
-    const customPrototypeOutput = Object.assign(Object.create({ privateCanary: true }), SCHEDULED_MESSAGE_FIXTURE);
-    for (const output of [
-        accessorOutput,
-        new Proxy(
-            { ...SCHEDULED_MESSAGE_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_SCHEDULED_OUTPUT_PROXY");
-                }
-            }
-        ),
-        nonEnumerableOutput,
-        symbolOutput,
-        customPrototypeOutput
-    ]) {
-        for (const [operation, invoke] of [
-            [
-                "create-scheduled-message",
-                (candidate: ReturnType<typeof createAdminContractClient>) =>
-                    candidate.createScheduledMessage(CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE)
-            ],
-            [
-                "update-scheduled-message",
-                (candidate: ReturnType<typeof createAdminContractClient>) =>
-                    candidate.updateScheduledMessage(UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE)
-            ]
-        ] as const) {
-            const error = await invoke(createAdminContractClient(async () => output)).catch(reason => reason as Error);
-            assert.ok(error instanceof AdminContractViolationError);
-            assert.equal(error.operation, operation);
-            assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-        }
-    }
-    assert.equal(outputGetterReads, 0, "output accessors are rejected without being evaluated");
+    assert.ok(unsafeId instanceof AdminContractViolationError);
+    assert.equal(unsafeId.operation, "update-scheduled-message input");
+    assert.equal(unsafeId.message, "The server returned an invalid response for update-scheduled-message input");
+    assert.equal(transportCalls, 0, "update-scheduled-message rejects an unsafe id before transport");
 });
 
-test("scheduled deletion keeps legacy server inputs while the browser boundary is exact and detached", async () => {
+test("scheduled deletion keeps legacy server inputs and the browser rejects unsafe item ids", async () => {
     assert.deepEqual(AdminDashboardRoutes.deleteScheduledMessage, {
         name: "delete-scheduled-message",
         method: "DELETE",
@@ -4458,21 +4167,19 @@ test("scheduled deletion keeps legacy server inputs while the browser boundary i
     );
 
     const calls: unknown[][] = [];
-    const mutableSingle: { removed: boolean } = { removed: true };
-    const mutableAll = { removed: 2 };
+    const singleResponse = { removed: true };
+    const allResponse = { removed: 2 };
     const client = createAdminContractClient(async (...args) => {
-        calls.push(args);
-        return args[1] === AdminDashboardRoutes.deleteAllScheduledMessages.path ? mutableAll : mutableSingle;
+        calls.push(structuredClone(args));
+        return args[1] === AdminDashboardRoutes.deleteAllScheduledMessages.path ? allResponse : singleResponse;
     });
     const input = { ...DELETE_SCHEDULED_MESSAGE_INPUT_FIXTURE, id };
     const singlePending = client.deleteScheduledMessage(input);
     input.id = "changed-after-call";
     const single = await singlePending;
-    mutableSingle.removed = false;
     const all = await client.deleteAllScheduledMessages();
-    mutableAll.removed = 9;
-    assertDetachedEqual(single, DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE);
-    assertDetachedEqual(all, DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
+    assert.deepEqual(single, DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE);
+    assert.deepEqual(all, DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
     assert.deepEqual(
         calls,
         [
@@ -4488,42 +4195,11 @@ test("scheduled deletion keeps legacy server inputs while the browser boundary i
         "both DELETE transports use exactly two arguments and encode the item id once"
     );
 
-    const customPrototypeInput = Object.assign(
-        Object.create({ inheritedCanary: "PRIVATE_SCHEDULED_DELETE_PROTOTYPE_CANARY" }),
-        { id: "valid" }
-    );
-    const symbolInput = {
-        id: "valid",
-        [Symbol("PRIVATE_SCHEDULED_DELETE_SYMBOL_CANARY")]: true
-    };
-    const nonEnumerableInput = { id: "valid" };
-    Object.defineProperty(nonEnumerableInput, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_SCHEDULED_DELETE_NONENUMERABLE_CANARY"
-    });
-    const sparseInput: unknown[] = [];
-    sparseInput[1] = { id: "valid" };
-    for (const invalidInput of [
-        {},
-        { id: "" },
-        { id: "." },
-        { id: ".." },
-        { id: "\uD800" },
-        { id: 42 },
-        { id: "valid", privateCanary: "PRIVATE_SCHEDULED_DELETE_INPUT_CANARY" },
-        customPrototypeInput,
-        symbolInput,
-        nonEnumerableInput,
-        sparseInput,
-        new Proxy(
-            { id: "valid" },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_SCHEDULED_DELETE_PROXY_CANARY");
-                }
-            }
-        )
-    ]) {
+    // An empty or dot-segment id cannot name a message in a URL: "" and "." both give
+    // /api/v1/scheduled-message/, which the daemon routes to the single-message route with an empty id
+    // (a 400 that deletes nothing), and ".." gives /api/v1/, which has no route (a 404). So the browser
+    // refuses unsafe ids before sending.
+    for (const invalidInput of [{}, { id: "" }, { id: "." }, { id: ".." }, { id: "\uD800" }, { id: 42 }]) {
         let transportCalls = 0;
         const error = await createAdminContractClient(async () => {
             transportCalls += 1;
@@ -4534,122 +4210,25 @@ test("scheduled deletion keeps legacy server inputs while the browser boundary i
         assert.ok(error instanceof AdminContractViolationError);
         assert.equal(error.operation, "delete-scheduled-message input");
         assert.equal(error.message, "The server returned an invalid response for delete-scheduled-message input");
-        assert.equal(error.message.includes("PRIVATE_SCHEDULED_DELETE"), false);
         assert.equal(transportCalls, 0);
-    }
-
-    let getterReads = 0;
-    const accessorInput = Object.defineProperty({}, "id", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_SCHEDULED_DELETE_ACCESSOR_CANARY";
-        }
-    });
-    let transportCalls = 0;
-    const accessorError = await createAdminContractClient(async () => {
-        transportCalls += 1;
-        return DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE;
-    })
-        .deleteScheduledMessage(accessorInput as never)
-        .catch(reason => reason as Error);
-    assert.ok(accessorError instanceof AdminContractViolationError);
-    assert.equal(accessorError.operation, "delete-scheduled-message input");
-    assert.equal(accessorError.message, "The server returned an invalid response for delete-scheduled-message input");
-    assert.equal(getterReads, 0);
-    assert.equal(transportCalls, 0);
-
-    for (const [invoke, operation, removed] of [
-        [
-            (candidate: ReturnType<typeof createAdminContractClient>) =>
-                candidate.deleteScheduledMessage({ id: "valid" }),
-            "delete-scheduled-message",
-            true
-        ],
-        [
-            (candidate: ReturnType<typeof createAdminContractClient>) => candidate.deleteAllScheduledMessages(),
-            "delete-scheduled-messages",
-            2
-        ]
-    ] as const) {
-        const error = await invoke(
-            createAdminContractClient(async () => ({
-                removed,
-                privateCanary: "PRIVATE_SCHEDULED_DELETE_OUTPUT_CANARY"
-            }))
-        ).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, operation);
-        assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-        assert.equal(error.message.includes("PRIVATE_SCHEDULED_DELETE"), false);
-
-        let outputGetterReads = 0;
-        const accessorOutput = Object.defineProperty({}, "removed", {
-            enumerable: true,
-            get() {
-                outputGetterReads += 1;
-                return removed;
-            }
-        });
-        const customPrototypeOutput = Object.assign(
-            Object.create({ privateCanary: "PRIVATE_SCHEDULED_DELETE_OUTPUT_PROTOTYPE_CANARY" }),
-            { removed }
-        );
-        const symbolOutput = {
-            removed,
-            [Symbol("PRIVATE_SCHEDULED_DELETE_OUTPUT_SYMBOL_CANARY")]: true
-        };
-        const nonEnumerableOutput = { removed };
-        Object.defineProperty(nonEnumerableOutput, "privateCanary", {
-            enumerable: false,
-            value: "PRIVATE_SCHEDULED_DELETE_OUTPUT_NONENUMERABLE_CANARY"
-        });
-        const sparseOutput: unknown[] = [];
-        sparseOutput[1] = { removed };
-        for (const hostileOutput of [
-            accessorOutput,
-            customPrototypeOutput,
-            symbolOutput,
-            nonEnumerableOutput,
-            sparseOutput,
-            new Proxy(
-                { removed },
-                {
-                    ownKeys() {
-                        throw new Error("PRIVATE_SCHEDULED_DELETE_OUTPUT_PROXY_CANARY");
-                    }
-                }
-            )
-        ]) {
-            const hostileError = await invoke(createAdminContractClient(async () => hostileOutput)).catch(
-                reason => reason as Error
-            );
-            assert.ok(hostileError instanceof AdminContractViolationError);
-            assert.equal(hostileError.operation, operation);
-            assert.equal(hostileError.message, `The server returned an invalid response for ${operation}`);
-            assert.equal(hostileError.message.includes("PRIVATE_SCHEDULED_DELETE"), false);
-        }
-        assert.equal(outputGetterReads, 0, "output accessors are rejected without being evaluated");
     }
 });
 
-test("webhook deletion uses path-safe ids and exact detached two-argument transport", async () => {
+test("webhook deletion uses path-safe ids and exact two-argument transport", async () => {
     const acceptedIds = ["x", "AZaz09._~-", "legacy.webhook_~-42", "x".repeat(256)];
     for (const id of acceptedIds) {
         assert.equal(isWebhookDeletionId(id), true);
         assert.deepEqual(DeleteWebhookInputSchema.parse({ id }), { id });
         const calls: unknown[][] = [];
-        const mutableResult: { removed: boolean } = { removed: true };
         const client = createAdminContractClient(async (...args) => {
-            calls.push(args);
-            return mutableResult;
+            calls.push(structuredClone(args));
+            return { removed: true };
         });
         const input = { id };
         const pending = client.deleteWebhook(input);
         input.id = "changed-after-call";
         const result = await pending;
-        mutableResult.removed = false;
-        assertDetachedEqual(result, DELETE_WEBHOOK_SUCCESS_FIXTURE);
+        assert.deepEqual(result, DELETE_WEBHOOK_SUCCESS_FIXTURE);
         assert.deepEqual(calls, [
             [
                 AdminDashboardOperations.deleteWebhook.method,
@@ -4669,8 +4248,7 @@ test("webhook deletion uses path-safe ids and exact detached two-argument transp
         { id: "legacy webhook" },
         { id: "café" },
         { id: "\uD800" },
-        { id: 42 },
-        { id: "valid", privateCanary: "PRIVATE_WEBHOOK_DELETE_INPUT_CANARY" }
+        { id: 42 }
     ];
     for (const input of invalidInputs) {
         if (Object.keys(input).length === 1 && "id" in input) {
@@ -4686,10 +4264,10 @@ test("webhook deletion uses path-safe ids and exact detached two-argument transp
             .catch(reason => reason as Error);
         assert.ok(error instanceof AdminContractViolationError);
         assert.equal(error.operation, "delete-webhook input");
-        assert.doesNotMatch(error.message, /PRIVATE_WEBHOOK_DELETE/);
         assert.equal(transportCalls, 0, "invalid ids are rejected before transport");
     }
 
+    // The daemon's own output check refuses these answers, so they never reach the browser.
     for (const result of [
         {},
         { removed: false },
@@ -4697,78 +4275,7 @@ test("webhook deletion uses path-safe ids and exact detached two-argument transp
         { removed: true, privateCanary: "PRIVATE_WEBHOOK_DELETE_OUTPUT_CANARY" }
     ]) {
         assert.equal(DeleteWebhookResultSchema.safeParse(result).success, false);
-        const error = await createAdminContractClient(async () => result)
-            .deleteWebhook({ id: "valid" })
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "delete-webhook");
-        assert.doesNotMatch(error.message, /PRIVATE_WEBHOOK_DELETE/);
     }
-
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({}, "removed", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return true;
-        }
-    });
-    const nonEnumerableOutput = { ...DELETE_WEBHOOK_SUCCESS_FIXTURE };
-    Object.defineProperty(nonEnumerableOutput, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_WEBHOOK_DELETE_NONENUMERABLE_CANARY"
-    });
-    const symbolOutput = {
-        ...DELETE_WEBHOOK_SUCCESS_FIXTURE,
-        [Symbol("PRIVATE_WEBHOOK_DELETE_SYMBOL_CANARY")]: true
-    };
-    const customPrototypeOutput = Object.assign(
-        Object.create({ privateCanary: "PRIVATE_WEBHOOK_DELETE_PROTOTYPE_CANARY" }),
-        DELETE_WEBHOOK_SUCCESS_FIXTURE
-    );
-    for (const result of [
-        accessorOutput,
-        new Proxy(
-            { ...DELETE_WEBHOOK_SUCCESS_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_WEBHOOK_DELETE_PROXY_CANARY");
-                }
-            }
-        ),
-        customPrototypeOutput,
-        symbolOutput,
-        nonEnumerableOutput
-    ]) {
-        const error = await createAdminContractClient(async () => result)
-            .deleteWebhook({ id: "valid" })
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "delete-webhook");
-        assert.equal(error.message, "The server returned an invalid response for delete-webhook");
-        assert.doesNotMatch(error.message, /PRIVATE_WEBHOOK_DELETE/);
-    }
-    assert.equal(outputGetterReads, 0, "the browser boundary rejects output accessors without evaluating them");
-
-    let getterReads = 0;
-    const accessorInput = Object.defineProperty({}, "id", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_WEBHOOK_DELETE_ACCESSOR_CANARY";
-        }
-    });
-    let transportCalls = 0;
-    const error = await createAdminContractClient(async () => {
-        transportCalls += 1;
-        return DELETE_WEBHOOK_SUCCESS_FIXTURE;
-    })
-        .deleteWebhook(accessorInput as never)
-        .catch(reason => reason as Error);
-    assert.ok(error instanceof AdminContractViolationError);
-    assert.equal(error.operation, "delete-webhook input");
-    assert.equal(getterReads, 0, "the browser boundary rejects accessors without evaluating them");
-    assert.equal(transportCalls, 0);
 });
 
 test("shared webhook CRUD schemas keep registration strict while legacy output stays repairable", () => {
@@ -4848,18 +4355,19 @@ test("shared webhook CRUD schemas keep registration strict while legacy output s
     assert.equal(WebhookResultSchema.safeParse({ ...legacy, secret: "PRIVATE_WEBHOOK_SECRET" }).success, false);
 });
 
-test("browser webhook CRUD uses exact detached transports and rejects hostile graphs privately", async () => {
+test("browser webhook CRUD sends exact transports and binds updates to the requested id", async () => {
     const calls: unknown[][] = [];
-    const mutableList = structuredClone(LIST_WEBHOOKS_SUCCESS_FIXTURE);
-    const mutableCreated = structuredClone(WEBHOOK_FIXTURE);
-    const mutableUpdated = structuredClone(UPDATED_WEBHOOK_FIXTURE);
+    const listResponse = structuredClone(LIST_WEBHOOKS_SUCCESS_FIXTURE);
+    const createdResponse = structuredClone(WEBHOOK_FIXTURE);
+    const updatedResponse = structuredClone(UPDATED_WEBHOOK_FIXTURE);
     const client = createAdminContractClient(async (...args) => {
-        calls.push(args);
+        // Copy at call time: the real transports serialize the body then, too.
+        calls.push(structuredClone(args));
         const [method, path] = args;
-        if (method === "GET") return mutableList;
-        if (method === "POST") return mutableCreated;
+        if (method === "GET") return listResponse;
+        if (method === "POST") return createdResponse;
         if (method === "PUT" && path === `/api/v1/webhook/${encodeURIComponent(WEBHOOK_FIXTURE.id)}`) {
-            return mutableUpdated;
+            return updatedResponse;
         }
         throw new Error("unexpected webhook transport call");
     });
@@ -4874,12 +4382,9 @@ test("browser webhook CRUD uses exact detached transports and rejects hostile gr
     const updated = await updatePending;
     const listed = await client.listWebhooks();
 
-    mutableCreated.events.push("changed-after-return");
-    mutableUpdated.events.push("changed-after-return");
-    mutableList.webhooks[0]!.events.push("changed-after-return");
-    assertDetachedEqual(created, WEBHOOK_FIXTURE);
-    assertDetachedEqual(updated, UPDATED_WEBHOOK_FIXTURE);
-    assertDetachedEqual(listed, LIST_WEBHOOKS_SUCCESS_FIXTURE);
+    assert.deepEqual(created, WEBHOOK_FIXTURE);
+    assert.deepEqual(updated, UPDATED_WEBHOOK_FIXTURE);
+    assert.deepEqual(listed, LIST_WEBHOOKS_SUCCESS_FIXTURE);
     assertPlainDataEqual(calls, [
         [
             AdminDashboardOperations.createWebhook.method,
@@ -4895,7 +4400,7 @@ test("browser webhook CRUD uses exact detached transports and rejects hostile gr
     ]);
 
     const legacy = { ...WEBHOOK_FIXTURE, url: "http://127.0.0.1/legacy" };
-    assertDetachedEqual(
+    assert.deepEqual(
         await createAdminContractClient(async () => legacy).createWebhook(CREATE_WEBHOOK_INPUT_FIXTURE),
         legacy
     );
@@ -4906,81 +4411,6 @@ test("browser webhook CRUD uses exact detached transports and rejects hostile gr
         .catch(reason => reason as Error);
     assert.ok(mismatch instanceof AdminContractViolationError);
     assert.equal(mismatch.operation, "update-webhook");
-
-    let getterReads = 0;
-    const accessorInput = Object.defineProperty({}, "url", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "https://hooks.example.com/private-canary";
-        }
-    });
-    const nonEnumerableInput = { ...CREATE_WEBHOOK_INPUT_FIXTURE };
-    Object.defineProperty(nonEnumerableInput, "privateCanary", { value: true, enumerable: false });
-    const symbolInput = { ...CREATE_WEBHOOK_INPUT_FIXTURE, [Symbol("PRIVATE_WEBHOOK_SYMBOL")]: true };
-    const customPrototypeInput = Object.assign(Object.create({ privateCanary: true }), CREATE_WEBHOOK_INPUT_FIXTURE);
-    for (const input of [
-        accessorInput,
-        new Proxy(
-            { ...CREATE_WEBHOOK_INPUT_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_PROXY_CANARY");
-                }
-            }
-        ),
-        nonEnumerableInput,
-        symbolInput,
-        customPrototypeInput
-    ]) {
-        let transportCalls = 0;
-        const error = await createAdminContractClient(async () => {
-            transportCalls += 1;
-            return WEBHOOK_FIXTURE;
-        })
-            .createWebhook(input as never)
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "create-webhook input");
-        assert.equal(error.message, "The server returned an invalid response for create-webhook input");
-        assert.equal(transportCalls, 0);
-    }
-    assert.equal(getterReads, 0);
-
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({}, "id", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return WEBHOOK_FIXTURE.id;
-        }
-    });
-    const nonEnumerableOutput = { ...WEBHOOK_FIXTURE };
-    Object.defineProperty(nonEnumerableOutput, "privateCanary", { value: true, enumerable: false });
-    const symbolOutput = { ...WEBHOOK_FIXTURE, [Symbol("PRIVATE_WEBHOOK_OUTPUT")]: true };
-    const customPrototypeOutput = Object.assign(Object.create({ privateCanary: true }), WEBHOOK_FIXTURE);
-    for (const output of [
-        accessorOutput,
-        new Proxy(
-            { ...WEBHOOK_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_OUTPUT_PROXY");
-                }
-            }
-        ),
-        nonEnumerableOutput,
-        symbolOutput,
-        customPrototypeOutput
-    ]) {
-        const error = await createAdminContractClient(async () => output)
-            .createWebhook(CREATE_WEBHOOK_INPUT_FIXTURE)
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "create-webhook");
-        assert.equal(error.message, "The server returned an invalid response for create-webhook");
-    }
-    assert.equal(outputGetterReads, 0);
 
     const synchronousFailure = new Error("synchronous webhook transport failure");
     const rejection = createAdminContractClient(() => {

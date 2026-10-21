@@ -616,6 +616,39 @@ describe("ScheduledMessagesLayout", () => {
         expect(showSuccessToast).not.toHaveBeenCalled();
     }, 15000);
 
+    test("loads a photo row the phone scheduled with the narrow-attachment method", async () => {
+        serverMessages = [{ ...makeMessages()[0], method: "narrow-attachment", attachmentName: "photo.jpg" }];
+        renderWithProviders(<ScheduledMessagesLayout />);
+
+        expect(await screen.findByText("Pending hello")).toBeInTheDocument();
+        expect(screen.getByText("narrow-attachment")).toBeInTheDocument();
+        expect(screen.getByText("Scheduled Messages (1)")).toBeInTheDocument();
+        expect(screen.queryByText("Scheduled messages could not be loaded. Try again.")).not.toBeInTheDocument();
+    });
+
+    test("editing a narrow-attachment row shows the daemon's refusal and keeps the row", async () => {
+        serverMessages = [{ ...makeMessages()[0], method: "narrow-attachment", attachmentName: "photo.jpg" }];
+        // The daemon refuses every edit of a narrow-attachment row with this 400.
+        updateFailure = new ApiError("scheduled attachments cannot be edited", 400, "invalid_scheduled_message");
+        renderWithProviders(<ScheduledMessagesLayout />);
+        await screen.findByText("Pending hello");
+        vi.mocked(showSuccessToast).mockClear();
+
+        await userEvent.click(screen.getByRole("button", { name: "Edit scheduled message Pending hello" }));
+        await userEvent.click(await screen.findByRole("button", { name: "Remove existing attachment photo.jpg" }));
+        await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "Could not save: scheduled attachments cannot be edited"
+        );
+        expect(screen.getByText("Pending hello")).toBeInTheDocument();
+        expect(screen.getByRole("dialog", { name: "Edit Scheduled Message" })).toBeInTheDocument();
+        expect(showErrorToast).toHaveBeenCalledWith({
+            description: "Could not update scheduled message: scheduled attachments cannot be edited"
+        });
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    }, 15000);
+
     test("deletes one row with its complete UUID", async () => {
         renderWithProviders(<ScheduledMessagesLayout />);
         await screen.findByText("Pending hello");
