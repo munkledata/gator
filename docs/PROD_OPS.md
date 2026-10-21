@@ -527,8 +527,15 @@ every later deploy, not a leftover.
 
 ## 1. Reopen watchdog
 
-> **Status on this host (2026-10-21):** not installed yet. Until it is, section 0's lines that name
-> it fail harmlessly. The 2026-07 `com.gator.watchdog` is disabled and not loaded.
+> **Status on this host (2026-10-21):** installed on 2026-10-21 and accepted by the drill below,
+> with Gator 2.0.27 (`f0c399eb`), macOS 27.0.1 and port 1235. Thresholds: two empty checks at least
+> 25 s apart, at most 3 reopens in 24 hours. `shasum -a 256`:
+> `e984148d3dd45e6b9406ecac9ba06e80b9c84b1b1111c13785b71b46534d03b1` for `gator-reopen.sh` and
+> `3011d2f875698a0ba5d27b7e729c086d67748ad499b6f7f680fef057cd7d25b1` for `com.gator.reopen.plist`.
+> Drill (UTC): Gator quit with `stop.sh` at 21:28:08; `gator=not-running` at 21:28:20;
+> `reopened; reopens-in-24h=1` at 21:28:51; `gator=healthy` at 21:29:21; then both pings, a test
+> message from the phone, and the counts reset. The install deleted the five files of the 2026-07
+> `com.gator.watchdog`. The 2.0.28 deploy (23:24 UTC) was the first to pause and resume it.
 
 **Why it exists:** Gator restarts its own background service when that service crashes (at most
 5 times a minute), but nothing reopens Gator itself. If Gator quits or crashes, or the Mac restarts,
