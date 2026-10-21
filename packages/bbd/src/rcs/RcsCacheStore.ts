@@ -63,7 +63,6 @@ export interface RcsCacheRetentionResult {
     dependentRowsRemoved: number;
     conversationsRemoved: number;
     remainingMessages: number;
-    generationRotated: boolean;
     failed: boolean;
 }
 
@@ -1064,15 +1063,11 @@ export class RcsCacheStore {
      * ordering by first-cache time evicted the newest messages. `ts_ms` is not used, because recent
      * rows can carry 1970 or 0 timestamps. Non-numeric ids fall back to first-cache time.
      *
-     * Attachments (including decryption keys), reactions, and journal rows are deleted with their
-     * message. The removed ids (no content) are remembered in `rcs_expired_messages`, so a sweep
-     * that reads them from the phone again does not store them again.
-     * Forward/backfill cursor tables deliberately survive: deleting them would make the
-     * reconciler re-download intentionally expired history. When journaled history is removed, the
-     * existing generation UUID rotates once to preserve an unambiguous reset boundary for any
-     * consumer of the journal API. That API is not currently exposed by a production route, so this
-     * is an internal consistency seam rather than a reset signal delivered to today's clients. At
-     * steady-state expiry it can rotate on each hourly cleanup pass that removes messages.
+     * Attachments (including decryption keys), reactions, and any ingest-journal rows an older build
+     * wrote are deleted with their message. The removed ids (no content) are remembered in
+     * `rcs_expired_messages`, so a sweep that reads them from the phone again does not store them
+     * again. Forward/backfill cursor tables deliberately survive: deleting them would make the
+     * reconciler re-download intentionally expired history.
      */
     runRetention(): RcsCacheRetentionResult {
         const empty = (failed: boolean): RcsCacheRetentionResult => ({
@@ -1082,7 +1077,6 @@ export class RcsCacheStore {
             dependentRowsRemoved: 0,
             conversationsRemoved: 0,
             remainingMessages: this.#safeMessageCount(),
-            generationRotated: false,
             failed
         });
         try {
@@ -1163,6 +1157,8 @@ export class RcsCacheStore {
                         .run();
 
                     let dependentRowsRemoved = 0;
+                    // rcs_ingest_log is no longer written; this deletes rows an older build wrote,
+                    // together with their message.
                     for (const sql of [
                         "DELETE FROM rcs_attachments WHERE message_id IN (SELECT msg_id FROM rcs_retention_pruned)",
                         "DELETE FROM rcs_reactions WHERE message_id IN (SELECT msg_id FROM rcs_retention_pruned)",
@@ -1174,34 +1170,13 @@ export class RcsCacheStore {
                         .prepare("DELETE FROM rcs_messages WHERE id IN (SELECT msg_id FROM rcs_retention_pruned)")
                         .run();
 
-                    // Clean historical orphans left by older builds, even when this pass selected no
-                    // message. If an unreadable journal row disappears, rotate the internal generation
-                    // so any journal consumer can detect that its sequence cursor spans a retention gap.
+                    // Clean historical orphans left by older builds, even when this pass selected no message.
                     for (const sql of [
                         "DELETE FROM rcs_attachments WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_attachments.message_id)",
                         "DELETE FROM rcs_reactions WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_reactions.message_id)"
                     ]) {
                         dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
                     }
-                    const invalidJournalRemoved = this.#sqlite
-                        .prepare(
-                            `DELETE FROM rcs_ingest_log
-                         WHERE typeof(msg_id) <> 'text'
-                            OR msg_id = ''
-                            OR typeof(seq) <> 'integer'
-                            OR seq < 1
-                            OR seq > ?
-                            OR NOT EXISTS (
-                                SELECT 1 FROM rcs_messages AS message
-                                WHERE typeof(message.id) = 'text'
-                                  AND message.id <> ''
-                                  AND typeof(message.conv_id) = 'text'
-                                  AND message.conv_id <> ''
-                                  AND message.id = rcs_ingest_log.msg_id
-                            )`
-                        )
-                        .run(Number.MAX_SAFE_INTEGER).changes;
-                    dependentRowsRemoved += invalidJournalRemoved;
 
                     const conversationsRemoved = this.#sqlite
                         .prepare(
@@ -1219,12 +1194,6 @@ export class RcsCacheStore {
                            )`
                         )
                         .run(cutoff).changes;
-                    const generationRotated = messagesRemoved > 0 || invalidJournalRemoved > 0;
-                    if (generationRotated) {
-                        this.#sqlite
-                            .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)")
-                            .run(randomUUID());
-                    }
                     const remainingMessages = this.#safeMessageCount();
                     return {
                         ageRemoved,
@@ -1233,7 +1202,6 @@ export class RcsCacheStore {
                         dependentRowsRemoved,
                         conversationsRemoved,
                         remainingMessages,
-                        generationRotated,
                         failed: false
                     };
                 })

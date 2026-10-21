@@ -1782,12 +1782,15 @@ test("rcs.db keeps the rows older Gator builds read: new file, reopen, retention
         store = new RcsCacheStore(dbPath, options);
         store.close();
         assert.deepEqual(snapshot(), before, "opening a file an older build wrote changes nothing");
+        const generationBefore = readJournalState(dbPath).generation;
         store = new RcsCacheStore(dbPath, options);
         now = 2_000;
         assert.equal(store.runRetention().messagesRemoved, 1);
         store.close();
         assertOlderBuildsCanOpen(dbPath);
-        assert.deepEqual(readJournalState(dbPath).rows, [], "the journal row went with its message");
+        const afterRetention = readJournalState(dbPath);
+        assert.deepEqual(afterRetention.rows, [], "the journal row went with its message");
+        assert.equal(afterRetention.generation, generationBefore, "retention keeps the generation");
 
         // 4. Unpair, then a message from the next pairing.
         store = new RcsCacheStore(dbPath, options);
@@ -2955,7 +2958,6 @@ test(
                 dependentRowsRemoved: 0,
                 conversationsRemoved: 0,
                 remainingMessages: 0,
-                generationRotated: false,
                 failed: true
             });
             assert.equal(immediateCalls, 2, "startup and retention each reserve the write lock up front");
@@ -3041,7 +3043,6 @@ test("RCS retention applies strict age then count limits and removes sensitive d
             dependentRowsRemoved: 6,
             conversationsRemoved: 1,
             remainingMessages: 2,
-            generationRotated: true,
             failed: false
         });
         assert.deepEqual(
@@ -3053,7 +3054,7 @@ test("RCS retention applies strict age then count limits and removes sensitive d
         assert.equal(store.getAttachment("m2", "media-m2"), undefined);
         assert.deepEqual(store.getReactions("m1"), []);
         const journal = readJournalState(dbPath);
-        assert.notEqual(journal.generation, generationBefore, "retention rotates the internal journal generation once");
+        assert.equal(journal.generation, generationBefore, "retention keeps the generation");
         assert.equal(journal.seq, "4", "the sequence head remains monotonic across retention");
         assert.deepEqual(journal.rows, [
             { msgId: "m3", seq: 3 },
@@ -3070,7 +3071,7 @@ test("RCS retention applies strict age then count limits and removes sensitive d
 
         const stableGeneration = readJournalState(dbPath).generation;
         assert.equal(store.runRetention().messagesRemoved, 0);
-        assert.equal(readJournalState(dbPath).generation, stableGeneration, "a no-op pass does not invalidate cursors");
+        assert.equal(readJournalState(dbPath).generation, stableGeneration, "a no-op pass keeps the generation");
 
         const persisted = fs
             .readdirSync(dir)
@@ -3160,7 +3161,6 @@ test("RCS retention truncates the WAL when only an old empty conversation is rem
             dependentRowsRemoved: 0,
             conversationsRemoved: 1,
             remainingMessages: 0,
-            generationRotated: false,
             failed: false
         });
         assert.equal(fs.existsSync(walPath) ? fs.statSync(walPath).size : 0, 0);
