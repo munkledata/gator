@@ -537,6 +537,51 @@ test("concurrency: a second runNow while one is in flight reports already-runnin
     }
 });
 
+test("status events: 'mounting' comes before runNow answers, a refused start sends nothing, and each run ends with one terminal event", async () => {
+    // The dashboard's Message Backup field applies these events as they arrive and relies on this order.
+    const f = makeFixture();
+    try {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => (release = resolve));
+        const makeMounter = (s: MessageBackupSettings): Mounter => ({
+            async prepare(): Promise<MountHandle> {
+                await gate;
+                return new FolderMounter(s.folderPath).prepare();
+            }
+        });
+        const { service, events } = makeService(f, { makeMounter });
+
+        const first = await service.runNow("manual");
+        assert.equal(first.started, true);
+        assertPlainDataEqual(
+            events.map(e => e.data),
+            [{ state: "running", phase: "mounting", runId: first.runId, trigger: "manual" }]
+        );
+
+        const refused = await service.runNow("manual");
+        assert.equal(refused.alreadyRunning, true);
+        assert.equal(refused.runId, first.runId);
+        assert.equal(events.length, 1);
+
+        release();
+        await first.completion;
+        const second = await service.runNow("manual");
+        assert.equal(second.started, true);
+        await second.completion;
+
+        const firstEvents = events.filter(e => e.data.runId === first.runId);
+        const secondEvents = events.filter(e => e.data.runId === second.runId);
+        assert.deepEqual(events, [...firstEvents, ...secondEvents]);
+        for (const own of [firstEvents, secondEvents]) {
+            assert.equal(own[0]!.data.phase, "mounting");
+            assert.equal(own.filter(e => e.data.state !== "running").length, 1);
+            assert.notEqual(own.at(-1)!.data.state, "running");
+        }
+    } finally {
+        f.cleanup();
+    }
+});
+
 test("concurrency: a connection test owns the mount lifecycle and blocks backup start until cleanup", async () => {
     const f = makeFixture();
     try {
