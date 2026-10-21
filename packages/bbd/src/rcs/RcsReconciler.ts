@@ -1238,7 +1238,7 @@ export class RcsReconciler implements Service {
         return { recovered, complete: outcome === "clean" };
     }
 
-    /** Store one swept message + its reactions, fan it out, and journal it. */
+    /** Store one swept message and its reactions, then fan it out. */
     #ingest(
         m: RcsSidecarMessage,
         generation: number,
@@ -1264,7 +1264,6 @@ export class RcsReconciler implements Service {
                 this.#deps.cache.replaceReactions(m.messageID, m.reactions);
             }
             if (res.isNew || res.changed) {
-                this.#deps.cache.bumpIngestSeq(m.messageID);
                 this.#deps.onRecovered?.(m, res.isNew);
             }
             // DELIBERATELY NO advanceWatermark HERE, and none on the live path either: one message

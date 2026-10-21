@@ -616,7 +616,6 @@ test("RcsReconciler rejects malformed reactions before recovery persistence", as
         await h.rec.tick();
         assert.equal(h.store.getMessage("500"), undefined, "an invalid later reaction cannot commit the core message");
         assert.deepEqual(h.store.getReactions("500"), []);
-        assert.deepEqual(h.store.listIngestedSince(0), []);
         assert.deepEqual(h.recovered, []);
         assert.deepEqual(h.prefetched, []);
         assert.equal(h.store.getSyncState("c1")?.outcome, "error", "the message remains retryable");
@@ -630,13 +629,80 @@ test("RcsReconciler rejects malformed reactions before recovery persistence", as
         await h.rec.tick();
         assert.equal(h.store.getMessage("500")?.text, "body 500");
         assert.deepEqual(h.store.getReactions("500"), [{ emoji: "👍", sender: "+15550001" }]);
-        assert.deepEqual(
-            h.store.listIngestedSince(0).map(row => row.msgId),
-            ["500"]
-        );
         assert.deepEqual(h.recovered, [{ id: "500", isNew: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH }]);
         assert.deepEqual(h.prefetched, ["500:media-500"]);
         assert.equal(pageCalls, 2);
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("RcsReconciler: a journal write that would fail no longer fails a sweep or hides a recovered message", async () => {
+    const capture = captureLogger();
+    const h = harness({
+        logger: capture.logger,
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "500")],
+            "folder=archive": [],
+            "/conversations/c1/messages": {
+                messages: [
+                    message("500", "c1", {
+                        attachments: [
+                            {
+                                mediaID: "media-500",
+                                mimeType: "image/jpeg",
+                                fileName: "photo.jpg",
+                                decryptionKey: "a2V5"
+                            }
+                        ]
+                    })
+                ]
+            }
+        }
+    });
+    let dbPath = "";
+    let seqBefore: unknown;
+    try {
+        // Refuse every write to the journal, as a full disk would. Triggers, not a stubbed method,
+        // so the test also catches any other code path that writes the journal.
+        await h.restart(closedDbPath => {
+            dbPath = closedDbPath;
+            const raw = new Database(closedDbPath);
+            try {
+                seqBefore = raw.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").pluck().get();
+                raw.exec(
+                    `CREATE TRIGGER refuse_journal_insert BEFORE INSERT ON rcs_ingest_log
+                     BEGIN SELECT RAISE(ABORT, 'journal write refused'); END;
+                     CREATE TRIGGER refuse_journal_update BEFORE UPDATE ON rcs_ingest_log
+                     BEGIN SELECT RAISE(ABORT, 'journal write refused'); END;`
+                );
+            } finally {
+                raw.close();
+            }
+        });
+        assert.equal(seqBefore, "0");
+
+        await h.rec.tick();
+        const state = h.store.getSyncState("c1");
+        assert.equal(state?.outcome, "clean", "the journal cannot fail the sweep");
+        assert.equal(state?.hwMsgId, 500);
+        assert.deepEqual(h.recovered, [{ id: "500", isNew: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH }]);
+        assert.deepEqual(h.prefetched, ["500:media-500"]);
+        assert.equal(JSON.stringify(capture.calls).includes("sweep failed"), false);
+
+        const raw = new Database(dbPath, { readonly: true });
+        try {
+            assert.equal(raw.prepare("SELECT COUNT(*) FROM rcs_ingest_log").pluck().get(), 0);
+            assert.equal(raw.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").pluck().get(), seqBefore);
+            assert.deepEqual(
+                raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name").pluck().all(),
+                ["refuse_journal_insert", "refuse_journal_update"],
+                "the sweep ran on the guarded file, not on a replacement from a phone-epoch reset"
+            );
+        } finally {
+            raw.close();
+        }
     } finally {
         h.cleanup();
     }
