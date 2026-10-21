@@ -78,6 +78,16 @@ async function activate(page: Page, target: Locator, key: "Enter" | "Space" = "E
     await page.keyboard.press(key);
 }
 
+async function pressEscapeInPopover(page: Page, popover: Locator): Promise<void> {
+    // Mantine popovers trap focus: the theme turns this on (src/theme.ts), and menus do it by
+    // default. The trap moves focus into an opened popover on a zero-delay timer, and only the
+    // popover listens for Escape. Its text can already count as visible before that timer runs; an
+    // Escape sent then reaches the opener, and the popover stays open. A person's next key comes
+    // long after the timer, so wait until focus is on or inside the popover.
+    await expect.poll(() => popover.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.keyboard.press("Escape");
+}
+
 async function chooseNativeOption(page: Page, select: Locator, uniqueInitial: string): Promise<void> {
     // Native selects use platform UI. On macOS, a bare arrow key can open the picker without
     // changing its value. Unique-initial typeahead makes the browser choose the exact option and
@@ -192,7 +202,7 @@ test("connection help and server-password actions have real keyboard outcomes", 
     await activate(page, connectionHelp, "Enter");
     const helpDialog = page.getByRole("dialog", { name: "About connection settings" });
     await expect(helpDialog).toContainText("These settings will determine how your clients will connect to the server");
-    await page.keyboard.press("Escape");
+    await pressEscapeInPopover(page, helpDialog);
     await expect(helpDialog).toBeHidden();
     await expect(connectionHelp).toBeFocused();
 
@@ -867,7 +877,7 @@ test("all Settings help popovers and retired Private API state work by keyboard"
         await activate(page, opener, index % 2 === 0 ? "Enter" : "Space");
         const solution = page.getByText(item.solution);
         await expect(solution).toBeVisible();
-        await page.keyboard.press("Escape");
+        await pressEscapeInPopover(page, page.getByRole("dialog", { name: item.name }));
         await expect(solution).toBeHidden();
         await expect(opener).toBeFocused();
     }
@@ -878,7 +888,7 @@ test("all Settings help popovers and retired Private API state work by keyboard"
         await activate(page, opener, index % 2 === 0 ? "Space" : "Enter");
         const solution = page.getByText("Review this permission in System Settings.");
         await expect(solution).toBeVisible();
-        await page.keyboard.press("Escape");
+        await pressEscapeInPopover(page, page.getByRole("dialog", { name: `How to fix ${name}` }));
         await expect(solution).toBeHidden();
         await expect(opener).toBeFocused();
     }

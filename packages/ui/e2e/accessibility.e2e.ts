@@ -216,6 +216,16 @@ async function activateWithKeyboard(page: Page, target: Locator, key: "Enter" | 
     await page.keyboard.press(key);
 }
 
+async function pressEscapeInPopover(page: Page, popover: Locator): Promise<void> {
+    // Mantine popovers trap focus: the theme turns this on (src/theme.ts), and menus do it by
+    // default. The trap moves focus into an opened popover on a zero-delay timer, and only the
+    // popover listens for Escape. Its text can already count as visible before that timer runs; an
+    // Escape sent then reaches the opener, and the popover stays open. A person's next key comes
+    // long after the timer, so wait until focus is on or inside the popover.
+    await expect.poll(() => popover.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.keyboard.press("Escape");
+}
+
 async function markVisibleKeyboardTargets(page: Page): Promise<string[]> {
     return page.locator(ACTION_SELECTOR).evaluateAll((elements, marker) => {
         const hasVisibleRect = (candidate: Element): boolean => {
@@ -426,7 +436,7 @@ for (const route of UI_ROUTES) {
             await page.getByRole("button", { name: "Manage" }).press("Enter");
             await expect(page.getByRole("menuitem", { name: "Clear Alerts" })).toBeDisabled();
             await expect(page.getByRole("menuitem", { name: "Mark All as Read" })).toBeDisabled();
-            await page.keyboard.press("Escape");
+            await pressEscapeInPopover(page, page.getByRole("menu", { name: "Manage" }));
         }
         if (route.id === "settings") {
             await expect(page.getByRole("checkbox", { name: "Legacy all-purpose Messages API" })).toBeDisabled();
@@ -463,7 +473,7 @@ test("Settings runtime, host, and destructive actions produce observable keyboar
     await activateWithKeyboard(page, permissionHelp, "Space");
     const permissionHelpText = page.getByText("Review this permission in System Settings.");
     await expect(permissionHelpText).toBeVisible();
-    await page.keyboard.press("Escape");
+    await pressEscapeInPopover(page, page.getByRole("dialog", { name: "How to fix Full Disk Access" }));
     await expect(permissionHelpText).toBeHidden();
     await expect(permissionHelp).toBeFocused();
 
@@ -489,7 +499,10 @@ test("Settings runtime, host, and destructive actions produce observable keyboar
         /legacy all-purpose mode stays retired.*reviewed Messages helper exposes only separately approved features/i
     );
     await expect(privateHelpText).toBeVisible();
-    await page.keyboard.press("Escape");
+    await pressEscapeInPopover(
+        page,
+        page.getByRole("dialog", { name: "How to fix Legacy all-purpose Messages mode available" })
+    );
     await expect(privateHelpText).toBeHidden();
     await expect(privateHelp).toBeFocused();
 

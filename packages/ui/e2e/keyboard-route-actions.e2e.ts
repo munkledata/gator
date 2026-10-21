@@ -24,16 +24,23 @@ async function activate(target: Locator, key: "Enter" | "Space" = "Enter"): Prom
     await target.press(key);
 }
 
+async function pressEscapeInPopover(page: Page, popover: Locator): Promise<void> {
+    // Mantine popovers trap focus: the theme turns this on (src/theme.ts), and menus do it by
+    // default. The trap moves focus into an opened popover on a zero-delay timer, and only the
+    // popover listens for Escape. Its text can already count as visible before that timer runs; an
+    // Escape sent then reaches the opener, and the popover stays open. A person's next key comes
+    // long after the timer, so wait until focus is on or inside the popover.
+    await expect.poll(() => popover.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.keyboard.press("Escape");
+}
+
 async function expectKeyboardPopover(page: Page, name: string, key: "Enter" | "Space" = "Enter"): Promise<void> {
     const trigger = page.getByRole("button", { name, exact: true });
     await activate(trigger, key);
     await expect(trigger).toHaveAttribute("aria-expanded", "true");
     const dialog = page.locator('[role="dialog"]:visible');
     await expect(dialog).toHaveCount(1);
-    await expect.poll(async () => dialog.evaluate(element => (
-        element === document.activeElement || element.contains(document.activeElement)
-    ))).toBe(true);
-    await page.keyboard.press("Escape");
+    await pressEscapeInPopover(page, dialog);
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await expect(dialog).toHaveCount(0);
     await expect(trigger).toBeFocused();
@@ -157,7 +164,9 @@ test("Home warning, QR form controls, validation, generation, cleanup, and focus
     const reopened = page.getByRole("dialog", { name: "QR Code" });
     await expect(reopened.getByLabel("Current server password", { exact: true })).toHaveValue("");
     await expect(reopened.getByRole("img", { name: "Server connection QR code" })).toHaveCount(0);
-    await page.keyboard.press("Escape");
+    await pressEscapeInPopover(page, reopened);
+    await expect(reopened).toBeHidden();
+    await expect(opener).toBeFocused();
 });
 
 test("Home identity failure exposes a keyboard retry that replaces the failed state", async ({ page }) => {
