@@ -268,6 +268,103 @@ function withStorePath(fn: (store: RcsCacheStore, dbPath: string) => void): void
     }
 }
 
+// A rollback runs Gator 2.0.27 (tag production/2026-10-20-2.0.27) on the rcs.db this build wrote. The
+// next three helpers copy or check what that build reads and writes, so these checks stay fixed
+// whatever this build's own code does.
+
+/** A frozen copy of the rule a 'seq' row must pass in Gator 2.0.27: RcsCacheStore.ts:338-346 at its tag. */
+function isOlderBuildSeqText(value: unknown): boolean {
+    if (typeof value !== "string" || value.length === 0) return false;
+    if (value === "0") return true;
+    const firstCharacter = value.charAt(0);
+    if (firstCharacter < "1" || firstCharacter > "9" || /[^0-9]/.test(value)) return false;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && String(parsed) === value;
+}
+
+/**
+ * Number one message the way Gator 2.0.27 does, on a connection of its own: a frozen copy of the
+ * journal write in Gator 2.0.27, RcsCacheStore.ts:1647-1694 at its tag. It stands for a row an older
+ * build wrote, and returns the number it gave the message.
+ */
+function journalLikeOlderBuild(dbPath: string, msgId: string): number {
+    const raw = new Database(dbPath);
+    try {
+        return raw.transaction((): number => {
+            const seqText = raw.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").pluck().get();
+            // Gator 2.0.27 throws here, which fails the journal write and any sweep that stores a message.
+            assert.ok(isOlderBuildSeqText(seqText), "Gator 2.0.27 can read the 'seq' row");
+            const journalHead = raw
+                .prepare(
+                    `SELECT MAX(seq) FROM rcs_ingest_log
+                     WHERE typeof(seq) = 'integer' AND seq >= 1 AND seq <= ?`
+                )
+                .pluck()
+                .get(Number.MAX_SAFE_INTEGER);
+            const next = Math.max(Number(seqText), typeof journalHead === "number" ? journalHead : 0) + 1;
+            raw.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seq', ?)").run(String(next));
+            raw.prepare(
+                `INSERT INTO rcs_ingest_log (msg_id, seq) VALUES (?, ?)
+                 ON CONFLICT(msg_id) DO UPDATE SET seq = excluded.seq`
+            ).run(msgId, next);
+            return next;
+        })();
+    } finally {
+        raw.close();
+    }
+}
+
+/**
+ * Everything Gator 2.0.27 needs to open rcs.db without changing it and to number its next message
+ * (rcsCacheSchema.ts:229-236, 271-320 and 394-474, and RcsCacheStore.ts:338-346 and 1647-1694, at its
+ * tag). Without the 'seeded' marker it would run its one-time watermark seed again, and without a
+ * valid 'seq' row every journal write fails.
+ */
+function assertOlderBuildsCanOpen(dbPath: string): void {
+    const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+        const meta = (k: string): unknown => raw.prepare("SELECT v FROM rcs_meta WHERE k = ?").pluck().get(k);
+        assert.ok(isOlderBuildSeqText(meta("seq")), "'seq' is a whole number stored as text");
+        for (const k of ["generation", "seeded"]) {
+            const value = meta(k);
+            assert.ok(typeof value === "string" && value.length > 0, `'${k}' is non-empty text`);
+        }
+        assert.equal(meta("legacy_walks_reset"), "1");
+        assert.deepEqual(raw.pragma("table_info(rcs_ingest_log)"), [
+            { cid: 0, name: "msg_id", type: "TEXT", notnull: 0, dflt_value: null, pk: 1 },
+            { cid: 1, name: "seq", type: "INTEGER", notnull: 1, dflt_value: null, pk: 0 }
+        ]);
+        const indexes = raw.pragma("index_list(rcs_ingest_log)") as Array<Record<string, unknown>>;
+        assert.deepEqual(
+            indexes
+                .filter(index => index.name === "idx_rcs_ingest_seq")
+                .map(({ unique, origin, partial }) => ({ unique, origin, partial })),
+            [{ unique: 1, origin: "c", partial: 0 }]
+        );
+        const columns = raw.pragma("index_info(idx_rcs_ingest_seq)") as Array<Record<string, unknown>>;
+        assert.deepEqual(
+            columns.map(column => column.name),
+            ["seq"]
+        );
+    } finally {
+        raw.close();
+    }
+}
+
+/** The journal rows and the 'seq' and 'generation' rows, read straight from the file. */
+function readJournalState(dbPath: string): { rows: unknown[]; seq: unknown; generation: unknown } {
+    const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+        return {
+            rows: raw.prepare("SELECT msg_id AS msgId, seq FROM rcs_ingest_log ORDER BY seq").all(),
+            seq: raw.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").pluck().get(),
+            generation: raw.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").pluck().get()
+        };
+    } finally {
+        raw.close();
+    }
+}
+
 test("RCS cache close is idempotent and rejects later database work", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-close-"));
     const store = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -1507,7 +1604,6 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
         assert.equal(seeded.seq, 3, "the counter starts at the journal head, not at 0");
         assert.ok(seeded.gen.length > 0, "a generation uuid is minted");
         assert.deepEqual(seeded.wm, { a: 101, b: 50 }, "watermark per conversation = max numeric id");
-        assert.equal(first.currentSeq(), 3);
         // The pre-existing backfill cursor must survive untouched — two tables, two jobs.
         assert.deepEqual(first.getCursor("a"), { cursor: "legacy-cursor", backfilledComplete: false });
 
@@ -1518,14 +1614,13 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
         first = undefined;
         second = new RcsCacheStore(dbPath);
         assert.deepEqual(readAll(), seeded, "re-opening must not re-seed, renumber, or re-mint");
-        assert.equal(second.generation(), seeded.gen, "the generation is stable, so a client cursor stays valid");
         second.close();
         second = undefined;
 
         // A DIFFERENT file mints a DIFFERENT generation — that is the whole point of the uuid:
         // a restored or recreated rcs.db must invalidate a client's cursor, not silently reuse it.
         other = new RcsCacheStore(path.join(dir, "other.db"));
-        assert.notEqual(other.generation(), seeded.gen);
+        assert.notEqual(readJournalState(path.join(dir, "other.db")).generation, seeded.gen);
     } finally {
         other?.close();
         second?.close();
@@ -1650,12 +1745,67 @@ test("a walk an older Gator left unfinished goes back to watermark 0, once", () 
     }
 });
 
-test("a fresh database seeds to an empty journal, not a bogus one", () => {
-    withStore(store => {
-        assert.equal(store.currentSeq(), 0, "nothing learned yet");
-        assert.equal(store.listIngestedSince(0).length, 0);
-        assert.ok(store.generation().length > 0, "but it still has an identity");
-    });
+test("rcs.db keeps the rows older Gator builds read: new file, reopen, retention, unpair and phone change", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rollback-rows-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let now = 1_000;
+    const options = { now: () => now, retentionMs: 100 };
+    const snapshot = (): unknown => {
+        const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+        try {
+            return {
+                meta: raw.prepare("SELECT k, v FROM rcs_meta ORDER BY k").all(),
+                journal: raw.prepare("SELECT msg_id, seq FROM rcs_ingest_log ORDER BY seq").all()
+            };
+        } finally {
+            raw.close();
+        }
+    };
+    let store: RcsCacheStore | undefined;
+    try {
+        // 1. A new file.
+        store = new RcsCacheStore(dbPath, options);
+        store.upsertMessage(msg({ messageID: "1" }));
+        store.close();
+        assertOlderBuildsCanOpen(dbPath);
+        assert.deepEqual(readJournalState(dbPath).rows, [], "this build writes no journal rows");
+
+        // 2. Roll back: Gator 2.0.27 numbers its first message on this file.
+        assert.equal(journalLikeOlderBuild(dbPath, "1"), 1);
+        store = new RcsCacheStore(dbPath, options);
+        assert.equal(store.currentSeq(), 1, "the frozen copy numbers messages as this store still does");
+        store.close();
+
+        // 3. Roll forward again. Opening the file changes nothing, and retention removes the older
+        // build's journal row together with its message.
+        const before = snapshot();
+        store = new RcsCacheStore(dbPath, options);
+        store.close();
+        assert.deepEqual(snapshot(), before, "opening a file an older build wrote changes nothing");
+        store = new RcsCacheStore(dbPath, options);
+        now = 2_000;
+        assert.equal(store.runRetention().messagesRemoved, 1);
+        store.close();
+        assertOlderBuildsCanOpen(dbPath);
+        assert.deepEqual(readJournalState(dbPath).rows, [], "the journal row went with its message");
+
+        // 4. Unpair, then a message from the next pairing.
+        store = new RcsCacheStore(dbPath, options);
+        store.clearForUnpair();
+        store.upsertMessage(msg({ messageID: "2" }));
+        store.close();
+        assertOlderBuildsCanOpen(dbPath);
+        assert.equal(journalLikeOlderBuild(dbPath, "2"), 1, "an older build starts numbering again");
+
+        // 5. A phone change.
+        store = new RcsCacheStore(dbPath, options);
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        store.close();
+        assertOlderBuildsCanOpen(dbPath);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("bumpIngestSeq moves a message to the head without duplicating it", () => {
@@ -1779,7 +1929,6 @@ test("Phase 2 does not touch rcs_cursor — the two tables stay independent", ()
         // The original bug was conflating "how far back have we walked" with "are we current".
         store.setCursor("conv1", "opaque-cursor", false);
         store.advanceWatermark("conv1", "999", 1000);
-        store.bumpIngestSeq("999");
 
         const cur = store.getCursor("conv1");
         assert.equal(cur?.cursor, "opaque-cursor", "forward bookkeeping must not disturb the backfill cursor");
@@ -2275,7 +2424,7 @@ test("RCS unpair cleanup clears every local metadata table and removes canaries 
         store.replaceReactions("unpair-message", [{ sender: "+1555", emoji: "UNPAIR_REACTION_CANARY" }]);
         store.setCursor("unpair-conv", "UNPAIR_CURSOR_CANARY", false);
         store.advanceWatermark("unpair-conv", "123", 1, "UNPAIR_PHONE_ID_CANARY");
-        store.bumpIngestSeq("unpair-message");
+        journalLikeOlderBuild(dbPath, "unpair-message");
 
         const before = Buffer.concat(sqliteFiles().map(name => fs.readFileSync(path.join(dir, name))));
         assert.ok(
@@ -2294,7 +2443,6 @@ test("RCS unpair cleanup clears every local metadata table and removes canaries 
         );
         const oldMain = heldFiles.find(file => file.name === "rcs.db");
         assert.ok(oldMain);
-        const generationBefore = store.generation();
 
         assert.deepEqual(store.clearForUnpair(), {
             conversationsRemoved: 1,
@@ -2311,9 +2459,8 @@ test("RCS unpair cleanup clears every local metadata table and removes canaries 
         assert.deepEqual(store.getReactions("unpair-message"), []);
         assert.equal(store.getCursor("unpair-conv"), undefined);
         assert.equal(store.getSyncState("unpair-conv"), undefined);
-        assert.deepEqual(store.listIngestedSince(0), []);
-        assert.equal(store.currentSeq(), 0);
-        assert.notEqual(store.generation(), generationBefore);
+        assert.deepEqual(readJournalState(dbPath).rows, []);
+        assertOlderBuildsCanOpen(dbPath);
         assert.equal(fs.readFileSync(unrelatedPath, "utf8"), "UNRELATED_CONFIG_CANARY");
 
         for (const file of heldFiles) {
@@ -2409,9 +2556,8 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
         store.replaceReactions("700", [{ sender: "old-phone-participant", emoji: "old-phone-reaction" }]);
         store.setCursor("shared-conversation", "old-phone-cursor", false);
         store.advanceWatermark("shared-conversation", "700", 1, "phone-A");
-        store.bumpIngestSeq("700");
+        journalLikeOlderBuild(dbPath, "700");
 
-        const generationBefore = store.generation();
         assert.equal(
             store.providerEpochDisposition("phone-B", PROVIDER_EPOCH),
             "reset-required",
@@ -2432,8 +2578,6 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
             cursorsRemoved: 1,
             syncStatesRemoved: 1
         });
-        assert.equal(store.generation() === generationBefore, false);
-        assert.equal(store.currentSeq(), 0);
         assert.equal(store.providerEpochDisposition("phone-B", PROVIDER_EPOCH), "current");
         assert.equal(store.providerEpochDisposition("phone-C", PROVIDER_EPOCH), "reset-required");
         assert.equal(store.providerEpochDisposition("phone-B", REPLACEMENT_PROVIDER_EPOCH), "reset-required");
@@ -2443,7 +2587,8 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
         assert.deepEqual(store.getReactions("700"), []);
         assert.equal(store.getCursor("shared-conversation"), undefined);
         assert.equal(store.getSyncState("shared-conversation"), undefined);
-        assert.deepEqual(store.listIngestedSince(0), []);
+        assert.deepEqual(readJournalState(dbPath).rows, []);
+        assertOlderBuildsCanOpen(dbPath);
 
         now = 10_000;
         store.upsertConversation({
@@ -2601,11 +2746,11 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
         store.replaceReactions("rollback-message", [{ sender: "+1555", emoji: "👍" }]);
         store.setCursor("rollback-conv", "rollback-cursor", false);
         store.advanceWatermark("rollback-conv", "123", 1, "rollback-phone");
-        store.bumpIngestSeq("rollback-message");
+        journalLikeOlderBuild(dbPath, "rollback-message");
         assert.equal(store.providerEpochDisposition("rollback-phone", PROVIDER_EPOCH), "current");
         store.requirePhoneEpochCleanup();
         assert.equal(store.providerEpochDisposition("rollback-phone", PROVIDER_EPOCH), "reset-required");
-        const generationBefore = store.generation();
+        const generationBefore = readJournalState(dbPath).generation;
         const identityBefore = fs.statSync(dbPath, { bigint: true });
         const raw = new Database(dbPath);
         raw.exec(
@@ -2626,9 +2771,11 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
             backfilledComplete: false
         });
         assert.equal(store.getSyncState("rollback-conv")?.phoneId, "rollback-phone");
-        assert.deepEqual(store.listIngestedSince(0), [{ msgId: "rollback-message", seq: 1 }]);
-        assert.equal(store.currentSeq(), 1);
-        assert.equal(store.generation(), generationBefore);
+        assert.deepEqual(readJournalState(dbPath), {
+            rows: [{ msgId: "rollback-message", seq: 1 }],
+            seq: "1",
+            generation: generationBefore
+        });
         assert.equal(
             store.providerEpochDisposition("rollback-phone", PROVIDER_EPOCH),
             "reset-required",
@@ -2661,8 +2808,7 @@ test("RCS unpair cleanup recovers the same store when the atomic database swap f
     try {
         store = new RcsCacheStore(dbPath);
         store.upsertMessage(msg({ messageID: "rename-failure-message", text: "RENAME_FAILURE_SECRET_CANARY" }));
-        store.bumpIngestSeq("rename-failure-message");
-        const generationBefore = store.generation();
+        journalLikeOlderBuild(dbPath, "rename-failure-message");
         const identityBefore = fs.statSync(dbPath, { bigint: true });
 
         Object.defineProperty(fs, "renameSync", {
@@ -2685,8 +2831,8 @@ test("RCS unpair cleanup recovers the same store when the atomic database swap f
             "a pre-rename failure must retain the scrubbed canonical database"
         );
         assert.equal(store.countMessages(), 0, "the committed logical cleanup remains explicit");
-        assert.equal(store.currentSeq(), 0);
-        assert.notEqual(store.generation(), generationBefore);
+        assert.deepEqual(readJournalState(dbPath).rows, []);
+        assertOlderBuildsCanOpen(dbPath);
         const persisted = Buffer.concat(
             fs
                 .readdirSync(dir)
@@ -2726,8 +2872,7 @@ test("RCS unpair cleanup recovers when an error follows the completed atomic swa
     try {
         store = new RcsCacheStore(dbPath);
         store.upsertMessage(msg({ messageID: "post-rename-failure-message", text: "POST_RENAME_SECRET_CANARY" }));
-        store.bumpIngestSeq("post-rename-failure-message");
-        const generationBefore = store.generation();
+        journalLikeOlderBuild(dbPath, "post-rename-failure-message");
         const identityBefore = fs.statSync(dbPath, { bigint: true });
 
         Object.defineProperty(fs, "renameSync", {
@@ -2753,8 +2898,8 @@ test("RCS unpair cleanup recovers when an error follows the completed atomic swa
             "recovery must reopen the fresh canonical database after an ambiguous rename result"
         );
         assert.equal(store.countMessages(), 0);
-        assert.equal(store.currentSeq(), 0);
-        assert.notEqual(store.generation(), generationBefore);
+        assert.deepEqual(readJournalState(dbPath).rows, []);
+        assertOlderBuildsCanOpen(dbPath);
         assert.deepEqual(
             fs.readdirSync(dir).filter(name => name.startsWith(".rcs.db-reset-")),
             []
@@ -2852,7 +2997,7 @@ test("RCS retention applies strict age then count limits and removes sensitive d
                 })
             );
             activeStore.replaceReactions(id, [{ sender: "+1555", emoji: "👍" }]);
-            activeStore.bumpIngestSeq(id);
+            journalLikeOlderBuild(dbPath, id);
         };
         insert("m1", 100, "DB_RETENTION_CANARY_M1");
         insert("m2", 200, "DB_RETENTION_CANARY_M2");
@@ -2887,7 +3032,7 @@ test("RCS retention applies strict age then count limits and removes sensitive d
         // A duplicate at a much later time must not refresh first-receipt retention.
         now = 400;
         store.upsertMessage(msg({ messageID: "m1", status: "delivered", text: "DB_RETENTION_CANARY_M1" }));
-        const generationBefore = store.generation();
+        const generationBefore = readJournalState(dbPath).generation;
         const result = store.runRetention();
         assert.deepEqual(result, {
             ageRemoved: 1,
@@ -2907,9 +3052,10 @@ test("RCS retention applies strict age then count limits and removes sensitive d
         assert.equal(store.getAttachment("m1", "media-m1"), undefined);
         assert.equal(store.getAttachment("m2", "media-m2"), undefined);
         assert.deepEqual(store.getReactions("m1"), []);
-        assert.notEqual(store.generation(), generationBefore, "retention rotates the internal journal generation once");
-        assert.equal(store.currentSeq(), 4, "the sequence head remains monotonic across retention");
-        assert.deepEqual(store.listIngestedSince(0), [
+        const journal = readJournalState(dbPath);
+        assert.notEqual(journal.generation, generationBefore, "retention rotates the internal journal generation once");
+        assert.equal(journal.seq, "4", "the sequence head remains monotonic across retention");
+        assert.deepEqual(journal.rows, [
             { msgId: "m3", seq: 3 },
             { msgId: "m4", seq: 4 }
         ]);
@@ -2922,9 +3068,9 @@ test("RCS retention applies strict age then count limits and removes sensitive d
         assert.equal(store.getConversation("old-empty"), undefined);
         assert.ok(store.getConversation("cutoff-empty"), "an empty conversation exactly at the cutoff survives");
 
-        const stableGeneration = store.generation();
+        const stableGeneration = readJournalState(dbPath).generation;
         assert.equal(store.runRetention().messagesRemoved, 0);
-        assert.equal(store.generation(), stableGeneration, "a no-op pass does not invalidate cursors");
+        assert.equal(readJournalState(dbPath).generation, stableGeneration, "a no-op pass does not invalidate cursors");
 
         const persisted = fs
             .readdirSync(dir)
@@ -3049,8 +3195,8 @@ test("RCS retention rolls back and reports failure when dependent deletion canno
             })
         );
         store.replaceReactions("blocked", [{ sender: "+1", emoji: "❤️" }]);
-        store.bumpIngestSeq("blocked");
-        const generationBefore = store.generation();
+        journalLikeOlderBuild(dbPath, "blocked");
+        const generationBefore = readJournalState(dbPath).generation;
         const raw = new Database(dbPath);
         raw.exec(
             `CREATE TRIGGER reject_rcs_retention
@@ -3066,8 +3212,9 @@ test("RCS retention rolls back and reports failure when dependent deletion canno
         assert.ok(store.getMessage("blocked"), "the transaction kept the message");
         assert.ok(store.getAttachment("blocked", "blocked-media"), "the transaction kept the attachment key");
         assert.deepEqual(store.getReactions("blocked"), [{ sender: "+1", emoji: "❤️" }]);
-        assert.deepEqual(store.listIngestedSince(0), [{ msgId: "blocked", seq: 1 }]);
-        assert.equal(store.generation(), generationBefore);
+        const journal = readJournalState(dbPath);
+        assert.deepEqual(journal.rows, [{ msgId: "blocked", seq: 1 }]);
+        assert.equal(journal.generation, generationBefore);
     } finally {
         store?.close();
         fs.rmSync(dir, { recursive: true, force: true });
