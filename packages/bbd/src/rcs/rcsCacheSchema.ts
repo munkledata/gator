@@ -114,9 +114,9 @@ export function enableWalMode(sqlite: Database.Database): void {
  * 2. ensureExactRcsIndexes creates each missing index and rebuilds one whose definition is wrong.
  * 3. Older files get the cached_at_ms columns (existing rows are stamped with the time
  *    retentionNow returns) and the two outbound-correlation columns.
- * 4. seedForwardState checks 'generation' every time and replaces it when it is missing or
- *    unusable, and seeds the journal, its 'seq' counter and the watermarks once, behind the
- *    'seeded' marker.
+ * 4. seedForwardState keeps the two rows older builds read ('generation', replaced when missing or
+ *    unusable, and 'seq', added when missing) and seeds the watermarks once, behind the 'seeded'
+ *    marker.
  * 5. resetLegacyUnfinishedWalks runs once, behind the 'legacy_walks_reset' marker.
  *
  * retentionNow is RcsCacheStore's retention clock. It is read once, after step 2, on every call.
@@ -161,22 +161,23 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
                  last_error      TEXT,
                  gap_cursor      TEXT
              );
-             -- The app-facing journal — "what has this server learned, and in what order?" A monotonic
-             -- per-message sequence so a client can ask "everything since N" instead of relying on
-             -- having been connected at the right instant. seq is UNIQUE, so a message appears exactly
-             -- once; re-journalling a changed message MOVES it to the head rather than duplicating it.
+             -- rcs_ingest_log: a numbered list of the messages this server learned, built for a "send me
+             -- everything since number N" client API that never shipped. Nothing adds rows or reads them any more.
+             -- The table and its unique seq index stay because Gator 2.0.27 and older still add a row for
+             -- every new or changed message, so a rollback must find them. Retention and the local erase still
+             -- delete the rows such a build left.
              CREATE TABLE IF NOT EXISTS rcs_ingest_log (
                  msg_id TEXT PRIMARY KEY,
                  seq    INTEGER NOT NULL
              );
-             -- Tiny key/value table: the journal counter ('seq'), the 'generation' uuid, the one-shot
-             -- 'seeded' and 'legacy_walks_reset' markers, and the paired-phone markers ('phone_epoch',
+             -- Tiny key/value table: the journal counter ('seq'), the 'generation' uuid, the one-shot 'seeded'
+             -- and 'legacy_walks_reset' markers, and the paired-phone markers ('phone_epoch',
              -- 'provider_epoch', 'phone_epoch_cleanup_required').
-             -- 'generation' exists so a deleted or restored rcs.db cannot silently suppress everything:
-             -- a new file mints a new uuid, and a client whose stored generation no longer matches
-             -- knows to reset its cursor rather than trusting a sequence number from a different
-             -- history. Retention mints a new one when it removes messages or unreadable journal rows,
-             -- and so does every local erase.
+             -- 'seq' and 'generation' stay only for rollback; this build depends on neither. Gator 2.0.27 and
+             -- older read 'seq' (a whole number stored as text) for every new or changed message, and fail
+             -- that write, which also fails a background sweep, when it is missing or malformed. They mint a
+             -- 'generation' uuid when it is missing (it was meant to tell a journal client that the file was
+             -- replaced). seedForwardState keeps both rows in every file.
              CREATE TABLE IF NOT EXISTS rcs_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
              -- Ids (no content) of messages retention removed, so a later sweep does not store them
              -- again. ensureExactRcsIndexes checks only its own index list, and an older Gator
@@ -226,6 +227,7 @@ const RCS_INDEX_DEFINITIONS: readonly RcsIndexDefinition[] = [
         createSql: "CREATE INDEX idx_rcs_sync_due ON rcs_sync_state (next_attempt_at)",
         dropSql: "DROP INDEX IF EXISTS idx_rcs_sync_due"
     },
+    // Kept with rcs_ingest_log for rollback: older builds check this index when they open rcs.db.
     {
         name: "idx_rcs_ingest_seq",
         table: "rcs_ingest_log",
@@ -368,36 +370,26 @@ function ensureOutboundCorrelationColumns(sqlite: Database.Database): void {
 }
 
 /** A stored 'generation' value when it is non-empty text, otherwise "". */
-export function projectRcsGeneration(value: unknown): string {
+function projectRcsGeneration(value: unknown): string {
     return typeof value === "string" && value.length > 0 ? value : "";
 }
 
 /**
- * One-shot seeding of the forward-currency tables from the history already on disk.
- * RcsCacheStore holds its immediate startup transaction across DDL, retention-column
- * repair, generation recovery, this marker decision, and every seed write. Generation identity
- * is admitted on every boot; journal and watermark seeding are no-ops after the marker exists.
- *
- * GUARDED BY A `seeded` MARKER RATHER THAN RELYING ON `INSERT OR IGNORE` ALONE. The plan
- * called the raw statements self-idempotent, and for the rows they touch they are — but
- * re-running them is not merely wasteful, it is subtly WRONG. `rcs_ingest_log.seq` carries a
- * UNIQUE index, and the seed assigns `ROW_NUMBER()` over all of `rcs_messages`. On a second
- * run any message that reached `rcs_messages` WITHOUT a journal entry (the backward backfill
- * writes messages and deliberately does not journal them) would be handed a row number that
- * some existing row already owns, and `INSERT OR IGNORE` would swallow the collision — so the
- * message would be silently skipped rather than journalled. A marker makes "seed exactly once"
- * explicit instead of emergent.
- *
- * Journal and watermark seeding is additive. Generation recovery replaces only an unusable file
- * identity; message, journal, watermark, and cursor state is not touched, reset, or redefined.
+ * Rows older builds need, and the one-time watermark seed, inside RcsCacheStore's immediate
+ * startup transaction. Every time: a missing or unusable 'generation' is replaced and a missing
+ * 'seq' is added as '0'. This build depends on neither; Gator 2.0.27 and older do (see the rcs_meta
+ * comment). Once per file, behind the 'seeded' marker: a watermark for each conversation from the
+ * messages already stored. The marker must stay, and older builds check it too: running the seed
+ * again would give every conversation that has stored messages but no rcs_sync_state row a
+ * watermark at its highest stored id, which claims a sweep read everything below it.
  */
 function seedForwardState(sqlite: Database.Database): void {
     const generationRow = sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as
         { v: unknown } | undefined;
     if (!projectRcsGeneration(generationRow?.v)) {
-        // A missing or malformed file identity cannot safely anchor a resumable client cursor.
         sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)").run(randomUUID());
     }
+    sqlite.prepare("INSERT OR IGNORE INTO rcs_meta (k, v) VALUES ('seq', '0')").run();
 
     const already = sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seeded'").get() as { v: unknown } | undefined;
     if (already) {
@@ -407,29 +399,9 @@ function seedForwardState(sqlite: Database.Database): void {
         return;
     }
 
-    // Seed the journal from admitted identity/timestamp rows, in (ts, id) order, so a client's
-    // first pull starts at the head rather than replaying the entire cache as "new". The fixed
-    // literal is Number.MAX_SAFE_INTEGER; raw sqlite.exec cannot bind the Drizzle fragments.
-    sqlite.exec(
-        `INSERT OR IGNORE INTO rcs_ingest_log (msg_id, seq)
-                   SELECT id, ROW_NUMBER() OVER (ORDER BY ts_ms, CAST(id AS INTEGER))
-                   FROM rcs_messages
-                   WHERE typeof(id) = 'text'
-                     AND id <> ''
-                     AND typeof(conv_id) = 'text'
-                     AND conv_id <> ''
-                     AND typeof(ts_ms) = 'integer'
-                     AND ts_ms >= 0
-                     AND ts_ms <= 9007199254740991;`
-    );
-    sqlite.exec(
-        `INSERT OR IGNORE INTO rcs_meta (k, v)
-                   VALUES ('seq', (SELECT COALESCE(MAX(seq), 0) FROM rcs_ingest_log));`
-    );
-
-    // Seed watermarks only from that same admitted history and clean positive safe decimal ids,
-    // matching numericMessageId plus advanceWatermark's zero rejection. Comparing byte and text
-    // lengths rejects embedded NUL before SQLite's C-string GLOB semantics can truncate it.
+    // Seed watermarks only from rows with a valid identity and timestamp and a clean positive safe
+    // decimal id, matching numericMessageId plus advanceWatermark's zero rejection. Comparing byte and
+    // text lengths rejects embedded NUL before SQLite's C-string GLOB semantics can truncate it.
     sqlite.exec(
         `INSERT OR IGNORE INTO rcs_sync_state (conv_id, hw_msg_id, hw_ts_ms)
                    SELECT conv_id, MAX(CAST(id AS INTEGER)), MAX(ts_ms)

@@ -1580,7 +1580,7 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
         ins.run("50", "b", 5);
         legacy.close();
 
-        const readAll = (): { journal: number; seq: number; gen: string; wm: Record<string, number> } => {
+        const readAll = (): { journal: number; seq: string | undefined; gen: string; wm: Record<string, number> } => {
             const raw = new Database(dbPath, { readonly: true });
             const journal = (raw.prepare("SELECT COUNT(*) c FROM rcs_ingest_log").get() as { c: number }).c;
             const seqRow = raw.prepare("SELECT v FROM rcs_meta WHERE k='seq'").get() as { v: string } | undefined;
@@ -1594,22 +1594,21 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
                 wm[r.conv_id] = r.hw_msg_id;
             }
             raw.close();
-            return { journal, seq: Number(seqRow?.v ?? 0), gen: genRow?.v ?? "", wm };
+            return { journal, seq: seqRow?.v, gen: genRow?.v ?? "", wm };
         };
 
         // THE UPGRADE: new code opens the old file.
         first = new RcsCacheStore(dbPath);
         const seeded = readAll();
-        assert.equal(seeded.journal, 3, "existing history is journalled once");
-        assert.equal(seeded.seq, 3, "the counter starts at the journal head, not at 0");
+        assert.equal(seeded.journal, 0, "the retired journal is not seeded");
+        assert.equal(seeded.seq, "0", "the 'seq' row older builds read exists");
         assert.ok(seeded.gen.length > 0, "a generation uuid is minted");
         assert.deepEqual(seeded.wm, { a: 101, b: 50 }, "watermark per conversation = max numeric id");
         // The pre-existing backfill cursor must survive untouched — two tables, two jobs.
         assert.deepEqual(first.getCursor("a"), { cursor: "legacy-cursor", backfilledComplete: false });
 
-        // Re-opening must change absolutely nothing. The `seeded` marker makes this explicit
-        // rather than relying on INSERT OR IGNORE, which would silently swallow a seq collision
-        // for any message that reached rcs_messages without a journal entry.
+        // Re-opening must change absolutely nothing. The `seeded` marker keeps the watermark seed to
+        // the first open.
         first.close();
         first = undefined;
         second = new RcsCacheStore(dbPath);
@@ -1617,8 +1616,7 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
         second.close();
         second = undefined;
 
-        // A DIFFERENT file mints a DIFFERENT generation — that is the whole point of the uuid:
-        // a restored or recreated rcs.db must invalidate a client's cursor, not silently reuse it.
+        // A different file mints a different generation.
         other = new RcsCacheStore(path.join(dir, "other.db"));
         assert.notEqual(readJournalState(path.join(dir, "other.db")).generation, seeded.gen);
     } finally {
@@ -1683,9 +1681,9 @@ test("overlapping headless starts serialize legacy retention migration and forwa
             });
             assert.equal(
                 (inspected.prepare("SELECT COUNT(*) AS count FROM rcs_ingest_log").get() as { count: number }).count,
-                1
+                0
             );
-            assert.equal((inspected.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").get() as { v: string }).v, "1");
+            assert.equal((inspected.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").get() as { v: string }).v, "0");
             assert.ok(
                 (inspected.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as { v: string }).v.length > 0
             );
@@ -1806,6 +1804,20 @@ test("rcs.db keeps the rows older Gator builds read: new file, reopen, retention
         store?.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("a missing 'seq' row is put back when the file is opened", () => {
+    withStorePath((store, dbPath) => {
+        store.close();
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare("DELETE FROM rcs_meta WHERE k = 'seq'").run();
+        } finally {
+            raw.close();
+        }
+        new RcsCacheStore(dbPath).close();
+        assertOlderBuildsCanOpen(dbPath);
+    });
 });
 
 test("advanceWatermark only ever moves forward, and ignores non-numeric ids", () => {

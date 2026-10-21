@@ -320,8 +320,8 @@ export class RepairSnapshotFence {
         if (!this.#chatDatabaseAvailable()) {
             throw new RepairSnapshotError(503, "repair_snapshot_unavailable", REPAIR_SNAPSHOT_UNAVAILABLE_MESSAGE);
         }
-        // RCS has its own SQLite owner. Its existing journal sequence does not cover every
-        // conversation/attachment/cache mutation, so accepting it here would be a false proof.
+        // RCS has its own SQLite owner and no change counter that covers every conversation, attachment
+        // and cache write, so this stamp cannot prove that RCS state is unchanged.
         if (!provider && this.#readRcsEnabled()) {
             throw new RepairSnapshotError(409, "repair_snapshot_rcs_active", REPAIR_SNAPSHOT_RCS_MESSAGE);
         }
