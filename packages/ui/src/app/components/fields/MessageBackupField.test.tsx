@@ -1134,6 +1134,98 @@ describe("MessageBackupField", () => {
         expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(6); // initial + B + C + testing + idle + hung final reconcile
     });
 
+    test.each([
+        // Status reads: the first one, the read after the finish event, and one hung later read.
+        { label: "before the 4 s notice", socketEvents: true, waitBeforeReplyMs: 0, startedToasts: 1, statusReads: 3 },
+        {
+            label: "after the 4 s notice",
+            socketEvents: true,
+            waitBeforeReplyMs: 4000,
+            startedToasts: 0,
+            statusReads: 3
+        },
+        // Status reads: the first one, the read at the 4 s notice, the 5 s poll, and one hung later read.
+        { label: "status reads only", socketEvents: false, waitBeforeReplyMs: 0, startedToasts: 0, statusReads: 4 }
+    ])(
+        "a start reply that arrives after its run already finished cannot bring it back ($label)",
+        async ({ socketEvents, waitBeforeReplyMs, startedToasts, statusReads }) => {
+            vi.useFakeTimers();
+            const pendingRun = deferred<any>();
+            const hungLaterRead = deferred<any>();
+            runNowPromise = pendingRun.promise;
+            renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(0);
+            });
+
+            fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
+            const runBFailed = {
+                running: false,
+                testing: false,
+                runId: null,
+                nextDueAt: null,
+                runs: [
+                    backupRun({
+                        id: "run-B",
+                        status: "failed",
+                        error: MESSAGE_BACKUP_FAILURE_MESSAGE,
+                        finishedAt: 1_700_000_001_000
+                    })
+                ]
+            };
+            if (socketEvents) {
+                const [, statusHandler] = vi
+                    .mocked(onEvent)
+                    .mock.calls.find(([eventName]) => eventName === "message-backup-status")!;
+                // bbd's real order for one run: its 'mounting' event, then its single finish event. This
+                // run fails at once, as it does when no destination is set.
+                statusResult = runBFailed;
+                await act(async () => {
+                    statusHandler(runningEvent("run-B", { phase: "mounting" }));
+                    statusHandler(failedEvent("run-B"));
+                    await vi.advanceTimersByTimeAsync(0);
+                });
+            } else {
+                // No socket events (for example, while the page reconnects): the status read at the 4 s
+                // notice sees run B running, and the 5 s poll sees it finished.
+                statusPromiseQueue = [
+                    Promise.resolve({ running: true, testing: false, runId: "run-B", nextDueAt: null, runs: [] }),
+                    Promise.resolve(runBFailed)
+                ];
+                await act(async () => {
+                    await vi.advanceTimersByTimeAsync(4000);
+                });
+                expect(screen.getByText("Backing up… working")).toBeInTheDocument();
+                await act(async () => {
+                    await vi.advanceTimersByTimeAsync(1000);
+                });
+            }
+            expect(screen.getByText(LAST_BACKUP_ERROR)).toBeInTheDocument();
+
+            // Every later status read hangs, so anything the reply brought back would stay on screen.
+            statusPromise = hungLaterRead.promise;
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(waitBeforeReplyMs);
+            });
+            runNowPromise = null;
+            await act(async () => {
+                pendingRun.resolve({ started: true, alreadyRunning: false, runId: "run-B" });
+                await vi.advanceTimersByTimeAsync(0);
+            });
+
+            expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
+            expect(screen.getByText(LAST_BACKUP_ERROR)).toBeInTheDocument();
+            expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+            expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled();
+            expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
+            expect(showSuccessToast).toHaveBeenCalledTimes(startedToasts);
+            expect(showErrorToast).not.toHaveBeenCalled();
+            expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(
+                statusReads
+            );
+        }
+    );
+
     test("clears the action watchdog and ignores late settlement after unmount", async () => {
         vi.useFakeTimers();
         const pendingRun = deferred<any>();
