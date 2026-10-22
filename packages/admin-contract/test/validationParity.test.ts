@@ -8,8 +8,7 @@ import {
     RevokeDeviceCredentialResultSchema,
     SanitizedConfigResultSchema,
     SANITIZED_CONFIG_FIXTURE,
-    type IssueDeviceCredentialInput,
-    type RevokeDeviceCredentialInput
+    type IssueDeviceCredentialInput
 } from "../src/index";
 
 const credential = {
@@ -25,8 +24,8 @@ const input = { name: "Phone", scopes: ["messages:read"] };
 const output = { revoked: true, deviceId: credential.deviceId, deviceRemoved: false };
 /** One code point but two UTF-16 units: both sides limit credential names in UTF-16 units. */
 const EMOJI = String.fromCodePoint(0x1f600);
-const mutations = (valid: Record<string, unknown>): unknown[] => [
-    valid,
+/** Malformed variants of a valid object: other shapes, an extra key, and each key missing, null or an object. */
+const malformed = (valid: Record<string, unknown>): unknown[] => [
     null,
     [],
     {},
@@ -35,101 +34,83 @@ const mutations = (valid: Record<string, unknown>): unknown[] => [
     ...Object.keys(valid).flatMap(key => {
         const missing = { ...valid };
         delete missing[key];
-        return [missing, { ...valid, [key]: null }, { ...valid, [key]: {} }];
+        const variants = [missing, { ...valid, [key]: {} }];
+        // A key whose valid value is already null accepts null.
+        return valid[key] === null ? variants : [...variants, { ...valid, [key]: null }];
     })
 ];
 
-// Compare the public browser client boundary with the authoritative server schema. Transport-call
-// observation distinguishes input rejection from response rejection without exporting private guards.
-test("credential issue inputs normalize and validate equivalently in browser and server", async () => {
-    const cases = [
-        ...mutations(input),
+// Compare the public browser client boundary with the authoritative server schema.
+test("credential issue input trimming matches the server's parsed value", async () => {
+    for (const value of [
         { ...input, name: " Phone " },
         { ...input, name: ` ${"x".repeat(256)} ` },
-        { ...input, name: " " },
-        { ...input, name: "x".repeat(257) },
-        { ...input, name: EMOJI.repeat(128) },
-        { ...input, name: EMOJI.repeat(129) },
-        { ...input, scopes: [] },
-        { ...input, scopes: ["messages:read", "messages:read"] },
-        { ...input, scopes: ["admin:everything"] },
-        { ...input, scopes: [null] }
-    ];
-    for (const value of cases) {
-        let calls = 0;
-        let sent: unknown;
+        { ...input, name: EMOJI.repeat(128) }
+    ]) {
+        const sent: string[] = [];
         const client = createAdminContractClient(async (_method, _path, body) => {
-            calls += 1;
-            sent = body;
-            throw new Error("fixture transport reached");
+            sent.push(JSON.stringify(body));
+            return undefined;
         });
-        await client.issueDeviceCredential(value as IssueDeviceCredentialInput).catch(() => undefined);
-        const parsed = IssueDeviceCredentialInputSchema.safeParse(value);
-        assert.equal(calls === 1, parsed.success, `issue input disagreement: ${JSON.stringify(value)}`);
-        if (parsed.success) assert.deepEqual(JSON.parse(JSON.stringify(sent)), parsed.data);
+        await client.issueDeviceCredential(value as IssueDeviceCredentialInput);
+        const parsed = IssueDeviceCredentialInputSchema.parse(value);
+        assert.deepEqual(sent, [JSON.stringify(parsed)], `issue input disagreement: ${JSON.stringify(value)}`);
     }
 });
 
-test("credential revocation inputs and results have equivalent strict shapes", async () => {
-    for (const value of [...mutations({ id: credential.id }), { id: "not-a-uuid" }]) {
-        let calls = 0;
-        const client = createAdminContractClient(async () => {
-            calls += 1;
-            return output;
-        });
-        await client.revokeDeviceCredential(value as RevokeDeviceCredentialInput).catch(() => undefined);
+// The browser client no longer checks these, so the daemon's schemas are the only check left.
+test("credential revocation and inventory schemas are strict and bounded", () => {
+    const revokeInput = { id: credential.id };
+    assert.equal(RevokeDeviceCredentialInputSchema.safeParse(revokeInput).success, true);
+    for (const value of [...malformed(revokeInput), { id: "not-a-uuid" }]) {
         assert.equal(
-            calls === 1,
             RevokeDeviceCredentialInputSchema.safeParse(value).success,
-            `revoke input disagreement: ${JSON.stringify(value)}`
+            false,
+            `revoke input ${JSON.stringify(value)}`
         );
     }
-    for (const value of [...mutations(output), { ...output, revoked: false }, { ...output, deviceId: "invalid" }]) {
-        const client = createAdminContractClient(async () => value);
-        const accepted = await client.revokeDeviceCredential({ id: credential.id }).then(
-            () => true,
-            () => false
-        );
+    for (const value of [output, { ...output, revoked: false }]) {
+        assert.equal(RevokeDeviceCredentialResultSchema.safeParse(value).success, true, JSON.stringify(value));
+    }
+    for (const value of [...malformed(output), { ...output, deviceId: "invalid" }]) {
         assert.equal(
-            accepted,
             RevokeDeviceCredentialResultSchema.safeParse(value).success,
-            `revoke result disagreement: ${JSON.stringify(value)}`
+            false,
+            `revoke result ${JSON.stringify(value)}`
         );
     }
-});
 
-test("nested credential inventories agree on missing fields, nulls, numeric bounds and error responses", async () => {
-    const summaries = [
-        ...mutations(credential),
-        ...[-1, 0, 0.5, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1, Number.POSITIVE_INFINITY].flatMap(value =>
-            ["createdAt", "lastUsedAt", "revokedAt"].map(key => ({ ...credential, [key]: value }))
-        ),
+    const withTimestamps = (values: number[]) =>
+        values.flatMap(value => ["createdAt", "lastUsedAt", "revokedAt"].map(key => ({ ...credential, [key]: value })));
+    const acceptedSummaries = [
+        credential,
+        ...withTimestamps([0, Number.MAX_SAFE_INTEGER]),
+        { ...credential, name: "x".repeat(256) },
+        { ...credential, name: EMOJI.repeat(128) }
+    ];
+    const refusedSummaries = [
+        ...malformed(credential),
+        ...withTimestamps([-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Number.POSITIVE_INFINITY]),
         { ...credential, scopes: [] },
         { ...credential, scopes: ["messages:read", "messages:read"] },
         { ...credential, scopes: ["unreviewed"] },
         { ...credential, name: "" },
-        { ...credential, name: "x".repeat(256) },
         { ...credential, name: "x".repeat(257) },
-        { ...credential, name: EMOJI.repeat(128) },
         { ...credential, name: EMOJI.repeat(129) }
     ];
-    const cases = [
-        ...mutations({ credentials: [credential] }),
-        { credentials: [] },
-        ...summaries.map(value => ({ credentials: [value] })),
+    for (const value of [{ credentials: [] }, ...acceptedSummaries.map(summary => ({ credentials: [summary] }))]) {
+        assert.equal(ListDeviceCredentialsResultSchema.safeParse(value).success, true, JSON.stringify(value));
+    }
+    for (const value of [
+        ...malformed({ credentials: [credential] }),
+        ...refusedSummaries.map(summary => ({ credentials: [summary] })),
         { credentials: Array.from({ length: 1_025 }, () => credential) },
         { status: 503, message: "unavailable", error: { type: "SERVER_ERROR", message: "not inventory" } }
-    ];
-    for (const value of cases) {
-        const client = createAdminContractClient(async () => value);
-        const accepted = await client.listDeviceCredentials().then(
-            () => true,
-            () => false
-        );
+    ]) {
         assert.equal(
-            accepted,
             ListDeviceCredentialsResultSchema.safeParse(value).success,
-            `inventory disagreement: ${JSON.stringify(value)?.slice(0, 400)}`
+            false,
+            `inventory ${JSON.stringify(value)?.slice(0, 400)}`
         );
     }
 });

@@ -29,8 +29,6 @@ import type {
     DeleteScheduledMessageResult,
     DeleteWebhookInput,
     DeleteWebhookResult,
-    DeviceCredentialSummary,
-    DeviceSummary,
     EnvironmentInfo,
     FirebaseSetupState,
     FcmMutationResult,
@@ -93,12 +91,6 @@ import type {
     WebPushStatus,
     ZrokStartResult
 } from "./contracts";
-import {
-    DEVICE_CREDENTIAL_SCOPE_VALUES,
-    isDeviceCredentialToken,
-    isDeviceCredentialScope,
-    type DeviceCredentialScope
-} from "./deviceCredentials";
 import { hasOnlyAcceptedConfigPatchKeys } from "./configPatchKeys";
 import {
     ADMIN_CAPABILITY_DEFINITIONS,
@@ -314,130 +306,6 @@ const isAdminHealthResult: RuntimeGuard<AdminHealthResult> = (value): value is A
 const MAX_RUNTIME_STATUS_ITEMS = 32;
 const MAX_RUNTIME_STATUS_NAME_LENGTH = 128;
 const MAX_PRIVATE_API_SOLUTION_LENGTH = 2_048;
-
-const isDeviceSummary: RuntimeGuard<DeviceSummary> = (value: unknown): value is DeviceSummary => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, ["id", "name", "provider", "createdAt"], ["lastActiveAt"])) {
-        return false;
-    }
-    return (
-        isBoundedString(value.id, 256) &&
-        value.id.length >= 1 &&
-        isString(value.name) &&
-        (value.provider === "fcm" || value.provider === "webpush") &&
-        isNonNegativeSafeInteger(value.createdAt) &&
-        (value.lastActiveAt === undefined || isNonNegativeSafeInteger(value.lastActiveAt))
-    );
-};
-
-const isListDevicesResult: RuntimeGuard<ListDevicesResult> = (value: unknown): value is ListDevicesResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["devices"]) && isDenseArray(value.devices, isDeviceSummary);
-
-const isSendTestNotificationResult: RuntimeGuard<SendTestNotificationResult> = (
-    value: unknown
-): value is SendTestNotificationResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["total", "sent", "failed", "configured"]) &&
-    isNonNegativeSafeInteger(value.total) &&
-    isNonNegativeSafeInteger(value.sent) &&
-    isNonNegativeSafeInteger(value.failed) &&
-    value.total === value.sent + value.failed &&
-    isBoolean(value.configured) &&
-    (value.configured || (value.total === 0 && value.sent === 0 && value.failed === 0));
-
-const isAdminRemoveDeviceInput: RuntimeGuard<AdminRemoveDeviceInput> = (
-    value: unknown
-): value is AdminRemoveDeviceInput =>
-    isRecord(value) && hasExactOwnKeys(value, ["id"]) && isBoundedString(value.id, 256) && value.id.length >= 1;
-
-const isAdminRemoveDeviceResult: RuntimeGuard<AdminRemoveDeviceResult> = (
-    value: unknown
-): value is AdminRemoveDeviceResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["removed"]) &&
-    isBoundedString(value.removed, 256) &&
-    value.removed.length >= 1;
-
-const isPurgeDevicesResult: RuntimeGuard<PurgeDevicesResult> = (value: unknown): value is PurgeDevicesResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["removed"]) &&
-    isNumber(value.removed) &&
-    Number.isInteger(value.removed) &&
-    value.removed >= 0;
-
-const DEVICE_CREDENTIAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const isDeviceCredentialScopes = (value: unknown): value is DeviceCredentialScope[] =>
-    Array.isArray(value) &&
-    value.length >= 1 &&
-    value.length <= DEVICE_CREDENTIAL_SCOPE_VALUES.length &&
-    isDenseArray(value, isDeviceCredentialScope) &&
-    new Set(value).size === value.length;
-
-const isDeviceCredentialSummary: RuntimeGuard<DeviceCredentialSummary> = (
-    value: unknown
-): value is DeviceCredentialSummary =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["id", "deviceId", "name", "scopes", "createdAt", "lastUsedAt", "revokedAt"]) &&
-    isString(value.id) &&
-    DEVICE_CREDENTIAL_UUID.test(value.id) &&
-    isString(value.deviceId) &&
-    DEVICE_CREDENTIAL_UUID.test(value.deviceId) &&
-    isBoundedString(value.name, 256) &&
-    value.name.length >= 1 &&
-    isDeviceCredentialScopes(value.scopes) &&
-    isNonNegativeSafeInteger(value.createdAt) &&
-    (value.lastUsedAt === null || isNonNegativeSafeInteger(value.lastUsedAt)) &&
-    (value.revokedAt === null || isNonNegativeSafeInteger(value.revokedAt));
-
-const isListDeviceCredentialsResult: RuntimeGuard<ListDeviceCredentialsResult> = (
-    value: unknown
-): value is ListDeviceCredentialsResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["credentials"]) &&
-    Array.isArray(value.credentials) &&
-    value.credentials.length <= 1_024 &&
-    isDenseArray(value.credentials, isDeviceCredentialSummary);
-
-const isIssueDeviceCredentialInput: RuntimeGuard<IssueDeviceCredentialInput> = (
-    value: unknown
-): value is IssueDeviceCredentialInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["name", "scopes"]) &&
-    isBoundedString(value.name, 256) &&
-    value.name.length >= 1 &&
-    value.name === value.name.trim() &&
-    isDeviceCredentialScopes(value.scopes);
-
-const isRawIssueDeviceCredentialInput = (value: unknown): value is { name: string; scopes: DeviceCredentialScope[] } =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["name", "scopes"]) &&
-    isString(value.name) &&
-    value.name.trim().length <= 256 &&
-    value.name.trim().length >= 1 &&
-    isDeviceCredentialScopes(value.scopes);
-
-const isIssueDeviceCredentialResult: RuntimeGuard<IssueDeviceCredentialResult> = (
-    value: unknown
-): value is IssueDeviceCredentialResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["credential", "token"]) &&
-    isDeviceCredentialSummary(value.credential) &&
-    isDeviceCredentialToken(value.token);
-
-const isRevokeDeviceCredentialInput: RuntimeGuard<RevokeDeviceCredentialInput> = (
-    value: unknown
-): value is RevokeDeviceCredentialInput =>
-    isRecord(value) && hasExactOwnKeys(value, ["id"]) && isString(value.id) && DEVICE_CREDENTIAL_UUID.test(value.id);
-
-const isRevokeDeviceCredentialResult: RuntimeGuard<RevokeDeviceCredentialResult> = (
-    value: unknown
-): value is RevokeDeviceCredentialResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["revoked", "deviceId", "deviceRemoved"]) &&
-    isBoolean(value.revoked) &&
-    isString(value.deviceId) &&
-    DEVICE_CREDENTIAL_UUID.test(value.deviceId) &&
-    isBoolean(value.deviceRemoved);
 
 const isGenerateVapidKeysResult: RuntimeGuard<GenerateVapidKeysResult> = (
     value: unknown
@@ -1751,8 +1619,9 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
  * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. The daemon also
  * checks every successful answer against its route's own output schema before sending it, which
  * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So the chat
- * picker, scheduled-message and webhook methods only shape their requests and return the daemon's
- * answer. The other methods still check their answers with the small guards above for now.
+ * picker, scheduled-message, webhook, device and device-credential methods only shape their
+ * requests and return the daemon's answer. The other methods still check their answers with the
+ * small guards above for now.
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
 type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
@@ -1862,42 +1731,30 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             isAttachmentCacheClearResult,
             checkedPlainDataValue
         ),
-        listDevices: noBody(AdminDashboardRoutes.listDevices, isListDevicesResult),
-        sendTestNotification: noBody(AdminDashboardRoutes.sendTestNotification, isSendTestNotificationResult),
+        listDevices: () => callWithoutBody<ListDevicesResult>(AdminDashboardRoutes.listDevices),
+        sendTestNotification: () =>
+            callWithoutBody<SendTestNotificationResult>(AdminDashboardRoutes.sendTestNotification),
         async removeDevice(input: AdminRemoveDeviceInput): Promise<AdminRemoveDeviceResult> {
             const operation = AdminDashboardRoutes.removeDevice;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isAdminRemoveDeviceInput, input);
-            const expectedId = detached.id;
-            const result = await checkedRequest(operation, isAdminRemoveDeviceResult, checkedPlainDataValue, detached);
-            if (result.removed !== expectedId) throw new AdminContractViolationError(operation.name);
+            // The id is copied before the call and sent in a fresh body, so the answer is checked
+            // against the id that was sent.
+            const id = input.id;
+            const result = await callWithBody<AdminRemoveDeviceResult>(operation, { id });
+            if (result.removed !== id) throw new AdminContractViolationError(operation.name);
             return result;
         },
-        purgeDevices: noBody(AdminDashboardRoutes.purgeDevices, isPurgeDevicesResult),
-        listDeviceCredentials: noBody(
-            AdminDashboardRoutes.listDeviceCredentials,
-            isListDeviceCredentialsResult,
-            checkedPlainDataValue
-        ),
+        purgeDevices: () => callWithoutBody<PurgeDevicesResult>(AdminDashboardRoutes.purgeDevices),
+        listDeviceCredentials: () =>
+            callWithoutBody<ListDeviceCredentialsResult>(AdminDashboardRoutes.listDeviceCredentials),
         async issueDeviceCredential(input: IssueDeviceCredentialInput): Promise<IssueDeviceCredentialResult> {
             const operation = AdminDashboardRoutes.issueDeviceCredential;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isRawIssueDeviceCredentialInput, input);
-            const canonical: IssueDeviceCredentialInput = {
-                name: detached.name.trim(),
-                scopes: detached.scopes
-            };
-            return strictInput(
-                operation,
-                isIssueDeviceCredentialInput,
-                isIssueDeviceCredentialResult,
-                checkedPlainDataValue
-            )(canonical);
+            return callWithBody<IssueDeviceCredentialResult>(operation, {
+                name: input.name.trim(),
+                scopes: input.scopes
+            });
         },
-        revokeDeviceCredential: strictInput(
-            AdminDashboardRoutes.revokeDeviceCredential,
-            isRevokeDeviceCredentialInput,
-            isRevokeDeviceCredentialResult,
-            checkedPlainDataValue
-        ),
+        revokeDeviceCredential: (input: RevokeDeviceCredentialInput) =>
+            callWithBody<RevokeDeviceCredentialResult>(AdminDashboardRoutes.revokeDeviceCredential, input),
         async generateVapidKeys(subject?: string): Promise<GenerateVapidKeysResult> {
             const operation = AdminDashboardRoutes.generateVapidKeys;
             const input: GenerateVapidKeysInput =

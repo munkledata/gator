@@ -1062,22 +1062,6 @@ describe("device REST operations", () => {
         expect(requestMock).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/devices/test-notification");
         expect(invokeMock).not.toHaveBeenCalled();
     });
-
-    it("rejects an arithmetically inconsistent test-notification result", async () => {
-        requestMock.mockResolvedValue({ total: 3, sent: 1, failed: 1, configured: true });
-
-        await expect(Ipc.sendTestNotification()).rejects.toThrow(
-            "invalid response for admin-send-test-notification"
-        );
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("surfaces a shared-contract error for an incompatible device response", async () => {
-        requestMock.mockResolvedValue({
-            devices: [{ ...LIST_DEVICES_SUCCESS_FIXTURE.devices[0], createdAt: "not-milliseconds" }]
-        });
-        await expect(Ipc.getDevices()).rejects.toThrow("invalid response for list-devices");
-    });
 });
 
 describe("alert REST operation", () => {
