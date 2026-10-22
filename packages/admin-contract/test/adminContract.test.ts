@@ -359,7 +359,7 @@ test("public HTTPS policy is browser-safe, length-agnostic, and preserves WHATWG
     assert.equal(coercionReads, 0, "non-string inputs are rejected without evaluating accessors or coercion hooks");
 });
 
-test("Message Backup contracts are bounded, relational, detached, and non-reflective", async () => {
+test("Message Backup contracts are bounded and relational", async () => {
     assert.deepEqual(MessageBackupEmptyInputSchema.parse({}), {});
     assert.equal(MessageBackupEmptyInputSchema.safeParse({ privateCanary: true }).success, false);
     assert.deepEqual(
@@ -436,6 +436,7 @@ test("Message Backup contracts are bounded, relational, detached, and non-reflec
         assert.equal(RunMessageBackupNowResultSchema.safeParse(result).success, true);
     }
     for (const result of [
+        { started: "yes", alreadyRunning: false },
         { started: true, alreadyRunning: true },
         { started: true, alreadyRunning: false, busy: "backup" },
         { started: false, alreadyRunning: true, busy: "connection-test" },
@@ -457,9 +458,13 @@ test("Message Backup contracts are bounded, relational, detached, and non-reflec
         "running is observable before the durable run id is available"
     );
     for (const status of [
+        { ...MESSAGE_BACKUP_STATUS_FIXTURE, running: "yes" },
         { ...MESSAGE_BACKUP_STATUS_FIXTURE, running: true, testing: true },
         { ...MESSAGE_BACKUP_STATUS_FIXTURE, runId: "orphan-run" },
         { ...MESSAGE_BACKUP_STATUS_FIXTURE, nextDueAt: maximumTimestamp + 1 },
+        { ...MESSAGE_BACKUP_STATUS_FIXTURE, runs: null },
+        { ...MESSAGE_BACKUP_STATUS_FIXTURE, runs: [{ ...MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE, status: "complete" }] },
+        { ...MESSAGE_BACKUP_STATUS_FIXTURE, runs: [{ ...maximumRun, status: "complete" }] },
         { ...MESSAGE_BACKUP_STATUS_FIXTURE, runs: Array.from({ length: 11 }, () => maximumRun) },
         { ...MESSAGE_BACKUP_STATUS_FIXTURE, privateCanary: true }
     ]) {
@@ -508,77 +513,14 @@ test("Message Backup contracts are bounded, relational, detached, and non-reflec
     assert.equal(client.runMessageBackupNow.length, 0);
     assert.equal(client.getMessageBackupStatus.length, 0);
     assert.equal(client.testMessageBackupConnection.length, 0);
-    const runResult = await client.runMessageBackupNow();
-    const statusResult = await client.getMessageBackupStatus();
-    const connectionResult = await client.testMessageBackupConnection();
-    assertDetachedEqual(runResult, MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE);
-    assertDetachedEqual(statusResult, MESSAGE_BACKUP_STATUS_FIXTURE);
-    assertDetachedEqual(connectionResult, MESSAGE_BACKUP_TEST_CONNECTION_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.runMessageBackupNow(), MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE);
+    assert.deepEqual(await client.getMessageBackupStatus(), MESSAGE_BACKUP_STATUS_FIXTURE);
+    assert.deepEqual(await client.testMessageBackupConnection(), MESSAGE_BACKUP_TEST_CONNECTION_SUCCESS_FIXTURE);
     assert.deepEqual(calls, [
         [AdminDashboardRoutes.runMessageBackupNow.method, AdminDashboardRoutes.runMessageBackupNow.path],
         [AdminDashboardRoutes.getMessageBackupStatus.method, AdminDashboardRoutes.getMessageBackupStatus.path],
         [AdminDashboardRoutes.testMessageBackupConnection.method, AdminDashboardRoutes.testMessageBackupConnection.path]
     ]);
-    assert.notEqual(statusResult, rawStatus);
-    assert.notEqual(statusResult.runs, rawStatus.runs);
-    assert.notEqual(statusResult.runs[0], rawStatus.runs[0]);
-
-    let getterReads = 0;
-    const accessor = Object.defineProperty({}, "running", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            throw new Error("PRIVATE_MESSAGE_BACKUP_ACCESSOR_CANARY");
-        }
-    });
-    const proxy = new Proxy(
-        { ...MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE },
-        {
-            getPrototypeOf() {
-                throw new Error("PRIVATE_MESSAGE_BACKUP_PROXY_CANARY");
-            }
-        }
-    );
-    const customPrototype = Object.assign(
-        Object.create({ privateCanary: true }),
-        MESSAGE_BACKUP_TEST_CONNECTION_SUCCESS_FIXTURE
-    );
-    const symbol = { ...MESSAGE_BACKUP_STATUS_FIXTURE, [Symbol("PRIVATE_MESSAGE_BACKUP_SYMBOL")]: true };
-    const nonEnumerable = { ...MESSAGE_BACKUP_STATUS_FIXTURE };
-    Object.defineProperty(nonEnumerable, "privateCanary", { value: true, enumerable: false });
-    for (const [operation, read, hostile] of [
-        [
-            AdminDashboardRoutes.getMessageBackupStatus.name,
-            (candidate: ReturnType<typeof createAdminContractClient>) => candidate.getMessageBackupStatus(),
-            accessor
-        ],
-        [
-            AdminDashboardRoutes.runMessageBackupNow.name,
-            (candidate: ReturnType<typeof createAdminContractClient>) => candidate.runMessageBackupNow(),
-            proxy
-        ],
-        [
-            AdminDashboardRoutes.testMessageBackupConnection.name,
-            (candidate: ReturnType<typeof createAdminContractClient>) => candidate.testMessageBackupConnection(),
-            customPrototype
-        ],
-        [
-            AdminDashboardRoutes.getMessageBackupStatus.name,
-            (candidate: ReturnType<typeof createAdminContractClient>) => candidate.getMessageBackupStatus(),
-            symbol
-        ],
-        [
-            AdminDashboardRoutes.getMessageBackupStatus.name,
-            (candidate: ReturnType<typeof createAdminContractClient>) => candidate.getMessageBackupStatus(),
-            nonEnumerable
-        ]
-    ] as const) {
-        const error = await read(createAdminContractClient(async () => hostile)).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, operation);
-        assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-    }
-    assert.equal(getterReads, 0, "hostile Message Backup outputs are rejected without evaluation");
 });
 
 test("canonical dashboard fixtures are generated through their strict schemas", () => {
@@ -2593,16 +2535,16 @@ test("browser client derives every migrated route from the descriptor map and va
         await client.importFindMyKeys({ sourceDir: "/Users/example/findmy-key-extractor/keys" }),
         FIND_MY_KEYS_IMPORT_FIXTURE
     );
-    assertDetachedEqual(await client.getRcsStatus(), RCS_STATUS_RUNNING_FIXTURE);
-    assertDetachedEqual(await client.getRcsPairStatus(), RCS_PAIR_STATUS_AWAITING_EMOJI_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(await client.getRcsStatus(), RCS_STATUS_RUNNING_FIXTURE);
+    assert.deepEqual(await client.getRcsPairStatus(), RCS_PAIR_STATUS_AWAITING_EMOJI_FIXTURE);
+    assert.deepEqual(
         await client.startRcsPairing({ cookies: "  SID=raw-pair-cookie; HSID=raw-pair-cookie  " }),
         RCS_PAIR_START_FIXTURE
     );
-    assertDetachedEqual(await client.unpairRcs(), RCS_UNPAIR_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.runMessageBackupNow(), MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE);
-    assertDetachedEqual(await client.getMessageBackupStatus(), MESSAGE_BACKUP_STATUS_FIXTURE);
-    assertDetachedEqual(await client.testMessageBackupConnection(), MESSAGE_BACKUP_TEST_CONNECTION_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.unpairRcs(), RCS_UNPAIR_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.runMessageBackupNow(), MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE);
+    assert.deepEqual(await client.getMessageBackupStatus(), MESSAGE_BACKUP_STATUS_FIXTURE);
+    assert.deepEqual(await client.testMessageBackupConnection(), MESSAGE_BACKUP_TEST_CONNECTION_SUCCESS_FIXTURE);
     assert.deepEqual(await client.listWebhooks(), LIST_WEBHOOKS_SUCCESS_FIXTURE);
     assert.deepEqual(await client.createWebhook(CREATE_WEBHOOK_INPUT_FIXTURE), WEBHOOK_FIXTURE);
     assert.deepEqual(await client.updateWebhook(UPDATE_WEBHOOK_INPUT_FIXTURE), UPDATED_WEBHOOK_FIXTURE);
@@ -2622,7 +2564,7 @@ test("browser client derives every migrated route from the descriptor map and va
         DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE
     );
     assert.deepEqual(await client.deleteAllScheduledMessages(), DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(
         await client.reauthRcsCookies({ cookies: "  SID=raw-cookie; HSID=raw-cookie  " }),
         RCS_REAUTH_COOKIES_STAGED_FIXTURE
     );
@@ -2835,7 +2777,7 @@ test("statistics schemas are exact and relational, and the client binds answers 
     assertPlainDataEqual(calls, [expectedCall(AdminDashboardOperations.getStatisticsSnapshot, { range: "30-days" })]);
 });
 
-test("RCS pairing is exact, relational, bounded, detached, and non-reflective", async () => {
+test("RCS pairing is exact, relational and bounded", async () => {
     assert.deepEqual(RcsPairStatusInputSchema.parse({}), {});
     assert.equal(
         RcsPairStatusInputSchema.safeParse({ privateCanary: "PRIVATE_RCS_PAIR_STATUS_INPUT_CANARY" }).success,
@@ -2846,7 +2788,7 @@ test("RCS pairing is exact, relational, bounded, detached, and non-reflective", 
     for (const state of stateOnly) {
         const result = { state };
         assert.deepEqual(RcsPairStatusResultSchema.parse(result), result);
-        assertDetachedEqual(await createAdminContractClient(async () => result).getRcsPairStatus(), result);
+        assert.deepEqual(await createAdminContractClient(async () => result).getRcsPairStatus(), result);
         assert.deepEqual(RcsPairStartResultSchema.parse({ started: true, ...result }), { started: true, ...result });
     }
 
@@ -2857,7 +2799,7 @@ test("RCS pairing is exact, relational, bounded, detached, and non-reflective", 
         RCS_PAIR_STATUS_UNREACHABLE_FIXTURE
     ]) {
         assert.deepEqual(RcsPairStatusResultSchema.parse(result), result);
-        assertDetachedEqual(await createAdminContractClient(async () => result).getRcsPairStatus(), result);
+        assert.deepEqual(await createAdminContractClient(async () => result).getRcsPairStatus(), result);
     }
     assert.equal(
         "error" in RCS_PAIR_STATUS_FAILED_FIXTURE ? RCS_PAIR_STATUS_FAILED_FIXTURE.error : undefined,
@@ -2882,12 +2824,6 @@ test("RCS pairing is exact, relational, bounded, detached, and non-reflective", 
     ];
     for (const result of invalidStatusResults) {
         assert.equal(RcsPairStatusResultSchema.safeParse(result).success, false);
-        const error = await createAdminContractClient(async () => result)
-            .getRcsPairStatus()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-pair-status");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_PAIR/);
     }
 
     for (const result of [
@@ -2898,12 +2834,6 @@ test("RCS pairing is exact, relational, bounded, detached, and non-reflective", 
         { ...RCS_PAIR_START_FIXTURE, privateCanary: "PRIVATE_RCS_PAIR_START_OUTPUT_CANARY" }
     ]) {
         assert.equal(RcsPairStartResultSchema.safeParse(result).success, false);
-        const error = await createAdminContractClient(async () => result)
-            .startRcsPairing({ cookies: "SID=private-cookie" })
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-pair-start");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_PAIR/);
     }
 
     const rawCookies = "  SID=PRIVATE_RCS_PAIR_COOKIE; HSID=raw  ";
@@ -2921,118 +2851,30 @@ test("RCS pairing is exact, relational, bounded, detached, and non-reflective", 
         assert.equal(RcsPairStartInputSchema.safeParse(input).success, false);
     }
 
-    let inputGetterReads = 0;
-    const accessorInput = Object.defineProperty({}, "cookies", {
-        enumerable: true,
-        get() {
-            inputGetterReads += 1;
-            return rawCookies;
-        }
-    });
-    const inputWithSymbol = { cookies: rawCookies, [Symbol("PRIVATE_RCS_PAIR_INPUT_SYMBOL_CANARY")]: true };
-    const inputWithNonEnumerable = { cookies: rawCookies };
-    Object.defineProperty(inputWithNonEnumerable, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_RCS_PAIR_INPUT_NONENUMERABLE_CANARY"
-    });
-    const inputWithPrototype = Object.assign(
-        Object.create({ privateCanary: "PRIVATE_RCS_PAIR_INPUT_PROTOTYPE_CANARY" }),
-        { cookies: rawCookies }
-    );
+    // A paste over the daemon's limit is still refused before transport, so the RCS page shows its
+    // own message rather than the daemon's validation text. A paste at the limit is sent.
     let transportCalls = 0;
-    const rejectingClient = createAdminContractClient(async () => {
+    const lengthClient = createAdminContractClient(async () => {
         transportCalls += 1;
         return RCS_PAIR_START_FIXTURE;
     });
-    for (const input of [
-        accessorInput,
-        new Proxy(
-            { cookies: rawCookies },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_RCS_PAIR_INPUT_PROXY_CANARY");
-                }
-            }
-        ),
-        inputWithSymbol,
-        inputWithNonEnumerable,
-        inputWithPrototype,
-        { cookies: rawCookies, privateCanary: "PRIVATE_RCS_PAIR_INPUT_EXTRA_CANARY" },
-        { cookies: `${maximumCookies}x` }
-    ]) {
-        const error = await rejectingClient.startRcsPairing(input as never).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-pair-start input");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_PAIR/);
-    }
-    assert.equal(inputGetterReads, 0, "the browser boundary rejects pair-cookie accessors without evaluating them");
-    assert.equal(transportCalls, 0, "invalid pair-cookie inputs are rejected before transport");
+    const tooLong = await lengthClient.startRcsPairing({ cookies: `${maximumCookies}x` }).catch(reason => reason);
+    assert.ok(tooLong instanceof AdminContractViolationError);
+    assert.equal(tooLong.operation, "rcs-pair-start input");
+    assert.equal(transportCalls, 0);
+    assert.deepEqual(await lengthClient.startRcsPairing({ cookies: maximumCookies }), RCS_PAIR_START_FIXTURE);
+    assert.equal(transportCalls, 1);
 
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({}, "state", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return "paired";
-        }
-    });
-    const outputWithSymbol = { state: "paired", [Symbol("PRIVATE_RCS_PAIR_OUTPUT_SYMBOL_CANARY")]: true };
-    const outputWithNonEnumerable = { state: "paired" };
-    Object.defineProperty(outputWithNonEnumerable, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_RCS_PAIR_OUTPUT_NONENUMERABLE_CANARY"
-    });
-    const outputWithPrototype = Object.assign(
-        Object.create({ privateCanary: "PRIVATE_RCS_PAIR_OUTPUT_PROTOTYPE_CANARY" }),
-        { state: "paired" }
-    );
-    for (const output of [
-        accessorOutput,
-        new Proxy(
-            { state: "paired" },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_RCS_PAIR_OUTPUT_PROXY_CANARY");
-                }
-            }
-        ),
-        outputWithSymbol,
-        outputWithNonEnumerable,
-        outputWithPrototype
-    ]) {
-        const error = await createAdminContractClient(async () => output)
-            .getRcsPairStatus()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-pair-status");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_PAIR/);
-    }
-    assert.equal(outputGetterReads, 0, "the browser boundary rejects pair-status accessors without evaluating them");
-
-    const mutableInput = { cookies: rawCookies };
-    const mutableOutput = { ...RCS_PAIR_START_FIXTURE };
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, body });
-        return mutableOutput;
+        return { ...RCS_PAIR_START_FIXTURE };
     });
-    const snapshot = await client.startRcsPairing(mutableInput);
-    mutableInput.cookies = "PRIVATE_RCS_PAIR_CHANGED_INPUT";
-    mutableOutput.state = "paired";
-    assertDetachedEqual(snapshot, RCS_PAIR_START_FIXTURE);
+    assert.deepEqual(await client.startRcsPairing({ cookies: rawCookies }), RCS_PAIR_START_FIXTURE);
     assertPlainDataEqual(calls, [expectedCall(AdminDashboardOperations.startRcsPairing, { cookies: rawCookies })]);
-    assert.notEqual(calls[0]?.body, mutableInput, "pair cookies cross transport as a detached snapshot");
 });
 
-test("RCS status is an exact detached state union with browser/server validation parity", async () => {
-    const browserAcceptsStatus = async (value: unknown): Promise<boolean> =>
-        await createAdminContractClient(async () => value)
-            .getRcsStatus()
-            .then(
-                () => true,
-                () => false
-            );
-
+test("RCS status is an exact state union with relational flags", async () => {
     assert.deepEqual(RcsStatusInputSchema.parse({}), {});
     assert.equal(RcsStatusInputSchema.safeParse({ privateCanary: "PRIVATE_RCS_INPUT_CANARY" }).success, false);
 
@@ -3085,26 +2927,32 @@ test("RCS status is an exact detached state union with browser/server validation
             }
         }
     ];
-    for (let flags = 0; flags < 32; flags += 1) {
-        const flagValues = {
-            available: Boolean(flags & 16),
-            enabled: Boolean(flags & 8),
-            running: Boolean(flags & 4),
-            paired: Boolean(flags & 2),
-            connected: Boolean(flags & 1)
-        };
-        for (const { name, value } of statusShapes) {
-            const result = { ...flagValues, ...value };
-            assert.equal(
-                await browserAcceptsStatus(result),
-                RcsStatusResultSchema.safeParse(result).success,
-                `browser/server RCS status parity for ${name} flags ${flags.toString(2).padStart(5, "0")}`
-            );
+    // The flag combinations each state shape allows, as available/enabled/running/paired/connected bits.
+    const allowedFlags: Readonly<Record<string, readonly number[]>> = {
+        unavailable: [0b00000, 0b01000],
+        disabled: [0b10000],
+        starting: [0b11000],
+        "launch-failed": [0b11000],
+        unreachable: [0b11100],
+        running: [0b11100, 0b11110, 0b11111],
+        "live-failed": [0b11100, 0b11110, 0b11111]
+    };
+    for (const { name, value } of statusShapes) {
+        const accepted: number[] = [];
+        for (let flags = 0; flags < 32; flags += 1) {
+            const flagValues = {
+                available: Boolean(flags & 16),
+                enabled: Boolean(flags & 8),
+                running: Boolean(flags & 4),
+                paired: Boolean(flags & 2),
+                connected: Boolean(flags & 1)
+            };
+            if (RcsStatusResultSchema.safeParse({ ...flagValues, ...value }).success) accepted.push(flags);
         }
+        assert.deepEqual(accepted, allowedFlags[name], `RCS status flags allowed for ${name}`);
     }
     const nonStringState = { ...RCS_STATUS_RUNNING_FIXTURE, state: 42 };
     assert.equal(RcsStatusResultSchema.safeParse(nonStringState).success, false);
-    assert.equal(await browserAcceptsStatus(nonStringState), false);
 
     const disconnectedWithNoPhone = {
         ...RCS_STATUS_RUNNING_FIXTURE,
@@ -3120,47 +2968,22 @@ test("RCS status is an exact detached state union with browser/server validation
     ];
     for (const accepted of [RCS_STATUS_RUNNING_FIXTURE, disconnectedWithNoPhone, ...validCalendarStatuses]) {
         assert.deepEqual(RcsStatusResultSchema.parse(accepted), accepted);
-        assertDetachedEqual(await createAdminContractClient(async () => accepted).getRcsStatus(), accepted);
+        assert.deepEqual(await createAdminContractClient(async () => accepted).getRcsStatus(), accepted);
     }
 
     const impossibleCalendarStatus = {
         ...RCS_STATUS_RUNNING_FIXTURE,
         lastPhoneResponse: "2026-02-31T12:34:56Z"
     };
-    assert.deepEqual(
-        {
-            zod: RcsStatusResultSchema.safeParse(impossibleCalendarStatus).success,
-            browser: await createAdminContractClient(async () => impossibleCalendarStatus)
-                .getRcsStatus()
-                .then(
-                    () => true,
-                    () => false
-                )
-        },
-        { zod: false, browser: false }
-    );
+    assert.equal(RcsStatusResultSchema.safeParse(impossibleCalendarStatus).success, false);
 
     const invalidRelations = [
         { ...RCS_STATUS_RUNNING_FIXTURE, paired: false },
         { ...RCS_STATUS_RUNNING_FIXTURE, phoneID: "" }
     ];
-    const browserAccepted: boolean[] = [];
-    for (const result of invalidRelations) {
-        browserAccepted.push(
-            await createAdminContractClient(async () => result)
-                .getRcsStatus()
-                .then(
-                    () => true,
-                    () => false
-                )
-        );
-    }
     assert.deepEqual(
-        {
-            zod: invalidRelations.map(result => RcsStatusResultSchema.safeParse(result).success),
-            browser: browserAccepted
-        },
-        { zod: [false, false], browser: [false, false] }
+        invalidRelations.map(result => RcsStatusResultSchema.safeParse(result).success),
+        [false, false]
     );
 
     const privateCanary = "/Users/alice/private/rcs.log?token=RCS_STATUS_CANARY";
@@ -3174,77 +2997,18 @@ test("RCS status is an exact detached state union with browser/server validation
     ];
     for (const result of invalidResults) {
         assert.equal(RcsStatusResultSchema.safeParse(result).success, false);
-        const error = await createAdminContractClient(async () => result)
-            .getRcsStatus()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-status");
-        assert.equal(error.message, "The server returned an invalid response for rcs-status");
-        assert.equal(error.message.includes(privateCanary), false);
     }
 
-    const mutable = { ...RCS_STATUS_RUNNING_FIXTURE };
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
-        return mutable;
+        return { ...RCS_STATUS_RUNNING_FIXTURE };
     });
-    const snapshot = await client.getRcsStatus();
-    assert.ok("phoneID" in mutable);
-    mutable.phoneID = "changed-after-validation";
-    assertDetachedEqual(snapshot, RCS_STATUS_RUNNING_FIXTURE);
+    assert.deepEqual(await client.getRcsStatus(), RCS_STATUS_RUNNING_FIXTURE);
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.getRcsStatus)]);
-
-    let getterReads = 0;
-    const accessorStatus = Object.defineProperty(
-        {
-            available: true,
-            enabled: true,
-            running: false,
-            paired: false,
-            connected: false,
-            state: "failed"
-        },
-        "error",
-        {
-            enumerable: true,
-            get() {
-                getterReads += 1;
-                return RCS_STATUS_LAUNCH_FAILED_MESSAGE;
-            }
-        }
-    );
-    const accessorError = await createAdminContractClient(async () => accessorStatus)
-        .getRcsStatus()
-        .catch(reason => reason as Error);
-    assert.ok(accessorError instanceof AdminContractViolationError);
-    assert.equal(accessorError.operation, "rcs-status");
-    assert.equal(getterReads, 0, "the browser boundary rejects RCS status accessors without evaluating them");
 });
 
-test("RCS browser guards preserve every standalone state, key, and cookie rule", async () => {
-    const browserAcceptsStatus = async (value: unknown): Promise<boolean> =>
-        await createAdminContractClient(async () => value)
-            .getRcsStatus()
-            .then(
-                () => true,
-                () => false
-            );
-    const browserAcceptsPairStatus = async (value: unknown): Promise<boolean> =>
-        await createAdminContractClient(async () => value)
-            .getRcsPairStatus()
-            .then(
-                () => true,
-                () => false
-            );
-    const browserAcceptsPairStart = async (value: unknown): Promise<boolean> =>
-        await createAdminContractClient(async () => value)
-            .startRcsPairing({ cookies: "SID=pair-input" })
-            .then(
-                () => true,
-                () => false
-            );
-
+test("RCS schemas require every state key and keep the pair and re-auth cookie rules", () => {
     const acceptedStatuses: unknown[] = [
         RCS_STATUS_UNAVAILABLE_FIXTURE,
         RCS_STATUS_DISABLED_FIXTURE,
@@ -3265,12 +3029,10 @@ test("RCS browser guards preserve every standalone state, key, and cookie rule",
     ];
     for (const accepted of acceptedStatuses) {
         assert.equal(RcsStatusResultSchema.safeParse(accepted).success, true);
-        assert.equal(await browserAcceptsStatus(accepted), true);
         for (const key of Object.keys(accepted as Record<string, unknown>)) {
             const missing = { ...(accepted as Record<string, unknown>) };
             delete missing[key];
             assert.equal(RcsStatusResultSchema.safeParse(missing).success, false, `Zod requires RCS status ${key}`);
-            assert.equal(await browserAcceptsStatus(missing), false, `browser requires RCS status ${key}`);
         }
     }
 
@@ -3285,7 +3047,6 @@ test("RCS browser guards preserve every standalone state, key, and cookie rule",
     ] as const) {
         const wrongType = { ...RCS_STATUS_RUNNING_FIXTURE, [key]: "true" };
         assert.equal(RcsStatusResultSchema.safeParse(wrongType).success, false, `Zod types RCS status ${key}`);
-        assert.equal(await browserAcceptsStatus(wrongType), false, `browser types RCS status ${key}`);
     }
 
     const acceptedPairStatuses: unknown[] = [
@@ -3297,7 +3058,6 @@ test("RCS browser guards preserve every standalone state, key, and cookie rule",
     ];
     for (const accepted of acceptedPairStatuses) {
         assert.equal(RcsPairStatusResultSchema.safeParse(accepted).success, true);
-        assert.equal(await browserAcceptsPairStatus(accepted), true);
         for (const key of Object.keys(accepted as Record<string, unknown>)) {
             const missing = { ...(accepted as Record<string, unknown>) };
             delete missing[key];
@@ -3306,7 +3066,6 @@ test("RCS browser guards preserve every standalone state, key, and cookie rule",
                 false,
                 `Zod requires pair status ${key}`
             );
-            assert.equal(await browserAcceptsPairStatus(missing), false, `browser requires pair status ${key}`);
         }
     }
 
@@ -3317,12 +3076,10 @@ test("RCS browser guards preserve every standalone state, key, and cookie rule",
     ];
     for (const accepted of acceptedPairStarts) {
         assert.equal(RcsPairStartResultSchema.safeParse(accepted).success, true);
-        assert.equal(await browserAcceptsPairStart(accepted), true);
         for (const key of Object.keys(accepted as Record<string, unknown>)) {
             const missing = { ...(accepted as Record<string, unknown>) };
             delete missing[key];
             assert.equal(RcsPairStartResultSchema.safeParse(missing).success, false, `Zod requires pair start ${key}`);
-            assert.equal(await browserAcceptsPairStart(missing), false, `browser requires pair start ${key}`);
         }
     }
 
@@ -3343,30 +3100,12 @@ test("RCS browser guards preserve every standalone state, key, and cookie rule",
         { name: "extra-key", input: { cookies: "x", privateCanary: true }, pair: false, reauth: false }
     ];
     for (const { input, pair, reauth, name } of cookieCases) {
-        const pairClient = createAdminContractClient(async () => RCS_PAIR_START_FIXTURE);
-        const reauthClient = createAdminContractClient(async () => RCS_REAUTH_COOKIES_APPLIED_FIXTURE);
         assert.equal(RcsPairStartInputSchema.safeParse(input).success, pair, `Zod pair cookie ${name}`);
-        assert.equal(
-            await pairClient.startRcsPairing(input as never).then(
-                () => true,
-                () => false
-            ),
-            pair,
-            `browser pair cookie ${name}`
-        );
         assert.equal(RcsReauthCookiesInputSchema.safeParse(input).success, reauth, `Zod reauth cookie ${name}`);
-        assert.equal(
-            await reauthClient.reauthRcsCookies(input as never).then(
-                () => true,
-                () => false
-            ),
-            reauth,
-            `browser reauth cookie ${name}`
-        );
     }
 });
 
-test("RCS unpair is exact, relational, detached, and non-reflective", async () => {
+test("RCS unpair is exact and relational", async () => {
     assert.deepEqual(RcsUnpairInputSchema.parse({}), {});
     assert.equal(RcsUnpairInputSchema.safeParse({ privateCanary: "PRIVATE_RCS_UNPAIR_INPUT_CANARY" }).success, false);
 
@@ -3387,7 +3126,7 @@ test("RCS unpair is exact, relational, detached, and non-reflective", async () =
                     calls.push(args);
                     return result;
                 });
-                assertDetachedEqual(await client.unpairRcs(), result);
+                assert.deepEqual(await client.unpairRcs(), result);
                 assert.deepEqual(calls, [
                     [AdminDashboardOperations.unpairRcs.method, AdminDashboardOperations.unpairRcs.path]
                 ]);
@@ -3412,71 +3151,7 @@ test("RCS unpair is exact, relational, detached, and non-reflective", async () =
     ];
     for (const result of malformedResults) {
         assert.equal(RcsUnpairResultSchema.safeParse(result).success, false);
-        const error = await createAdminContractClient(async () => result)
-            .unpairRcs()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-unpair");
-        assert.equal(error.message, "The server returned an invalid response for rcs-unpair");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_UNPAIR/);
     }
-
-    let getterReads = 0;
-    const accessorResult = Object.defineProperty(
-        {
-            unpaired: true,
-            quiesced: true,
-            localDataCleared: true,
-            databaseCleared: true,
-            mediaCleared: true
-        },
-        "resumed",
-        {
-            enumerable: true,
-            get() {
-                getterReads += 1;
-                return true;
-            }
-        }
-    );
-    const nonEnumerable = { ...RCS_UNPAIR_SUCCESS_FIXTURE };
-    Object.defineProperty(nonEnumerable, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_RCS_UNPAIR_NONENUMERABLE_CANARY"
-    });
-    const symbol = { ...RCS_UNPAIR_SUCCESS_FIXTURE, [Symbol("PRIVATE_RCS_UNPAIR_SYMBOL_CANARY")]: true };
-    const customPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_RCS_UNPAIR_PROTOTYPE_CANARY" }),
-        RCS_UNPAIR_SUCCESS_FIXTURE
-    );
-    for (const hostile of [
-        accessorResult,
-        new Proxy(
-            { ...RCS_UNPAIR_SUCCESS_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_RCS_UNPAIR_PROXY_CANARY");
-                }
-            }
-        ),
-        nonEnumerable,
-        symbol,
-        customPrototype
-    ]) {
-        const error = await createAdminContractClient(async () => hostile)
-            .unpairRcs()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-unpair");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_UNPAIR/);
-    }
-    assert.equal(getterReads, 0, "the browser boundary rejects unpair accessors without evaluating them");
-
-    const mutable = { ...RCS_UNPAIR_SUCCESS_FIXTURE };
-    const client = createAdminContractClient(async () => mutable);
-    const snapshot = await client.unpairRcs();
-    mutable.resumed = false;
-    assertDetachedEqual(snapshot, RCS_UNPAIR_SUCCESS_FIXTURE);
 });
 
 test("chat query schemas preserve legacy parsing and narrow the scheduling hydration", () => {
@@ -5398,7 +5073,7 @@ test("Find My key import is bounded and exact", async () => {
     assertPlainDataEqual(calls, [expectedCall(AdminDashboardOperations.importFindMyKeys, { sourceDir })]);
 });
 
-test("RCS cookie re-auth is exact, bounded, raw-preserving, detached, and non-reflective", async () => {
+test("RCS cookie re-auth is exact, bounded and raw-preserving", async () => {
     const rawCookies = "  SID=PRIVATE_RCS_COOKIE_INPUT; HSID=raw  ";
     const expectedMaximum = 128 * 1024;
     assert.equal(RCS_REAUTH_COOKIES_MAX_LENGTH, expectedMaximum);
@@ -5430,116 +5105,32 @@ test("RCS cookie re-auth is exact, bounded, raw-preserving, detached, and non-re
     ];
     for (const result of malformedResults) {
         assert.equal(RcsReauthCookiesResultSchema.safeParse(result).success, false);
-        const client = createAdminContractClient(async () => result);
-        const error = await client.reauthRcsCookies({ cookies: rawCookies }).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-reauth-cookies");
-        assert.equal(error.message, "The server returned an invalid response for rcs-reauth-cookies");
-        assert.doesNotMatch(error.message, /PRIVATE_RCS_(?:COOKIE_INPUT|RESULT_EXTRA)_CANARY/);
     }
 
-    let inputGetterReads = 0;
-    const accessorInput = Object.defineProperty({}, "cookies", {
-        enumerable: true,
-        get() {
-            inputGetterReads += 1;
-            return rawCookies;
-        }
-    });
-    const inputWithSymbol = { cookies: rawCookies };
-    Object.assign(inputWithSymbol, { [Symbol("PRIVATE_RCS_INPUT_SYMBOL_CANARY")]: true });
-    const inputWithNonEnumerable = { cookies: rawCookies };
-    Object.defineProperty(inputWithNonEnumerable, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_RCS_INPUT_NONENUMERABLE_CANARY"
-    });
+    // A paste over the daemon's limit is still refused before transport, so the RCS page shows its
+    // own message rather than the daemon's validation text. A paste at the limit is sent.
     let transportCalls = 0;
-    const rejectingInputClient = createAdminContractClient(async () => {
+    const lengthClient = createAdminContractClient(async () => {
         transportCalls += 1;
         return RCS_REAUTH_COOKIES_APPLIED_FIXTURE;
     });
-    for (const hostile of [
-        accessorInput,
-        new Proxy(
-            { cookies: rawCookies },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_RCS_INPUT_PROXY_CANARY");
-                }
-            }
-        ),
-        Object.assign(Object.create({ privatePath: "PRIVATE_RCS_INPUT_PROTOTYPE_CANARY" }), {
-            cookies: rawCookies
-        }),
-        inputWithSymbol,
-        inputWithNonEnumerable,
-        { cookies: `${maximumCookies}x` },
-        { cookies: rawCookies, privatePath: "PRIVATE_RCS_INPUT_EXTRA_CANARY" }
-    ]) {
-        const error = await rejectingInputClient.reauthRcsCookies(hostile as never).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-reauth-cookies input");
-        assert.doesNotMatch(
-            error.message,
-            /PRIVATE_RCS_INPUT_(?:PROXY|PROTOTYPE|SYMBOL|NONENUMERABLE|EXTRA)_CANARY|PRIVATE_RCS_COOKIE_INPUT/
-        );
-    }
-    assert.equal(inputGetterReads, 0, "the browser boundary rejects cookie accessors without evaluating them");
-    assert.equal(transportCalls, 0, "invalid cookie inputs are rejected before transport");
+    const tooLong = await lengthClient.reauthRcsCookies({ cookies: `${maximumCookies}x` }).catch(reason => reason);
+    assert.ok(tooLong instanceof AdminContractViolationError);
+    assert.equal(tooLong.operation, "rcs-reauth-cookies input");
+    assert.equal(transportCalls, 0);
+    assert.deepEqual(
+        await lengthClient.reauthRcsCookies({ cookies: maximumCookies }),
+        RCS_REAUTH_COOKIES_APPLIED_FIXTURE
+    );
+    assert.equal(transportCalls, 1);
 
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({ reauthed: true, connected: false }, "ok", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return true;
-        }
-    });
-    const outputWithSymbol = { ...RCS_REAUTH_COOKIES_APPLIED_FIXTURE };
-    Object.assign(outputWithSymbol, { [Symbol("PRIVATE_RCS_OUTPUT_SYMBOL_CANARY")]: true });
-    const outputWithNonEnumerable = { ...RCS_REAUTH_COOKIES_APPLIED_FIXTURE };
-    Object.defineProperty(outputWithNonEnumerable, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_RCS_OUTPUT_NONENUMERABLE_CANARY"
-    });
-    for (const hostile of [
-        accessorOutput,
-        new Proxy(RCS_REAUTH_COOKIES_APPLIED_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_RCS_OUTPUT_PROXY_CANARY");
-            }
-        }),
-        Object.assign(
-            Object.create({ privatePath: "PRIVATE_RCS_OUTPUT_PROTOTYPE_CANARY" }),
-            RCS_REAUTH_COOKIES_APPLIED_FIXTURE
-        ),
-        outputWithSymbol,
-        outputWithNonEnumerable
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.reauthRcsCookies({ cookies: rawCookies }).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "rcs-reauth-cookies");
-        assert.doesNotMatch(
-            error.message,
-            /PRIVATE_RCS_OUTPUT_(?:PROXY|PROTOTYPE|SYMBOL|NONENUMERABLE)_CANARY|PRIVATE_RCS_COOKIE_INPUT/
-        );
-    }
-    assert.equal(outputGetterReads, 0, "the browser boundary rejects result accessors without evaluating them");
-
-    const mutableInput = { cookies: rawCookies };
-    const mutableResult = structuredClone(RCS_REAUTH_COOKIES_APPLIED_FIXTURE);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, body });
-        return mutableResult;
+        return structuredClone(RCS_REAUTH_COOKIES_APPLIED_FIXTURE);
     });
-    const snapshot = await client.reauthRcsCookies(mutableInput);
-    mutableInput.cookies = "PRIVATE_RCS_CHANGED_AFTER_REQUEST";
-    mutableResult.connected = true;
-    assertDetachedEqual(snapshot, RCS_REAUTH_COOKIES_APPLIED_FIXTURE);
+    assert.deepEqual(await client.reauthRcsCookies({ cookies: rawCookies }), RCS_REAUTH_COOKIES_APPLIED_FIXTURE);
     assertPlainDataEqual(calls, [expectedCall(AdminDashboardOperations.reauthRcsCookies, { cookies: rawCookies })]);
-    assert.notEqual(calls[0]?.body, mutableInput, "the secret input crosses transport as a detached snapshot");
 });
 
 test("Zrok start result is exact and relational", async () => {

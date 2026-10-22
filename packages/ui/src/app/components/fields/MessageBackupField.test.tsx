@@ -630,52 +630,6 @@ describe("MessageBackupField", () => {
         expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
     });
 
-    test("a malformed resolved run response fails closed without changing activity", async () => {
-        const rawDetail = "BACKUP_RUN_RESPONSE_CANARY /Users/alice/Library/Messages/chat.db";
-        runNowResult = { started: "yes", alreadyRunning: false, runId: rawDetail };
-        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
-
-        await userEvent.click(screen.getByRole("button", { name: "Back up now" }));
-
-        await waitFor(() =>
-            expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    description: "Could not start the backup. Check the destination settings and try again."
-                })
-            )
-        );
-        expect(showSuccessToast).not.toHaveBeenCalled();
-        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
-        expect(document.body.textContent).not.toContain(rawDetail);
-        expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
-    });
-
-    test.each([
-        { started: true, alreadyRunning: false, busy: "connection-test" },
-        { started: false, alreadyRunning: true, busy: "connection-test" }
-    ])("a contradictory resolved run response fails closed: %o", async result => {
-        const pendingRun = deferred<any>();
-        runNowPromise = pendingRun.promise;
-        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
-
-        await userEvent.click(screen.getByRole("button", { name: "Back up now" }));
-        await act(async () => {
-            pendingRun.resolve(result);
-            await pendingRun.promise;
-        });
-
-        await waitFor(() =>
-            expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    description: "Could not start the backup. Check the destination settings and try again."
-                })
-            )
-        );
-        expect(showSuccessToast).not.toHaveBeenCalled();
-        expect(screen.queryByText(/Backing up…|Testing backup destination…/)).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
-    });
-
     test("disables Back up now while the start request is pending", async () => {
         let resolveRun!: (result: { started: boolean; alreadyRunning: boolean }) => void;
         runNowPromise = new Promise(resolve => {
@@ -1640,25 +1594,6 @@ describe("MessageBackupField", () => {
         expect(JSON.stringify(vi.mocked(showErrorToast).mock.calls)).not.toContain(rawDetail);
     });
 
-    test("a malformed resolved connection result cannot show success or response data", async () => {
-        const rawDetail = "BACKUP_TEST_RESPONSE_CANARY /Volumes/private/share";
-        testConnectionResult = { ok: false, root: rawDetail };
-        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
-
-        await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
-
-        await waitFor(() =>
-            expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    description: TEST_CONNECTION_ERROR
-                })
-            )
-        );
-        expect(showSuccessToast).not.toHaveBeenCalled();
-        expect(document.body.textContent).not.toContain(rawDetail);
-        expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled();
-    });
-
     test.each([
         new Error("BACKUP_TEST_PATH_CANARY /Volumes/private/share"),
         "BACKUP_TEST_STRING_CANARY smb://user:password@nas/private"
@@ -1720,34 +1655,15 @@ describe("MessageBackupField", () => {
         expect(document.body.textContent).not.toContain(rawDetail);
     });
 
-    test("a malformed resolved status snapshot cannot establish operational truth", async () => {
-        const rawDetail = "BACKUP_STATUS_RESPONSE_CANARY /Volumes/private/share";
-        statusResult = {
-            running: "yes",
-            testing: false,
-            runId: rawDetail,
-            nextDueAt: null,
-            runs: []
-        };
+    test("a status read the daemon refuses cannot appear as a successful backup", async () => {
+        // The daemon answers history it cannot render (for example an out-of-range startedAt) with a 500.
+        const refusedRead = deferred<any>();
+        statusPromiseQueue = [refusedRead.promise];
         renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
-
-        expect(await screen.findByRole("alert")).toHaveTextContent(
-            "Unable to load backup status. Retrying automatically…"
-        );
-        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
-        expect(document.body.textContent).not.toContain(rawDetail);
-        expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
-    });
-
-    test("an unrenderable history timestamp cannot appear as a successful backup", async () => {
-        statusResult = {
-            running: false,
-            testing: false,
-            runId: null,
-            nextDueAt: null,
-            runs: [backupRun({ startedAt: Number.MAX_SAFE_INTEGER })]
-        };
-        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        await waitFor(() => expect(getMessageBackupStatusSpy).toHaveBeenCalled());
+        await act(async () => {
+            refusedRead.reject(new ApiError("operation returned an invalid response", 500, "contract_violation"));
+        });
 
         expect(await screen.findByRole("alert")).toHaveTextContent(
             "Unable to load backup status. Retrying automatically…"
@@ -1756,9 +1672,8 @@ describe("MessageBackupField", () => {
         expect(document.body.textContent).not.toContain("Invalid Date");
     });
 
-    test("malformed status history is rejected atomically without erasing prior truth", async () => {
+    test("a refused status read keeps the prior backup history", async () => {
         vi.useFakeTimers();
-        const rawDetail = "BACKUP_HISTORY_RESPONSE_CANARY /Volumes/private/share";
         statusResult = {
             running: false,
             testing: false,
@@ -1777,26 +1692,19 @@ describe("MessageBackupField", () => {
         });
         expect(screen.getByText(/Last backup:.*1 conversation\(s\)/)).toBeInTheDocument();
 
-        for (const malformedRuns of [
-            null,
-            [backupRun({ status: "complete", startedAt: 1700000002000, error: rawDetail })]
-        ]) {
-            statusResult = {
-                running: false,
-                testing: false,
-                runId: null,
-                nextDueAt: null,
-                runs: malformedRuns
-            };
-            await act(async () => {
-                await vi.advanceTimersByTimeAsync(5000);
-            });
-            expect(screen.getByRole("alert")).toHaveTextContent(
-                "Unable to load backup status. Retrying automatically…"
-            );
-            expect(screen.getByText(/Last backup:.*1 conversation\(s\)/)).toBeInTheDocument();
-            expect(document.body.textContent).not.toContain(rawDetail);
-        }
+        // The daemon answers malformed history with a 500 instead of sending it.
+        const refusedRead = deferred<any>();
+        statusPromiseQueue = [refusedRead.promise];
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5000);
+        });
+        await act(async () => {
+            refusedRead.reject(new ApiError("operation returned an invalid response", 500, "contract_violation"));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByRole("alert")).toHaveTextContent("Unable to load backup status. Retrying automatically…");
+        expect(screen.getByText(/Last backup:.*1 conversation\(s\)/)).toBeInTheDocument();
+        expect(document.body.textContent).not.toContain("operation returned an invalid response");
     });
 
     test("a status failure is generic, announced once, and clears after recovery", async () => {

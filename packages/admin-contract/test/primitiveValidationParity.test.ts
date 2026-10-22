@@ -1,51 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-    createAdminContractClient,
-    parseMessageBackupStatusEvent,
-    parseNewLogEvent,
-    MessageBackupStatusResultSchema,
-    MESSAGE_BACKUP_STATUS_FIXTURE,
-    MESSAGE_BACKUP_STRING_MAX_LENGTH
-} from "../src/index";
+import { parseMessageBackupStatusEvent, parseNewLogEvent, MESSAGE_BACKUP_STRING_MAX_LENGTH } from "../src/index";
 
-type Client = ReturnType<typeof createAdminContractClient>;
-interface StringFieldCase {
-    name: string;
-    maximum: number;
-    result: (value: unknown) => unknown;
-    schema: { safeParse(value: unknown): { success: boolean } };
-    invoke: (client: Client) => Promise<unknown>;
-}
-const fields: StringFieldCase[] = [
-    ...(["error", "snapshotName"] as const).map(key => ({
-        name: `backup history ${key}`,
-        maximum: MESSAGE_BACKUP_STRING_MAX_LENGTH,
-        result: (value: unknown) => ({
-            ...MESSAGE_BACKUP_STATUS_FIXTURE,
-            runs: [{ ...MESSAGE_BACKUP_STATUS_FIXTURE.runs[0], [key]: value }]
-        }),
-        schema: MessageBackupStatusResultSchema,
-        invoke: (client: Client) => client.getMessageBackupStatus()
-    }))
-];
-for (const field of fields) {
-    test(`browser preserves empty and bounded ${field.name}`, async () => {
-        for (const value of ["", "x", "x".repeat(field.maximum), "x".repeat(field.maximum + 1), null, false, 1, {}]) {
-            const result = field.result(value);
-            const expected = field.schema.safeParse(result).success;
-            const actual = await field.invoke(createAdminContractClient(async () => result)).then(
-                () => true,
-                () => false
-            );
-            assert.equal(
-                actual,
-                expected,
-                `${field.name}: ${typeof value}, length=${typeof value === "string" ? value.length : "n/a"}`
-            );
-        }
-    });
-}
 test("log text permits empty messages while preserving the UTF-8 byte bound", () => {
     for (const message of ["", "x", "x".repeat(16 * 1024), "é".repeat(8 * 1024)]) {
         assert.deepEqual(parseNewLogEvent({ message, type: "info" }), { message, type: "info" });

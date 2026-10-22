@@ -48,7 +48,6 @@ import type {
     ListWebhooksResult,
     MarkAlertsReadInput,
     MarkAlertsReadResult,
-    MessageBackupRun,
     MessageBackupStatusResult,
     PermissionsResult,
     PrivateApiRequirementsResult,
@@ -95,21 +94,12 @@ import type { RendererLogEntry } from "./shell";
 import {
     AdminDashboardRoutes,
     FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE,
-    isBoundedRcsPhoneId,
-    isRcsPairingEmoji,
-    isRcsLastPhoneResponse,
     isWebhookDeletionId,
     MESSAGE_BACKUP_ID_MAX_LENGTH,
     MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX,
-    MESSAGE_BACKUP_STATUS_RUNS_MAX_LENGTH,
     MESSAGE_BACKUP_STRING_MAX_LENGTH,
     normalizeWebPushSubject,
-    RCS_REAUTH_COOKIES_MAX_LENGTH,
-    RCS_REAUTH_MESSAGE_MAX_LENGTH,
-    RCS_PAIRING_FAILURE_MESSAGE,
-    RCS_SIDECAR_STATES,
-    RCS_STATUS_LAUNCH_FAILED_MESSAGE,
-    RCS_STATUS_UNREACHABLE_MESSAGE
+    RCS_REAUTH_COOKIES_MAX_LENGTH
 } from "./routes";
 
 export type AdminContractMethod = "GET" | "POST" | "PUT" | "DELETE";
@@ -574,53 +564,6 @@ const isIssueLetsEncryptResult: RuntimeGuard<IssueLetsEncryptResult> = (value): 
     isCanonicalIsoDateTime(value.certExpiry) &&
     isTlsRuntimeStatus(value.status);
 
-function isRcsPairResult(value: unknown, started: boolean): boolean {
-    if (!isRecord(value) || (started && value.started !== true)) return false;
-    const exact = (...keys: string[]): boolean => hasExactOwnKeys(value, started ? ["started", ...keys] : keys);
-    if (value.state === "awaiting_emoji") {
-        return exact("state", "emoji") && isRcsPairingEmoji(value.emoji);
-    }
-    if (value.state === "failed") {
-        return exact("state", "error") && value.error === RCS_PAIRING_FAILURE_MESSAGE;
-    }
-    if (RCS_SIDECAR_STATES.includes(value.state as (typeof RCS_SIDECAR_STATES)[number])) {
-        return exact("state");
-    }
-    if (!started && value.state === "disabled") return exact("state");
-    return (
-        !started &&
-        value.state === "unreachable" &&
-        exact("state", "error") &&
-        value.error === RCS_STATUS_UNREACHABLE_MESSAGE
-    );
-}
-
-const isRcsPairStatusResult: RuntimeGuard<RcsPairStatusResult> = (value): value is RcsPairStatusResult =>
-    isRcsPairResult(value, false);
-
-const isRcsCookieInput: RuntimeGuard<RcsReauthCookiesInput> = (value): value is RcsReauthCookiesInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["cookies"]) &&
-    isBoundedString(value.cookies, RCS_REAUTH_COOKIES_MAX_LENGTH) &&
-    value.cookies.length >= 1;
-
-const isRcsPairStartInput: RuntimeGuard<RcsPairStartInput> = (value): value is RcsPairStartInput =>
-    isRcsCookieInput(value) && value.cookies.trim().length > 0;
-
-const isRcsPairStartResult: RuntimeGuard<RcsPairStartResult> = (value): value is RcsPairStartResult =>
-    isRcsPairResult(value, true);
-
-const RCS_UNPAIR_BOOLEAN_KEYS = ["resumed", "localDataCleared", "databaseCleared", "mediaCleared"] as const;
-const RCS_UNPAIR_KEYS = ["unpaired", "quiesced", ...RCS_UNPAIR_BOOLEAN_KEYS] as const;
-
-const isRcsUnpairResult: RuntimeGuard<RcsUnpairResult> = (value): value is RcsUnpairResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, RCS_UNPAIR_KEYS) &&
-    value.unpaired === true &&
-    value.quiesced === true &&
-    RCS_UNPAIR_BOOLEAN_KEYS.every(key => isBoolean(value[key])) &&
-    value.localDataCleared === (value.databaseCleared && value.mediaCleared);
-
 const isMessageBackupId = (value: unknown): value is string =>
     isBoundedString(value, MESSAGE_BACKUP_ID_MAX_LENGTH) && value.length >= 1 && value.trim().length > 0;
 
@@ -800,68 +743,6 @@ export function parseMessageBackupStatusEvent(value: unknown): MessageBackupStat
     }
 }
 
-const isMessageBackupRun: RuntimeGuard<MessageBackupRun> = (value): value is MessageBackupRun =>
-    isRecord(value) &&
-    hasExactOwnKeys(
-        value,
-        ["id", "trigger", "status", "startedAt"],
-        ["finishedAt", "error", "chatsExported", "attachmentsCopied", "bytesCopied", "snapshotName"]
-    ) &&
-    isMessageBackupId(value.id) &&
-    (value.trigger === "manual" || value.trigger === "scheduled") &&
-    (value.status === "running" || value.status === "success" || value.status === "failed") &&
-    isMessageBackupTimestamp(value.startedAt) &&
-    (value.finishedAt === undefined || isMessageBackupTimestamp(value.finishedAt)) &&
-    (value.error === undefined || isMessageBackupString(value.error)) &&
-    (value.chatsExported === undefined || isNonNegativeSafeInteger(value.chatsExported)) &&
-    (value.attachmentsCopied === undefined || isNonNegativeSafeInteger(value.attachmentsCopied)) &&
-    (value.bytesCopied === undefined || isNonNegativeSafeInteger(value.bytesCopied)) &&
-    (value.snapshotName === undefined || isMessageBackupString(value.snapshotName));
-
-const isRunMessageBackupNowResult: RuntimeGuard<RunMessageBackupNowResult> = (
-    value
-): value is RunMessageBackupNowResult => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["started", "alreadyRunning"], ["busy", "runId"]) ||
-        !isBoolean(value.started) ||
-        !isBoolean(value.alreadyRunning) ||
-        (value.busy !== undefined && value.busy !== "backup" && value.busy !== "connection-test") ||
-        (value.runId !== undefined && !isMessageBackupId(value.runId))
-    )
-        return false;
-    if (value.started && (value.alreadyRunning || value.busy !== undefined)) return false;
-    if (value.busy === "connection-test" && (value.alreadyRunning || value.runId !== undefined)) {
-        return false;
-    }
-    return value.started || value.alreadyRunning || value.busy !== undefined || value.runId === undefined;
-};
-
-const isMessageBackupStatusResult: RuntimeGuard<MessageBackupStatusResult> = (
-    value
-): value is MessageBackupStatusResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["running", "testing", "runId", "nextDueAt", "runs"]) &&
-    isBoolean(value.running) &&
-    isBoolean(value.testing) &&
-    !(value.running && value.testing) &&
-    (value.runId === null || isMessageBackupId(value.runId)) &&
-    (value.running || value.runId === null) &&
-    (value.nextDueAt === null || isMessageBackupTimestamp(value.nextDueAt)) &&
-    Array.isArray(value.runs) &&
-    value.runs.length <= MESSAGE_BACKUP_STATUS_RUNS_MAX_LENGTH &&
-    isDenseArray(value.runs, isMessageBackupRun);
-
-const isTestMessageBackupConnectionResult: RuntimeGuard<TestMessageBackupConnectionResult> = (
-    value
-): value is TestMessageBackupConnectionResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["ok", "root"]) &&
-    value.ok === true &&
-    isBoundedString(value.root, MESSAGE_BACKUP_STRING_MAX_LENGTH) &&
-    value.root.length >= 1 &&
-    value.root.trim().length > 0;
-
 function isScheduledMessagePathId(value: unknown): value is string {
     if (!isString(value) || value.length < 1 || value === "." || value === "..") return false;
     try {
@@ -871,82 +752,6 @@ function isScheduledMessagePathId(value: unknown): value is string {
         return false;
     }
 }
-
-const RCS_STATUS_BOOLEAN_KEYS = ["available", "enabled", "running", "paired", "connected"] as const;
-const RCS_STATUS_BASE_KEYS = [...RCS_STATUS_BOOLEAN_KEYS, "state"] as const;
-const RCS_STATUS_ERROR_KEYS = [...RCS_STATUS_BASE_KEYS, "error"] as const;
-const RCS_STATUS_RUNNING_KEYS = [
-    ...RCS_STATUS_BASE_KEYS,
-    "phoneID",
-    "lastPhoneResponse",
-    "phoneResponding",
-    "browserActive"
-] as const;
-
-const isRcsStatusResult: RuntimeGuard<RcsStatusResult> = (value): value is RcsStatusResult => {
-    if (!isRecord(value)) return false;
-    if (!RCS_STATUS_BOOLEAN_KEYS.every(key => isBoolean(value[key]))) return false;
-    const flags = value as Record<(typeof RCS_STATUS_BOOLEAN_KEYS)[number], boolean>;
-    const disconnected = !flags.paired && !flags.connected;
-    const stopped = !flags.running && disconnected;
-    const active = flags.available && flags.enabled;
-    if (value.state === "unavailable") {
-        return hasExactOwnKeys(value, RCS_STATUS_BASE_KEYS) && !flags.available && stopped;
-    }
-    if (value.state === "disabled" || value.state === "starting") {
-        return (
-            hasExactOwnKeys(value, RCS_STATUS_BASE_KEYS) &&
-            flags.available &&
-            stopped &&
-            flags.enabled === (value.state === "starting")
-        );
-    }
-    if (value.state === "unreachable") {
-        return (
-            hasExactOwnKeys(value, RCS_STATUS_ERROR_KEYS) &&
-            active &&
-            flags.running &&
-            disconnected &&
-            value.error === RCS_STATUS_UNREACHABLE_MESSAGE
-        );
-    }
-    if (value.state === "failed" && !flags.running) {
-        return (
-            hasExactOwnKeys(value, RCS_STATUS_ERROR_KEYS) &&
-            active &&
-            disconnected &&
-            value.error === RCS_STATUS_LAUNCH_FAILED_MESSAGE
-        );
-    }
-    return (
-        hasExactOwnKeys(value, RCS_STATUS_RUNNING_KEYS) &&
-        active &&
-        flags.running &&
-        RCS_SIDECAR_STATES.includes(value.state as (typeof RCS_SIDECAR_STATES)[number]) &&
-        isBoundedRcsPhoneId(value.phoneID) &&
-        isRcsLastPhoneResponse(value.lastPhoneResponse) &&
-        isBoolean(value.phoneResponding) &&
-        isBoolean(value.browserActive) &&
-        (!flags.connected || (flags.paired && value.phoneID !== ""))
-    );
-};
-
-const isRcsReauthCookiesResult: RuntimeGuard<RcsReauthCookiesResult> = (value): value is RcsReauthCookiesResult => {
-    if (!isRecord(value)) return false;
-    if (value.reauthed === true) {
-        return (
-            hasExactOwnKeys(value, ["reauthed", "ok", "connected"]) && value.ok === true && isBoolean(value.connected)
-        );
-    }
-    return (
-        value.reauthed === false &&
-        hasExactOwnKeys(value, ["reauthed", "staged", "connected", "message"]) &&
-        value.staged === true &&
-        value.connected === false &&
-        isBoundedString(value.message, RCS_REAUTH_MESSAGE_MAX_LENGTH) &&
-        value.message.length >= 1
-    );
-};
 
 function checkedValue<T>(operation: string, guard: RuntimeGuard<T>, value: unknown): T {
     try {
@@ -1051,11 +856,16 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
 /**
  * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. The daemon also
  * checks every successful answer against its route's own output schema before sending it, which
- * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So the chat
- * picker, scheduled-message, webhook, device, device-credential, contact, alert, log, statistics,
- * permission-check, status, attachment-cache, notification, network and Find My methods only shape
- * their requests and return the daemon's answer. The other methods still check their answers with
- * the small guards above for now.
+ * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So most methods
+ * only shape their requests and return the daemon's answer. Eight still check their answers with the
+ * small guards above:
+ * - getConfig, getConfigSnapshot and updateConfig share their checks with parseConfigSnapshot, which
+ *   also reads the config-snapshot socket event (socket events never pass the daemon's output check);
+ * - getFirebaseSetupStatus uses parseFirebaseSetupState, which also reads the firebase-setup-status
+ *   socket event and replaces provider error text with one fixed message;
+ * - getPrivateApiStatus and reinjectHelper (their answers carry the FaceTime helper fields) and
+ *   getTlsStatus and issueLetsEncrypt (built-in HTTPS) keep their guards until those features are
+ *   reviewed on their own.
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
 type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
@@ -1074,6 +884,14 @@ export function createAdminContractClient(transport: AdminContractTransport) {
     const itemPath = (operation: DashboardRoute, id: unknown, isSafeId: (value: unknown) => value is string) => {
         if (!isSafeId(id)) throw new AdminContractViolationError(`${operation.name} input`);
         return operation.path.replace(":id", encodeURIComponent(id));
+    };
+    // A cookie paste over the daemon's limit is refused here, so the RCS page shows its own message
+    // instead of the daemon's validation text. Otherwise the cookies are sent exactly as given.
+    const callWithCookies = async <T>(operation: DashboardRoute, input: RcsReauthCookiesInput): Promise<T> => {
+        if (input.cookies.length > RCS_REAUTH_COOKIES_MAX_LENGTH) {
+            throw new AdminContractViolationError(`${operation.name} input`);
+        }
+        return callWithBody<T>(operation, input);
     };
     const checkedRequest = async <T>(
         operation: DashboardRoute,
@@ -1221,30 +1039,16 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         getFindMyKeyStatus: () => callWithoutBody<FindMyKeysStatus>(AdminDashboardRoutes.getFindMyKeyStatus),
         importFindMyKeys: (input: ImportFindMyKeysInput) =>
             callWithBody<ImportFindMyKeysResult>(AdminDashboardRoutes.importFindMyKeys, input),
-        getRcsStatus: noBody(AdminDashboardRoutes.getRcsStatus, isRcsStatusResult, checkedPlainDataValue),
-        getRcsPairStatus: noBody(AdminDashboardRoutes.getRcsPairStatus, isRcsPairStatusResult, checkedPlainDataValue),
-        startRcsPairing: strictInput(
-            AdminDashboardRoutes.startRcsPairing,
-            isRcsPairStartInput,
-            isRcsPairStartResult,
-            checkedPlainDataValue
-        ),
-        unpairRcs: noBody(AdminDashboardRoutes.unpairRcs, isRcsUnpairResult, checkedPlainDataValue),
-        runMessageBackupNow: noBody(
-            AdminDashboardRoutes.runMessageBackupNow,
-            isRunMessageBackupNowResult,
-            checkedPlainDataValue
-        ),
-        getMessageBackupStatus: noBody(
-            AdminDashboardRoutes.getMessageBackupStatus,
-            isMessageBackupStatusResult,
-            checkedPlainDataValue
-        ),
-        testMessageBackupConnection: noBody(
-            AdminDashboardRoutes.testMessageBackupConnection,
-            isTestMessageBackupConnectionResult,
-            checkedPlainDataValue
-        ),
+        getRcsStatus: () => callWithoutBody<RcsStatusResult>(AdminDashboardRoutes.getRcsStatus),
+        getRcsPairStatus: () => callWithoutBody<RcsPairStatusResult>(AdminDashboardRoutes.getRcsPairStatus),
+        startRcsPairing: (input: RcsPairStartInput) =>
+            callWithCookies<RcsPairStartResult>(AdminDashboardRoutes.startRcsPairing, input),
+        unpairRcs: () => callWithoutBody<RcsUnpairResult>(AdminDashboardRoutes.unpairRcs),
+        runMessageBackupNow: () => callWithoutBody<RunMessageBackupNowResult>(AdminDashboardRoutes.runMessageBackupNow),
+        getMessageBackupStatus: () =>
+            callWithoutBody<MessageBackupStatusResult>(AdminDashboardRoutes.getMessageBackupStatus),
+        testMessageBackupConnection: () =>
+            callWithoutBody<TestMessageBackupConnectionResult>(AdminDashboardRoutes.testMessageBackupConnection),
         listWebhooks: () => callWithoutBody<ListWebhooksResult>(AdminDashboardRoutes.listWebhooks),
         queryChats: () =>
             callWithBody<SchedulingChatsResult>(AdminDashboardRoutes.queryChats, { with: ["participants"] }),
@@ -1287,12 +1091,8 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         },
         deleteAllScheduledMessages: () =>
             callWithoutBody<DeleteAllScheduledMessagesResult>(AdminDashboardRoutes.deleteAllScheduledMessages),
-        reauthRcsCookies: strictInput(
-            AdminDashboardRoutes.reauthRcsCookies,
-            isRcsCookieInput,
-            isRcsReauthCookiesResult,
-            checkedPlainDataValue
-        ),
+        reauthRcsCookies: (input: RcsReauthCookiesInput) =>
+            callWithCookies<RcsReauthCookiesResult>(AdminDashboardRoutes.reauthRcsCookies, input),
         async getStatisticsSnapshot(range: StatisticsSnapshotInput["range"]): Promise<StatisticsSnapshotResult> {
             const operation = AdminDashboardRoutes.getStatisticsSnapshot;
             if (!isStatisticsRange(range)) {
