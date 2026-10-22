@@ -23,8 +23,8 @@ const silent = createConsoleLogger("private-api-runtime-test", { level: "fatal" 
 const VALID_FACETIME_LINK =
     "https://facetime.apple.com/join#v=1&p=5rYoTVvAEe6LSjJziwUUiw&k=h9yNjziqokL3lLK-JEq-1_uae-KCvqKvayGsrkdNmGg";
 
-async function waitFor(check: () => boolean, message: string): Promise<void> {
-    for (let attempt = 0; attempt < 150; attempt++) {
+async function waitFor(check: () => boolean, message: string, attempts = 150): Promise<void> {
+    for (let attempt = 0; attempt < attempts; attempt++) {
         if (check()) return;
         await new Promise(resolve => setTimeout(resolve, 10));
     }
@@ -816,5 +816,236 @@ test("stopping the server cancels a pending helper listener retry", async () => 
         // Also stop the listener itself, so a retry that wrongly outlived shutdown cannot leak it.
         await runtime.services.messagesTransport.stop?.();
         fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+/** Finish the helper handshake the way the reviewed Messages helper does, from its launch material. */
+async function authenticateFakeHelper(launch: HelperLaunchMaterial): Promise<net.Socket> {
+    return await new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.connect(launch.socketPath, () => {
+            socket.write(
+                encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: launch.secret, process: "messages" })
+            );
+        });
+        const decoder = new FrameDecoder();
+        socket.on("data", chunk => {
+            for (const value of decoder.push(chunk)) {
+                if ((value as Record<string, unknown>)["event"] === "handshake-ok") resolve(socket);
+            }
+        });
+        socket.once("error", reject);
+        // A refused handshake closes the socket without an error; fail instead of waiting forever.
+        socket.once("close", () => reject(new Error("the helper socket closed before handshake-ok")));
+    });
+}
+
+/**
+ * The Messages helper runtime as the backend composes it in production: a verified helper and the
+ * production iMessage switch values. The fake app runner hands each launch to `onLaunch`.
+ */
+function composeProduction(
+    root: string,
+    stagingDirectory: string | undefined,
+    onLaunch: (launch: HelperLaunchMaterial) => void
+) {
+    const helperPath = path.join(root, "MessagesHelper.dylib");
+    fs.writeFileSync(helperPath, "reviewed Messages helper bytes");
+    const runner: HelperProcessRunner = {
+        resolveAppBinary: appName => `/System/Applications/${appName}.app/Contents/MacOS/${appName}`,
+        killApp: async () => undefined,
+        hideApp: async () => undefined,
+        // The fake app keeps running until shutdown aborts it.
+        spawnInjected: (_binaryPath, launch, signal) => {
+            onLaunch(launch);
+            return new Promise<void>(resolve => {
+                if (signal?.aborted) resolve();
+                else signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+        }
+    };
+    return composePrivateApiRuntime({
+        messagesContainer: path.join(root, "Messages"),
+        faceTimeContainer: path.join(root, "FaceTime"),
+        privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
+        attachmentStager: new FakeAttachmentStager(),
+        attachmentStagingDirectory: stagingDirectory,
+        verifiedMessagesHelper: {
+            path: helperPath,
+            sha256: createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex")
+        },
+        helperProcessRunner: runner,
+        // The 26 iMessage switches, exactly as the backend sets them in production.
+        enableIMessageNewChat: true,
+        enableIMessageAttachmentUpload: true,
+        enableIMessagePdfAttachmentUpload: true,
+        enableIMessageAttachmentCaptionUpload: true,
+        enableIMessageReactions: true,
+        enableIMessageScheduledAttachment: true,
+        enableIMessageContact: true,
+        enableIMessageReplies: true,
+        enableIMessageLocation: true,
+        enableIMessageAccountStatus: true,
+        enableIMessageAliasChange: true,
+        enableIMessageTyping: true,
+        enableIMessageReadState: true,
+        enableIMessageEdit: true,
+        enableIMessageUnsend: true,
+        enableIMessageRemoteDelete: true,
+        enableIMessageEffects: true,
+        enableIMessageMentions: true,
+        enableIMessageFormattedMessages: true,
+        enableIMessagePlainText: true,
+        enableIMessageGroupRename: true,
+        enableIMessageGroupPhoto: true,
+        enableIMessageGroupParticipantAdd: true,
+        enableIMessageGroupParticipantRemove: true,
+        enableIMessageGroupLeave: true,
+        enableIMessageVoiceUpload: true,
+        logger: silent
+    });
+}
+
+test("with the production helper wiring, each narrow iMessage capability is on exactly while the helper is authenticated", async t => {
+    // The commands that carry a file also need Gator's exact attachment staging folder.
+    const fileSends = new Set([
+        "attachmentUpload",
+        "voiceUpload",
+        "pdfAttachmentUpload",
+        "attachmentCaptionUpload",
+        "scheduledAttachment",
+        "contact",
+        "location"
+    ]);
+    for (const staging of ["exact staging folder", "no staging folder"] as const) {
+        await t.test(staging, async () => {
+            const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-pa-caps-"));
+            const withStaging = staging === "exact staging folder";
+            let launch: HelperLaunchMaterial | undefined;
+            const runtime = composeProduction(root, withStaging ? path.join(root, "staging") : undefined, material => {
+                launch = material;
+            });
+            // Incoming typing events, which the backend relays to the app.
+            const typingEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+            runtime.imessageTypingEvents.onEvent((event, data) => {
+                typingEvents.push({ event, data });
+            });
+            // The real backend's supervised order for the helper services.
+            const supervisor = new Supervisor(
+                [
+                    runtime.services.messagesTransport,
+                    runtime.services.faceTimeNarrowTransport,
+                    runtime.services.injector
+                ],
+                silent
+            );
+            // Every live iMessage capability the runtime reports, by name.
+            const capabilities = (): Record<string, boolean> => ({
+                availability: runtime.imessageAvailability.isConnected(),
+                accountStatus: runtime.supportsIMessageAccountStatus(),
+                aliasChange: runtime.supportsIMessageAliasChange(),
+                readState: runtime.supportsIMessageReadState(),
+                edit: runtime.supportsIMessageEdit(),
+                unsend: runtime.supportsIMessageUnsend(),
+                remoteDelete: runtime.supportsIMessageRemoteDelete(),
+                effects: runtime.supportsIMessageEffects(),
+                mentions: runtime.supportsIMessageMentions(),
+                formattedMessages: runtime.supportsIMessageFormattedMessages(),
+                plainText: runtime.supportsIMessagePlainText(),
+                groupRename: runtime.supportsIMessageGroupRename(),
+                groupPhoto: runtime.supportsIMessageGroupPhoto(),
+                groupParticipantAdd: runtime.supportsIMessageGroupParticipantAdd(),
+                groupParticipantRemove: runtime.supportsIMessageGroupParticipantRemove(),
+                groupLeave: runtime.supportsIMessageGroupLeave(),
+                typing: runtime.supportsIMessageTyping(),
+                newChat: runtime.supportsIMessageNewChat(),
+                attachmentUpload: runtime.supportsIMessageAttachmentUpload(),
+                voiceUpload: runtime.supportsIMessageVoiceUpload(),
+                pdfAttachmentUpload: runtime.supportsIMessagePdfAttachmentUpload(),
+                attachmentCaptionUpload: runtime.supportsIMessageAttachmentCaptionUpload(),
+                reactions: runtime.supportsIMessageReactions(),
+                scheduledAttachment: runtime.supportsIMessageScheduledAttachment(),
+                contact: runtime.supportsIMessageContact(),
+                replies: runtime.supportsIMessageReplies(),
+                location: runtime.supportsIMessageLocation()
+            });
+            const expected = (helperConnected: boolean): Record<string, boolean> =>
+                Object.fromEntries(
+                    Object.keys(capabilities()).map(name => [
+                        name,
+                        helperConnected && (withStaging || !fileSends.has(name))
+                    ])
+                );
+            const narrowSends = () => ({
+                attachment: runtime.sender.canSendNarrowAttachment(),
+                voice: runtime.sender.canSendNarrowVoice(),
+                contact: runtime.sender.canSendNarrowContact(),
+                location: runtime.sender.canSendNarrowLocation(),
+                reply: runtime.sender.canSendNarrowReply()
+            });
+            const faceTime = () => [
+                runtime.supportsFaceTimeLinkCreation(),
+                runtime.supportsFaceTimeCallStart(),
+                runtime.supportsFaceTimeCallAnswer(),
+                runtime.supportsFaceTimeCallLeave()
+            ];
+            let helper: net.Socket | undefined;
+            let unauthenticated: net.Socket | undefined;
+
+            try {
+                const started = await supervisor.start();
+                if (!started.ok) assert.fail(`the helper services did not start: ${started.error.name}`);
+                assert.equal(Object.keys(capabilities()).length, 27);
+                assert.deepEqual(capabilities(), expected(false), "nothing is live before the helper authenticates");
+
+                // The injector waits a fixed second before it launches the app, so allow more time here.
+                await waitFor(() => launch !== undefined, "the helper launch was not scheduled", 400);
+                helper = await authenticateFakeHelper(launch!);
+                await waitFor(() => runtime.imessageAvailability.isConnected(), "the helper did not authenticate");
+                assert.deepEqual(capabilities(), expected(true));
+                assert.deepEqual(narrowSends(), {
+                    attachment: withStaging,
+                    voice: withStaging,
+                    contact: withStaging,
+                    location: withStaging,
+                    reply: true
+                });
+                assert.deepEqual(faceTime(), [false, false, false, false], "no FaceTime capability comes with it");
+                const typingEvent = { guid: "iMessage;-;test-recipient", display: true };
+                helper.write(encodeFrame({ event: "typing-indicator", data: typingEvent }));
+                await waitFor(() => typingEvents.length > 0, "the helper's typing event was not delivered");
+                assert.deepEqual(typingEvents, [{ event: "typing-indicator", data: typingEvent }]);
+
+                helper.destroy();
+                helper = undefined;
+                await waitFor(() => !runtime.imessageAvailability.isConnected(), "the helper did not disconnect");
+                assert.deepEqual(capabilities(), expected(false), "everything is off again once the helper leaves");
+                // A new socket that skips the handshake writes the same typing frame. The listener stays up for
+                // the helper's return, so the transport's handshake check is what keeps this frame from the app.
+                unauthenticated = await new Promise<net.Socket>((resolve, reject) => {
+                    const socket = net.connect(launch!.socketPath, () => resolve(socket));
+                    // It stays attached, so an error after the transport drops this socket cannot crash the test.
+                    socket.on("error", reject);
+                });
+                unauthenticated.write(encodeFrame({ event: "typing-indicator", data: typingEvent }));
+                await new Promise(resolve => setTimeout(resolve, 100));
+                assert.deepEqual(
+                    typingEvents,
+                    [{ event: "typing-indicator", data: typingEvent }],
+                    "no typing event arrives after the helper leaves, even from a socket that skips the handshake"
+                );
+                assert.deepEqual(narrowSends(), {
+                    attachment: false,
+                    voice: false,
+                    contact: false,
+                    location: false,
+                    reply: false
+                });
+            } finally {
+                helper?.destroy();
+                unauthenticated?.destroy();
+                await supervisor.stop();
+                fs.rmSync(root, { recursive: true, force: true });
+            }
+        });
     }
 });
