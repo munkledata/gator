@@ -6266,3 +6266,43 @@ test("backend Logger calls have a one-reviewed-string AST contract", () => {
         }
     }
 });
+
+test("backend.ts passes the helper runtime its staging folder, stager and verified helper, with FaceTime off", () => {
+    // Most of these options are optional, so dropping one would still compile; the runtime tests build their own.
+    const sourcePath = new URL("../src/backend.ts", import.meta.url);
+    const source = fs.readFileSync(sourcePath, "utf8");
+    const sourceFile = ts.createSourceFile(sourcePath.pathname, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const calls: ts.CallExpression[] = [];
+    const visit = (node: ts.Node): void => {
+        if (
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "composePrivateApiRuntime"
+        ) {
+            calls.push(node);
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+    assert.equal(calls.length, 1, "backend.ts composes the helper runtime once");
+    const options = calls[0]!.arguments[0];
+    if (!options || !ts.isObjectLiteralExpression(options)) assert.fail("the helper runtime gets one options object");
+    const passed = new Map<string, string>();
+    for (const property of options.properties) {
+        if (ts.isPropertyAssignment(property)) {
+            passed.set(property.name.getText(sourceFile), property.initializer.getText(sourceFile));
+        }
+    }
+    const expected = {
+        attachmentStagingDirectory: "attachmentStagingDir",
+        attachmentStager: "attachmentWrites.stager",
+        verifiedMessagesHelper: "options.verifiedMessagesHelper",
+        enableFaceTimeLinkCreation: "false",
+        enableFaceTimeCallStart: "false",
+        enableFaceTimeCallAnswer: "false",
+        enableFaceTimeCallLeave: "false"
+    };
+    for (const [name, value] of Object.entries(expected)) {
+        assert.equal(passed.get(name), value, `backend.ts passes ${name}: ${value}`);
+    }
+});

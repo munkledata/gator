@@ -16,7 +16,8 @@ import type { BackendAccessComposition } from "./composeBackendAccess";
 import type { BackendCompositionResource } from "./composeBackendCompositionGuard";
 import type { BackendLocalRuntimeComposition } from "./composeBackendLocalRuntime";
 import type { BackendReadModelComposition } from "./composeBackendReadModel";
-import type { BackendWritePathComposition } from "./composeBackendWritePath";
+import type { AttachmentWriteComposition } from "../api/composeAttachmentWrites";
+import type { PrivateApiRuntimeComposition } from "../private-api/composePrivateApiRuntime";
 import type { BackendLoggingComposition } from "./composeBackendLogging";
 import type { CoreOperationDeps } from "../api/operations/coreOperations";
 import { buildDeviceCredentialOperations } from "../api/operations/deviceCredentialOperations";
@@ -77,7 +78,8 @@ export interface BackendOperationRuntimeOptions {
     cloudflareDdnsFetch: DdnsFetch | undefined;
     access: Pick<BackendAccessComposition, "auth" | "downloadGrants" | "deviceCredentials">;
     readModel: BackendReadModelComposition;
-    writePath: BackendWritePathComposition;
+    attachmentWrites: AttachmentWriteComposition;
+    privateApi: PrivateApiRuntimeComposition;
     localRuntime: BackendLocalRuntimeComposition;
     version: OperationRegistryCompositionOptions["core"]["version"];
     capabilityMatrix: (
@@ -189,7 +191,7 @@ export function composeBackendOperationRuntime(
         logger: options.logger,
         fetch: options.cloudflareDdnsFetch
     });
-    const { privateApi, attachmentWrites } = options.writePath;
+    const { privateApi, attachmentWrites } = options;
     const { sender } = privateApi;
     const { contacts, runtimeStatus, findMy, sendIdempotency } = options.localRuntime;
     const faceTime = composeFaceTime({

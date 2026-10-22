@@ -18,7 +18,8 @@ import { composeRcsMedia } from "./rcs/composeRcsMedia";
 import { composeRcsSidecar } from "./rcs/composeRcsSidecar";
 import { composeBackendReadModel } from "./bootstrap/composeBackendReadModel";
 import { composeBackendRemoteAccess } from "./bootstrap/composeBackendRemoteAccess";
-import { composeBackendWritePath } from "./bootstrap/composeBackendWritePath";
+import { composeAttachmentWrites } from "./api/composeAttachmentWrites";
+import { composePrivateApiRuntime } from "./private-api/composePrivateApiRuntime";
 import type { Logger } from "./core/logger";
 import type { LogBuffer } from "./core/logBuffer";
 import type { SecretStore } from "./data/config-db/SecretStore";
@@ -337,19 +338,34 @@ async function composeAndStartBackend(
         // reinjection remain disconnected. Typing events reach the app only through their own narrow filter.
         // One gate is shared by legacy JSON attachments, multipart uploads, group photos and every
         // listener; it counts slots, bytes and objects in this process's memory.
-        const writePath = composeBackendWritePath({
-            attachmentStagingDirectory: attachmentStagingDir,
+        // Compose attachment staging first: the Private API sender borrows its exact stager.
+        const attachmentWrites = composeAttachmentWrites({
+            stagingDirectory: attachmentStagingDir,
             uploadConcurrency: ATTACHMENT_UPLOAD_CONCURRENCY,
             uploadTimeoutMs: ATTACHMENT_UPLOAD_TIMEOUT_MS,
+            logger
+        });
+        const privateApi = composePrivateApiRuntime({
             messagesContainer,
             faceTimeContainer: facetimeContainer,
             privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
             verifiedMessagesHelper: options.verifiedMessagesHelper,
             verifiedFaceTimeNarrowHelper: options.verifiedFaceTimeNarrowHelper,
+            // FaceTime has no admitted artifact or authenticated role transport. Keep the new plain-link
+            // source slice inert until its separate native review and packaging work is complete.
+            enableFaceTimeLinkCreation: false,
+            // Call start shares only the authenticated narrow FaceTime transport, with an independent
+            // source gate. No FaceTime helper artifact is admitted in production yet.
+            enableFaceTimeCallStart: false,
+            // Answer and leave use separate fixed commands but helper lineage 693647 can report only
+            // outcome-unknown after dispatch. Keep both source gates false in production.
+            enableFaceTimeCallAnswer: false,
+            enableFaceTimeCallLeave: false,
+            attachmentStagingDirectory: attachmentStagingDir,
+            attachmentStager: attachmentWrites.stager,
             appleScriptRunner: options.appleScriptRunner,
             logger
         });
-        const { attachmentWrites, privateApi } = writePath;
         const { sender } = privateApi;
         progress.part = "send-history";
         // Compose local shell settings, durable send reservations, Contacts, runtime status and Find My
@@ -426,7 +442,8 @@ async function composeAndStartBackend(
             cloudflareDdnsFetch: options.cloudflareDdnsFetch,
             access,
             readModel,
-            writePath,
+            attachmentWrites,
+            privateApi,
             localRuntime,
             version: BBD_VERSION,
             capabilityMatrix: availability =>
