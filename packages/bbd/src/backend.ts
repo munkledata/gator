@@ -331,10 +331,10 @@ async function composeAndStartBackend(
 
         progress.part = "helper";
         // Write path (Phase 5): attachment staging, the AppleScript fallback, a disconnected broad
-        // mutation transport, and one narrowly admitted Messages helper for read-only availability
-        // plus one-to-one plain iMessage new-chat. Only Electron can hand off the exact manifest-
+        // mutation transport, and one admitted Messages helper whose narrow commands are listed in
+        // HELPER_ACTIONS_BY_ROLE (PrivateApiTransport.ts). Only Electron can hand off the exact manifest-
         // verified artifact; rich sends, broad helper events, Find My, iCloud, FaceTime, and broad
-        // reinjection remain disconnected. A separate default-off filter owns typing events.
+        // reinjection remain disconnected. Typing events reach the app only through their own narrow filter.
         // One gate is shared by legacy JSON attachments, multipart uploads, group photos and every
         // listener; it counts slots, bytes and objects in this process's memory.
         const writePath = composeBackendWritePath({

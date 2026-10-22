@@ -158,7 +158,7 @@ requires `supports_imessage_pdf_attachment_upload`. Broad `private_api` and
 `supports_imessage_text_with_attachment` remain false. This is local development-client acceptance,
 not Play-installed release proof.
 
-The separate typing and narrow M4A voice-upload source gates are ON in the locally verified package.
+Typing and narrow M4A voice upload are on for the exact admitted helper in the locally verified package.
 On 2026-09-20 the physical Samsung development client sent one voice note to the owner-approved
 existing one-to-one iMessage chat. Mac Messages recorded one outgoing M4A audio message without
 error and showed Delivered; the Samsung also showed Delivered and advanced playback to 0:03.

@@ -94,58 +94,9 @@ export interface PrivateApiRuntimeCompositionOptions {
      * keeps crashing at launch. Production waits 30 s, 2 min, then 10 min before each retry.
      */
     helperListenerRetryDelaysMs?: readonly number[];
-    /** Default-off admission gate. A verified helper alone never enables message creation. */
-    enableIMessageNewChat?: boolean;
-    /** Default-off source gate; requires a newly reviewed helper artifact before activation. */
-    enableIMessageAttachmentUpload?: boolean;
-    /** Default-off voice gate; requires a separately reviewed M4A-capable helper artifact. */
-    enableIMessageVoiceUpload?: boolean;
-    /** Default-off PDF sub-gate; enable only with a verified PDF-capable helper artifact. */
-    enableIMessagePdfAttachmentUpload?: boolean;
-    /** Default-off caption sub-gate; enable only with a verified caption-capable helper artifact. */
-    enableIMessageAttachmentCaptionUpload?: boolean;
-    /** Default-off classic-tapback gate; requires a reviewed narrow-reaction helper artifact. */
-    enableIMessageReactions?: boolean;
-    /** Default-off scheduler gate; borrows only the already admitted narrow file command. */
-    enableIMessageScheduledAttachment?: boolean;
-    /** Default-off contact gate; admits only the dedicated generated-vCard helper command. */
-    enableIMessageContact?: boolean;
-    /** Default-off reply gate; admits only one plain-text part-zero reply to a proven existing message. */
-    enableIMessageReplies?: boolean;
-    /** Default-off location gate; admits only a server-generated canonical location card. */
-    enableIMessageLocation?: boolean;
-    /** Default-off admission gate for the fixed, read-only account-status helper command. */
-    enableIMessageAccountStatus?: boolean;
-    /** Default-off admission gate for the fixed, vetted send-from-alias mutation. */
-    enableIMessageAliasChange?: boolean;
-    /** Default-off admission gate for existing one-to-one iMessage typing start/stop. */
-    enableIMessageTyping?: boolean;
-    /** Default-off admission gate for existing one-to-one iMessage read/unread state. */
-    enableIMessageReadState?: boolean;
-    /** Default-off admission gate for one recent, sent, part-zero plain-text iMessage edit. */
-    enableIMessageEdit?: boolean;
-    /** Default-off admission gate for one recent, sent, part-zero plain-text iMessage unsend. */
-    enableIMessageUnsend?: boolean;
-    /** Default-off source gate for deleting one exact whole message from Mac Messages history. */
-    enableIMessageRemoteDelete?: boolean;
-    /** Default-off admission gate for one allowlisted plain-text expressive iMessage send. */
-    enableIMessageEffects?: boolean;
-    /** Default-off admission gate for one bounded mention send to an exact existing iMessage group. */
-    enableIMessageMentions?: boolean;
-    /** Default-off admission gate for bounded formatting in one exact one-to-one iMessage chat. */
-    enableIMessageFormattedMessages?: boolean;
-    /** Default-off canonical-GUID plain-message command; requires its separately reviewed helper. */
-    enableIMessagePlainText?: boolean;
-    /** Default-off admission gate for one exact existing iMessage group rename. */
-    enableIMessageGroupRename?: boolean;
-    /** Default-off admission gate for exact-group photo set/remove commands. */
-    enableIMessageGroupPhoto?: boolean;
-    /** Default-off admission gate for adding one proven non-local participant to an exact group. */
-    enableIMessageGroupParticipantAdd?: boolean;
-    /** Default-off admission gate for removing one proven non-local participant from an exact group. */
-    enableIMessageGroupParticipantRemove?: boolean;
-    /** Default-off admission gate for leaving one exact existing iMessage group. */
-    enableIMessageGroupLeave?: boolean;
+    // There is no per-command switch for the narrow iMessage commands. Each one works only while the
+    // verified helper is connected (file sends also need the exact staging folder), and the transport
+    // refuses any action that HELPER_ACTIONS_BY_ROLE does not list.
     /** Default-off source gate for the dedicated plain FaceTime-link command. */
     enableFaceTimeLinkCreation?: boolean;
     /** Default-off source gate for the dedicated one-target FaceTime call-start command. */
@@ -617,47 +568,30 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const faceTimeCallAnswerer = new HelperFaceTimeCallAnswerer(faceTimeNarrowTransport, faceTimeCallAnswerEnabled);
     const faceTimeCallLeaver = new HelperFaceTimeCallLeaver(faceTimeNarrowTransport, faceTimeCallLeaveEnabled);
     const imessageAvailability = new HelperIMessageAvailabilityReader(availabilityTransport);
-    const accountStatusEnabled = options.enableIMessageAccountStatus === true && artifactAvailable;
-    const imessageAccountStatus = new HelperIMessageAccountStatusReader(availabilityTransport, accountStatusEnabled);
-    const aliasChangeEnabled = options.enableIMessageAliasChange === true && artifactAvailable;
-    const imessageAliasChanger = new HelperIMessageAliasChanger(availabilityTransport, aliasChangeEnabled);
-    const readStateEnabled = options.enableIMessageReadState === true && artifactAvailable;
-    const imessageReadStateSender = new HelperIMessageReadStateSender(availabilityTransport, readStateEnabled);
-    const editEnabled = options.enableIMessageEdit === true && artifactAvailable;
-    const imessageEditSender = new HelperIMessageEditSender(availabilityTransport, editEnabled);
-    const unsendEnabled = options.enableIMessageUnsend === true && artifactAvailable;
-    const imessageUnsendSender = new HelperIMessageUnsendSender(availabilityTransport, unsendEnabled);
-    const remoteDeleteEnabled = options.enableIMessageRemoteDelete === true && artifactAvailable;
-    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(availabilityTransport, remoteDeleteEnabled);
-    const effectEnabled = options.enableIMessageEffects === true && artifactAvailable;
-    const imessageEffectSender = new HelperIMessageEffectSender(availabilityTransport, effectEnabled);
-    const mentionEnabled = options.enableIMessageMentions === true && artifactAvailable;
-    const imessageMentionSender = new HelperIMessageMentionSender(availabilityTransport, mentionEnabled);
-    const formattedMessagesEnabled = options.enableIMessageFormattedMessages === true && artifactAvailable;
-    const imessageFormattedSender = new HelperIMessageFormattedSender(availabilityTransport, formattedMessagesEnabled);
-    const plainTextEnabled = options.enableIMessagePlainText === true && artifactAvailable;
-    const imessageTextSender = new HelperIMessageTextSender(availabilityTransport, plainTextEnabled);
-    const groupRenameEnabled = options.enableIMessageGroupRename === true && artifactAvailable;
-    const imessageGroupRenameSender = new HelperIMessageGroupRenameSender(availabilityTransport, groupRenameEnabled);
-    const groupPhotoEnabled = options.enableIMessageGroupPhoto === true && artifactAvailable;
-    const imessageGroupPhotoSender = new HelperIMessageGroupPhotoSender(availabilityTransport, groupPhotoEnabled);
-    const groupParticipantAddEnabled = options.enableIMessageGroupParticipantAdd === true && artifactAvailable;
+    const imessageAccountStatus = new HelperIMessageAccountStatusReader(availabilityTransport, artifactAvailable);
+    const imessageAliasChanger = new HelperIMessageAliasChanger(availabilityTransport, artifactAvailable);
+    const imessageReadStateSender = new HelperIMessageReadStateSender(availabilityTransport, artifactAvailable);
+    const imessageEditSender = new HelperIMessageEditSender(availabilityTransport, artifactAvailable);
+    const imessageUnsendSender = new HelperIMessageUnsendSender(availabilityTransport, artifactAvailable);
+    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(availabilityTransport, artifactAvailable);
+    const imessageEffectSender = new HelperIMessageEffectSender(availabilityTransport, artifactAvailable);
+    const imessageMentionSender = new HelperIMessageMentionSender(availabilityTransport, artifactAvailable);
+    const imessageFormattedSender = new HelperIMessageFormattedSender(availabilityTransport, artifactAvailable);
+    const imessageTextSender = new HelperIMessageTextSender(availabilityTransport, artifactAvailable);
+    const imessageGroupRenameSender = new HelperIMessageGroupRenameSender(availabilityTransport, artifactAvailable);
+    const imessageGroupPhotoSender = new HelperIMessageGroupPhotoSender(availabilityTransport, artifactAvailable);
     const imessageGroupParticipantAdder = new HelperIMessageGroupParticipantAdder(
         availabilityTransport,
-        groupParticipantAddEnabled
+        artifactAvailable
     );
-    const groupParticipantRemoveEnabled = options.enableIMessageGroupParticipantRemove === true && artifactAvailable;
     const imessageGroupParticipantRemover = new HelperIMessageGroupParticipantRemover(
         availabilityTransport,
-        groupParticipantRemoveEnabled
+        artifactAvailable
     );
-    const groupLeaveEnabled = options.enableIMessageGroupLeave === true && artifactAvailable;
-    const imessageGroupLeaver = new HelperIMessageGroupLeaver(availabilityTransport, groupLeaveEnabled);
-    const typingEnabled = options.enableIMessageTyping === true && artifactAvailable;
-    const imessageTypingSender = new HelperIMessageTypingSender(availabilityTransport, typingEnabled);
-    const imessageTypingEvents = new IMessageTypingEventSource(availabilityTransport, typingEnabled);
-    const newChatEnabled = options.enableIMessageNewChat === true && artifactAvailable;
-    const newChatCreator = newChatEnabled ? new HelperIMessageNewChatCreator(availabilityTransport) : undefined;
+    const imessageGroupLeaver = new HelperIMessageGroupLeaver(availabilityTransport, artifactAvailable);
+    const imessageTypingSender = new HelperIMessageTypingSender(availabilityTransport, artifactAvailable);
+    const imessageTypingEvents = new IMessageTypingEventSource(availabilityTransport, artifactAvailable);
+    const newChatCreator = artifactAvailable ? new HelperIMessageNewChatCreator(availabilityTransport) : undefined;
     const stagingDirectory = options.attachmentStagingDirectory;
     // Attachment, voice, contact and location sends all need the staging folder as an exact
     // absolute path: one that path.resolve leaves unchanged.
@@ -665,33 +599,31 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         typeof stagingDirectory === "string" &&
         path.isAbsolute(stagingDirectory) &&
         path.resolve(stagingDirectory) === stagingDirectory;
-    const attachmentEnabled =
-        options.enableIMessageAttachmentUpload === true && artifactAvailable && stagingDirectoryIsExact;
-    const pdfAttachmentEnabled = attachmentEnabled && options.enableIMessagePdfAttachmentUpload === true;
-    const voiceEnabled = options.enableIMessageVoiceUpload === true && artifactAvailable && stagingDirectoryIsExact;
-    const captionAttachmentEnabled = attachmentEnabled && options.enableIMessageAttachmentCaptionUpload === true;
-    const reactionEnabled = options.enableIMessageReactions === true && artifactAvailable;
-    const replyEnabled = options.enableIMessageReplies === true && artifactAvailable;
-    const contactEnabled = options.enableIMessageContact === true && artifactAvailable && stagingDirectoryIsExact;
-    const locationEnabled = options.enableIMessageLocation === true && artifactAvailable && stagingDirectoryIsExact;
+    const fileSendsEnabled = artifactAvailable && stagingDirectoryIsExact;
     const narrowAttachmentUploader =
-        attachmentEnabled && stagingDirectory
-            ? new HelperIMessageAttachmentUploader(availabilityTransport, stagingDirectory, captionAttachmentEnabled)
+        fileSendsEnabled && stagingDirectory
+            ? new HelperIMessageAttachmentUploader(availabilityTransport, stagingDirectory, true)
             : undefined;
-    const narrowReactionSender = reactionEnabled ? new HelperIMessageReactionSender(availabilityTransport) : undefined;
+    const narrowReactionSender = artifactAvailable
+        ? new HelperIMessageReactionSender(availabilityTransport)
+        : undefined;
     const narrowVoiceUploader =
-        voiceEnabled && stagingDirectory
+        fileSendsEnabled && stagingDirectory
             ? new HelperIMessageVoiceUploader(availabilityTransport, stagingDirectory)
             : undefined;
     const narrowContactSender =
-        contactEnabled && stagingDirectory
+        fileSendsEnabled && stagingDirectory
             ? new HelperIMessageContactSender(availabilityTransport, stagingDirectory)
             : undefined;
-    const narrowReplySender = replyEnabled ? new HelperIMessageReplySender(availabilityTransport) : undefined;
+    const narrowReplySender = artifactAvailable ? new HelperIMessageReplySender(availabilityTransport) : undefined;
     const narrowLocationSender =
-        locationEnabled && stagingDirectory
+        fileSendsEnabled && stagingDirectory
             ? new HelperIMessageLocationSender(availabilityTransport, stagingDirectory)
             : undefined;
+    // A narrow command is live only while the verified helper is connected; a file send also needs
+    // the exact staging folder.
+    const helperLive = (): boolean => artifactAvailable && availabilityTransport.isConnected();
+    const fileSendsLive = (): boolean => fileSendsEnabled && availabilityTransport.isConnected();
     const imessageAvailabilityStatus = (): IMessageAvailabilityRuntimeStatus => {
         const transport = availabilityTransport.status();
         return {
@@ -777,19 +709,16 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
             imessageGroupParticipantRemover.isConnected() && imessageAccountStatus.isConnected(),
         supportsIMessageGroupLeave: () => imessageGroupLeaver.isConnected(),
         supportsIMessageTyping: () => imessageTypingSender.isConnected(),
-        supportsIMessageNewChat: () => newChatEnabled && availabilityTransport.isConnected(),
-        supportsIMessageAttachmentUpload: () => attachmentEnabled && availabilityTransport.isConnected(),
-        supportsIMessageVoiceUpload: () => voiceEnabled && availabilityTransport.isConnected(),
-        supportsIMessagePdfAttachmentUpload: () => pdfAttachmentEnabled && availabilityTransport.isConnected(),
-        supportsIMessageAttachmentCaptionUpload: () => captionAttachmentEnabled && availabilityTransport.isConnected(),
-        supportsIMessageReactions: () => reactionEnabled && availabilityTransport.isConnected(),
-        supportsIMessageScheduledAttachment: () =>
-            options.enableIMessageScheduledAttachment === true &&
-            attachmentEnabled &&
-            availabilityTransport.isConnected(),
-        supportsIMessageContact: () => contactEnabled && availabilityTransport.isConnected(),
-        supportsIMessageReplies: () => replyEnabled && availabilityTransport.isConnected(),
-        supportsIMessageLocation: () => locationEnabled && availabilityTransport.isConnected(),
+        supportsIMessageNewChat: helperLive,
+        supportsIMessageAttachmentUpload: fileSendsLive,
+        supportsIMessageVoiceUpload: fileSendsLive,
+        supportsIMessagePdfAttachmentUpload: fileSendsLive,
+        supportsIMessageAttachmentCaptionUpload: fileSendsLive,
+        supportsIMessageReactions: helperLive,
+        supportsIMessageScheduledAttachment: fileSendsLive,
+        supportsIMessageContact: fileSendsLive,
+        supportsIMessageReplies: helperLive,
+        supportsIMessageLocation: fileSendsLive,
         supportsFaceTimeLinkCreation: () => faceTimeLinkCreator.isConnected(),
         supportsFaceTimeCallStart: () => faceTimeCallStarter.isConnected(),
         supportsFaceTimeCallAnswer: () => faceTimeCallAnswerer.isConnected(),

@@ -149,8 +149,8 @@ NOT READY because of unrelated degraded/unhealthy RCS readiness.
 
 The preceding `859636d...` artifact was packaged, installed, and authenticated locally. Its
 Mac/Samsung Play v79 checks accepted edit, effects, formatted server sync, one-disposable-message
-deletion, and current-location delivery/rendering; Unsend was rejected before dispatch. The separate
-production source gates remain enabled, but each live capability still requires the exact verified
+deletion, and current-location delivery/rendering; Unsend was rejected before dispatch. The narrow
+helper commands remain on, and each live capability still requires the exact verified
 artifact and an authenticated helper connection. Historical passes do not establish the new
 plain-text artifact's live behavior. The
 current-location command remains limited to one

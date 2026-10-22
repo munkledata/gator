@@ -46,7 +46,7 @@ This source-reviewed, signed, manifest-pinned, and repository-admitted replaceme
 send-from-alias changes, bounded typing start/stop and incoming typing events, narrow voice attachment
 upload, fail-closed read-state acknowledgement, and a bounded macOS 27 STOP confirmation. It also
 contains independently gated narrow formatted-message and exact-chat whole-message deletion commands.
-Their production source gates are enabled. Package verification is a separate byte-identity gate and
+They are on for the exact admitted helper. Package verification is a separate byte-identity gate and
 does not establish installation, helper loading, or live behavior. Their Mac/Samsung acceptance
 remains pending. Alias mutation is enabled only behind its separate vetted live gate. Read-state is
 enabled only behind its separate exact-target live gate and has passed local packaged-Mac/Samsung

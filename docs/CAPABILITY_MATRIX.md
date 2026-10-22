@@ -83,9 +83,11 @@ The dashboard must not replace those facts with browser platform detection or ha
 The legacy Private API entry does not describe the reviewed Messages helper. On an Apple Silicon Mac
 with macOS 26 or later and System Integrity Protection fully disabled, Gator checks that one helper
 against the app's native-binary manifest each time it starts, then injects it into Messages
-automatically. There is no setting to turn this off. The helper's narrow commands are switched on in
-[`packages/bbd/src/bootstrap/composeBackendWritePath.ts`](../packages/bbd/src/bootstrap/composeBackendWritePath.ts)
-and reported by `GET /api/v1/server/info`, not by this matrix.
+automatically. There is no setting to turn this off. The helper's narrow commands are listed in
+`HELPER_ACTIONS_BY_ROLE` in
+[`packages/bbd/src/private-api/PrivateApiTransport.ts`](../packages/bbd/src/private-api/PrivateApiTransport.ts),
+are available while the verified helper is connected, and are reported by `GET /api/v1/server/info`,
+not by this matrix.
 
 The matrix is shared presentation and admission metadata, not a replacement for a subsystem's richer
 live status. RCS, Private API, and Zrok controls continue to use their owner-specific status/result

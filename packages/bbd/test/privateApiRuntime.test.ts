@@ -117,61 +117,89 @@ test("a verified read-only helper never connects mutation transports", async () 
         assert.equal(runtime.supportsFaceTimeCallLeave(), false, "FaceTime call leave defaults off independently");
         assert.equal(runtime.imessageAvailability.isConnected(), false);
         assert.equal(runtime.imessageAccountStatus.isConnected(), false);
-        assert.equal(runtime.supportsIMessageAccountStatus(), false, "account reads require their own source gate");
+        assert.equal(
+            runtime.supportsIMessageAccountStatus(),
+            false,
+            "account status is off until the helper authenticates"
+        );
         assert.equal(
             runtime.supportsIMessageAliasChange(),
             false,
-            "alias mutation has an independent default-off gate"
+            "alias change is off until the helper authenticates"
         );
-        assert.equal(runtime.supportsIMessageReadState(), false, "read state has an independent default-off gate");
-        assert.equal(runtime.supportsIMessageEdit(), false, "editing has an independent default-off gate");
-        assert.equal(runtime.supportsIMessageUnsend(), false, "unsend has an independent default-off gate");
+        assert.equal(runtime.supportsIMessageReadState(), false, "read state is off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageEdit(), false, "editing is off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageUnsend(), false, "unsend is off until the helper authenticates");
         assert.equal(
             runtime.supportsIMessagePlainText(),
             false,
-            "canonical-GUID plain sends have an independent default-off gate"
+            "canonical-GUID plain sends are off until the helper authenticates"
         );
         assert.equal(runtime.imessageTextSender.isConnected(), false);
         assert.equal(
             runtime.supportsIMessageRemoteDelete(),
             false,
-            "whole-message remote deletion has an independent default-off gate"
+            "whole-message remote deletion is off until the helper authenticates"
         );
-        assert.equal(runtime.supportsIMessageEffects(), false, "effects have an independent default-off gate");
-        assert.equal(runtime.supportsIMessageMentions(), false, "mentions have an independent default-off gate");
+        assert.equal(runtime.supportsIMessageEffects(), false, "effects are off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageMentions(), false, "mentions are off until the helper authenticates");
         assert.equal(
             runtime.supportsIMessageFormattedMessages(),
             false,
-            "formatted messages have an independent default-off gate"
+            "formatted messages are off until the helper authenticates"
         );
-        assert.equal(runtime.supportsIMessageGroupRename(), false, "group rename has an independent default-off gate");
-        assert.equal(runtime.supportsIMessageGroupPhoto(), false, "group photos have an independent default-off gate");
+        assert.equal(
+            runtime.supportsIMessageGroupRename(),
+            false,
+            "group rename is off until the helper authenticates"
+        );
+        assert.equal(
+            runtime.supportsIMessageGroupPhoto(),
+            false,
+            "group photos are off until the helper authenticates"
+        );
         assert.equal(
             runtime.supportsIMessageGroupParticipantAdd(),
             false,
-            "group participant addition has an independent default-off gate"
+            "group participant addition is off until the helper authenticates"
         );
         assert.equal(
             runtime.supportsIMessageGroupParticipantRemove(),
             false,
-            "group participant removal has an independent default-off gate"
+            "group participant removal is off until the helper authenticates"
         );
-        assert.equal(runtime.supportsIMessageGroupLeave(), false, "group leave has an independent default-off gate");
-        assert.equal(runtime.supportsIMessageTyping(), false, "typing has an independent default-off gate");
-        assert.equal(runtime.supportsIMessageNewChat(), false, "the verified artifact never enables writes by itself");
-        assert.equal(runtime.supportsIMessageAttachmentUpload(), false, "the attachment source gate defaults off");
-        assert.equal(runtime.supportsIMessageVoiceUpload(), false, "the voice source gate defaults off");
-        assert.equal(runtime.supportsIMessagePdfAttachmentUpload(), false, "the PDF source gate defaults off");
-        assert.equal(runtime.supportsIMessageAttachmentCaptionUpload(), false, "the caption source gate defaults off");
-        assert.equal(runtime.supportsIMessageReactions(), false, "the reaction source gate defaults off");
+        assert.equal(runtime.supportsIMessageGroupLeave(), false, "group leave is off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageTyping(), false, "typing is off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageNewChat(), false, "new chat is off until the helper authenticates");
+        assert.equal(
+            runtime.supportsIMessageAttachmentUpload(),
+            false,
+            "attachments are off until the helper authenticates"
+        );
+        assert.equal(
+            runtime.supportsIMessageVoiceUpload(),
+            false,
+            "voice messages are off until the helper authenticates"
+        );
+        assert.equal(
+            runtime.supportsIMessagePdfAttachmentUpload(),
+            false,
+            "PDFs are off until the helper authenticates"
+        );
+        assert.equal(
+            runtime.supportsIMessageAttachmentCaptionUpload(),
+            false,
+            "captions are off until the helper authenticates"
+        );
+        assert.equal(runtime.supportsIMessageReactions(), false, "reactions are off until the helper authenticates");
         assert.equal(
             runtime.supportsIMessageScheduledAttachment(),
             false,
-            "the scheduled-file source gate defaults off"
+            "scheduled files are off until the helper authenticates"
         );
-        assert.equal(runtime.supportsIMessageContact(), false, "the contact source gate defaults off");
-        assert.equal(runtime.supportsIMessageReplies(), false, "the reply source gate defaults off");
-        assert.equal(runtime.supportsIMessageLocation(), false, "the location source gate defaults off");
+        assert.equal(runtime.supportsIMessageContact(), false, "contact cards are off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageReplies(), false, "replies are off until the helper authenticates");
+        assert.equal(runtime.supportsIMessageLocation(), false, "location is off until the helper authenticates");
         assert.equal(runtime.sender.canSendNarrowAttachment(), false);
         assert.equal(runtime.sender.canSendNarrowVoice(), false);
         assert.equal(runtime.sender.canSendNarrowContact(), false);
@@ -840,8 +868,8 @@ async function authenticateFakeHelper(launch: HelperLaunchMaterial): Promise<net
 }
 
 /**
- * The Messages helper runtime as the backend composes it in production: a verified helper and the
- * production iMessage switch values. The fake app runner hands each launch to `onLaunch`.
+ * The Messages helper runtime as the backend composes it in production, with a verified helper.
+ * The fake app runner hands each launch to `onLaunch`.
  */
 function composeProduction(
     root: string,
@@ -874,33 +902,6 @@ function composeProduction(
             sha256: createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex")
         },
         helperProcessRunner: runner,
-        // The 26 iMessage switches, exactly as the backend sets them in production.
-        enableIMessageNewChat: true,
-        enableIMessageAttachmentUpload: true,
-        enableIMessagePdfAttachmentUpload: true,
-        enableIMessageAttachmentCaptionUpload: true,
-        enableIMessageReactions: true,
-        enableIMessageScheduledAttachment: true,
-        enableIMessageContact: true,
-        enableIMessageReplies: true,
-        enableIMessageLocation: true,
-        enableIMessageAccountStatus: true,
-        enableIMessageAliasChange: true,
-        enableIMessageTyping: true,
-        enableIMessageReadState: true,
-        enableIMessageEdit: true,
-        enableIMessageUnsend: true,
-        enableIMessageRemoteDelete: true,
-        enableIMessageEffects: true,
-        enableIMessageMentions: true,
-        enableIMessageFormattedMessages: true,
-        enableIMessagePlainText: true,
-        enableIMessageGroupRename: true,
-        enableIMessageGroupPhoto: true,
-        enableIMessageGroupParticipantAdd: true,
-        enableIMessageGroupParticipantRemove: true,
-        enableIMessageGroupLeave: true,
-        enableIMessageVoiceUpload: true,
         logger: silent
     });
 }

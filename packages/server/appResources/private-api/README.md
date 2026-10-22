@@ -38,7 +38,7 @@ rename, photo, and membership changes require an exact group; photo bytes must b
 JPEG or PNG, and participant mutations require exact before/after roster agreement. Group leave is
 one-shot. Every path requires its private selector before dispatch and reports post-invocation
 uncertainty as non-retryable. Build, signature, source, and admission review pass. The formatted-message
-and whole-message remote-delete production source gates are enabled. Package verification establishes
+and whole-message remote-delete commands are on for the exact admitted helper. Package verification establishes
 byte identity, not live feature behavior; independent installation/authenticated-loading checks
 passed, and matching ordinary-phone-send acceptance remains open. The preceding `859636d...` artifact was packaged,
 installed, and authenticated locally. Its Mac/Samsung Play v79 checks accepted edit, effects,

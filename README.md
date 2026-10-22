@@ -45,7 +45,7 @@ requires its matching live capability; PDF and captions require
 additional format-specific flags. The accepted local slices and their remaining peer-visible or
 release gates are recorded in [POST-01](POST_REMEDIATION_PLAN_2026-09-18.md). The reply slice passed
 local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send
-and no retry. The formatted-message and whole-message-delete source gates are enabled for the exact
+and no retry. The formatted-message and whole-message-delete commands are on for the exact
 admitted helper, but still fail closed unless that helper authenticates at runtime. Untargeted
 existing-chat plain iMessage text still uses AppleScript. Supported RCS
 actions use the reviewed sidecar only when server information advertises live `rcs`,
