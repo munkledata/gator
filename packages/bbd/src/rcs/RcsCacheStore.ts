@@ -65,6 +65,12 @@ export interface RcsCacheRetentionResult {
     conversationsRemoved: number;
     remainingMessages: number;
     failed: boolean;
+    /**
+     * Retention steps for the tables an older Gator does not have that could not run (the table is
+     * missing or damaged), so their rows were not pruned. Counts only; the retention service reports
+     * metadata retention as degraded while it is above 0.
+     */
+    optionalTablesSkipped: number;
 }
 
 export interface RcsCacheClearResult {
@@ -1274,7 +1280,7 @@ export class RcsCacheStore {
      * its own statements, so messages, keys, reactions and conversations are still pruned. A failure
      * that ends the whole transaction is rethrown.
      */
-    #pruneTablesOlderBuildsLack(now: number, cutoff: number): number {
+    #pruneTablesOlderBuildsLack(now: number, cutoff: number): { removed: number; skipped: number } {
         const steps: Array<() => number> = [
             // Parts of messages that are gone (pruned above, or by an older build) or of another pairing.
             () =>
@@ -1319,14 +1325,16 @@ export class RcsCacheStore {
             }
         ];
         let removed = 0;
+        let skipped = 0;
         for (const step of steps) {
             try {
                 removed += this.#sqlite.transaction(step)();
             } catch (error) {
                 if (!this.#sqlite.inTransaction) throw error;
+                skipped += 1;
             }
         }
-        return removed;
+        return { removed, skipped };
     }
 
     /**
@@ -1355,7 +1363,8 @@ export class RcsCacheStore {
             dependentRowsRemoved: 0,
             conversationsRemoved: 0,
             remainingMessages: this.#safeMessageCount(),
-            failed
+            failed,
+            optionalTablesSkipped: 0
         });
         try {
             const now = this.#retentionNow();
@@ -1455,7 +1464,8 @@ export class RcsCacheStore {
                     ]) {
                         dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
                     }
-                    dependentRowsRemoved += this.#pruneTablesOlderBuildsLack(now, cutoff);
+                    const optionalTables = this.#pruneTablesOlderBuildsLack(now, cutoff);
+                    dependentRowsRemoved += optionalTables.removed;
 
                     const conversationsRemoved = this.#sqlite
                         .prepare(
@@ -1481,7 +1491,8 @@ export class RcsCacheStore {
                         dependentRowsRemoved,
                         conversationsRemoved,
                         remainingMessages,
-                        failed: false
+                        failed: false,
+                        optionalTablesSkipped: optionalTables.skipped
                     };
                 })
                 .immediate();
@@ -1579,10 +1590,17 @@ export class RcsCacheStore {
             // only mean something within one pairing. The file swap below would drop them too, but
             // if that swap fails, this emptied file stays in use.
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
-            // Short tmp ids belong to the old pairing too.
-            this.#sqlite.prepare("DELETE FROM rcs_outbound_tmp_ids").run();
-            // And so do the attachment parts.
-            this.#sqlite.prepare("DELETE FROM rcs_attachment_parts").run();
+            // Short tmp ids and attachment parts belong to the old pairing too. An older Gator does
+            // not have these tables, so either may be missing or damaged; each delete runs in a
+            // savepoint of its own and never stops the unpair, since the file swap below replaces
+            // both anyway. A failure that ends the whole transaction is rethrown.
+            for (const table of ["rcs_outbound_tmp_ids", "rcs_attachment_parts"] as const) {
+                try {
+                    this.#sqlite.transaction(() => this.#sqlite.prepare(`DELETE FROM ${table}`).run())();
+                } catch (error) {
+                    if (!this.#sqlite.inTransaction) throw error;
+                }
+            }
 
             return {
                 conversationsRemoved,

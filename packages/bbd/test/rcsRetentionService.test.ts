@@ -81,3 +81,29 @@ test("RCS retention contains each target and timer-host failure independently", 
     badClear.start();
     assert.doesNotThrow(() => badClear.stop());
 });
+
+test("RCS metadata retention that skipped a newer table's prune reports degraded, not clean", () => {
+    let skipped = 1;
+    const service = new RcsRetentionService({
+        database: { runRetention: () => ({ failed: false, optionalTablesSkipped: skipped }) },
+        media: { runRetention: () => ({ failed: false, unsafeSkipped: 0 }) },
+        intervalMs: 1234,
+        scheduler: {
+            setInterval: () => ({ timer: "rcs-retention" }),
+            clearInterval: () => {}
+        }
+    });
+    service.start();
+    try {
+        assert.deepEqual(service.health(), {
+            ok: false,
+            detail: "RCS metadata retention will retry",
+            classification: { state: "degraded", requirement: "required" }
+        });
+        skipped = 0;
+        service.runOnce();
+        assert.equal(service.health().ok, true, "a pass with nothing skipped is clean again");
+    } finally {
+        service.stop();
+    }
+});

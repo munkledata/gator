@@ -132,7 +132,7 @@ export class RcsRetentionService {
     }
 }
 
-function databaseRetentionOutcome(result: unknown): RcsRetentionOutcome {
+function failedFlagOutcome(result: unknown): RcsRetentionOutcome {
     if (typeof result !== "object" || result === null) return "unknown";
     const failed = (result as { failed?: unknown }).failed;
     if (failed === true) return "failed";
@@ -140,8 +140,16 @@ function databaseRetentionOutcome(result: unknown): RcsRetentionOutcome {
     return "unknown";
 }
 
+/** A pass that skipped a newer table's prune (missing or damaged) is degraded, not clean. */
+function databaseRetentionOutcome(result: unknown): RcsRetentionOutcome {
+    const outcome = failedFlagOutcome(result);
+    if (outcome !== "clean") return outcome;
+    const skipped = (result as { optionalTablesSkipped?: unknown }).optionalTablesSkipped;
+    return skipped === undefined || skipped === 0 ? "clean" : "failed";
+}
+
 function mediaRetentionOutcome(result: unknown): RcsRetentionOutcome {
-    const outcome = databaseRetentionOutcome(result);
+    const outcome = failedFlagOutcome(result);
     if (outcome !== "clean") return outcome;
     const unsafeSkipped = (result as { unsafeSkipped?: unknown }).unsafeSkipped;
     return Number.isSafeInteger(unsafeSkipped) && unsafeSkipped === 0 ? "clean" : "failed";

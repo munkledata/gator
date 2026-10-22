@@ -2952,7 +2952,8 @@ test(
                 dependentRowsRemoved: 0,
                 conversationsRemoved: 0,
                 remainingMessages: 0,
-                failed: true
+                failed: true,
+                optionalTablesSkipped: 0
             });
             assert.equal(immediateCalls, 2, "startup and retention each reserve the write lock up front");
         } finally {
@@ -3037,7 +3038,8 @@ test("RCS retention applies strict age then count limits and removes sensitive d
             dependentRowsRemoved: 6,
             conversationsRemoved: 1,
             remainingMessages: 2,
-            failed: false
+            failed: false,
+            optionalTablesSkipped: 0
         });
         assert.deepEqual(
             store.listMessages("conv1").map(item => item.messageID),
@@ -3155,7 +3157,8 @@ test("RCS retention truncates the WAL when only an old empty conversation is rem
             dependentRowsRemoved: 0,
             conversationsRemoved: 1,
             remainingMessages: 0,
-            failed: false
+            failed: false,
+            optionalTablesSkipped: 0
         });
         assert.equal(fs.existsSync(walPath) ? fs.statSync(walPath).size : 0, 0);
     } finally {
@@ -4341,13 +4344,14 @@ test("a cache bound to no pairing keeps attachments as before", () => {
 });
 
 test("a part id that is not a valid source id is ignored, and the picture is still stored", () => {
-    withBoundStore(store => {
+    withBoundStore((store, dbPath) => {
         store.upsertMessage(msg({ attachments: [pic("A", { partID: "bad\u0007part" })] }));
         store.upsertMessage(msg({ attachments: [pic("B", { partID: "x".repeat(10_000) })] }));
         assert.deepEqual(listedPictures(store), [
             ["A", null],
             ["B", null]
         ]);
+        assert.equal(partRowCount(dbPath), 0, "no part row is written for an invalid part id");
     });
 });
 
@@ -4429,6 +4433,7 @@ for (const damage of ["missing", "damaged"] as const) {
                 now = 2_000;
                 const result = store.runRetention();
                 assert.equal(result.failed, false, "the rest of the pass completes");
+                assert.equal(result.optionalTablesSkipped, 1, "and says a step was skipped");
                 assert.equal(result.messagesRemoved, 1);
                 assert.equal(store.getMessage("aged"), undefined);
             },
@@ -4519,6 +4524,7 @@ for (const [table, damage] of [
                 now = 2_000;
                 const result = store.runRetention();
                 assert.equal(result.failed, false, "the rest of the pass completes");
+                assert.equal(result.optionalTablesSkipped, 1, "and says a step was skipped");
                 assert.equal(result.messagesRemoved, 1);
                 assert.equal(store.getMessage("aged"), undefined);
             },
@@ -4701,5 +4707,99 @@ test("sends that could not keep a short tmp id are counted in the cache's health
             health.detail,
             "RCS cache database is open; 3 RCS sends used the long tmp id because no short one could be kept"
         );
+    });
+});
+
+// ---- newer tables never stop unpair; guards on stored part rows ----
+
+for (const table of ["rcs_outbound_tmp_ids", "rcs_attachment_parts"] as const) {
+    test(`a new pairing and an unpair still clear everything when ${table} cannot be used`, () => {
+        withBoundStore((store, dbPath) => {
+            const dropTable = (): void => {
+                const raw = new Database(dbPath);
+                try {
+                    raw.exec(`DROP TABLE IF EXISTS ${table}`);
+                } finally {
+                    raw.close();
+                }
+            };
+            store.upsertMessage(msg());
+            dropTable();
+            assert.doesNotThrow(() => store.clearForProviderEpoch("phone-A", REPLACEMENT_PROVIDER_EPOCH));
+            assert.equal(store.getMessage("m1"), undefined);
+            store.upsertMessage(msg({ messageID: "m2" }));
+            dropTable();
+            assert.doesNotThrow(() => store.clearForUnpair());
+            assert.equal(store.getMessage("m2"), undefined);
+        });
+    });
+}
+
+test("a failure that ends the clear's whole transaction surfaces, and nothing is cleared", () => {
+    withBoundStore((store, dbPath) => {
+        store.upsertMessage(msg());
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-clear-ends", SHORT_ATTEMPT, 1).wireTmpId
+        });
+        assert.ok(isRcsShortTmpId(tmpId));
+        const raw = new Database(dbPath);
+        try {
+            raw.exec(`CREATE TRIGGER end_clear BEFORE DELETE ON rcs_outbound_tmp_ids
+                      BEGIN SELECT RAISE(ROLLBACK, 'injected transaction failure'); END`);
+        } finally {
+            raw.close();
+        }
+        assert.throws(() => store.clearForUnpair(), /injected transaction failure/);
+        assert.equal(store.getMessage("m1")?.text, "hi", "nothing of the clear was kept");
+    });
+});
+
+test("stored part rows with an invalid part id or no first-seen number never merge pictures", () => {
+    withBoundStore((store, dbPath) => {
+        store.upsertMessage(msg({ attachments: [pic("A"), pic("B")] }));
+        store.upsertMessage(msg({ messageID: "m2", attachments: [pic("C"), pic("D")] }));
+        const raw = new Database(dbPath);
+        try {
+            const insert = raw.prepare(
+                `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                 VALUES (?, ?, ?, ?, ?)`
+            );
+            // A part id the store would never write (it has a control character).
+            insert.run("m1", "A", "bad\u0007part", PROVIDER_EPOCH, 1);
+            insert.run("m1", "B", "bad\u0007part", PROVIDER_EPOCH, 2);
+            insert.run("m2", "C", "p1", PROVIDER_EPOCH, 0);
+            insert.run("m2", "D", "p1", PROVIDER_EPOCH, 0);
+        } finally {
+            raw.close();
+        }
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["B", null]
+        ]);
+        assert.deepEqual(listedPictures(store, "m2"), [
+            ["C", null],
+            ["D", null]
+        ]);
+        assert.equal(store.getAttachment("m1", "A")?.mediaID, "A");
+        assert.equal(store.getAttachment("m2", "C")?.mediaID, "C");
+    });
+});
+
+test("a stale part row from another pairing never stops a lone older picture from joining a part", () => {
+    withBoundStore((store, dbPath) => {
+        store.upsertMessage(msg({ attachments: [pic("A")] }));
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare(
+                `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                 VALUES ('m1', 'A', 'p-old', ?, 1)`
+            ).run(REPLACEMENT_PROVIDER_EPOCH);
+        } finally {
+            raw.close();
+        }
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [["B", "A"]]);
     });
 });
