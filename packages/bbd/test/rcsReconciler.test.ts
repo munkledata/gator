@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
+import { RcsOwnFrameDiagnostics } from "../src/rcs/rcsOwnFrameDiagnostics";
 import { RcsCacheStore, type RcsCacheStoreOptions } from "../src/rcs/RcsCacheStore";
 import { RcsListener } from "../src/rcs/RcsListener";
 import { RcsPhoneEpochGate } from "../src/rcs/RcsPhoneEpochGate";
@@ -103,6 +104,7 @@ function harness(opts: {
     resetPhoneEpoch?: (phoneId: string, providerEpoch: string, store: RcsCacheStore) => Promise<boolean>;
     /** Cache options, e.g. a separate retention clock. */
     storeOptions?: RcsCacheStoreOptions;
+    ownFrameDiagnostics?: RcsOwnFrameDiagnostics;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
     const dbPath = path.join(dir, "rcs.db");
@@ -197,7 +199,8 @@ function harness(opts: {
                 phoneID: m.phoneID,
                 providerEpoch: m.providerEpoch
             }),
-        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`)
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`),
+        ...(opts.ownFrameDiagnostics ? { ownFrameDiagnostics: opts.ownFrameDiagnostics } : {})
     };
     let rec = new RcsReconciler(deps);
     return {
@@ -569,6 +572,41 @@ test("THE ACCEPTANCE CASE: a conversation with a live snippet and zero stored me
         const st = h.store.getSyncState("39");
         assert.equal(st?.outcome, "clean");
         assert.equal(st?.hwMsgId, 749, "the watermark now reflects what we actually hold");
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("our own swept messages are counted as sweep frames, with their phone id and tmpID shape", async () => {
+    const diagnostics = new RcsOwnFrameDiagnostics({ windowMs: 0 });
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("39", "749")],
+            "folder=archive": [],
+            "/conversations/39/messages": {
+                messages: [
+                    message("748", "39", {
+                        senderIsMe: true,
+                        sender: "me",
+                        status: "sent",
+                        statusRaw: "OUTGOING_COMPLETE"
+                    }),
+                    message("749", "39")
+                ]
+            }
+        },
+        ownFrameDiagnostics: diagnostics
+    });
+    try {
+        await h.rec.tick();
+        assert.equal(h.store.countMessages("39"), 2);
+        assert.equal(
+            diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
+            "rcs-diagnostic: own message frames; live=0; " +
+                "sweep=1 none=1 short-resolved=0 short-unknown=0 envelope=0 other=0 phoneID=1 linked=0; " +
+                "backfill=0; refused=0"
+        );
     } finally {
         h.cleanup();
     }

@@ -12,12 +12,21 @@ import type {
 } from "./rcsTypes";
 import {
     exactRcsAttemptCorrelation,
-    isRcsShortTmpId,
     parseRcsAttemptCorrelation,
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
 import type { ChatV1 } from "@bluebubbles/protocol";
-import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
+import {
+    classifyRcsSidecarMessageCore,
+    classifyRcsSidecarMessageCoreWithReason,
+    classifyRcsSidecarReactionSnapshot
+} from "./rcsMessageClassification";
+import {
+    rcsTmpIdShape,
+    recordStoredOwnFrame,
+    type RcsLiveFrameRefusal,
+    type RcsOwnFrameDiagnostics
+} from "./rcsOwnFrameDiagnostics";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
     mapRcsConversationToChat,
@@ -352,6 +361,11 @@ export interface RcsListenerDeps {
     cache: RcsCacheStore;
     fanout: RcsFanoutSinks;
     logger: Logger;
+    /**
+     * Hourly, id-free counts of our own message frames and of refused live frames, written as one
+     * warning so production logs show why sends are or are not linked to their server copies.
+     */
+    ownFrameDiagnostics?: RcsOwnFrameDiagnostics;
     /** Injectable for tests; defaults to the global `fetch`. */
     fetchImpl?: typeof fetch;
     /** Reconnect backoff (ms) between stream drops. Default 5s; injectable for tests. */
@@ -887,6 +901,7 @@ export class RcsListener implements Service {
     /** Parse + dispatch one NDJSON line by its `kind`. */
     #handleLine(line: string, generation: number): void {
         if (!this.#canIngest(generation)) return;
+        this.#reportOwnFrameDiagnostics();
         let evt: Record<string, unknown> | null;
         try {
             evt = JSON.parse(line) as Record<string, unknown>;
@@ -900,15 +915,19 @@ export class RcsListener implements Service {
                 const reactionSnapshot = classifyRcsSidecarReactionSnapshot(evt);
                 if (!reactionSnapshot) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-reactions");
+                    this.#noteRefusedFrame("reactions", evt);
                     return;
                 }
-                const core = classifyRcsSidecarMessageCore(evt);
+                const classified = classifyRcsSidecarMessageCoreWithReason(evt);
+                const core = classified.core;
                 if (!core) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-message");
+                    this.#noteRefusedFrame(classified.refusal, evt);
                     return;
                 }
                 if (!this.#deps.acceptsIdentity(core.phoneID, core.providerEpoch)) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
+                    this.#noteRefusedFrame("identity", evt);
                     return;
                 }
                 this.#ingestMessage({ ...core, reactions: reactionSnapshot.reactions }, generation);
@@ -1034,6 +1053,10 @@ export class RcsListener implements Service {
             return;
         }
 
+        if (msg.senderIsMe) {
+            recordStoredOwnFrame(this.#deps.ownFrameDiagnostics, "live", this.#deps.cache, msg, providerEpoch);
+        }
+
         // DELIBERATELY NO WATERMARK HERE. The watermark means "a sweep has proven we hold every
         // message up to this id", and one live frame proves nothing about the ids beneath it: after
         // an outage, or a reconnect replay that is only partial, message 201 can arrive while
@@ -1051,7 +1074,7 @@ export class RcsListener implements Service {
                 `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}` +
                 // Our own frames also say which tmpID shape Google echoed, so a phone session can
                 // measure how often a send's attempt comes back. The id itself is never logged.
-                (msg.senderIsMe ? `; tmpIdShape=${tmpIdShapeLabel(msg.tmpID, incomingWire)}` : "")
+                (msg.senderIsMe ? `; tmpIdShape=${rcsTmpIdShape(msg.tmpID, incomingWire)}` : "")
         );
 
         // Track the app + attempt identities for this OUTBOUND message so a later status-only
@@ -1202,6 +1225,17 @@ export class RcsListener implements Service {
             attempt?.clientAttemptGeneration
         );
         return true;
+    }
+
+    /** Count a refused live message frame by its reason; ours when its raw senderIsMe is true. */
+    #noteRefusedFrame(reason: RcsLiveFrameRefusal, evt: Record<string, unknown>): void {
+        this.#deps.ownFrameDiagnostics?.recordRefusedLiveFrame(reason, evt["senderIsMe"] === true);
+    }
+
+    /** Write the hourly own-frame summary when one is due. Counts only, never ids or text. */
+    #reportOwnFrameDiagnostics(): void {
+        const summary = this.#deps.ownFrameDiagnostics?.takeSummary();
+        if (summary) this.#deps.logger.warn(summary);
     }
 
     /** Read back the just-persisted row so fanout can expose only its safe decoded v2 ownership. */
@@ -1491,6 +1525,15 @@ export class RcsListener implements Service {
                     };
                     try {
                         this.#deps.cache.upsertMessage(m);
+                        if (m.senderIsMe) {
+                            recordStoredOwnFrame(
+                                this.#deps.ownFrameDiagnostics,
+                                "backfill",
+                                this.#deps.cache,
+                                m,
+                                providerEpoch
+                            );
+                        }
                         // Seed the reaction diff baseline for history WITHOUT emitting (no reaction
                         // spam for old messages). Only when non-empty, so a backfill sweep can't wipe
                         // a snapshot a live frame already recorded for the same message.
@@ -1616,20 +1659,6 @@ export class RcsListener implements Service {
 function positiveSafeInteger(value: number, name: string): number {
     if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer`);
     return value;
-}
-
-/**
- * A fixed label for the shape of an outbound frame's tmpID: a short id this server minted
- * (`short-resolved`), another short id such as one Google or the phone minted (`short-unknown`), the
- * long envelope, anything else, or none.
- */
-function tmpIdShapeLabel(
-    tmpId: unknown,
-    resolved: string | undefined
-): "none" | "short-resolved" | "short-unknown" | "envelope" | "other" {
-    if (typeof tmpId !== "string" || tmpId.length === 0) return "none";
-    if (isRcsShortTmpId(tmpId)) return resolved === undefined ? "short-unknown" : "short-resolved";
-    return parseRcsAttemptCorrelation(tmpId)?.attemptGuid !== undefined ? "envelope" : "other";
 }
 
 function retainedLogCount(value: number): number {

@@ -74,11 +74,38 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
     };
 }
 
+/** The first field that refused a message frame; for id-free diagnostics only. */
+export type RcsMessageRefusal =
+    | "record"
+    | "messageID"
+    | "conversationID"
+    | "providerEpoch"
+    | "sender"
+    | "senderIsMe"
+    | "text"
+    | "timestampMs"
+    | "type"
+    | "status"
+    | "statusRaw"
+    | "tmpID"
+    | "phoneID"
+    | "isOld"
+    | "attachments"
+    | "attachment"
+    | "error";
+
 /** Validate and detach the message fields admitted by the RCS persistence boundary. */
 export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSidecarMessageCore | undefined {
+    return classifyRcsSidecarMessageCoreWithReason(value).core;
+}
+
+/** {@link classifyRcsSidecarMessageCore}, also naming the first field that refused the frame. */
+export function classifyRcsSidecarMessageCoreWithReason(
+    value: unknown
+): { core: ClassifiedRcsSidecarMessageCore; refusal?: undefined } | { core?: undefined; refusal: RcsMessageRefusal } {
     try {
         const record = plainRecord(value);
-        if (!record) return undefined;
+        if (!record) return { refusal: "record" };
 
         const messageID = ownDataValue(record, "messageID");
         const conversationID = ownDataValue(record, "conversationID");
@@ -96,51 +123,51 @@ export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSide
         const attachments = ownDataValue(record, "attachments");
 
         if (!messageID?.present || !isRcsSourceId(messageID.value)) {
-            return undefined;
+            return { refusal: "messageID" };
         }
         if (!conversationID?.present || !isRcsSourceId(conversationID.value)) {
-            return undefined;
+            return { refusal: "conversationID" };
         }
         if (!providerEpoch || (providerEpoch.present && !isRcsProviderEpoch(providerEpoch.value))) {
-            return undefined;
+            return { refusal: "providerEpoch" };
         }
-        if (!sender?.present || typeof sender.value !== "string") return undefined;
-        if (!senderIsMe?.present || typeof senderIsMe.value !== "boolean") return undefined;
-        if (!text?.present || typeof text.value !== "string") return undefined;
+        if (!sender?.present || typeof sender.value !== "string") return { refusal: "sender" };
+        if (!senderIsMe?.present || typeof senderIsMe.value !== "boolean") return { refusal: "senderIsMe" };
+        if (!text?.present || typeof text.value !== "string") return { refusal: "text" };
         if (
             !timestampMs?.present ||
             typeof timestampMs.value !== "number" ||
             !Number.isSafeInteger(timestampMs.value) ||
             timestampMs.value < 0
         ) {
-            return undefined;
+            return { refusal: "timestampMs" };
         }
         if (!type?.present || typeof type.value !== "string" || !RCS_MESSAGE_TYPES.has(type.value)) {
-            return undefined;
+            return { refusal: "type" };
         }
         if (!status?.present || typeof status.value !== "string" || !RCS_MESSAGE_STATUSES.has(status.value)) {
-            return undefined;
+            return { refusal: "status" };
         }
-        if (!statusRaw?.present || typeof statusRaw.value !== "string") return undefined;
-        if (!tmpID || (tmpID.present && typeof tmpID.value !== "string")) return undefined;
+        if (!statusRaw?.present || typeof statusRaw.value !== "string") return { refusal: "statusRaw" };
+        if (!tmpID || (tmpID.present && typeof tmpID.value !== "string")) return { refusal: "tmpID" };
         if (!phoneID || (phoneID.present && (!isBoundedRcsPhoneId(phoneID.value) || phoneID.value.length === 0))) {
-            return undefined;
+            return { refusal: "phoneID" };
         }
-        if (!isOld?.present || typeof isOld.value !== "boolean") return undefined;
+        if (!isOld?.present || typeof isOld.value !== "boolean") return { refusal: "isOld" };
         if (!attachments?.present || !Array.isArray(attachments.value) || utilTypes.isProxy(attachments.value)) {
-            return undefined;
+            return { refusal: "attachments" };
         }
 
         const copiedAttachments: RcsSidecarAttachment[] = [];
         for (let index = 0; index < attachments.value.length; index += 1) {
             const item = Object.getOwnPropertyDescriptor(attachments.value, String(index));
-            if (!item || !Object.hasOwn(item, "value")) return undefined;
+            if (!item || !Object.hasOwn(item, "value")) return { refusal: "attachment" };
             const attachment = classifyAttachment(item.value);
-            if (!attachment) return undefined;
+            if (!attachment) return { refusal: "attachment" };
             copiedAttachments.push(attachment);
         }
 
-        return {
+        const core: ClassifiedRcsSidecarMessageCore = {
             messageID: messageID.value,
             conversationID: conversationID.value,
             ...(providerEpoch.present ? { providerEpoch: providerEpoch.value as string } : {}),
@@ -156,8 +183,9 @@ export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSide
             isOld: isOld.value,
             attachments: copiedAttachments
         };
+        return { core };
     } catch {
-        return undefined;
+        return { refusal: "error" };
     }
 }
 

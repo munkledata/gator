@@ -334,7 +334,21 @@ prove that Google echoes the short `tmpID` for text and media, and that the matc
 the app: each of our own frames logs `tmpIdShape=none|short-resolved|short-unknown|envelope|other`
 (never the id). `short-resolved` is a short id this server minted, `short-unknown` one it did not
 (for example a send made on the phone itself), so a phone session can count how often the echo of
-our own sends comes back. Do not treat host mocks as that native/service evidence.
+our own sends comes back. That is an info line, and production keeps only warnings and errors, so
+production instead gets at most one id-free warning an hour, written only when there was anything to
+count: `rcs-diagnostic: own message frames; window=<minutes>m; live=<n> none=… short-resolved=…
+short-unknown=… envelope=… other=… phoneID=… linked=…; sweep=…; backfill=…; refused=<n> fromMe=…
+<field>=…`. Per source (live event, reconcile sweep, history backfill) it counts our own frames, the
+shape of the tmpID they carried, how many came with a phone id, and how many have their exact attempt
+stored afterwards (`linked`); `refused` counts live message frames the listener dropped, how many of
+them were ours, and the first field that failed (`identity` is the phone and pairing check). `linked`
+counts frames whose message has its attempt stored by then, so later frames of a linked send count
+too. Read it this way: `none` alone is normal for later status updates, but own live frames that are
+never `short-resolved` or `envelope` mean Google did not echo our tmpID on any frame bbd stored;
+`short-resolved` or `envelope` frames while `linked` stays 0 mean bbd had the attempt but did not
+keep it (compare `phoneID`); `refused` with `fromMe` means some of our own frames were dropped before
+storage, and the field named after it says which check dropped them. Do not treat host mocks as that
+native/service evidence.
 
 ### Recovering idempotency capacity
 

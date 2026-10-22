@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
-import { classifyRcsSidecarReactionSnapshot } from "../src/rcs/rcsMessageClassification";
+import {
+    classifyRcsSidecarMessageCore,
+    classifyRcsSidecarMessageCoreWithReason,
+    classifyRcsSidecarReactionSnapshot
+} from "../src/rcs/rcsMessageClassification";
 import type { RcsSidecarReaction } from "../src/rcs/rcsTypes";
 
 // classifyRcsSidecarReactionSnapshot checks the reaction list on each message the RCS sidecar sends
@@ -134,4 +138,67 @@ test("the cache store saves and reads back each listed reaction list the boundar
         store.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("the message boundary names the first field that refused a frame, and nothing else changes", () => {
+    const valid = {
+        messageID: "m1",
+        conversationID: "c1",
+        sender: "me",
+        senderIsMe: true,
+        text: "hi",
+        timestampMs: 1,
+        type: "RCS",
+        status: "sent",
+        statusRaw: "OUTGOING_COMPLETE",
+        tmpID: "tmp_000000000001",
+        phoneID: "phone-A",
+        isOld: false,
+        attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" }]
+    };
+    const accepted = classifyRcsSidecarMessageCoreWithReason(valid);
+    assert.equal(accepted.refusal, undefined);
+    assert.deepEqual(accepted.core, classifyRcsSidecarMessageCore(valid));
+
+    const cases: Array<[Record<string, unknown> | unknown, string]> = [
+        [null, "record"],
+        [{ ...valid, messageID: "" }, "messageID"],
+        [{ ...valid, conversationID: 7 }, "conversationID"],
+        [{ ...valid, providerEpoch: "not-an-epoch" }, "providerEpoch"],
+        [{ ...valid, sender: 1 }, "sender"],
+        [{ ...valid, senderIsMe: "yes" }, "senderIsMe"],
+        [{ ...valid, text: null }, "text"],
+        [{ ...valid, timestampMs: -1 }, "timestampMs"],
+        [{ ...valid, type: "FAX" }, "type"],
+        [{ ...valid, status: "queued" }, "status"],
+        [{ ...valid, statusRaw: 3 }, "statusRaw"],
+        [{ ...valid, tmpID: 5 }, "tmpID"],
+        [{ ...valid, phoneID: "" }, "phoneID"],
+        [{ ...valid, phoneID: "bad/id" }, "phoneID"],
+        [{ ...valid, isOld: "no" }, "isOld"],
+        [{ ...valid, attachments: "none" }, "attachments"],
+        [{ ...valid, attachments: [{ mediaID: "", mimeType: "image/jpeg", fileName: "a.jpg" }] }, "attachment"]
+    ];
+    // An attachment entry that is an accessor, not a plain value, is refused without being read.
+    const accessorAttachments: unknown[] = [];
+    Object.defineProperty(accessorAttachments, 0, {
+        enumerable: true,
+        get: () => ({ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" })
+    });
+    cases.push([{ ...valid, attachments: accessorAttachments }, "attachment"]);
+    for (const [frame, field] of cases) {
+        const result = classifyRcsSidecarMessageCoreWithReason(frame);
+        assert.equal(result.core, undefined, field);
+        assert.equal(result.refusal, field);
+        assert.equal(classifyRcsSidecarMessageCore(frame), undefined, field);
+    }
+    const throwing = new Proxy(
+        {},
+        {
+            getOwnPropertyDescriptor: () => {
+                throw new Error("boom");
+            }
+        }
+    );
+    assert.equal(classifyRcsSidecarMessageCoreWithReason(throwing).refusal, "record");
 });

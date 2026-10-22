@@ -7,6 +7,7 @@ import type { RcsCacheStore } from "./RcsCacheStore";
 import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "./rcsTypes";
 import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
+import { recordStoredOwnFrame, type RcsOwnFrameDiagnostics } from "./rcsOwnFrameDiagnostics";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 import {
@@ -34,6 +35,8 @@ export interface RcsReconcilerDeps {
     source: RcsReconcilerSource;
     cache: RcsCacheStore;
     logger: Logger;
+    /** Shared with the listener: counts our own swept message frames for its hourly summary. */
+    ownFrameDiagnostics?: RcsOwnFrameDiagnostics;
     /** Master gate — `rcsEnabled`. Read fresh each tick. */
     enabled: () => boolean;
     /** THE PHASE-3 FLAG — `rcsReconcileEnabled`, default FALSE. Read fresh each tick. */
@@ -1257,6 +1260,9 @@ export class RcsReconciler implements Service {
             // Retention already removed this message, so do not restore its reactions, announce
             // it, or download its media again. Because it is not new, the walk can stop here.
             if (res.expired) return res;
+            if (m.senderIsMe) {
+                recordStoredOwnFrame(this.#deps.ownFrameDiagnostics, "sweep", this.#deps.cache, m, providerEpoch);
+            }
             // Only replace reactions when the incoming snapshot is non-empty: an empty list is
             // indistinguishable from "no data" on this path, and wiping a live snapshot would be
             // a regression caused by the recovery itself.
