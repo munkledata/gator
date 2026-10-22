@@ -16,7 +16,7 @@ import {
     rcsReactionsTable,
     rcsSyncStateTable
 } from "../src/rcs/rcsTables";
-import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
+import type { RcsSidecarAttachment, RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
 interface NativeDatabasePrototype {
     pragma: Database.Database["pragma"];
@@ -3902,3 +3902,536 @@ test("the own-frame diagnostic can tell a short tmp id minted here from one that
         assert.equal(store.wasOutboundTmpIdMinted(tmpId), false, "a table that cannot be read counts as not minted");
     });
 });
+
+// ---- attachments by part (Google's ActionMessageID) ----
+
+const pic = (mediaID: string, over: Partial<RcsSidecarAttachment> = {}): RcsSidecarAttachment => ({
+    mediaID,
+    mimeType: "image/jpeg",
+    fileName: `${mediaID}.jpg`,
+    decryptionKey: `key-${mediaID}`,
+    ...over
+});
+
+/** [download media id, public media id] for each listed attachment, sorted. */
+const listedPictures = (store: RcsCacheStore, messageId = "m1"): Array<[string, string | null]> =>
+    store
+        .getAttachments(messageId)
+        .map((att): [string, string | null] => [att.mediaID, att.publicMediaID ?? null])
+        .sort((a, b) => a[0].localeCompare(b[0]));
+
+function partRowCount(dbPath: string): number {
+    const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+        return raw.prepare("SELECT COUNT(*) FROM rcs_attachment_parts").pluck().get() as number;
+    } finally {
+        raw.close();
+    }
+}
+
+test("a part whose media Google replaces stays one attachment, known by its first media id", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] }));
+        store.upsertMessage(msg({ status: "sent", attachments: [pic("B", { partID: "p1", sizeBytes: 5 })] }));
+
+        const listed = store.getAttachments("m1");
+        assert.equal(listed.length, 1, "one picture, not two");
+        assert.equal(listed[0]?.mediaID, "B", "the newest media is the one to download");
+        assert.equal(listed[0]?.publicMediaID, "A", "clients keep knowing it by its first media id");
+        assert.equal(listed[0]?.decryptionKey, "key-B");
+        assert.equal(listed[0]?.sizeBytes, 5);
+        assert.deepEqual(store.getMessage("m1")?.attachments, listed);
+
+        assert.equal(store.getAttachment("m1", "A")?.mediaID, "B", "a download by the first id fetches the newest");
+        assert.equal(store.getAttachment("m1", "A")?.decryptionKey, "key-B");
+        assert.equal(store.getAttachment("m1", "B")?.mediaID, "B");
+    });
+});
+
+test("the order media arrive in decides the name and the download, not how their ids sort", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("M", { partID: "p1" })] }));
+        store.upsertMessage(msg({ attachments: [pic("D", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [["D", "M"]]);
+    });
+});
+
+test("older media of a part stay hidden, and a replayed older media never takes over downloads", () => {
+    withBoundStore(store => {
+        for (const id of ["A", "B", "C"]) store.upsertMessage(msg({ attachments: [pic(id, { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [["C", "A"]]);
+        // A reconnect replay or a sweep page can name an older media again.
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [["C", "A"]]);
+        assert.equal(store.getAttachment("m1", "B")?.mediaID, "C");
+    });
+});
+
+test("a newer media whose key has not arrived yet does not stop downloads", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] }));
+        // Google can send a media id before its key.
+        store.upsertMessage(
+            msg({ attachments: [{ mediaID: "B", partID: "p1", mimeType: "image/jpeg", fileName: "B.jpg" }] })
+        );
+        assert.deepEqual(listedPictures(store), [["A", null]], "still the copy that can be downloaded");
+        assert.equal(store.getAttachment("m1", "A")?.decryptionKey, "key-A");
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [["B", "A"]], "the newer copy once its key arrives");
+        assert.equal(store.getAttachment("m1", "A")?.decryptionKey, "key-B");
+    });
+});
+
+test("while no media of a part has a key, the newest is the one listed", () => {
+    withBoundStore(store => {
+        const keyless = (mediaID: string): RcsSidecarAttachment => ({
+            mediaID,
+            partID: "p1",
+            mimeType: "image/jpeg",
+            fileName: `${mediaID}.jpg`
+        });
+        store.upsertMessage(msg({ attachments: [keyless("A")] }));
+        store.upsertMessage(msg({ attachments: [keyless("B")] }));
+        assert.deepEqual(listedPictures(store), [["B", "A"]]);
+    });
+});
+
+test("a picture without a part id in the same frame never joins another picture's part", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" }), pic("C")] }));
+        assert.deepEqual(listedPictures(store), [
+            ["B", null],
+            ["C", null]
+        ]);
+        assert.equal(store.getAttachment("m1", "C")?.mediaID, "C");
+    });
+});
+
+test("ties in the seen order resolve the same way every time", () => {
+    withBoundStore((store, dbPath) => {
+        store.upsertMessage(msg({ attachments: [pic("A"), pic("B")] }));
+        const raw = new Database(dbPath);
+        try {
+            const insert = raw.prepare(
+                `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                 VALUES ('m1', ?, 'p1', ?, 1)`
+            );
+            insert.run("A", PROVIDER_EPOCH);
+            insert.run("B", PROVIDER_EPOCH);
+        } finally {
+            raw.close();
+        }
+        assert.deepEqual(listedPictures(store), [["B", "A"]], "named by the lowest id, downloaded by the highest");
+    });
+});
+
+test("a failed part write leaves the parts as they were and still stores the picture", () => {
+    withBoundStore((store, dbPath) => {
+        store.upsertMessage(msg({ attachments: [pic("Z")] }));
+        const raw = new Database(dbPath);
+        try {
+            raw.exec(`CREATE TRIGGER fail_part_b BEFORE INSERT ON rcs_attachment_parts WHEN NEW.media_id = 'B'
+                      BEGIN SELECT RAISE(ABORT, 'injected part failure'); END`);
+        } finally {
+            raw.close();
+        }
+        // Z would join first; B's write then fails, so neither part row may stay.
+        assert.doesNotThrow(() =>
+            store.upsertMessage(msg({ status: "sent", attachments: [pic("B", { partID: "p1" })] }))
+        );
+        assert.equal(partRowCount(dbPath), 0, "no half-written parts");
+        assert.equal(store.getMessage("m1")?.status, "sent", "the frame itself is stored");
+        assert.deepEqual(listedPictures(store), [
+            ["B", null],
+            ["Z", null]
+        ]);
+    });
+});
+
+test("a failure that ends the whole transaction surfaces its own error and stores nothing", () => {
+    withBoundStore((store, dbPath) => {
+        const raw = new Database(dbPath);
+        try {
+            raw.exec(`CREATE TRIGGER end_transaction BEFORE INSERT ON rcs_attachment_parts
+                      BEGIN SELECT RAISE(ROLLBACK, 'injected transaction failure'); END`);
+        } finally {
+            raw.close();
+        }
+        assert.throws(
+            () => store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] })),
+            /injected transaction failure/
+        );
+        assert.equal(store.getMessage("m1"), undefined, "nothing of the frame was kept");
+    });
+});
+
+test("a sweep page records parts too", () => {
+    withBoundStore(store => {
+        store.upsertMessageFromSweep(msg({ messageID: "500", attachments: [pic("A", { partID: "p1" })] }));
+        store.upsertMessageFromSweep(msg({ messageID: "500", attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store, "500"), [["B", "A"]]);
+    });
+});
+
+test("attachments without a part id are listed as before", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("A"), pic("B")] }));
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["B", null]
+        ]);
+        assert.equal(store.getAttachment("m1", "A")?.mediaID, "A");
+    });
+});
+
+test("two parts of one message stay two attachments", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" }), pic("C", { partID: "p2" })] }));
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" }), pic("C", { partID: "p2" })] }));
+        assert.deepEqual(listedPictures(store), [
+            ["B", "A"],
+            ["C", null]
+        ]);
+    });
+});
+
+test("a picture stored before parts were known joins the part when the message has one picture", () => {
+    withBoundStore(store => {
+        // An older build stored the first frame without part ids. (Its id sorts after the new one, so
+        // only the seen order, not the id order, can make it the part's first media.)
+        store.upsertMessage(msg({ attachments: [pic("Z")] }));
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [["B", "Z"]]);
+        assert.equal(store.getAttachment("m1", "Z")?.mediaID, "B");
+    });
+});
+
+test("no older picture joins a part when it could be a different picture", () => {
+    withBoundStore(store => {
+        // Two older pictures, one part.
+        store.upsertMessage(msg({ attachments: [pic("A"), pic("X")] }));
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["B", null],
+            ["X", null]
+        ]);
+
+        // One older picture of another type, one part.
+        store.upsertMessage(msg({ messageID: "m4", attachments: [pic("P", { mimeType: "image/png" })] }));
+        store.upsertMessage(msg({ messageID: "m4", attachments: [pic("Q", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store, "m4"), [
+            ["P", null],
+            ["Q", null]
+        ]);
+
+        // One older picture, two parts.
+        store.upsertMessage(msg({ messageID: "m2", attachments: [pic("D")] }));
+        store.upsertMessage(
+            msg({ messageID: "m2", attachments: [pic("E", { partID: "p1" }), pic("F", { partID: "p2" })] })
+        );
+        assert.deepEqual(listedPictures(store, "m2"), [
+            ["D", null],
+            ["E", null],
+            ["F", null]
+        ]);
+
+        // Parts already known: a picture an older build stored later is not adopted.
+        store.upsertMessage(msg({ messageID: "m3", attachments: [pic("G", { partID: "p1" })] }));
+        store.upsertMessage(msg({ messageID: "m3", attachments: [pic("Y")] }));
+        store.upsertMessage(msg({ messageID: "m3", attachments: [pic("G", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store, "m3"), [
+            ["G", null],
+            ["Y", null]
+        ]);
+        store.upsertMessage(msg({ messageID: "m3", attachments: [pic("H", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store, "m3"), [
+            ["H", "G"],
+            ["Y", null]
+        ]);
+    });
+});
+
+test("parts from another pairing are ignored, and retention removes them and orphans", () => {
+    withBoundStore((store, dbPath) => {
+        store.upsertMessage(msg({ attachments: [pic("A"), pic("B")] }));
+        const raw = new Database(dbPath);
+        try {
+            const insert = raw.prepare(
+                `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                 VALUES (?, ?, ?, ?, ?)`
+            );
+            insert.run("m1", "A", "p1", REPLACEMENT_PROVIDER_EPOCH, 1);
+            insert.run("m1", "B", "p1", REPLACEMENT_PROVIDER_EPOCH, 2);
+            insert.run("gone", "Z", "p1", PROVIDER_EPOCH, 1);
+        } finally {
+            raw.close();
+        }
+        assert.deepEqual(
+            listedPictures(store),
+            [
+                ["A", null],
+                ["B", null]
+            ],
+            "another pairing's parts are ignored"
+        );
+        assert.equal(store.getAttachment("m1", "A")?.mediaID, "A");
+        store.runRetention();
+        assert.equal(partRowCount(dbPath), 0, "other-pairing and orphan rows are gone");
+
+        // A row of another pairing for the same message and media is taken over, part and all.
+        const stale = new Database(dbPath);
+        try {
+            stale
+                .prepare(
+                    `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                     VALUES ('m2', 'C', 'old-part', ?, 1)`
+                )
+                .run(REPLACEMENT_PROVIDER_EPOCH);
+        } finally {
+            stale.close();
+        }
+        store.upsertMessage(msg({ messageID: "m2", attachments: [pic("C", { partID: "p1" })] }));
+        store.upsertMessage(msg({ messageID: "m2", attachments: [pic("D", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store, "m2"), [["D", "C"]]);
+    });
+});
+
+test("retention and unpair remove a message's parts with it", () => {
+    let clock = 10_000;
+    withBoundStore(
+        (store, dbPath) => {
+            store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] }));
+            clock += 120_000;
+            store.runRetention();
+            assert.equal(store.getMessage("m1"), undefined, "the message aged out");
+            assert.equal(partRowCount(dbPath), 0, "its parts went with it");
+
+            store.upsertMessage(msg({ messageID: "m2", attachments: [pic("B", { partID: "p1" })] }));
+            assert.equal(partRowCount(dbPath), 1);
+            store.clearForUnpair();
+            assert.equal(partRowCount(dbPath), 0, "unpair forgets every part");
+        },
+        { now: () => clock, retentionMs: 60_000, maxMessages: 100 }
+    );
+});
+
+test("an unpair whose database swap fails still forgets every part", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-parts-swap-failure-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
+    const originalRenameSync = fs.renameSync;
+    const originalRenameDescriptor = Object.getOwnPropertyDescriptor(fs, "renameSync");
+    assert.ok(originalRenameDescriptor);
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath);
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] }));
+        assert.equal(partRowCount(dbPath), 1);
+        Object.defineProperty(fs, "renameSync", {
+            ...originalRenameDescriptor,
+            value: ((...args: Parameters<typeof fs.renameSync>) => {
+                const source = path.basename(String(args[0]));
+                const destination = path.resolve(String(args[1]));
+                if (source.startsWith(".rcs.db-reset-") && destination === canonicalDbPath) {
+                    throw new Error("injected database rotation failure");
+                }
+                return Reflect.apply(originalRenameSync, fs, args);
+            }) as typeof fs.renameSync
+        });
+
+        assert.throws(() => store?.clearForUnpair(), /injected database rotation failure/);
+        assert.equal(partRowCount(dbPath), 0, "the emptied file that stays in use keeps no part");
+    } finally {
+        Object.defineProperty(fs, "renameSync", originalRenameDescriptor);
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a parts table that cannot be used never stops a picture from being stored or listed", () => {
+    withBoundStore((store, dbPath) => {
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_attachment_parts");
+        } finally {
+            raw.close();
+        }
+        assert.doesNotThrow(() => store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] })));
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["B", null]
+        ]);
+        assert.equal(store.getAttachment("m1", "A")?.mediaID, "A");
+    });
+});
+
+test("a cache bound to no pairing keeps attachments as before", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] }));
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["B", null]
+        ]);
+    });
+});
+
+test("a part id that is not a valid source id is ignored, and the picture is still stored", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "bad\u0007part" })] }));
+        store.upsertMessage(msg({ attachments: [pic("B", { partID: "x".repeat(10_000) })] }));
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["B", null]
+        ]);
+    });
+});
+
+test("rcs.db gets the attachment parts table, in a new file and in an upgraded older one", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-parts-schema-"));
+    const newPath = path.join(dir, "new.db");
+    const upgradedPath = path.join(dir, "upgraded.db");
+    try {
+        const legacy = new Database(upgradedPath);
+        legacy.exec(
+            `CREATE TABLE rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );`
+        );
+        legacy.close();
+        new RcsCacheStore(newPath).close();
+        new RcsCacheStore(upgradedPath).close();
+        for (const dbPath of [newPath, upgradedPath]) {
+            const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                assert.deepEqual(
+                    (
+                        raw.pragma("table_info(rcs_attachment_parts)") as Array<{
+                            name: string;
+                            type: string;
+                            pk: number;
+                        }>
+                    ).map(column => [column.name, column.type, column.pk]),
+                    [
+                        ["message_id", "TEXT", 1],
+                        ["media_id", "TEXT", 2],
+                        ["part_id", "TEXT", 0],
+                        ["provider_epoch", "TEXT", 0],
+                        ["first_seen", "INTEGER", 0]
+                    ],
+                    path.basename(dbPath)
+                );
+            } finally {
+                raw.close();
+            }
+            assertOlderBuildsCanOpen(dbPath);
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a picture the message already had never adopts another stored picture into its part", () => {
+    withBoundStore(store => {
+        // Two different pictures stored without part ids (an older build, a failed part write, or
+        // frames without valid part ids), then a frame naming only one of them, now with its part.
+        store.upsertMessage(msg({ attachments: [pic("A"), pic("X")] }));
+        store.upsertMessage(msg({ attachments: [pic("A", { partID: "p1" })] }));
+        assert.deepEqual(listedPictures(store), [
+            ["A", null],
+            ["X", null]
+        ]);
+        assert.equal(store.getAttachment("m1", "X")?.mediaID, "X", "X still downloads its own picture");
+    });
+});
+
+for (const damage of ["missing", "damaged"] as const) {
+    test(`retention still removes aged messages when the attachment parts table is ${damage}`, () => {
+        let now = 1_000;
+        withBoundStore(
+            (store, dbPath) => {
+                store.upsertMessage(msg({ messageID: "aged", attachments: [pic("A", { partID: "p1" })] }));
+                const raw = new Database(dbPath);
+                try {
+                    raw.exec("DROP TABLE rcs_attachment_parts");
+                    // A table of that name without the columns retention uses.
+                    if (damage === "damaged") raw.exec("CREATE TABLE rcs_attachment_parts (unrelated INTEGER)");
+                } finally {
+                    raw.close();
+                }
+                now = 2_000;
+                const result = store.runRetention();
+                assert.equal(result.failed, false, "the rest of the pass completes");
+                assert.equal(result.messagesRemoved, 1);
+                assert.equal(store.getMessage("aged"), undefined);
+            },
+            { now: () => now, retentionMs: 100 }
+        );
+    });
+}
+
+test("an attachment parts retention step that fails part way undoes its own earlier statement", () => {
+    withBoundStore((store, dbPath) => {
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_attachment_parts");
+            // It has message_id, so the orphan delete runs, but not provider_epoch, so the next fails.
+            raw.exec("CREATE TABLE rcs_attachment_parts (message_id TEXT)");
+            raw.exec("INSERT INTO rcs_attachment_parts (message_id) VALUES ('gone')");
+        } finally {
+            raw.close();
+        }
+        assert.equal(store.runRetention().failed, false);
+        const check = new Database(dbPath, { readonly: true });
+        try {
+            assert.equal(
+                check.prepare("SELECT COUNT(*) FROM rcs_attachment_parts").pluck().get(),
+                1,
+                "the orphan delete was undone with the failed step"
+            );
+        } finally {
+            check.close();
+        }
+    });
+});
+
+test("a parts retention failure that ends the whole transaction fails the pass, and nothing of it is kept", () => {
+    let now = 1_000;
+    withBoundStore(
+        (store, dbPath) => {
+            store.upsertConversation({
+                conversationID: "c-old",
+                type: "RCS",
+                name: "Old",
+                participants: ["+1"],
+                isGroup: false,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 1,
+                unread: false
+            });
+            const raw = new Database(dbPath);
+            try {
+                raw.prepare(
+                    `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                     VALUES ('gone', 'A', 'p1', ?, 1)`
+                ).run(PROVIDER_EPOCH);
+                raw.exec(`CREATE TRIGGER end_retention BEFORE DELETE ON rcs_attachment_parts
+                          BEGIN SELECT RAISE(ROLLBACK, 'injected transaction failure'); END`);
+            } finally {
+                raw.close();
+            }
+            now = 2_000;
+            assert.equal(store.runRetention().failed, true);
+            // The aged, empty conversation is pruned after the parts: had the failure been swallowed,
+            // that later step would have run outside any transaction and been kept.
+            assert.equal(store.getConversation("c-old")?.conversationID, "c-old");
+        },
+        { now: () => now, retentionMs: 100 }
+    );
+});
+

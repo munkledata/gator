@@ -47,12 +47,23 @@ export interface RcsSidecarReaction {
 /** One media part of a message. `mediaID`+`decryptionKey` fetch the bytes in Prompt 6. */
 export interface RcsSidecarAttachment {
     mediaID: string;
+    /**
+     * Google's id for this part of the message (ActionMessageID). It is expected to stay the same
+     * when Google later gives the part a new mediaID (upstream proves this only for received media),
+     * so the cache keeps one picture per part. Absent when Google sent none, or from an older sidecar.
+     */
+    partID?: string;
     mimeType: string;
     fileName: string;
     /** Omitted (0) by the sidecar when unknown. */
     sizeBytes?: number;
     /** std-base64; sent in the bounded `POST /media/{mediaID}` body. Absent for SMS. */
     decryptionKey?: string;
+    /**
+     * Set only by the cache, when Google replaced this part's media: the mediaID the part was first
+     * seen with, which names the attachment to clients. mediaID stays the one to download.
+     */
+    publicMediaID?: string;
 }
 
 /** One row of `GET /conversations/{id}/messages` and one `kind:"message"` event payload. */

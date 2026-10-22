@@ -259,7 +259,64 @@ the ops-relevant summary of what the server half now does.
   the echoed id from outbound frames. If that table cannot be written, the send carries the envelope
   itself, as before. A later frame naming the exact attempt of the same send replaces its bare
   stored temp id, never a different send's correlation, and that counts as a change the app hears
-  about. The sidecar atomically stamps each live message event with the paired
+  about.
+- Each attachment from the sidecar also carries Google's id for its part of the message (`partID`,
+  Google's ActionMessageID). Google can give a part a new `mediaID` later, most often when the phone
+  re-uploads a picture this server sent. The part id is expected to stay the same across that
+  re-upload, but upstream proves this only for received media (its media-change detection skips our
+  own messages); the counts below confirm it for our own sends. `rcs.db` records which part each
+  media id belongs to in `rcs_attachment_parts`, in the order this build first saw them, for the
+  pairing the cache is bound to. A message then lists one picture per part, under the media id the
+  part was first seen with, and a download by that name fetches the part's newest media that has its
+  decryption key; a replayed frame that names an older media this build already recorded changes
+  nothing. When a message gets its first part, a single picture with no recorded part joins it only
+  if the frame has exactly one media, new to the store, with a part id and the same MIME type; a
+  picture the message already had never takes another in. One case remains: a message with one
+  picture that has no recorded part (stored by an older build, or by this build when no valid part id
+  arrived or the part write failed), whose later frame brings only a different, new picture of the
+  same type. The two become one attachment under the older picture's name, which then downloads the
+  new picture. Rows from another pairing or of a removed message are ignored, and retention and
+  unpair delete them. If a part cannot be read or written, the picture is stored and listed as
+  before; a database failure that ends the whole write is reported as itself.
+  - A picture the app already shows twice stays twice; only pictures sent after the upgrade show the
+    fix.
+  - An older Gator ignores the table and lists every stored media. After a rollback, any message
+    whose picture this build merged shows a second picture as soon as the older build sends that
+    message again, and the app keeps it after rolling forward. A picture whose media id changes while
+    the older build runs can show twice again too, as it can when a live update goes out while the
+    cache cannot be read.
+  - Check it after a deploy with counts only, on a read-only copy of the owner's `rcs.db`
+    (`sqlite3 -readonly`), after sending some pictures; only about 4 of 27 sent pictures ever got a
+    second media id, so one sent picture showing once proves little. The first query prints two
+    counts of (message, part) groups that collected more than one media id: own above 0 shows that a
+    re-upload of our send kept its part (received can also come from a thumbnail giving way to the
+    full picture). The second counts our own messages since the deploy that still list more than one
+    picture; with single-picture sends it must be 0. Replace the deploy time (ms since 1970, UTC):
+
+    ```sql
+    SELECT 'part groups with more than one media id: own, received',
+           COALESCE(SUM(m.sender_is_me = 1), 0), COALESCE(SUM(m.sender_is_me = 0), 0) FROM (
+        SELECT message_id, part_id FROM rcs_attachment_parts
+        WHERE provider_epoch = (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')
+        GROUP BY message_id, part_id HAVING COUNT(DISTINCT media_id) > 1
+    ) g JOIN rcs_messages m ON m.id = g.message_id;
+    SELECT 'own messages since deploy listing more than one picture', COUNT(*) FROM (
+        SELECT m.id,
+               (SELECT COUNT(DISTINCT p.part_id) FROM rcs_attachment_parts p
+                 JOIN rcs_attachments a ON a.message_id = p.message_id AND a.media_id = p.media_id
+                 WHERE p.message_id = m.id AND a.mime_type LIKE 'image/%'
+                   AND p.provider_epoch = (SELECT v FROM rcs_meta WHERE k = 'provider_epoch'))
+             + (SELECT COUNT(*) FROM rcs_attachments a
+                 WHERE a.message_id = m.id AND a.mime_type LIKE 'image/%'
+                   AND NOT EXISTS (SELECT 1 FROM rcs_attachment_parts p
+                                    WHERE p.message_id = a.message_id AND p.media_id = a.media_id
+                                      AND p.provider_epoch = (SELECT v FROM rcs_meta WHERE k = 'provider_epoch'))) AS listed
+        FROM rcs_messages m
+        WHERE m.sender_is_me = 1 AND m.ts_ms >= 1700000000000
+    ) WHERE listed > 1;
+    ```
+
+- The sidecar atomically stamps each live message event with the paired
   phone's persisted destination-registration UUID as `phoneID` (with a legacy/QR source-id fallback);
   the first valid `(phoneID, messageID)` correlation is stored in `rcs.db`, so later status-only
   frames and a BBD restart retain the same attempt identity without racing `/status`.

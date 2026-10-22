@@ -105,7 +105,8 @@ Message:
  "type":"SMS|MMS|RCS","status":"sending|sent|delivered|read|failed|received",
  "statusRaw":"OUTGOING_COMPLETE","isOld":false,"tmpID":"<opaque send correlation>",
  "phoneID":"<paired phone identity on live events>","providerEpoch":"gpe1_...",
- "attachments":[{"mediaID","mimeType","fileName","sizeBytes":0,"decryptionKey":"<b64>"}],
+ "attachments":[{"mediaID","partID":"<Google's id for the message part; omitted when none>",
+                 "mimeType","fileName","sizeBytes":0,"decryptionKey":"<b64>"}],
  "reactions":[{"emoji":"👍","sender":"<participantID>"}]}
 ```
 

@@ -966,6 +966,9 @@ export class RcsCacheStore {
             // 404'd and the picture never loaded ("some load, some don't"). COALESCE instead: an
             // incoming null/empty field never overwrites a stored non-null one, and we don't delete
             // attachments a later frame omits.
+            // Media ids this frame brings that the store did not have; only such a picture can be a
+            // re-upload that an older stored picture may join (see #recordAttachmentParts).
+            const newMediaIds = new Set<string>();
             for (const att of msg.attachments ?? []) {
                 if (!att.mediaID) continue;
                 const priorRow = this.#db
@@ -979,6 +982,7 @@ export class RcsCacheStore {
                         )
                     )
                     .get();
+                if (!priorRow) newMediaIds.add(att.mediaID);
                 const prior = priorRow ? classifyPersistedRcsAttachmentRow(priorRow) : undefined;
                 const merged = {
                     messageId: msg.messageID,
@@ -997,10 +1001,82 @@ export class RcsCacheStore {
                     })
                     .run();
             }
+            this.#recordAttachmentParts(msg.messageID, msg.attachments ?? [], newMediaIds);
             const changed =
                 existing != null && (existing.status !== row.status || existing.text !== row.text || correlationLearned);
             return { isNew: existing == null, changed };
         })();
+    }
+
+    /**
+     * Remember which part of the message (Google's ActionMessageID) each new media id of this frame
+     * belongs to, in the pairing the cache is bound to, with a per-message "first seen" number. A
+     * part is listed under the media id it was first seen with and downloads its most recently first
+     * seen media that has a key. When a message gets its first part, a single stored picture with no
+     * recorded part (stored by an older build, or by this build when no valid part id arrived or the
+     * part write failed) joins that part only if this frame has exactly one media, that media is new
+     * to the store, it has a part id, and both have the same MIME type: a picture the message already
+     * had is never taken for a re-upload of another one. If the lone picture was in fact a different
+     * one, the two become one attachment under its name, which then downloads the new picture. Runs
+     * inside the message
+     * upsert's transaction in a savepoint of its own: when a part write fails, the parts stay as they
+     * were and the frame is stored as before part ids existed; a failure that ended the whole
+     * transaction is rethrown.
+     */
+    #recordAttachmentParts(
+        messageId: string,
+        attachments: readonly RcsSidecarAttachment[],
+        newMediaIds: ReadonlySet<string>
+    ): void {
+        const media = attachments.filter(att => !!att.mediaID);
+        const parts = media.filter((att): att is RcsSidecarAttachment & { partID: string } => !!att.partID);
+        if (parts.length === 0) return;
+        try {
+            this.#sqlite.transaction(() => {
+                const boundEpoch = this.#sqlite
+                    .prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'")
+                    .pluck()
+                    .get();
+                if (!isRcsProviderEpoch(boundEpoch)) return;
+                const knownParts = this.#sqlite
+                    .prepare("SELECT COUNT(*) FROM rcs_attachment_parts WHERE message_id = ? AND provider_epoch = ?")
+                    .pluck()
+                    .get(messageId, boundEpoch);
+                let seen =
+                    (this.#sqlite
+                        .prepare(
+                            `SELECT COALESCE(MAX(first_seen), 0) FROM rcs_attachment_parts
+                             WHERE message_id = ? AND typeof(first_seen) = 'integer'`
+                        )
+                        .pluck()
+                        .get(messageId) as number) + 1;
+                // A media id already recorded keeps its part and number, so a replayed frame never
+                // changes them; only a row left from another pairing is replaced.
+                const record = this.#sqlite.prepare(
+                    `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (message_id, media_id) DO UPDATE SET
+                         part_id = excluded.part_id,
+                         provider_epoch = excluded.provider_epoch,
+                         first_seen = excluded.first_seen
+                     WHERE provider_epoch IS NOT excluded.provider_epoch`
+                );
+                const only = media.length === 1 ? parts[0] : undefined;
+                if (knownParts === 0 && only && newMediaIds.has(only.mediaID)) {
+                    const older = this.#admittedAttachmentRows(messageId).filter(row => row.mediaId !== only.mediaID);
+                    const candidate = older.length === 1 ? older[0] : undefined;
+                    if (candidate?.mimeType && candidate.mimeType === only.mimeType) {
+                        record.run(messageId, candidate.mediaId, only.partID, boundEpoch, seen);
+                        seen += 1;
+                    }
+                }
+                for (const att of parts) record.run(messageId, att.mediaID, att.partID, boundEpoch, seen);
+            })();
+        } catch (error) {
+            // Only this savepoint rolled back: the frame is stored without parts. A failure that
+            // ended the whole transaction must reach the caller.
+            if (!this.#sqlite.inTransaction) throw error;
+        }
     }
 
     /**
@@ -1176,6 +1252,38 @@ export class RcsCacheStore {
     }
 
     /**
+     * Retention for the attachment parts table, which an older Gator does not have, in its own
+     * savepoint: a table that cannot be used (missing, or without these columns) undoes only its own
+     * statements, so messages, keys, reactions and conversations are still pruned. A failure that ends
+     * the whole transaction is rethrown.
+     */
+    #pruneTablesOlderBuildsLack(): number {
+        const steps: Array<() => number> = [
+            // Parts of messages that are gone (pruned above, or by an older build) or of another pairing.
+            () =>
+                this.#sqlite
+                    .prepare(
+                        "DELETE FROM rcs_attachment_parts WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_attachment_parts.message_id)"
+                    )
+                    .run().changes +
+                this.#sqlite
+                    .prepare(
+                        "DELETE FROM rcs_attachment_parts WHERE provider_epoch IS NOT (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')"
+                    )
+                    .run().changes
+        ];
+        let removed = 0;
+        for (const step of steps) {
+            try {
+                removed += this.#sqlite.transaction(step)();
+            } catch (error) {
+                if (!this.#sqlite.inTransaction) throw error;
+            }
+        }
+        return removed;
+    }
+
+    /**
      * Apply the metadata age/count policy in one transaction. Age is measured from the first
      * server receipt (`cached_at_ms`), never the phone-controlled message timestamp. The exact age
      * boundary is strict: rows OLDER than the cutoff are removed; a row exactly at the cutoff
@@ -1301,6 +1409,7 @@ export class RcsCacheStore {
                     ]) {
                         dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
                     }
+                    dependentRowsRemoved += this.#pruneTablesOlderBuildsLack();
 
                     // Short tmp ids follow the message rules: a future time is pulled back to now, then
                     // ids older than the window, or beyond the newest maxMessages, go.
@@ -1452,6 +1561,8 @@ export class RcsCacheStore {
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
             // Short tmp ids belong to the old pairing too.
             this.#sqlite.prepare("DELETE FROM rcs_outbound_tmp_ids").run();
+            // And so do the attachment parts.
+            this.#sqlite.prepare("DELETE FROM rcs_attachment_parts").run();
 
             return {
                 conversationsRemoved,
@@ -1609,28 +1720,89 @@ export class RcsCacheStore {
 
     // ---- attachments ----
 
+    /**
+     * A message's attachments: one per recorded part (the media to download, named by the media id
+     * the part was first seen with), and every media with no recorded part as it is.
+     */
     getAttachments(messageId: string): RcsSidecarAttachment[] {
         const admittedMessageId = sourceIdOrUndefined(messageId);
         if (!admittedMessageId) return [];
-        const rows = this.#db
-            .select(RCS_ATTACHMENT_SELECTION)
-            .from(rcsAttachmentsTable)
-            .innerJoin(rcsMessagesTable, ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL)
-            .where(and(eq(rcsAttachmentsTable.messageId, admittedMessageId), ADMITTED_RCS_ATTACHMENT_SQL))
-            .all();
+        const rows = this.#admittedAttachmentRows(admittedMessageId);
+        const parts = this.#attachmentPartsOf(admittedMessageId);
+        if (parts.size === 0) return rows.map(rowToAttachment);
         const attachments: RcsSidecarAttachment[] = [];
+        const listedParts = new Set<string>();
         for (const row of rows) {
-            const admitted = classifyPersistedRcsAttachmentRow(row);
-            if (admitted) attachments.push(rowToAttachment(admitted));
+            const part = parts.get(row.mediaId);
+            if (!part) {
+                attachments.push(rowToAttachment(row));
+                continue;
+            }
+            if (listedParts.has(part.partId)) continue;
+            listedParts.add(part.partId);
+            const download = downloadMediaOfPart(part.partId, parts, rows) ?? row;
+            const attachment = rowToAttachment(download);
+            const first = firstMediaIdOfPart(part.partId, parts);
+            if (first !== undefined && first !== download.mediaId) attachment.publicMediaID = first;
+            attachments.push(attachment);
         }
         return attachments;
     }
 
-    /** Exact owner-qualified lookup used by epoch-scoped public attachment identifiers. */
+    #admittedAttachmentRows(messageId: string): AdmittedPersistedRcsAttachmentRow[] {
+        const rows = this.#db
+            .select(RCS_ATTACHMENT_SELECTION)
+            .from(rcsAttachmentsTable)
+            .innerJoin(rcsMessagesTable, ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL)
+            .where(and(eq(rcsAttachmentsTable.messageId, messageId), ADMITTED_RCS_ATTACHMENT_SQL))
+            .all();
+        const admitted: AdmittedPersistedRcsAttachmentRow[] = [];
+        for (const row of rows) {
+            const classified = classifyPersistedRcsAttachmentRow(row);
+            if (classified) admitted.push(classified);
+        }
+        return admitted;
+    }
+
+    /** The parts recorded for a message in the bound pairing, by media id; empty if none or unreadable. */
+    #attachmentPartsOf(messageId: string): Map<string, RecordedAttachmentPart> {
+        const parts = new Map<string, RecordedAttachmentPart>();
+        try {
+            const rows = this.#sqlite
+                .prepare(
+                    `SELECT media_id AS mediaId, part_id AS partId, first_seen AS firstSeen
+                     FROM rcs_attachment_parts
+                     WHERE message_id = ? AND provider_epoch = (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')`
+                )
+                .all(messageId) as Array<Record<string, unknown>>;
+            for (const row of rows) {
+                const mediaId = sourceIdOrUndefined(row["mediaId"]);
+                const partId = sourceIdOrUndefined(row["partId"]);
+                const firstSeen = row["firstSeen"];
+                if (!mediaId || !partId || !isPositiveSafeInteger(firstSeen)) continue;
+                parts.set(mediaId, { partId, firstSeen });
+            }
+        } catch {
+            // Listed as before part ids existed.
+        }
+        return parts;
+    }
+
+    /**
+     * Exact owner-qualified lookup used by epoch-scoped public attachment identifiers. A media id of
+     * a recorded part gives the part's media to download, so a download by the name the app knows
+     * fetches the newest copy that has its key.
+     */
     getAttachment(messageId: string, mediaId: string): StoredRcsAttachment | undefined {
         const admittedMessageId = sourceIdOrUndefined(messageId);
         const admittedMediaId = sourceIdOrUndefined(mediaId);
         if (!admittedMessageId || !admittedMediaId) return undefined;
+        const parts = this.#attachmentPartsOf(admittedMessageId);
+        const part = parts.get(admittedMediaId);
+        if (part) {
+            const download = downloadMediaOfPart(part.partId, parts, this.#admittedAttachmentRows(admittedMessageId));
+            if (download) return { messageId: download.messageId, ...rowToAttachment(download) };
+        }
         const rows = this.#db
             .select(RCS_ATTACHMENT_SELECTION)
             .from(rcsAttachmentsTable)
@@ -2112,6 +2284,53 @@ function rowToMessage(
         isOld: false,
         attachments: loadAttachments()
     };
+}
+
+interface RecordedAttachmentPart {
+    partId: string;
+    firstSeen: number;
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+/** The media id a part was first seen with (ties go to the lowest id, so it never flips). */
+function firstMediaIdOfPart(partId: string, parts: ReadonlyMap<string, RecordedAttachmentPart>): string | undefined {
+    let first: { mediaId: string; seen: number } | undefined;
+    for (const [mediaId, part] of parts) {
+        if (part.partId !== partId) continue;
+        if (!first || part.firstSeen < first.seen || (part.firstSeen === first.seen && mediaId < first.mediaId)) {
+            first = { mediaId, seen: part.firstSeen };
+        }
+    }
+    return first?.mediaId;
+}
+
+/**
+ * The media to download for a part: the most recently first-seen stored media that has its
+ * decryption key, or, while none has one, the most recently first-seen (ties go to the highest id).
+ */
+function downloadMediaOfPart(
+    partId: string,
+    parts: ReadonlyMap<string, RecordedAttachmentPart>,
+    rows: readonly AdmittedPersistedRcsAttachmentRow[]
+): AdmittedPersistedRcsAttachmentRow | undefined {
+    type Candidate = { row: AdmittedPersistedRcsAttachmentRow; seen: number };
+    const isNewer = (candidate: Candidate, current: Candidate | undefined): boolean =>
+        !current ||
+        candidate.seen > current.seen ||
+        (candidate.seen === current.seen && candidate.row.mediaId > current.row.mediaId);
+    let newest: Candidate | undefined;
+    let newestWithKey: Candidate | undefined;
+    for (const row of rows) {
+        const part = parts.get(row.mediaId);
+        if (part?.partId !== partId) continue;
+        const candidate = { row, seen: part.firstSeen };
+        if (isNewer(candidate, newest)) newest = candidate;
+        if (row.decryptionKey && isNewer(candidate, newestWithKey)) newestWithKey = candidate;
+    }
+    return (newestWithKey ?? newest)?.row;
 }
 
 function rowToAttachment(row: AdmittedPersistedRcsAttachmentRow): RcsSidecarAttachment {

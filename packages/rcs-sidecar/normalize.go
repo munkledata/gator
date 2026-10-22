@@ -47,7 +47,11 @@ type NormConversation struct {
 // NormAttachment describes one media part of a message. mediaID+decryptionKey
 // are supplied to POST /media/{mediaID} to fetch and decrypt the bytes.
 type NormAttachment struct {
-	MediaID       string `json:"mediaID"`
+	MediaID string `json:"mediaID"`
+	// PartID is Google's ActionMessageID for this part of the message. Unlike MediaID it stays the
+	// same when Google later replaces the part's media (the phone re-uploading our send, or a full
+	// picture replacing a thumbnail), so bbd keeps one picture per part. Empty when Google sent none.
+	PartID        string `json:"partID,omitempty"`
 	MimeType      string `json:"mimeType"`
 	FileName      string `json:"fileName"`
 	SizeBytes     int64  `json:"sizeBytes,omitempty"`
@@ -273,6 +277,7 @@ func attachmentsOf(m *gmproto.Message) []NormAttachment {
 		}
 		att := NormAttachment{
 			MediaID:   mc.GetMediaID(),
+			PartID:    info.GetActionMessageID(),
 			MimeType:  mc.GetMimeType(),
 			FileName:  mc.GetMediaName(),
 			SizeBytes: mc.GetSize(),

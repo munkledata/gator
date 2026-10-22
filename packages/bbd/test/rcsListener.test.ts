@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { RcsListener, RCS_ALERT_EVENT, type RcsListenerDeps } from "../src/rcs/RcsListener";
 import { RcsOwnFrameDiagnostics } from "../src/rcs/rcsOwnFrameDiagnostics";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { rcsAttachmentGuid } from "../src/rcs/rcsProviderIdentity";
 import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import { rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsMapping";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
@@ -4375,6 +4376,41 @@ test("RcsListener: our own messages in a history page are counted as backfill, l
         );
     } finally {
         await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a picture Google gives a new media id keeps its name in the app", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-part-fanout-"));
+    const frame = (mediaID: string, status: string, statusRaw: string) =>
+        msgLine({
+            messageID: "out-part",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "test-phone",
+            status,
+            statusRaw,
+            attachments: [{ mediaID, partID: "p1", mimeType: "image/jpeg", fileName: "pic.jpg", decryptionKey: "a2V5" }]
+        });
+    const h = runFixture(
+        [frame("media-first", "sending", "OUTGOING_SENDING"), frame("media-newest", "sent", "OUTGOING_COMPLETE")],
+        dir,
+        silent,
+        cache => cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH)
+    );
+    try {
+        await waitFor(() => h.emitted.some(entry => entry.event === "updated-message"));
+        const firstName = rcsAttachmentGuid("out-part", "media-first", PROVIDER_EPOCH);
+        for (const entry of h.emitted.filter(e => e.event === "new-message" || e.event === "updated-message")) {
+            const attachments = (entry.data as { attachments: Array<{ guid: string }> }).attachments;
+            assert.deepEqual(
+                attachments.map(att => att.guid),
+                [firstName],
+                `${entry.event} carries the one picture under its first name`
+            );
+        }
+    } finally {
+        await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

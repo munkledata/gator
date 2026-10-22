@@ -24,7 +24,7 @@ import {
  * 5. RcsCacheStore runs createOrUpgradeRcsSchema inside one IMMEDIATE transaction.
  * 6. RcsCacheStore checks the files again. If any step after opening fails, it closes the file.
  *
- * rcsTables.ts describes six of the ten tables for Drizzle queries. A new column in one of those
+ * rcsTables.ts describes six of the eleven tables for Drizzle queries. A new column in one of those
  * six needs adding in three places: there, in the CREATE TABLE text below, and in an upgrade step
  * for files that already exist. A test in rcsCacheStore.test.ts compares the columns on disk with
  * rcsTables.ts, for a new file and for an upgraded older one.
@@ -195,7 +195,21 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
                  correlation    TEXT    NOT NULL,
                  created_at_ms  INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);`
+             CREATE INDEX IF NOT EXISTS idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);
+             -- Which part of a message (Google's ActionMessageID) each stored media id belonged to,
+             -- and in what order this build first saw them, so a part whose media Google replaces
+             -- is listed once, under the media id it was first seen with. Reads use only rows of
+             -- the pairing the cache is bound to and media rows that still exist, which also covers
+             -- rows an older build left behind: an older Gator ignores this table and never clears
+             -- or prunes it.
+             CREATE TABLE IF NOT EXISTS rcs_attachment_parts (
+                 message_id     TEXT    NOT NULL,
+                 media_id       TEXT    NOT NULL,
+                 part_id        TEXT    NOT NULL,
+                 provider_epoch TEXT    NOT NULL,
+                 first_seen     INTEGER NOT NULL,
+                 PRIMARY KEY (message_id, media_id)
+             );`
     );
     ensureExactRcsIndexes(sqlite);
     const migratedAt = retentionNow();

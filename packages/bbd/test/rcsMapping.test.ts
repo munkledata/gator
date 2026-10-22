@@ -153,6 +153,15 @@ test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", ()
     });
 });
 
+test("an attachment the cache names by its first media id keeps that name", () => {
+    const a = mapRcsAttachment(
+        { mediaID: "media-newest", publicMediaID: "media9", mimeType: "image/jpeg", fileName: "pic.jpg" },
+        "m1",
+        PROVIDER_EPOCH
+    );
+    assert.equal(a.guid, `rcs-media-g1.${PROVIDER_EPOCH}.bTE.bWVkaWE5`, "the same name as media9's");
+});
+
 test("attachment → null fallbacks when mime/name/size are empty or omitted", () => {
     const a = mapRcsAttachment(
         {

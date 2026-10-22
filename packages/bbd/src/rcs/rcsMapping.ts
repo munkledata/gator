@@ -59,7 +59,9 @@ export function mapRcsConversationToChat(
 /** Map one normalized attachment → `AttachmentV1` (metadata only; bytes are served in Prompt 6). */
 export function mapRcsAttachment(att: RcsSidecarAttachment, messageId: string, providerEpoch: string): AttachmentV1 {
     return {
-        guid: rcsAttachmentGuid(messageId, att.mediaID, providerEpoch),
+        // Named by the media id the part was first seen with, so a picture Google gives a new media
+        // id keeps its name in the app.
+        guid: rcsAttachmentGuid(messageId, att.publicMediaID ?? att.mediaID, providerEpoch),
         providerEpoch,
         uti: null,
         mimeType: att.mimeType ? att.mimeType : null,

@@ -64,3 +64,55 @@ func TestNormalizeMessageInboundHasNoTmpID(t *testing.T) {
 		t.Errorf("TmpID: got %q, want empty for an inbound frame", got.TmpID)
 	}
 }
+
+// TestAttachmentsCarryTheirPartID pins attachment-by-part: Google can give a message part a new
+// MediaID later (most often the phone re-uploading our send), so each attachment also carries the
+// part's ActionMessageID, which is expected to stay the same (upstream proves this only for received
+// media) and which bbd uses to keep one picture per part. A part without one leaves the field out.
+func TestAttachmentsCarryTheirPartID(t *testing.T) {
+	partID := "part-1"
+	m := &gmproto.Message{
+		MessageID:      "m-media",
+		ConversationID: "c-1",
+		MessageInfo: []*gmproto.MessageInfo{
+			{
+				ActionMessageID: &partID,
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{MediaID: "media-1", MimeType: "image/jpeg"},
+				},
+			},
+			{
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{MediaID: "media-2", MimeType: "image/png"},
+				},
+			},
+		},
+	}
+
+	got := normalizeMessage(m).Attachments
+
+	if len(got) != 2 {
+		t.Fatalf("attachments: got %d, want 2", len(got))
+	}
+	if got[0].PartID != "part-1" {
+		t.Errorf("PartID: got %q, want %q", got[0].PartID, "part-1")
+	}
+	if got[1].PartID != "" {
+		t.Errorf("PartID: got %q, want empty for a part without an ActionMessageID", got[1].PartID)
+	}
+	// bbd reads the JSON field "partID": a renamed tag would turn the fix off with every other test passing.
+	withPart, err := json.Marshal(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(withPart), `"partID":"part-1"`) {
+		t.Errorf(`an attachment with a part id must carry "partID":"part-1": %s`, withPart)
+	}
+	encoded, err := json.Marshal(got[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "partID") {
+		t.Errorf("an attachment without a part id must omit partID: %s", encoded)
+	}
+}

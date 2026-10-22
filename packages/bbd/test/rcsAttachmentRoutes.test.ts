@@ -7,7 +7,8 @@ import path from "node:path";
 import ts from "typescript";
 import { mountRcsAttachmentRoutes, type RcsAttachmentLookup } from "../src/api/rcsAttachmentRoutes";
 import { RcsMediaCache, type RcsMediaSource } from "../src/rcs/RcsMediaCache";
-import type { StoredRcsAttachment } from "../src/rcs/RcsCacheStore";
+import { RcsCacheStore, type StoredRcsAttachment } from "../src/rcs/RcsCacheStore";
+import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
 import { RateLimiter } from "../src/api/auth";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
@@ -161,6 +162,61 @@ function assertClosedDescriptor(fd: number | undefined): void {
         "the response closed its cached descriptor"
     );
 }
+
+test("a picture Google gave a new media id downloads its newest copy by the name the app knows", async () => {
+    const cacheDir = tmpDir();
+    const dbDir = tmpDir();
+    const store = new RcsCacheStore(path.join(dbDir, "rcs.db"));
+    const { impl, calls } = stubFetch("NEWEST");
+    const app = Fastify();
+    const frame = (mediaID: string, decryptionKey: string): RcsSidecarMessage => ({
+        messageID: "m-part",
+        conversationID: "conv1",
+        sender: "me",
+        senderIsMe: true,
+        text: "",
+        timestampMs: 1000,
+        type: "RCS",
+        status: "sent",
+        statusRaw: "OUTGOING_COMPLETE",
+        isOld: false,
+        attachments: [{ mediaID, partID: "p1", mimeType: "image/jpeg", fileName: "pic.jpg", decryptionKey }]
+    });
+    try {
+        store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        store.upsertMessage(frame("media-first", "Zmlyc3Q="));
+        store.upsertMessage(frame("media-newest", "bmV3ZXN0"));
+        mountRcsAttachmentRoutes(app, {
+            cache: store,
+            mediaCache: new RcsMediaCache({
+                cacheDir,
+                sidecar: fakeSidecar,
+                lookup: (messageId, mediaID) => store.getAttachment(messageId, mediaID),
+                fetchImpl: impl,
+                logger
+            }),
+            enabled: () => true,
+            currentProviderEpoch: () => PROVIDER_EPOCH,
+            auth: { password: "pw" },
+            logger
+        });
+        const res = await app.inject({
+            method: "GET",
+            url: `/api/v1/rcs/attachment/${rcsAttachmentGuid("m-part", "media-first", PROVIDER_EPOCH)}/download`,
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.rawPayload.subarray(JPEG_SIGNATURE.length).toString(), "NEWEST");
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0]!.url, "http://127.0.0.1:9999/media/media-newest", "the newest media is fetched");
+        assert.deepEqual(JSON.parse(calls[0]!.body!), { key: "bmV3ZXN0", mimeType: "image/jpeg" });
+    } finally {
+        await app.close();
+        store.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+        fs.rmSync(dbDir, { recursive: true, force: true });
+    }
+});
 
 test("rcs attachment route fetches via the sidecar, streams bytes, then serves the 2nd call FROM CACHE", async () => {
     const cacheDir = tmpDir();

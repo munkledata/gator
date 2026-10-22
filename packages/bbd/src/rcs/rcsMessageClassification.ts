@@ -51,6 +51,7 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
     const fileName = ownDataValue(record, "fileName");
     const sizeBytes = ownDataValue(record, "sizeBytes");
     const decryptionKey = ownDataValue(record, "decryptionKey");
+    const partID = ownDataValue(record, "partID");
     if (!mediaID?.present || !isRcsSourceId(mediaID.value)) return undefined;
     if (!mimeType?.present || typeof mimeType.value !== "string") return undefined;
     if (!fileName?.present || typeof fileName.value !== "string") return undefined;
@@ -67,6 +68,9 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
 
     return {
         mediaID: mediaID.value,
+        // A part id that is not a valid source id is left out: the picture is still stored, as
+        // it was before part ids existed.
+        ...(partID?.present && isRcsSourceId(partID.value) ? { partID: partID.value } : {}),
         mimeType: mimeType.value,
         fileName: fileName.value,
         ...(sizeBytes.present ? { sizeBytes: sizeBytes.value as number } : {}),

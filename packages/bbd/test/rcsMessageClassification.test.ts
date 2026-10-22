@@ -221,3 +221,42 @@ test("the message boundary names the first field that refused a frame, and nothi
     );
     assert.equal(classifyRcsSidecarMessageCoreWithReason(throwing).refusal, "record");
 });
+
+test("the boundary keeps a valid attachment part id, drops an invalid one, and never takes a public media id", () => {
+    const frame = (attachment: Record<string, unknown>) => ({
+        messageID: "m1",
+        conversationID: "c1",
+        sender: "me",
+        senderIsMe: true,
+        text: "",
+        timestampMs: 1,
+        type: "RCS",
+        status: "sent",
+        statusRaw: "OUTGOING_COMPLETE",
+        isOld: false,
+        attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg", ...attachment }]
+    });
+    assert.equal(classifyRcsSidecarMessageCore(frame({ partID: "p1" }))?.attachments[0]?.partID, "p1");
+    for (const bad of ["", "x".repeat(10_000), "bad\u0007part", 7, null]) {
+        const classified = classifyRcsSidecarMessageCore(frame({ partID: bad }));
+        assert.equal(classified?.attachments.length, 1, "the picture is kept");
+        assert.equal(Object.hasOwn(classified!.attachments[0]!, "partID"), false);
+    }
+    assert.equal(Object.hasOwn(classifyRcsSidecarMessageCore(frame({}))!.attachments[0]!, "partID"), false);
+    // Only the cache names an attachment by another media id; a frame cannot.
+    const spoofed = classifyRcsSidecarMessageCore(frame({ partID: "p1", publicMediaID: "someone-else" }));
+    assert.equal(Object.hasOwn(spoofed!.attachments[0]!, "publicMediaID"), false);
+    // The variant that names a refusal accepts every one of these frames the same way: a part id
+    // that is not valid is dropped, never a reason to refuse the frame.
+    const attachments: Array<Record<string, unknown>> = [
+        { partID: "p1" },
+        {},
+        { partID: "p1", publicMediaID: "someone-else" },
+        ...["", "x".repeat(10_000), "bad\u0007part", 7, null].map(partID => ({ partID }))
+    ];
+    for (const attachment of attachments) {
+        const withReason = classifyRcsSidecarMessageCoreWithReason(frame(attachment));
+        assert.equal(withReason.refusal, undefined);
+        assert.deepEqual(withReason.core, classifyRcsSidecarMessageCore(frame(attachment)));
+    }
+});
