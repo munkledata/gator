@@ -285,7 +285,7 @@ describe("AutoStartMethodField", () => {
         expect(button).toBeEnabled();
     });
 
-    test("treats malformed or rejected apply results as unconfirmed and performs a safe reread", async () => {
+    test("treats a rejected apply result as unconfirmed and performs a safe reread", async () => {
         const privateCanary = "PRIVATE_AUTO_START_RECONCILE_CANARY";
         let statusReads = 0;
         apiRequest.mockImplementation((method: string, path: string) => {
@@ -293,9 +293,7 @@ describe("AutoStartMethodField", () => {
                 statusReads += 1;
                 return Promise.resolve(autoStartStatus());
             }
-            if (method === "POST" && path === RECONCILE_PATH) {
-                return Promise.resolve({ configuredMethod: "unset", state: privateCanary });
-            }
+            if (method === "POST" && path === RECONCILE_PATH) return Promise.reject(new Error(privateCanary));
             return Promise.reject(new Error("unexpected request"));
         });
         renderWithProviders(<AutoStartMethodField />, {

@@ -4,7 +4,6 @@ import {
     createAdminContractClient,
     parseMessageBackupStatusEvent,
     parseNewLogEvent,
-    WebPushStatusSchema,
     CloudflareDdnsSyncResultSchema,
     MessageBackupStatusResultSchema,
     CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE,
@@ -21,13 +20,6 @@ interface StringFieldCase {
     invoke: (client: Client) => Promise<unknown>;
 }
 const fields: StringFieldCase[] = [
-    {
-        name: "unset Web Push subject",
-        maximum: 2_048,
-        result: subject => ({ publicKey: null, enabled: false, configured: false, subject }),
-        schema: WebPushStatusSchema,
-        invoke: client => client.getWebPushStatus()
-    },
     {
         name: "previous DDNS address",
         maximum: 45,

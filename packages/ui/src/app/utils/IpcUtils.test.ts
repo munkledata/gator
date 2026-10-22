@@ -351,17 +351,14 @@ describe("shared status-contract wrappers", () => {
 interface StatusReadCase {
     name: string;
     path: string;
-    error: string;
     read: () => Promise<unknown>;
     valid: unknown;
-    malformed: unknown[];
 }
 
 const statusReadCases: StatusReadCase[] = [
     {
         name: "environment status",
         path: "/api/v1/server/environment",
-        error: "The server returned an invalid response for admin-get-environment",
         read: Ipc.getEnv,
         valid: {
             version: "2.0.15",
@@ -369,76 +366,34 @@ const statusReadCases: StatusReadCase[] = [
             node: "24.4.1",
             findmyNeedsKeys: true,
             isMinMonterey: true
-        },
-        malformed: [
-            { version: "2.0.15", platform: "darwin", findmyNeedsKeys: true, isMinMonterey: true },
-            {
-                version: "2.0.15",
-                platform: "darwin",
-                node: "24.4.1",
-                findmyNeedsKeys: "true",
-                isMinMonterey: true
-            },
-            {
-                version: "2.0.15",
-                platform: "darwin",
-                node: "24.4.1",
-                findmyNeedsKeys: true,
-                isMinMonterey: true,
-                environmentSecret: "ENVIRONMENT_SECRET_CANARY"
-            }
-        ]
+        }
     },
     {
         name: "FCM status",
         path: "/api/v1/notifications/fcm/status",
-        error: "The server returned an invalid response for admin-get-fcm-status",
         read: Ipc.getFcmStatus,
         valid: {
             configured: true,
             projectId: "project-id",
             clientEmail: "firebase@example.test",
             oauthClientConfigured: true
-        },
-        malformed: [
-            { projectId: null, clientEmail: null, oauthClientConfigured: false },
-            { configured: false, projectId: 17, clientEmail: null, oauthClientConfigured: false },
-            {
-                configured: true,
-                projectId: "project-id",
-                clientEmail: "firebase@example.test",
-                oauthClientConfigured: true,
-                privateKey: "FCM_PRIVATE_KEY_CANARY"
-            }
-        ]
+        }
     },
     {
         name: "Web Push status",
         path: "/api/v1/notifications/webpush/status",
-        error: "The server returned an invalid response for admin-get-vapid-status",
         read: Ipc.getVapidPublicKey,
         valid: {
             publicKey: "public-vapid-key",
             enabled: true,
             configured: true,
             subject: "mailto:push@example.test"
-        },
-        malformed: [
-            { publicKey: null, enabled: false, configured: false },
-            { publicKey: null, enabled: "false", configured: false, subject: "" },
-            {
-                publicKey: "public-vapid-key",
-                enabled: true,
-                configured: true,
-                subject: "mailto:push@example.test",
-                vapidPrivateKey: "VAPID_PRIVATE_KEY_CANARY"
-            }
-        ]
+        }
     }
 ];
 
-describe.each(statusReadCases)("$name REST operation", ({ path, error, read, valid, malformed }) => {
-    it("returns only a strict confirmed snapshot", async () => {
+describe.each(statusReadCases)("$name REST operation", ({ path, read, valid }) => {
+    it("returns the daemon's answer unchanged", async () => {
         requestMock.mockResolvedValue(valid);
 
         await expect(read()).resolves.toEqual(valid);
@@ -446,19 +401,6 @@ describe.each(statusReadCases)("$name REST operation", ({ path, error, read, val
         expect(requestMock).toHaveBeenCalledExactlyOnceWith("GET", path);
         expect(invokeMock).not.toHaveBeenCalled();
     });
-
-    for (const [index, result] of malformed.entries()) {
-        it(`rejects malformed result ${index + 1}`, async () => {
-            requestMock.mockResolvedValue(result);
-
-            const rejection = (await read().catch(reason => reason)) as Error;
-
-            expect(rejection).toBeInstanceOf(Error);
-            expect(rejection.message).toBe(error);
-            expect(String(rejection)).not.toMatch(/SECRET_CANARY|PRIVATE_KEY_CANARY/);
-            expect(invokeMock).not.toHaveBeenCalled();
-        });
-    }
 
     it("preserves the exact route rejection", async () => {
         const rejection = new Error("ROUTE_REJECTION_PRIVATE_CANARY");
@@ -468,93 +410,6 @@ describe.each(statusReadCases)("$name REST operation", ({ path, error, read, val
 
         expect(requestMock).toHaveBeenCalledExactlyOnceWith("GET", path);
         expect(invokeMock).not.toHaveBeenCalled();
-    });
-});
-
-describe("status response snapshot ownership", () => {
-    it("rejects a changing string accessor without evaluating it", async () => {
-        let reads = 0;
-        const result = {
-            platform: "darwin",
-            node: "24.4.1",
-            findmyNeedsKeys: true,
-            isMinMonterey: true
-        } as Record<string, unknown>;
-        Object.defineProperty(result, "version", {
-            enumerable: true,
-            get: () => (++reads === 1 ? "2.0.15" : "CHANGING_STRING_PRIVATE_CANARY")
-        });
-        requestMock.mockResolvedValue(result);
-
-        const rejection = (await Ipc.getEnv().catch(reason => reason)) as Error;
-
-        expect(rejection.message).toBe(
-            "The server returned an invalid response for admin-get-environment"
-        );
-        expect(reads).toBe(0);
-        expect(String(rejection)).not.toContain("CHANGING_STRING_PRIVATE_CANARY");
-    });
-
-    it("rejects a changing boolean accessor without evaluating it", async () => {
-        let reads = 0;
-        const result = {
-            projectId: "project-id",
-            clientEmail: "firebase@example.test",
-            oauthClientConfigured: true
-        } as Record<string, unknown>;
-        Object.defineProperty(result, "configured", {
-            enumerable: true,
-            get: () => (++reads === 1 ? true : "CHANGING_BOOLEAN_PRIVATE_CANARY")
-        });
-        requestMock.mockResolvedValue(result);
-
-        const rejection = (await Ipc.getFcmStatus().catch(reason => reason)) as Error;
-
-        expect(rejection.message).toBe(
-            "The server returned an invalid response for admin-get-fcm-status"
-        );
-        expect(reads).toBe(0);
-        expect(String(rejection)).not.toContain("CHANGING_BOOLEAN_PRIVATE_CANARY");
-    });
-
-    it.each([
-        [
-            "a throwing accessor",
-            () => {
-                const result = {
-                    configured: false,
-                    clientEmail: null,
-                    oauthClientConfigured: false
-                } as Record<string, unknown>;
-                Object.defineProperty(result, "projectId", {
-                    enumerable: true,
-                    get: () => {
-                        throw new Error("THROWING_ACCESSOR_PRIVATE_CANARY");
-                    }
-                });
-                return result;
-            }
-        ],
-        [
-            "a hostile proxy",
-            () =>
-                new Proxy(
-                    { configured: false, projectId: null, clientEmail: null, oauthClientConfigured: false },
-                    {
-                        ownKeys: () => {
-                            throw new Error("HOSTILE_PROXY_PRIVATE_CANARY");
-                        }
-                    }
-                )
-        ]
-    ])("contains %s behind the fixed FCM validation error", async (_name, makeResult) => {
-        requestMock.mockResolvedValue(makeResult());
-
-        const rejection = (await Ipc.getFcmStatus().catch(reason => reason)) as Error;
-
-        expect(rejection).toBeInstanceOf(Error);
-        expect(rejection.message).toBe("The server returned an invalid response for admin-get-fcm-status");
-        expect(String(rejection)).not.toMatch(/THROWING_ACCESSOR_PRIVATE_CANARY|HOSTILE_PROXY_PRIVATE_CANARY/);
     });
 });
 
@@ -958,57 +813,6 @@ describe("attachment cache REST operations", () => {
         expect(clearAttachmentCacheMock).toHaveBeenCalledOnce();
         expect(requestMock).not.toHaveBeenCalled();
         expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it.each([
-        [
-            "info",
-            () => Ipc.getAttachmentCacheInfo(),
-            { count: Number.MAX_SAFE_INTEGER + 1, size: 18, path: "PRIVATE_CACHE_PATH_CANARY" },
-            "attachment-cache-info"
-        ],
-        [
-            "clear",
-            () => Ipc.clearAttachmentCache(),
-            {
-                removed: 2,
-                bytesFreed: 18,
-                remaining: { count: 0, size: 0 },
-                file: "PRIVATE_CACHE_FILE_CANARY"
-            },
-            "attachment-cache-clear"
-        ]
-    ])("rejects malformed %s output behind a fixed private-safe error", async (_name, read, value, operation) => {
-        requestMock.mockResolvedValueOnce(value);
-
-        const rejection = await read().catch(reason => reason as Error);
-
-        expect(rejection).toBeInstanceOf(Error);
-        if (!(rejection instanceof Error)) throw new Error("expected cache contract rejection");
-        expect(rejection.message).toBe(`The server returned an invalid response for ${operation}`);
-        expect(String(rejection)).not.toContain("PRIVATE_CACHE");
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects a cache accessor without evaluating it", async () => {
-        let reads = 0;
-        const result = Object.defineProperty({ size: 18 }, "count", {
-            enumerable: true,
-            get: () => {
-                reads += 1;
-                return 2;
-            }
-        });
-        requestMock.mockResolvedValueOnce(result);
-
-        const rejection = await Ipc.getAttachmentCacheInfo().catch(reason => reason as Error);
-
-        expect(rejection).toBeInstanceOf(Error);
-        if (!(rejection instanceof Error)) throw new Error("expected cache contract rejection");
-        expect(rejection.message).toBe(
-            "The server returned an invalid response for attachment-cache-info"
-        );
-        expect(reads).toBe(0);
     });
 
     it("preserves the exact cache transport rejection", async () => {

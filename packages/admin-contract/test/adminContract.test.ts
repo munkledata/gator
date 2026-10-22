@@ -2539,18 +2539,18 @@ test("browser client derives every migrated route from the descriptor map and va
     assertDetachedEqual(await client.getConfig(), SANITIZED_CONFIG_FIXTURE);
     assertDetachedEqual(await client.getConfigSnapshot(), configSnapshotFixture);
     assertDetachedEqual(await client.updateConfig(UPDATE_CONFIG_INPUT_FIXTURE), SANITIZED_CONFIG_FIXTURE);
-    assertDetachedEqual(await client.getAdminHealth(), adminHealthFixture);
-    assertDetachedEqual(await client.getEnvironment(), ENVIRONMENT_INFO_FIXTURE);
-    assertDetachedEqual(await client.getCapabilityMatrix(), ADMIN_CAPABILITY_MATRIX_FIXTURE);
-    assertDetachedEqual(await client.getRuntimeIdentity(), RUNTIME_IDENTITY_DETECTED_FIXTURE);
-    assertDetachedEqual(await client.getAutoStartStatus(), AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE);
-    assertDetachedEqual(await client.reconcileAutoStart(), AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE);
-    assertDetachedEqual(await client.getKeepAwakeStatus(), KEEP_AWAKE_RUNTIME_STATUS_DISABLED_FIXTURE);
-    assertDetachedEqual(await client.reconcileKeepAwake(), KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE);
-    assertDetachedEqual(await client.getFcmStatus(), FCM_STATUS_CONFIGURED_FIXTURE);
-    assertDetachedEqual(await client.getWebPushStatus(), WEBPUSH_STATUS_CONFIGURED_FIXTURE);
-    assertDetachedEqual(await client.getAttachmentCacheInfo(), ATTACHMENT_CACHE_INFO_FIXTURE);
-    assertDetachedEqual(await client.clearAttachmentCache(), ATTACHMENT_CACHE_CLEAR_FIXTURE);
+    assert.deepEqual(await client.getAdminHealth(), adminHealthFixture);
+    assert.deepEqual(await client.getEnvironment(), ENVIRONMENT_INFO_FIXTURE);
+    assert.deepEqual(await client.getCapabilityMatrix(), ADMIN_CAPABILITY_MATRIX_FIXTURE);
+    assert.deepEqual(await client.getRuntimeIdentity(), RUNTIME_IDENTITY_DETECTED_FIXTURE);
+    assert.deepEqual(await client.getAutoStartStatus(), AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE);
+    assert.deepEqual(await client.reconcileAutoStart(), AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE);
+    assert.deepEqual(await client.getKeepAwakeStatus(), KEEP_AWAKE_RUNTIME_STATUS_DISABLED_FIXTURE);
+    assert.deepEqual(await client.reconcileKeepAwake(), KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE);
+    assert.deepEqual(await client.getFcmStatus(), FCM_STATUS_CONFIGURED_FIXTURE);
+    assert.deepEqual(await client.getWebPushStatus(), WEBPUSH_STATUS_CONFIGURED_FIXTURE);
+    assert.deepEqual(await client.getAttachmentCacheInfo(), ATTACHMENT_CACHE_INFO_FIXTURE);
+    assert.deepEqual(await client.clearAttachmentCache(), ATTACHMENT_CACHE_CLEAR_FIXTURE);
     assert.deepEqual(await client.listDevices(), LIST_DEVICES_SUCCESS_FIXTURE);
     assert.deepEqual(await client.removeDevice({ id: DEVICE_SUMMARY_FIXTURE.id }), {
         removed: DEVICE_SUMMARY_FIXTURE.id
@@ -4375,7 +4375,7 @@ test("browser webhook CRUD sends exact transports and binds updates to the reque
     await assert.rejects(rejection, error => error === synchronousFailure);
 });
 
-test("runtime identity is an exact three-state detached plain-data contract", async () => {
+test("runtime identity is an exact three-state contract", async () => {
     assert.deepEqual(AdminDashboardRoutes.getRuntimeIdentity, {
         name: "admin-get-runtime-identity",
         method: "GET",
@@ -4403,10 +4403,7 @@ test("runtime identity is an exact three-state detached plain-data contract", as
     ];
     for (const value of validValues) {
         assert.deepEqual(RuntimeIdentityResultSchema.parse(value), value);
-        const result = await createAdminContractClient(async () => value).getRuntimeIdentity();
-        assertDetachedEqual(result, value);
-        assert.notEqual(result, value);
-        assert.notEqual(result.imessageAccount, value.imessageAccount);
+        assert.deepEqual(await createAdminContractClient(async () => value).getRuntimeIdentity(), value);
     }
 
     const invalidValues: unknown[] = [
@@ -4438,44 +4435,7 @@ test("runtime identity is an exact three-state detached plain-data contract", as
     ];
     for (const value of invalidValues) {
         assert.equal(RuntimeIdentityResultSchema.safeParse(value).success, false);
-        const error = await createAdminContractClient(async () => value)
-            .getRuntimeIdentity()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-get-runtime-identity");
-        assert.equal(error.message, "The server returned an invalid response for admin-get-runtime-identity");
-        assert.doesNotMatch(error.message, /PRIVATE_IDENTITY/);
     }
-
-    const mutable = structuredClone(RUNTIME_IDENTITY_DETECTED_FIXTURE);
-    const snapshot = await createAdminContractClient(async () => mutable).getRuntimeIdentity();
-    mutable.computerId = "changed-after-validation";
-    if (mutable.imessageAccount.status === "detected") {
-        mutable.imessageAccount.address = "changed-after-validation@example.test";
-    }
-    assertDetachedEqual(snapshot, RUNTIME_IDENTITY_DETECTED_FIXTURE);
-
-    let getterReads = 0;
-    const accessorAccount = Object.defineProperty({ status: "detected" }, "address", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_IDENTITY_ACCESSOR_CANARY";
-        }
-    });
-    const customPrototype = Object.assign(
-        Object.create({ privateUsername: "PRIVATE_IDENTITY_PROTOTYPE_CANARY" }),
-        RUNTIME_IDENTITY_DETECTED_FIXTURE
-    );
-    for (const value of [{ computerId: "mac.local", imessageAccount: accessorAccount }, customPrototype]) {
-        const error = await createAdminContractClient(async () => value)
-            .getRuntimeIdentity()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-get-runtime-identity");
-        assert.doesNotMatch(error.message, /PRIVATE_IDENTITY/);
-    }
-    assert.equal(getterReads, 0, "runtime identity accessors are rejected without evaluation");
 
     const calls: unknown[][] = [];
     const exactRouteClient = createAdminContractClient(async (...args) => {
@@ -4486,7 +4446,7 @@ test("runtime identity is an exact three-state detached plain-data contract", as
     assert.deepEqual(calls, [["GET", "/api/v1/system/identity"]]);
 });
 
-test("keep-awake status is an exact detached eight-state contract with a strict reconcile request", async () => {
+test("keep-awake status is an exact eight-state contract with a strict reconcile request", async () => {
     assert.deepEqual(AdminDashboardRoutes.getKeepAwakeStatus, {
         name: "admin-get-keep-awake-status",
         method: "GET",
@@ -4509,9 +4469,7 @@ test("keep-awake status is an exact detached eight-state contract with a strict 
         for (const state of KEEP_AWAKE_RUNTIME_STATES) {
             const value = { configuredEnabled, state };
             assert.deepEqual(KeepAwakeRuntimeStatusSchema.parse(value), value);
-            const result = await createAdminContractClient(async () => value).getKeepAwakeStatus();
-            assertDetachedEqual(result, value);
-            assert.notEqual(result, value);
+            assert.deepEqual(await createAdminContractClient(async () => value).getKeepAwakeStatus(), value);
         }
     }
 
@@ -4526,57 +4484,7 @@ test("keep-awake status is an exact detached eight-state contract with a strict 
     ];
     for (const value of invalidValues) {
         assert.equal(KeepAwakeRuntimeStatusSchema.safeParse(value).success, false);
-        for (const [operation, read] of [
-            [
-                "admin-get-keep-awake-status",
-                (client: ReturnType<typeof createAdminContractClient>) => client.getKeepAwakeStatus()
-            ],
-            [
-                "admin-reconcile-keep-awake",
-                (client: ReturnType<typeof createAdminContractClient>) => client.reconcileKeepAwake()
-            ]
-        ] as const) {
-            const error = await read(createAdminContractClient(async () => value)).catch(reason => reason as Error);
-            assert.ok(error instanceof AdminContractViolationError);
-            assert.equal(error.operation, operation);
-            assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-            assert.doesNotMatch(error.message, /PRIVATE_KEEP_AWAKE|caffeinate|\/private/);
-        }
     }
-
-    let getterReads = 0;
-    const accessorStatus = Object.defineProperty({ configuredEnabled: true }, "state", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_KEEP_AWAKE_ACCESSOR";
-        }
-    });
-    const symbolStatus = { ...KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE } as Record<string | symbol, unknown>;
-    symbolStatus[Symbol("PRIVATE_KEEP_AWAKE_SYMBOL")] = true;
-    const nonEnumerableStatus = { ...KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE };
-    Object.defineProperty(nonEnumerableStatus, "privateDetail", {
-        enumerable: false,
-        value: "PRIVATE_KEEP_AWAKE_NON_ENUMERABLE"
-    });
-    const customPrototypeStatus = Object.assign(
-        Object.create({ privateDetail: "PRIVATE_KEEP_AWAKE_PROTOTYPE" }),
-        KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE
-    );
-    for (const value of [accessorStatus, symbolStatus, nonEnumerableStatus, customPrototypeStatus]) {
-        const error = await createAdminContractClient(async () => value)
-            .getKeepAwakeStatus()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-get-keep-awake-status");
-        assert.doesNotMatch(error.message, /PRIVATE_KEEP_AWAKE/);
-    }
-    assert.equal(getterReads, 0, "keep-awake accessors are rejected without evaluation");
-
-    const mutable = { configuredEnabled: true, state: "running" as const };
-    const snapshot = await createAdminContractClient(async () => mutable).getKeepAwakeStatus();
-    mutable.configuredEnabled = false;
-    assertDetachedEqual(snapshot, KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE);
 
     const calls: unknown[][] = [];
     const client = createAdminContractClient(async (...args) => {
@@ -4596,7 +4504,7 @@ test("keep-awake status is an exact detached eight-state contract with a strict 
     assert.notEqual(calls[1]?.[2], calls[2]?.[2], "reconcile creates a fresh empty body per call");
 });
 
-test("Auto Start status is an exact detached seven-state relational read/reconcile contract", async () => {
+test("Auto Start status is an exact seven-state relational read/reconcile contract", async () => {
     assert.deepEqual(AdminDashboardRoutes.getAutoStartStatus, {
         name: "admin-get-auto-start-status",
         method: "GET",
@@ -4636,28 +4544,6 @@ test("Auto Start status is an exact detached seven-state relational read/reconci
                 allowed,
                 `${String(configuredMethod)} / ${state}`
             );
-            for (const [operation, read] of [
-                [
-                    "admin-get-auto-start-status",
-                    (client: ReturnType<typeof createAdminContractClient>) => client.getAutoStartStatus()
-                ],
-                [
-                    "admin-reconcile-auto-start",
-                    (client: ReturnType<typeof createAdminContractClient>) => client.reconcileAutoStart()
-                ]
-            ] as const) {
-                const result = read(createAdminContractClient(async () => value));
-                if (allowed) {
-                    const snapshot = await result;
-                    assertDetachedEqual(snapshot, value);
-                    assert.notEqual(snapshot, value);
-                } else {
-                    const error = await result.catch(reason => reason as Error);
-                    assert.ok(error instanceof AdminContractViolationError);
-                    assert.equal(error.operation, operation);
-                    assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-                }
-            }
         }
     }
 
@@ -4679,69 +4565,7 @@ test("Auto Start status is an exact detached seven-state relational read/reconci
     ];
     for (const value of invalidValues) {
         assert.equal(AutoStartRuntimeStatusSchema.safeParse(value).success, false);
-        for (const [operation, read] of [
-            [
-                "admin-get-auto-start-status",
-                (client: ReturnType<typeof createAdminContractClient>) => client.getAutoStartStatus()
-            ],
-            [
-                "admin-reconcile-auto-start",
-                (client: ReturnType<typeof createAdminContractClient>) => client.reconcileAutoStart()
-            ]
-        ] as const) {
-            const error = await read(createAdminContractClient(async () => value)).catch(reason => reason as Error);
-            assert.ok(error instanceof AdminContractViolationError);
-            assert.equal(error.operation, operation);
-            assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-            assert.doesNotMatch(error.message, /PRIVATE_AUTO_START|LaunchAgents|plist/);
-        }
     }
-
-    let getterReads = 0;
-    const accessorStatus = Object.defineProperty({ configuredMethod: "unset" }, "state", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_AUTO_START_ACCESSOR";
-        }
-    });
-    const symbolStatus = { ...AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE } as Record<string | symbol, unknown>;
-    symbolStatus[Symbol("PRIVATE_AUTO_START_SYMBOL")] = true;
-    const nonEnumerableStatus = { ...AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE };
-    Object.defineProperty(nonEnumerableStatus, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_AUTO_START_NON_ENUMERABLE"
-    });
-    const customPrototypeStatus = Object.assign(
-        Object.create({ privatePath: "PRIVATE_AUTO_START_PROTOTYPE" }),
-        AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE
-    );
-    for (const value of [accessorStatus, symbolStatus, nonEnumerableStatus, customPrototypeStatus]) {
-        for (const [operation, read] of [
-            [
-                "admin-get-auto-start-status",
-                (client: ReturnType<typeof createAdminContractClient>) => client.getAutoStartStatus()
-            ],
-            [
-                "admin-reconcile-auto-start",
-                (client: ReturnType<typeof createAdminContractClient>) => client.reconcileAutoStart()
-            ]
-        ] as const) {
-            const error = await read(createAdminContractClient(async () => value)).catch(reason => reason as Error);
-            assert.ok(error instanceof AdminContractViolationError);
-            assert.equal(error.operation, operation);
-            assert.doesNotMatch(error.message, /PRIVATE_AUTO_START/);
-        }
-    }
-    assert.equal(getterReads, 0, "Auto Start status accessors are rejected without evaluation");
-
-    const mutable = { ...AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE };
-    const detachedClient = createAdminContractClient(async () => mutable);
-    const readSnapshot = await detachedClient.getAutoStartStatus();
-    const reconcileSnapshot = await detachedClient.reconcileAutoStart();
-    mutable.state = "failed";
-    assertDetachedEqual(readSnapshot, AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE);
-    assertDetachedEqual(reconcileSnapshot, AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE);
 
     const calls: unknown[][] = [];
     const exactRouteClient = createAdminContractClient(async (...args) => {
@@ -4759,109 +4583,40 @@ test("Auto Start status is an exact detached seven-state relational read/reconci
     assert.notEqual(calls[1]?.[2], calls[2]?.[2], "reconcile creates a fresh empty body per call");
 });
 
-test("status reads are strict detached plain-data contracts with fixed non-reflective failures", async () => {
+test("status read schemas reject drift and private fields", () => {
     for (const value of [
         { ...ENVIRONMENT_INFO_FIXTURE, version: "" },
-        { ...ENVIRONMENT_INFO_FIXTURE, privatePath: "PRIVATE_ENVIRONMENT_CANARY" }
+        { ...ENVIRONMENT_INFO_FIXTURE, privatePath: "PRIVATE_ENVIRONMENT_CANARY" },
+        { ...ENVIRONMENT_INFO_FIXTURE, node: undefined },
+        { ...ENVIRONMENT_INFO_FIXTURE, findmyNeedsKeys: "true" }
     ]) {
         assert.equal(EnvironmentInfoSchema.safeParse(value).success, false);
     }
     for (const value of [
         { ...FCM_STATUS_CONFIGURED_FIXTURE, clientEmail: null },
         { configured: true, projectId: null, clientEmail: null, oauthClientConfigured: false },
-        { ...FCM_STATUS_CONFIGURED_FIXTURE, privateKey: "PRIVATE_FCM_KEY_CANARY" }
+        { ...FCM_STATUS_CONFIGURED_FIXTURE, privateKey: "PRIVATE_FCM_KEY_CANARY" },
+        { ...FCM_STATUS_CONFIGURED_FIXTURE, configured: undefined },
+        { ...FCM_STATUS_CONFIGURED_FIXTURE, projectId: 17 }
     ]) {
         assert.equal(FcmStatusSchema.safeParse(value).success, false);
     }
     for (const value of [
         { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE, publicKey: null },
-        { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE, vapidPrivateKey: "PRIVATE_VAPID_KEY_CANARY" }
+        { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE, vapidPrivateKey: "PRIVATE_VAPID_KEY_CANARY" },
+        { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE, subject: undefined },
+        { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE, enabled: "false" }
     ]) {
         assert.equal(WebPushStatusSchema.safeParse(value).success, false);
     }
 
-    const mutableEnvironment = { ...ENVIRONMENT_INFO_FIXTURE };
-    const mutableFcm = { ...FCM_STATUS_DISABLED_RETAINED_FIXTURE };
-    const mutableWebPush = { ...WEBPUSH_STATUS_ENABLED_UNCONFIGURED_FIXTURE };
-    const detachedClient = createAdminContractClient(async (method, path) => {
-        const key = operationKey({ method, path });
-        if (key === operationKey(AdminDashboardOperations.getEnvironment)) return mutableEnvironment;
-        if (key === operationKey(AdminDashboardOperations.getFcmStatus)) return mutableFcm;
-        if (key === operationKey(AdminDashboardOperations.getWebPushStatus)) return mutableWebPush;
-        throw new Error("unexpected transport call");
-    });
-    const environmentSnapshot = await detachedClient.getEnvironment();
-    const fcmSnapshot = await detachedClient.getFcmStatus();
-    const webPushSnapshot = await detachedClient.getWebPushStatus();
-    mutableEnvironment.version = "changed-after-validation";
-    mutableFcm.projectId = "changed-after-validation";
-    mutableWebPush.publicKey = "changed-after-validation";
-    assertDetachedEqual(environmentSnapshot, ENVIRONMENT_INFO_FIXTURE);
-    assertDetachedEqual(fcmSnapshot, FCM_STATUS_DISABLED_RETAINED_FIXTURE);
-    assertDetachedEqual(webPushSnapshot, WEBPUSH_STATUS_ENABLED_UNCONFIGURED_FIXTURE);
-
-    let getterReads = 0;
-    const accessorEnvironment = Object.defineProperty(
-        {
-            platform: ENVIRONMENT_INFO_FIXTURE.platform,
-            node: ENVIRONMENT_INFO_FIXTURE.node,
-            findmyNeedsKeys: ENVIRONMENT_INFO_FIXTURE.findmyNeedsKeys,
-            isMinMonterey: ENVIRONMENT_INFO_FIXTURE.isMinMonterey
-        },
-        "version",
-        {
-            enumerable: true,
-            get() {
-                getterReads += 1;
-                return ENVIRONMENT_INFO_FIXTURE.version;
-            }
-        }
-    );
-    const nonEnumerableEnvironment = { ...ENVIRONMENT_INFO_FIXTURE };
-    Object.defineProperty(nonEnumerableEnvironment, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_NONENUMERABLE_CANARY"
-    });
-    const symbolWebPush = { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE };
-    Object.assign(symbolWebPush, { [Symbol("PRIVATE_WEBPUSH_SYMBOL_CANARY")]: true });
-    const customPrototypeFcm = Object.assign(
-        Object.create({ privateKey: "PRIVATE_FCM_PROTOTYPE_CANARY" }),
-        FCM_STATUS_CONFIGURED_FIXTURE
-    );
-    const hostileCases: Array<{
-        operation: string;
-        read: (client: ReturnType<typeof createAdminContractClient>) => Promise<unknown>;
-        value: unknown;
-    }> = [
-        { operation: "admin-get-environment", read: client => client.getEnvironment(), value: accessorEnvironment },
-        {
-            operation: "admin-get-environment",
-            read: client => client.getEnvironment(),
-            value: nonEnumerableEnvironment
-        },
-        { operation: "admin-get-fcm-status", read: client => client.getFcmStatus(), value: customPrototypeFcm },
-        {
-            operation: "admin-get-vapid-status",
-            read: client => client.getWebPushStatus(),
-            value: symbolWebPush
-        },
-        {
-            operation: "admin-get-vapid-status",
-            read: client => client.getWebPushStatus(),
-            value: { ...WEBPUSH_STATUS_CONFIGURED_FIXTURE, vapidPrivateKey: "PRIVATE_VAPID_KEY_CANARY" }
-        }
-    ];
-    for (const { operation, read, value } of hostileCases) {
-        const error = await read(createAdminContractClient(async () => value)).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, operation);
-        assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-        assert.doesNotMatch(error.message, /PRIVATE_|changed-after-validation/);
-    }
-    assert.equal(getterReads, 0, "status accessors are rejected without evaluation");
+    // An unset Web Push subject is still limited to 2,048 characters.
+    const unsetSubject = (subject: string) => ({ publicKey: null, enabled: false, configured: false, subject });
+    assert.equal(WebPushStatusSchema.safeParse(unsetSubject("x".repeat(2_048))).success, true);
+    assert.equal(WebPushStatusSchema.safeParse(unsetSubject("x".repeat(2_049))).success, false);
 });
 
-test("attachment cache results are safe integers, exact detached data, and fail closed privately", async () => {
+test("attachment cache results are safe integers and exact data", async () => {
     assert.deepEqual(
         AttachmentCacheInfoSchema.parse({ count: Number.MAX_SAFE_INTEGER, size: Number.MAX_SAFE_INTEGER }),
         { count: Number.MAX_SAFE_INTEGER, size: Number.MAX_SAFE_INTEGER }
@@ -4892,32 +4647,26 @@ test("attachment cache results are safe integers, exact detached data, and fail 
             removed: 2,
             bytesFreed: 18,
             remaining: { count: 0, size: 0, file: "PRIVATE_CACHE_FILE_CANARY" }
+        },
+        {
+            removed: 2,
+            bytesFreed: 18,
+            remaining: { count: 0, size: 0 },
+            file: "PRIVATE_CACHE_FILE_CANARY"
         }
     ];
     for (const value of invalidInfo) {
         assert.equal(AttachmentCacheInfoSchema.safeParse(value).success, false);
-        const error = await createAdminContractClient(async () => value)
-            .getAttachmentCacheInfo()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "attachment-cache-info");
-        assert.doesNotMatch(error.message, /PRIVATE_CACHE/);
     }
     for (const value of invalidClear) {
         assert.equal(AttachmentCacheClearResultSchema.safeParse(value).success, false);
-        const error = await createAdminContractClient(async () => value)
-            .clearAttachmentCache()
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "attachment-cache-clear");
-        assert.doesNotMatch(error.message, /PRIVATE_CACHE/);
     }
 
     for (const value of [
         { count: 1, size: 0 },
         { count: Number.MAX_SAFE_INTEGER, size: Number.MAX_SAFE_INTEGER }
     ]) {
-        assertDetachedEqual(await createAdminContractClient(async () => value).getAttachmentCacheInfo(), value);
+        assert.deepEqual(await createAdminContractClient(async () => value).getAttachmentCacheInfo(), value);
     }
     for (const value of [
         { removed: 1, bytesFreed: 0, remaining: { count: 0, size: 0 } },
@@ -4927,84 +4676,8 @@ test("attachment cache results are safe integers, exact detached data, and fail 
             remaining: { count: Number.MAX_SAFE_INTEGER, size: Number.MAX_SAFE_INTEGER }
         }
     ]) {
-        assertDetachedEqual(await createAdminContractClient(async () => value).clearAttachmentCache(), value);
+        assert.deepEqual(await createAdminContractClient(async () => value).clearAttachmentCache(), value);
     }
-
-    const mutableInfo = { ...ATTACHMENT_CACHE_INFO_FIXTURE };
-    const mutableClear = structuredClone(ATTACHMENT_CACHE_CLEAR_FIXTURE);
-    const detachedClient = createAdminContractClient(async (method, path) =>
-        operationKey({ method, path }) === operationKey(AdminDashboardOperations.getAttachmentCacheInfo)
-            ? mutableInfo
-            : mutableClear
-    );
-    const infoSnapshot = await detachedClient.getAttachmentCacheInfo();
-    const clearSnapshot = await detachedClient.clearAttachmentCache();
-    mutableInfo.count = 99;
-    mutableClear.remaining.size = 99;
-    assertDetachedEqual(infoSnapshot, ATTACHMENT_CACHE_INFO_FIXTURE);
-    assertDetachedEqual(clearSnapshot, ATTACHMENT_CACHE_CLEAR_FIXTURE);
-
-    let getterReads = 0;
-    const accessorInfo = Object.defineProperty({ size: 18 }, "count", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return 2;
-        }
-    });
-    const symbolInfo = { ...ATTACHMENT_CACHE_INFO_FIXTURE };
-    Object.assign(symbolInfo, { [Symbol("PRIVATE_CACHE_SYMBOL_CANARY")]: true });
-    const nonEnumerableClear = structuredClone(ATTACHMENT_CACHE_CLEAR_FIXTURE);
-    Object.defineProperty(nonEnumerableClear, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_CACHE_NONENUMERABLE_CANARY"
-    });
-    const customPrototypeClear = Object.assign(
-        Object.create({ privatePath: "PRIVATE_CACHE_PROTOTYPE_CANARY" }),
-        ATTACHMENT_CACHE_CLEAR_FIXTURE
-    );
-    const hostileCases = [
-        {
-            operation: "attachment-cache-info",
-            read: (client: ReturnType<typeof createAdminContractClient>) => client.getAttachmentCacheInfo(),
-            value: accessorInfo
-        },
-        {
-            operation: "attachment-cache-info",
-            read: (client: ReturnType<typeof createAdminContractClient>) => client.getAttachmentCacheInfo(),
-            value: symbolInfo
-        },
-        {
-            operation: "attachment-cache-clear",
-            read: (client: ReturnType<typeof createAdminContractClient>) => client.clearAttachmentCache(),
-            value: new Proxy(
-                { ...ATTACHMENT_CACHE_CLEAR_FIXTURE },
-                {
-                    ownKeys() {
-                        throw new Error("PRIVATE_CACHE_PROXY_CANARY");
-                    }
-                }
-            )
-        },
-        {
-            operation: "attachment-cache-clear",
-            read: (client: ReturnType<typeof createAdminContractClient>) => client.clearAttachmentCache(),
-            value: nonEnumerableClear
-        },
-        {
-            operation: "attachment-cache-clear",
-            read: (client: ReturnType<typeof createAdminContractClient>) => client.clearAttachmentCache(),
-            value: customPrototypeClear
-        }
-    ];
-    for (const { operation, read, value } of hostileCases) {
-        const error = await read(createAdminContractClient(async () => value)).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, operation);
-        assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-        assert.doesNotMatch(error.message, /PRIVATE_CACHE/);
-    }
-    assert.equal(getterReads, 0, "cache accessors are rejected without evaluation");
 });
 
 test("LAN activation accepts only the exact private restart-required result", async () => {

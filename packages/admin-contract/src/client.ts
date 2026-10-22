@@ -90,22 +90,10 @@ import type {
     ZrokStartResult
 } from "./contracts";
 import { hasOnlyAcceptedConfigPatchKeys } from "./configPatchKeys";
-import {
-    ADMIN_CAPABILITY_DEFINITIONS,
-    ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES,
-    ADMIN_CAPABILITY_UNAVAILABLE_REASON_VALUES,
-    isAllowedDynamicUnavailableReasonForCapability,
-    liveValidationForCapabilityStatus,
-    requiredRuntimeUnavailableReasonForCapability,
-    staticUnavailableReasonForCapability,
-    type AdminCapabilityMatrixResult,
-    type AdminCapabilityRuntime,
-    type AdminCapabilityUnavailableReason
-} from "./capabilities";
+import type { AdminCapabilityMatrixResult } from "./capabilities";
 import type { RendererLogEntry } from "./shell";
 import {
     AdminDashboardRoutes,
-    AUTO_START_RUNTIME_STATES,
     FIREBASE_SETUP_MISSING_CLIENT_MESSAGE,
     FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE,
     FIREBASE_SETUP_START_FAILED_MESSAGE,
@@ -118,7 +106,6 @@ import {
     isRcsPairingEmoji,
     isRcsLastPhoneResponse,
     isWebhookDeletionId,
-    KEEP_AWAKE_RUNTIME_STATES,
     MESSAGE_BACKUP_ID_MAX_LENGTH,
     MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX,
     MESSAGE_BACKUP_STATUS_RUNS_MAX_LENGTH,
@@ -129,9 +116,7 @@ import {
     RCS_PAIRING_FAILURE_MESSAGE,
     RCS_SIDECAR_STATES,
     RCS_STATUS_LAUNCH_FAILED_MESSAGE,
-    RCS_STATUS_UNREACHABLE_MESSAGE,
-    RUNTIME_IDENTITY_COMPUTER_ID_MAX_LENGTH,
-    RUNTIME_IDENTITY_IMESSAGE_ADDRESS_MAX_LENGTH
+    RCS_STATUS_UNREACHABLE_MESSAGE
 } from "./routes";
 
 export type AdminContractMethod = "GET" | "POST" | "PUT" | "DELETE";
@@ -268,39 +253,6 @@ const isConfigSnapshotResult: RuntimeGuard<ConfigSnapshotResult> = (value): valu
     isConfigAuthority(value.authority) &&
     isSanitizedConfigResult(value.config);
 
-const isAdminHealthService = (value: unknown): boolean => {
-    if (!isRecord(value) || !isBoolean(value.ok)) return false;
-    if (hasExactOwnKeys(value, ["ok"])) return true;
-    if (
-        !hasExactOwnKeys(value, ["ok", "classification"]) ||
-        !isRecord(value.classification) ||
-        !hasExactOwnKeys(value.classification, ["state", "requirement"]) ||
-        (value.classification.requirement !== "required" && value.classification.requirement !== "optional")
-    ) {
-        return false;
-    }
-    return value.ok
-        ? value.classification.state === "healthy"
-        : value.classification.state === "degraded" || value.classification.state === "unhealthy";
-};
-
-const isAdminHealthResult: RuntimeGuard<AdminHealthResult> = (value): value is AdminHealthResult => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["ready", "state", "services"]) ||
-        !isBoolean(value.ready) ||
-        (value.state !== "healthy" && value.state !== "degraded" && value.state !== "unhealthy") ||
-        !isRecord(value.services)
-    ) {
-        return false;
-    }
-    const services = Object.entries(value.services);
-    return (
-        services.length <= 64 &&
-        services.every(([name, status]) => name.length >= 1 && name.length <= 128 && isAdminHealthService(status))
-    );
-};
-
 const isGenerateVapidKeysResult: RuntimeGuard<GenerateVapidKeysResult> = (
     value: unknown
 ): value is GenerateVapidKeysResult =>
@@ -315,216 +267,6 @@ const isWebPushMutationResult: RuntimeGuard<WebPushMutationResult> = (value: unk
 
 const isBoundedString = (value: unknown, maximum: number): value is string =>
     isString(value) && value.length >= 1 && value.length <= maximum;
-
-const isEnvironmentInfo: RuntimeGuard<EnvironmentInfo> = (value): value is EnvironmentInfo =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["version", "platform", "node", "findmyNeedsKeys", "isMinMonterey"]) &&
-    isBoundedString(value.version, 128) &&
-    isBoundedString(value.platform, 64) &&
-    isBoundedString(value.node, 128) &&
-    isBoolean(value.findmyNeedsKeys) &&
-    isBoolean(value.isMinMonterey);
-
-const ADMIN_CAPABILITY_DEPLOYMENT_MODES = new Set<string>(ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES);
-const ADMIN_CAPABILITY_UNAVAILABLE_REASONS = new Set<string>(ADMIN_CAPABILITY_UNAVAILABLE_REASON_VALUES);
-
-const hasExactOrderedStringValues = (value: unknown, expected: readonly string[]): boolean =>
-    isDenseArray(value, (item): item is string => isString(item)) &&
-    value.length === expected.length &&
-    value.every((item, index) => item === expected[index]);
-
-const isAdminCapabilityMatrixResult: RuntimeGuard<AdminCapabilityMatrixResult> = (
-    value
-): value is AdminCapabilityMatrixResult => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["schemaVersion", "runtime", "capabilities"]) ||
-        value.schemaVersion !== 1 ||
-        !isRecord(value.runtime) ||
-        !hasExactOwnKeys(value.runtime, [
-            "platform",
-            "architecture",
-            "deploymentMode",
-            "primaryListener",
-            "localAdminAvailable"
-        ]) ||
-        (value.runtime.platform !== "darwin" && value.runtime.platform !== "other") ||
-        (value.runtime.architecture !== "arm64" &&
-            value.runtime.architecture !== "x64" &&
-            value.runtime.architecture !== "other") ||
-        !isString(value.runtime.deploymentMode) ||
-        !ADMIN_CAPABILITY_DEPLOYMENT_MODES.has(value.runtime.deploymentMode) ||
-        (value.runtime.primaryListener !== "loopback" && value.runtime.primaryListener !== "all_interfaces") ||
-        !isBoolean(value.runtime.localAdminAvailable) ||
-        !isDenseArray(value.capabilities, (entry): entry is Record<string, unknown> => isRecord(entry)) ||
-        value.capabilities.length !== ADMIN_CAPABILITY_DEFINITIONS.length
-    ) {
-        return false;
-    }
-
-    return value.capabilities.every((entry, index) => {
-        const expected = ADMIN_CAPABILITY_DEFINITIONS[index];
-        if (
-            !expected ||
-            !hasExactOwnKeys(entry, [
-                "id",
-                "label",
-                "description",
-                "status",
-                "transports",
-                "listeners",
-                "architectures",
-                "modes",
-                "liveValidation",
-                "availability",
-                "unavailableReason"
-            ]) ||
-            entry.id !== expected.id ||
-            entry.label !== expected.label ||
-            entry.description !== expected.description ||
-            entry.status !== expected.status ||
-            entry.liveValidation !== liveValidationForCapabilityStatus(expected.status) ||
-            !hasExactOrderedStringValues(entry.transports, expected.transports) ||
-            !hasExactOrderedStringValues(entry.listeners, expected.listeners) ||
-            !hasExactOrderedStringValues(entry.architectures, expected.architectures) ||
-            !hasExactOrderedStringValues(entry.modes, expected.modes)
-        ) {
-            return false;
-        }
-        const staticUnavailableReason = staticUnavailableReasonForCapability(
-            expected,
-            value.runtime as unknown as AdminCapabilityRuntime
-        );
-        if (staticUnavailableReason) {
-            return entry.availability === "unavailable" && entry.unavailableReason === staticUnavailableReason;
-        }
-        const requiredRuntimeUnavailableReason = requiredRuntimeUnavailableReasonForCapability(
-            expected.id,
-            value.runtime as unknown as AdminCapabilityRuntime
-        );
-        if (requiredRuntimeUnavailableReason) {
-            return entry.availability === "unavailable" && entry.unavailableReason === requiredRuntimeUnavailableReason;
-        }
-        if (entry.availability === "available") return entry.unavailableReason === null;
-        if (
-            entry.availability !== "unavailable" ||
-            !isString(entry.unavailableReason) ||
-            !ADMIN_CAPABILITY_UNAVAILABLE_REASONS.has(entry.unavailableReason)
-        ) {
-            return false;
-        }
-        if (entry.status === "unsupported") return entry.unavailableReason === "unsupported";
-        if (entry.status === "deferred") return entry.unavailableReason === "deferred";
-        return isAllowedDynamicUnavailableReasonForCapability(
-            expected.id,
-            value.runtime as unknown as AdminCapabilityRuntime,
-            entry.unavailableReason as AdminCapabilityUnavailableReason
-        );
-    });
-};
-
-const isRuntimeIdentityResult: RuntimeGuard<RuntimeIdentityResult> = (value): value is RuntimeIdentityResult => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["computerId", "imessageAccount"]) ||
-        !isBoundedString(value.computerId, RUNTIME_IDENTITY_COMPUTER_ID_MAX_LENGTH) ||
-        !isRecord(value.imessageAccount)
-    ) {
-        return false;
-    }
-
-    const account = value.imessageAccount;
-    if (account.status === "detected") {
-        return (
-            hasExactOwnKeys(account, ["status", "address"]) &&
-            isBoundedString(account.address, RUNTIME_IDENTITY_IMESSAGE_ADDRESS_MAX_LENGTH)
-        );
-    }
-    return (
-        (account.status === "not_detected" || account.status === "unavailable") && hasExactOwnKeys(account, ["status"])
-    );
-};
-
-const KEEP_AWAKE_RUNTIME_STATE_SET = new Set<string>(KEEP_AWAKE_RUNTIME_STATES);
-const isKeepAwakeRuntimeStatus: RuntimeGuard<KeepAwakeRuntimeStatus> = (value): value is KeepAwakeRuntimeStatus =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["configuredEnabled", "state"]) &&
-    isBoolean(value.configuredEnabled) &&
-    isString(value.state) &&
-    KEEP_AWAKE_RUNTIME_STATE_SET.has(value.state);
-
-const AUTO_START_RUNTIME_STATE_SET = new Set<string>(AUTO_START_RUNTIME_STATES);
-const isAutoStartRuntimeStatus: RuntimeGuard<AutoStartRuntimeStatus> = (value): value is AutoStartRuntimeStatus => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["configuredMethod", "state"]) ||
-        !isString(value.state) ||
-        !AUTO_START_RUNTIME_STATE_SET.has(value.state)
-    ) {
-        return false;
-    }
-    if (value.configuredMethod === null) return value.state === "not_reconciled";
-    if (value.configuredMethod === "login-item") {
-        return (
-            value.state === "reconciling" ||
-            value.state === "enabled_next_login" ||
-            value.state === "program_unavailable" ||
-            value.state === "failed" ||
-            value.state === "outcome_unconfirmed"
-        );
-    }
-    if (value.configuredMethod === "unset") {
-        return (
-            value.state === "reconciling" ||
-            value.state === "disabled_next_login" ||
-            value.state === "failed" ||
-            value.state === "outcome_unconfirmed"
-        );
-    }
-    return false;
-};
-
-const isFcmStatus: RuntimeGuard<FcmStatus> = (value): value is FcmStatus => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["configured", "projectId", "clientEmail", "oauthClientConfigured"]) ||
-        !isBoolean(value.configured) ||
-        !isBoolean(value.oauthClientConfigured) ||
-        !(value.projectId === null || isBoundedString(value.projectId, 256)) ||
-        !(value.clientEmail === null || isBoundedString(value.clientEmail, 512)) ||
-        (value.projectId === null) !== (value.clientEmail === null)
-    ) {
-        return false;
-    }
-    return !value.configured || value.projectId !== null;
-};
-
-const isWebPushStatus: RuntimeGuard<WebPushStatus> = (value): value is WebPushStatus =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["publicKey", "enabled", "configured", "subject"]) &&
-    (value.publicKey === null || isBoundedString(value.publicKey, 512)) &&
-    isBoolean(value.enabled) &&
-    isBoolean(value.configured) &&
-    isString(value.subject) &&
-    value.subject.length <= 2_048 &&
-    (!value.configured || value.publicKey !== null);
-
-const isAttachmentCacheInfo: RuntimeGuard<AttachmentCacheInfo> = (value): value is AttachmentCacheInfo =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["count", "size"]) &&
-    isNonNegativeSafeInteger(value.count) &&
-    isNonNegativeSafeInteger(value.size) &&
-    (value.count !== 0 || value.size === 0);
-
-const isAttachmentCacheClearResult: RuntimeGuard<AttachmentCacheClearResult> = (
-    value
-): value is AttachmentCacheClearResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["removed", "bytesFreed", "remaining"]) &&
-    isNonNegativeSafeInteger(value.removed) &&
-    isNonNegativeSafeInteger(value.bytesFreed) &&
-    isAttachmentCacheInfo(value.remaining) &&
-    (value.removed !== 0 || value.bytesFreed === 0);
 
 const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["range"] =>
     value === "all-time" ||
@@ -1460,9 +1202,9 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
  * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. The daemon also
  * checks every successful answer against its route's own output schema before sending it, which
  * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So the chat
- * picker, scheduled-message, webhook, device, device-credential, contact, alert, log, statistics
- * and permission-check methods only shape their requests and return the daemon's answer. The
- * other methods still check their answers with the small guards above for now.
+ * picker, scheduled-message, webhook, device, device-credential, contact, alert, log, statistics,
+ * permission-check, status and attachment-cache methods only shape their requests and return the
+ * daemon's answer. The other methods still check their answers with the small guards above for now.
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
 type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
@@ -1528,50 +1270,22 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             isSanitizedConfigResult,
             checkedPlainDataValue
         ),
-        getAdminHealth: noBody(AdminDashboardRoutes.getAdminHealth, isAdminHealthResult, checkedPlainDataValue),
-        getEnvironment: noBody(AdminDashboardRoutes.getEnvironment, isEnvironmentInfo, checkedPlainDataValue),
-        getCapabilityMatrix: noBody(
-            AdminDashboardRoutes.getCapabilityMatrix,
-            isAdminCapabilityMatrixResult,
-            checkedPlainDataValue
-        ),
-        getRuntimeIdentity: noBody(
-            AdminDashboardRoutes.getRuntimeIdentity,
-            isRuntimeIdentityResult,
-            checkedPlainDataValue
-        ),
-        getAutoStartStatus: noBody(
-            AdminDashboardRoutes.getAutoStartStatus,
-            isAutoStartRuntimeStatus,
-            checkedPlainDataValue
-        ),
-        reconcileAutoStart: emptyBody(
-            AdminDashboardRoutes.reconcileAutoStart,
-            isAutoStartRuntimeStatus,
-            checkedPlainDataValue
-        ),
-        getKeepAwakeStatus: noBody(
-            AdminDashboardRoutes.getKeepAwakeStatus,
-            isKeepAwakeRuntimeStatus,
-            checkedPlainDataValue
-        ),
-        reconcileKeepAwake: emptyBody(
-            AdminDashboardRoutes.reconcileKeepAwake,
-            isKeepAwakeRuntimeStatus,
-            checkedPlainDataValue
-        ),
-        getFcmStatus: noBody(AdminDashboardRoutes.getFcmStatus, isFcmStatus, checkedPlainDataValue),
-        getWebPushStatus: noBody(AdminDashboardRoutes.getWebPushStatus, isWebPushStatus, checkedPlainDataValue),
-        getAttachmentCacheInfo: noBody(
-            AdminDashboardRoutes.getAttachmentCacheInfo,
-            isAttachmentCacheInfo,
-            checkedPlainDataValue
-        ),
-        clearAttachmentCache: noBody(
-            AdminDashboardRoutes.clearAttachmentCache,
-            isAttachmentCacheClearResult,
-            checkedPlainDataValue
-        ),
+        getAdminHealth: () => callWithoutBody<AdminHealthResult>(AdminDashboardRoutes.getAdminHealth),
+        getEnvironment: () => callWithoutBody<EnvironmentInfo>(AdminDashboardRoutes.getEnvironment),
+        getCapabilityMatrix: () =>
+            callWithoutBody<AdminCapabilityMatrixResult>(AdminDashboardRoutes.getCapabilityMatrix),
+        getRuntimeIdentity: () => callWithoutBody<RuntimeIdentityResult>(AdminDashboardRoutes.getRuntimeIdentity),
+        getAutoStartStatus: () => callWithoutBody<AutoStartRuntimeStatus>(AdminDashboardRoutes.getAutoStartStatus),
+        // The Electron shell admits the two reconciles only with an exactly empty body; each call sends
+        // its own fresh {}.
+        reconcileAutoStart: () => callWithBody<AutoStartRuntimeStatus>(AdminDashboardRoutes.reconcileAutoStart, {}),
+        getKeepAwakeStatus: () => callWithoutBody<KeepAwakeRuntimeStatus>(AdminDashboardRoutes.getKeepAwakeStatus),
+        reconcileKeepAwake: () => callWithBody<KeepAwakeRuntimeStatus>(AdminDashboardRoutes.reconcileKeepAwake, {}),
+        getFcmStatus: () => callWithoutBody<FcmStatus>(AdminDashboardRoutes.getFcmStatus),
+        getWebPushStatus: () => callWithoutBody<WebPushStatus>(AdminDashboardRoutes.getWebPushStatus),
+        getAttachmentCacheInfo: () => callWithoutBody<AttachmentCacheInfo>(AdminDashboardRoutes.getAttachmentCacheInfo),
+        clearAttachmentCache: () =>
+            callWithoutBody<AttachmentCacheClearResult>(AdminDashboardRoutes.clearAttachmentCache),
         listDevices: () => callWithoutBody<ListDevicesResult>(AdminDashboardRoutes.listDevices),
         sendTestNotification: () =>
             callWithoutBody<SendTestNotificationResult>(AdminDashboardRoutes.sendTestNotification),
