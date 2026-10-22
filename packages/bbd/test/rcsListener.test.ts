@@ -4235,8 +4235,10 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
     let h: ReturnType<typeof runFixture> | undefined;
     const HOUR_MS = 60 * 60_000;
     const diagnostics = new RcsOwnFrameDiagnostics({
-        now: () => (h?.cache.getMessage("out-diag-last") ? HOUR_MS : 0)
+        now: () => (h?.cache.getMessage("out-diag-last") ? HOUR_MS : 0),
+        mintedSinceStart: () => h?.cache.shortTmpIdsMinted ?? 0
     });
+    let resolveCalls = 0;
     h = runFixture(
         [
             own("out-diag-1", "tmp_000000000061"),
@@ -4245,6 +4247,16 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
             own("out-diag-4", "tmp_000000000064"),
             // A short id this server never minted.
             own("out-diag-5", "tmp_000000000065"),
+            // A history replay of one of our messages.
+            msgLine({
+                messageID: "out-diag-old",
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE",
+                isOld: true
+            }),
             // Ours, carrying a short id, but without the phone id the identity check requires.
             msgLine({
                 messageID: "out-diag-3",
@@ -4256,10 +4268,12 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
             }),
             // Someone else's message is stored but never counted.
             msgLine({ messageID: "in-diag", phoneID: "test-phone" }),
+            // A refused frame that carries private content the summary must never repeat.
             msgLine({
                 messageID: "bad-status",
                 senderIsMe: true,
-                sender: "me",
+                sender: "+15551239999",
+                text: "PRIVATE_RCS_MESSAGE_TEXT",
                 status: "queued",
                 phoneID: "test-phone"
             }),
@@ -4286,6 +4300,11 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv2", correlation: elsewhere },
                 () => "tmp_000000000064"
             );
+            const resolve = cache.resolveOutboundTmpId.bind(cache);
+            cache.resolveOutboundTmpId = (...args) => {
+                resolveCalls += 1;
+                return resolve(...args);
+            };
         },
         true,
         {
@@ -4301,13 +4320,16 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
             diagnosticEntries().map(entry => entry.message),
             [
                 "rcs-diagnostic: own message frames armed; window=60m",
-                "rcs-diagnostic: own message frames; window=60m; minted=0; " +
-                    "live=5 none=2 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 isOld=0 linked=1; " +
+                "rcs-diagnostic: own message frames; window=60m; minted=2; " +
+                    "live=6 none=3 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 replays=1 linked=1; " +
                     "sweep=0; backfill=0; " +
                     "refused=4 fromMe=3 fromMeShort=1 reactions=1/1 status=1/1 identity=2/1"
             ]
         );
         assert.equal(h.cache.getMessage("in-diag")?.senderIsMe, false, "the incoming message was stored");
+        // Two lookups per stored own frame (the listener's and the upsert's); the count reuses the
+        // listener's own, so it adds none.
+        assert.equal(resolveCalls, 2 * 6);
 
         // The same rules as every reviewed listener log line.
         assert.deepEqual(capture.childBindings, []);
@@ -4336,6 +4358,53 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
         ]) {
             assert.equal(logged.includes(secret), false, `the diagnostic never carries ${secret}`);
         }
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a tmpID shape that cannot be worked out never costs the frame its storage or fan-out", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-own-frame-shape-throws-"));
+    const capture = makeRcsLogCapture();
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-shape-throws",
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE",
+                tmpID: "tmp_000000000066"
+            }),
+            JSON.stringify({ kind: "heartbeat", timestampMs: 3000 })
+        ],
+        dir,
+        capture.logger,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            cache.wasOutboundTmpIdMinted = () => {
+                throw new Error("minted lookup failed");
+            };
+        },
+        true,
+        { ownFrameDiagnostics: new RcsOwnFrameDiagnostics({ windowMs: 0 }) }
+    );
+    try {
+        await waitFor(() =>
+            capture.entries.some(entry => entry.message.startsWith("rcs-diagnostic: own message frames;"))
+        );
+        assert.ok(h.cache.getMessage("out-shape-throws"), "stored");
+        assert.ok(
+            h.emitted.some(entry => entry.event === "new-message"),
+            "and fanned out"
+        );
+        assert.match(
+            capture.entries.find(entry => entry.message.startsWith("rcs-diagnostic: own message frames;"))!.message,
+            /; live=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=1 /,
+            "counted without the failed lookup"
+        );
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -4454,7 +4523,7 @@ test("RcsListener: our own messages in a history page are counted as backfill, l
         assert.equal(
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
             "rcs-diagnostic: own message frames; minted=0; live=0; sweep=0; " +
-                "backfill=2 none=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 isOld=0 linked=1; " +
+                "backfill=2 none=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=1; " +
                 "refused=0"
         );
     } finally {

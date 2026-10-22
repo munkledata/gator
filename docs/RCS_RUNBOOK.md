@@ -416,15 +416,17 @@ of our own messages (0 of 63). To find out why, bbd writes one id-free warning w
 starts, `rcs-diagnostic: own message frames armed; window=60m`, and then at most one an hour:
 
 `rcs-diagnostic: own message frames; window=<minutes>m; minted=<n>; live=<n> none=… short-resolved=…
-short-minted-unmatched=… short-foreign=… envelope=… other=… isOld=… linked=…; sweep=…; backfill=…;
+short-minted-unmatched=… short-foreign=… envelope=… other=… replays=… linked=…; sweep=…; backfill=…;
 refused=<n> fromMe=… fromMeShort=… <reason>=<all>/<ours> …`
 
-- `minted` is how many sends got a short tmpID in the window: the denominator.
+- `minted` is how many sends were handed to the bridge with a short tmpID in the window, including
+  any that then failed there: the denominator.
 - Per source (live event, reconcile sweep, history backfill) it counts the frames of our own messages
   that bbd stored, by the shape of their tmpID: none; `short-resolved` (a short id this server minted,
   matched in this conversation and pairing); `short-minted-unmatched` (minted here, but not matched in
   this conversation and pairing); `short-foreign` (no row for that id: made elsewhere, such as on the
-  phone, or pruned, or unreadable); the long `envelope`; or `other`. `isOld` counts history replays.
+  phone, or pruned, or unreadable); the long `envelope`; or `other`. `replays` counts history
+  replays (frames the helper marked `isOld`; `isOld` in the refused section is that field failing).
   `linked` counts frames whose message has the exact attempt the app receives stored by then, so later
   frames of a linked send count too. Sweep frames include re-reads of messages bbd already holds.
 - `refused` counts live message frames the listener dropped, `fromMe` how many were ours, and
@@ -432,16 +434,22 @@ refused=<n> fromMe=… fromMeShort=… <reason>=<all>/<ours> …`
   field that failed, or `reactions`, or `identity` (the phone and pairing check: an own frame without
   the paired phone's id lands here).
 - The line is written only for an hour holding a send, one of our frames, or a refused frame that may
-  have been ours. No line in an hour after `armed` means nothing like that happened. `sweep=0` for more
-  than a day means the reconciler is not counting.
+  have been ours, and only when a stream line arrives. While the RCS stream is connected, no line in
+  an hour after `armed` means nothing like that happened; after a gap in the stream the next line
+  covers the whole gap (its `window=` is above 60m). With `rcsReconcileEnabled` on, `sweep=0` for more
+  than a day of sends means the reconciler is not counting.
 
-Read it with at least one send from the app in the window (`minted` above 0):
+Read it for a window with at least one send from the app (`minted` above 0) and no messages sent from
+the phone itself:
 
 - Own live frames that are never `short-resolved` or `envelope`, mostly `none`: Google does not echo
   our tmpID on the frames bbd stores (`none` alone is normal for later status updates).
 - `short-minted-unmatched`: our id came back, but in another conversation id or pairing, so bbd's
   lookup is what loses the link.
-- `short-foreign` for sends made from the app: the id came back changed, by the helper or Google.
+- `minted` above 0 with `live=0`: no frame of those sends reached bbd; check for send errors first,
+  since a send that failed at the bridge still counts in `minted`.
+- `short-foreign` or `other` for sends made from the app: the id came back changed, by the helper or
+  Google.
 - `refused` with `fromMe`, and especially `fromMeShort`: our echo frames are dropped before storage;
   the reason names the check.
 - `short-resolved` frames are `linked` whenever the send named its exact attempt, as the app's sends
@@ -451,8 +459,13 @@ Remove it once a production line has shown which case applies and the release th
 has shipped, or after two weeks of lines, whichever comes first. Delete
 `packages/bbd/src/rcs/rcsOwnFrameDiagnostics.ts` and its test, the `ownFrameDiagnostics` fields and
 their call sites in `RcsListener.ts`, `RcsReconciler.ts` and `composeRcsControlRuntime.ts`,
-`RcsCacheStore.wasOutboundTmpIdMinted` and `shortTmpIdsMinted`, and this section. Keep
-`classifyRcsSidecarMessageCoreWithReason` only if something else uses it by then.
+`RcsCacheStore.shortTmpIdsMinted`, and this section. The per-frame info line described above uses
+`rcsTmpIdShape` and `ownFrameTmpIdShape` from that file: keep the line by moving both into
+`RcsListener.ts` (and keeping `RcsCacheStore.wasOutboundTmpIdMinted`), or drop its `tmpIdShape=` field,
+that paragraph and `wasOutboundTmpIdMinted`. Remove the diagnostic's tests in `rcsListener.test.ts`,
+`rcsReconciler.test.ts` (and the harness's default counter) and `rcsCacheStore.test.ts` with it. Keep
+`classifyRcsSidecarMessageCoreWithReason` and its test in `rcsMessageClassification.test.ts` only if
+something else uses it by then.
 
 ### Recovering idempotency capacity
 

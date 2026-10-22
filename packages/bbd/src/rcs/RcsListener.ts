@@ -23,9 +23,11 @@ import {
 } from "./rcsMessageClassification";
 import {
     ownFrameTmpIdShape,
+    rcsTmpIdShape,
     recordStoredOwnFrame,
     type RcsLiveFrameRefusal,
-    type RcsOwnFrameDiagnostics
+    type RcsOwnFrameDiagnostics,
+    type RcsTmpIdShape
 } from "./rcsOwnFrameDiagnostics";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
@@ -1062,9 +1064,15 @@ export class RcsListener implements Service {
         }
 
         // Worked out once, from the lookup above, for both the info line and the hourly counts.
-        const ownShape = msg.senderIsMe
-            ? ownFrameTmpIdShape(this.#deps.cache, msg, providerEpoch, { wire: incomingWire })
-            : undefined;
+        let ownShape: RcsTmpIdShape | undefined;
+        if (msg.senderIsMe) {
+            try {
+                ownShape = ownFrameTmpIdShape(this.#deps.cache, msg, providerEpoch, { wire: incomingWire });
+            } catch {
+                // Diagnostics only: without the second lookup an unresolved short id reads as foreign.
+                ownShape = rcsTmpIdShape(msg.tmpID, incomingWire, () => false);
+            }
+        }
         if (ownShape !== undefined) {
             recordStoredOwnFrame(
                 this.#deps.ownFrameDiagnostics,

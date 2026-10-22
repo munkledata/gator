@@ -56,7 +56,7 @@ export const RCS_LIVE_FRAME_REFUSALS: readonly RcsLiveFrameRefusal[] = Object.ke
     REFUSAL_LABELS
 ) as RcsLiveFrameRefusal[];
 const SOURCES: readonly RcsOwnFrameSource[] = ["live", "sweep", "backfill"];
-/** Refusals that come before senderIsMe can be trusted, so the frame may have been ours. */
+/** Refusals whose raw senderIsMe cannot say whose frame it was, so the frame may have been ours. */
 const OWNERSHIP_UNKNOWN: ReadonlySet<RcsLiveFrameRefusal> = new Set(["record", "senderIsMe", "error"]);
 
 /**
@@ -78,7 +78,8 @@ export function rcsTmpIdShape(tmpId: unknown, resolved: string | undefined, mint
 interface SourceCounts {
     frames: number;
     shapes: Record<RcsTmpIdShape, number>;
-    isOld: number;
+    /** Frames the sidecar marked isOld (history replays); printed as `replays=`. */
+    replays: number;
     linked: number;
 }
 
@@ -98,7 +99,7 @@ function emptySourceCounts(): SourceCounts {
             envelope: 0,
             other: 0
         },
-        isOld: 0,
+        replays: 0,
         linked: 0
     };
 }
@@ -106,7 +107,7 @@ function emptySourceCounts(): SourceCounts {
 /**
  * Counts the frames for our own RCS messages so a production log, which keeps only warnings and
  * errors, shows why a send's attempt is or is not linked to its server copy. Per source it counts the
- * tmpID shape, history replays (`isOld`), and whether the exact attempt the app receives is stored
+ * tmpID shape, history replays (`replays`), and whether the exact attempt the app receives is stored
  * after the frame (`linked`); it also counts live message frames the listener refused, by the first
  * field that failed, all and ours, and how many of ours carried a short tmpID. `minted` is the number
  * of sends that got a short tmpID in the window. At most one summary per window, written only when it
@@ -139,7 +140,10 @@ export class RcsOwnFrameDiagnostics {
         this.#sources = { live: emptySourceCounts(), sweep: emptySourceCounts(), backfill: emptySourceCounts() };
     }
 
-    /** Written once when the listener starts, so a missing summary means nothing was counted. */
+    /**
+     * Written once when the listener starts. While the RCS stream is connected, a missing summary
+     * means nothing was counted; after a gap in the stream, the next summary covers the whole gap.
+     */
     armedLine(): string {
         return `rcs-diagnostic: own message frames armed; window=${Math.floor(this.#windowMs / 60_000)}m`;
     }
@@ -148,7 +152,7 @@ export class RcsOwnFrameDiagnostics {
         const counts = this.#sources[source];
         counts.frames = this.#bump(counts.frames);
         counts.shapes[sample.shape] = this.#bump(counts.shapes[sample.shape]);
-        if (sample.isOld) counts.isOld = this.#bump(counts.isOld);
+        if (sample.isOld) counts.replays = this.#bump(counts.replays);
         if (sample.linked) counts.linked = this.#bump(counts.linked);
     }
 
@@ -167,8 +171,9 @@ export class RcsOwnFrameDiagnostics {
 
     /**
      * The summary once a window has passed, after which counting starts again. Undefined before then,
-     * or when the window holds nothing worth writing. A clock set back drops the counts and starts a
-     * new window, so a line never covers more time than it says.
+     * or when the window holds nothing worth writing. A clock set back to before the window's start
+     * drops the counts and starts a new window; a smaller set-back makes the current window run
+     * longer than its `window=` says.
      */
     takeSummary(): string | undefined {
         const now = this.#now();
@@ -194,7 +199,7 @@ export class RcsOwnFrameDiagnostics {
             const counts = this.#sources[source];
             if (counts.frames === 0) return `${source}=0`;
             const shapes = SHAPES.map(shape => `${shape}=${counts.shapes[shape]}`).join(" ");
-            return `${source}=${counts.frames} ${shapes} isOld=${counts.isOld} linked=${counts.linked}`;
+            return `${source}=${counts.frames} ${shapes} replays=${counts.replays} linked=${counts.linked}`;
         });
         const reasons = RCS_LIVE_FRAME_REFUSALS.flatMap(reason => {
             const counts = this.#refused.get(reason);
@@ -277,7 +282,8 @@ export function ownFrameTmpIdShape(
 /**
  * Count one stored frame of our own message: its tmpID shape (worked out here unless given), whether
  * it is a history replay, and whether the exact attempt the app receives is stored. Never throws, so
- * diagnostics cannot affect ingestion.
+ * diagnostics cannot affect ingestion. A failed attempt read leaves the frame uncounted; the tmpID
+ * reads are fail-soft, so a failed one counts the frame as short-minted-unmatched or short-foreign.
  */
 export function recordStoredOwnFrame(
     diagnostics: RcsOwnFrameDiagnostics | undefined,
@@ -297,6 +303,6 @@ export function recordStoredOwnFrame(
             linked
         });
     } catch {
-        // Diagnostics only: a failed read leaves this frame uncounted.
+        // Diagnostics only: a failed attempt read leaves this frame uncounted.
     }
 }

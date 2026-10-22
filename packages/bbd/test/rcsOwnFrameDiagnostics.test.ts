@@ -79,16 +79,17 @@ test("one summary per window counts own frames by source and shape, and refused 
     diagnostics.recordOwnFrame("backfill", { shape: "other", isOld: true, linked: false });
     diagnostics.recordRefusedLiveFrame("status", { senderIsMe: true, tmpID: "tmp_000000000002" });
     diagnostics.recordRefusedLiveFrame("identity", OTHERS);
-    diagnostics.recordRefusedLiveFrame("status", OTHERS);
+    // Someone else's frame with a short tmpID is not counted as one of ours.
+    diagnostics.recordRefusedLiveFrame("status", { senderIsMe: false, tmpID: "tmp_000000000005" });
     diagnostics.recordRefusedLiveFrame("identity", { senderIsMe: true, tmpID: "not-short" });
     advance(HOUR + 60_000);
 
     assert.equal(
         diagnostics.takeSummary(),
         "rcs-diagnostic: own message frames; window=61m; minted=3; " +
-            "live=4 none=1 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 isOld=1 linked=2; " +
+            "live=4 none=1 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 replays=1 linked=2; " +
             "sweep=0; " +
-            "backfill=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=1 isOld=1 linked=0; " +
+            "backfill=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=1 replays=1 linked=0; " +
             "refused=4 fromMe=2 fromMeShort=1 status=2/1 identity=2/1"
     );
     assert.equal(diagnostics.takeSummary(), undefined, "the counts start again");
@@ -98,7 +99,7 @@ test("one summary per window counts own frames by source and shape, and refused 
     assert.equal(
         diagnostics.takeSummary(),
         "rcs-diagnostic: own message frames; window=60m; minted=0; live=0; " +
-            "sweep=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=1 other=0 isOld=0 linked=1; " +
+            "sweep=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=1 other=0 replays=0 linked=1; " +
             "backfill=0; refused=0"
     );
 });
@@ -180,7 +181,7 @@ test("counts stop at a bounded maximum", () => {
     assert.equal(
         diagnostics.takeSummary(),
         "rcs-diagnostic: own message frames; window=60m; minted=3; " +
-            "live=3 none=3 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 isOld=3 linked=3; " +
+            "live=3 none=3 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=3 linked=3; " +
             "sweep=0; backfill=0; refused=3 fromMe=3 fromMeShort=3 text=3/3"
     );
 });
