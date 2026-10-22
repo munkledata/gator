@@ -3745,6 +3745,12 @@ item is reversed. The dashboard trusts its own daemon's output check (`execute.t
 done: the chat picker, scheduled-message and webhook methods in `client.ts` now trust that check.
 The rest follows in B8-68.
 
+**Completed (2026-10-22, B8-68).** 61 of the 69 dashboard client methods now trust that check.
+`client.ts` keeps only request shaping (including the RCS cookie length check), item-id safety,
+request binding, the socket-event, log-bridge and FCM-file parsers, the config paths that share the
+socket parser, and (by owner scope) the TLS, Private API status and helper re-inject guards.
+`scripts/check-ui-bundle.mjs` now also fails a dashboard build that contains Zod.
+
 **Progress snapshot (2026-08-26):** 57 dashboard operations use shared contracts and feature-level
 generic JSON requests are at zero. The UI envelope/method type copies, the first shared Scheduled
 Messages event descriptor, the exact frozen seven-name dashboard event registry, and the central

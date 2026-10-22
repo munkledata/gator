@@ -4,10 +4,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const DEFAULT_INITIAL_UI_JS_BUDGET_BYTES = 625 * 1024;
-// The shared Messages helper status panel adds 2.24 KiB to the 849.71 KiB reviewed
-// baseline. Allow 3 KiB for that feature while preserving the initial-load ceiling.
-// The Scheduled Messages RCS fix (LIVE-1, the browser's providerEpoch check) adds
-// 0.25 KiB to the 852.83 KiB baseline that followed. Allow 1 KiB more for that fix.
+// The thin dashboard client (B8-67/68) took about 27 KiB off the total, which measured 815.16 KiB
+// afterwards. The 854 KiB ceiling stays (owner decision 15) so B9 UI fixes have room without a
+// budget review.
 export const DEFAULT_TOTAL_UI_JS_BUDGET_BYTES = 854 * 1024;
 
 function javascriptFiles(root) {
@@ -57,6 +56,14 @@ export function checkUiBundle(buildDir, {
     assert.ok(fs.existsSync(buildDir), `UI build directory does not exist: ${buildDir}`);
     const allFiles = javascriptFiles(buildDir);
     assert.ok(allFiles.length > 0, `no JavaScript assets found under ${buildDir}`);
+    // The dashboard trusts its daemon's Zod checks and ships no Zod. Zod 4 keeps every schema's
+    // internals under `_zod`, a property name that minification cannot rename.
+    for (const file of allFiles) {
+        assert.ok(
+            !fs.readFileSync(file, "utf8").includes("_zod"),
+            `UI JavaScript contains Zod (${path.relative(buildDir, file)})`
+        );
+    }
     const initialFiles = initialJavascriptFiles(buildDir);
     const initialBytes = initialFiles.reduce((sum, file) => sum + fs.statSync(file).size, 0);
     const totalBytes = allFiles.reduce((sum, file) => sum + fs.statSync(file).size, 0);

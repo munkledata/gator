@@ -68,3 +68,13 @@ test("UI bundle budget also caps all lazy chunks", () => {
         /total UI JavaScript is 0\.20 KiB, above the 0 KiB budget/
     );
 });
+
+test("UI bundle budget fails when a JavaScript asset contains Zod", () => {
+    for (const file of ["entry.js", "dynamic.js"]) {
+        const root = fixture({ entryBytes: 0 });
+        fs.writeFileSync(path.join(root, "assets", file), "x._zod.def");
+        assert.throws(() => checkUiBundle(root, { initialBudgetBytes: 100, totalBudgetBytes: 200 }), {
+            message: `UI JavaScript contains Zod (${path.join("assets", file)})`
+        });
+    }
+});
