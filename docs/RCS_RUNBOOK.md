@@ -285,17 +285,24 @@ the ops-relevant summary of what the server half now does.
   FCM. FCM delivery requires `messages:write` and stays normal priority because it corrects message
   state rather than displaying a new-message alert. Legacy temp-only failures remain socket/webhook
   only because the app cannot safely deduplicate those copies across transports.
-- Detached RCS media dispatch is limited to one maximum-size encoded payload at a time. A staged
-  multipart upload with no recorded attempt for its key waits for that slot in the order uploads
-  finish staging: at most 4 uploads wait, each for at most 40 seconds, after returning their
-  ordinary upload slot so a queued RCS file never holds up iMessage uploads. The wait comes before
-  the idempotency reservation, so a refusal, a restart, or a client hang-up that reaches bbd
-  (Gator's "Cancel Sending") while waiting leaves no record, and the upload is admitted again after
-  its wait. A key with a recorded attempt is answered from that record without waiting. A full
-  line, the time limit, or shutdown (which closes the line before listeners drain) gives the same
-  typed, retryable 503 `rcs_dispatch_busy`, instead of multiplying peak raw/base64/JSON memory.
-  JSON RCS sends (attachment, contact) never wait: they get that 503 whenever the slot is taken or
-  anyone waits, so during a multi-file share they are refused until the line clears. If a
+- Detached RCS media dispatch is limited to one maximum-size encoded payload at a time, so peak
+  raw/base64/JSON memory stays at one file. A staged multipart upload waits for that slot in the
+  order uploads finish staging, unless its key already has a recorded attempt (it is then answered
+  from that record without waiting): at most 4 uploads wait, each for at most 40 seconds counted
+  from when it joins the line, after returning their ordinary upload slot so a queued RCS file never
+  holds up iMessage uploads. The wait comes before the idempotency reservation, so a refusal, a
+  restart, or a client hang-up that reaches bbd (Gator's "Cancel Sending") while waiting leaves no
+  record, and the upload is admitted again after its wait. A full line, the time limit, or shutdown
+  (which closes the line before listeners drain) gives the same typed, retryable 503
+  `rcs_dispatch_busy`, and bbd logs which one as `attachment rcs upload refused; cause=line_full`,
+  `cause=wait_limit` or `cause=closed`. Because each upload's 40 seconds start when it joins the
+  line, a later file of a share of large files can still be refused after waiting; Gator retries
+  it. Gator's uploader stops waiting 60 seconds after it finishes sending, and a background retry
+  allows 60 seconds for its whole attempt, so a long upload plus a long wait can instead end as a
+  client timeout and a later retry. Retries reuse the key, so the file is still sent once. JSON RCS
+  sends (attachment, contact) never wait: they get that 503 whenever the slot is taken or anyone
+  waits, so while a multi-file share keeps the line busy they are refused, for roughly as long as
+  its relays take. Gator sends RCS contact cards this way. If a
   preparation deadline or sender lifecycle transition settles the HTTP caller while a raw loader
   ignores cancellation, the route releases its ordinary upload slot and hands cleanup off without
   waiting for that loader. A lifecycle detach keeps its original lifecycle or generic response and

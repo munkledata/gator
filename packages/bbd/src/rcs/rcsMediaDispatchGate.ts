@@ -17,10 +17,14 @@ export const DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES = 4 * Math.ceil(RCS_ME
  */
 export const RCS_MEDIA_DISPATCH_QUEUE_MAX_WAITERS = 4;
 /**
- * Longest one upload waits for the slot. Gator's uploader gives up on a response after 60 s, so a
- * refusal must reach it well before that.
+ * Longest one upload waits for the slot. Gator's uploader stops waiting for a response 60 s after it
+ * finishes sending (a background retry allows 60 s for its whole attempt), so a refusal must reach
+ * it well before that.
  */
 export const RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS = 40_000;
+
+/** Node's longest timer delay; a longer one fires almost at once instead. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 function positiveSafeInteger(value: number, name: string): number {
     if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${name} must be a positive safe integer`);
@@ -43,13 +47,22 @@ export function base64EncodedByteLength(rawBytes: number): number {
 
 export type RcsMediaDispatchErrorType = "rcs_dispatch_too_large" | "rcs_dispatch_busy";
 
+/**
+ * Why a busy request was turned away: the slot was taken (`busy`, for callers that never wait), no
+ * room was left to wait (`line_full`), the wait reached its limit (`wait_limit`), or shutdown closed
+ * the gate (`closed`). For bbd's own log only; clients get the same busy response for each.
+ */
+export type RcsMediaDispatchRefusal = "busy" | "line_full" | "wait_limit" | "closed";
+
 export class RcsMediaDispatchError extends Error {
     readonly status: 413 | 503;
     readonly retryable: boolean;
 
     constructor(
         readonly type: RcsMediaDispatchErrorType,
-        message: string
+        message: string,
+        /** Set on every busy refusal. */
+        readonly refusal?: RcsMediaDispatchRefusal
     ) {
         super(message);
         this.name = "RcsMediaDispatchError";
@@ -81,8 +94,12 @@ interface RcsMediaDispatchWaiter {
     refuse(error: unknown): void;
 }
 
-function busyError(): RcsMediaDispatchError {
-    return new RcsMediaDispatchError("rcs_dispatch_busy", "RCS media dispatch capacity is temporarily exhausted");
+function busyError(refusal: RcsMediaDispatchRefusal): RcsMediaDispatchError {
+    return new RcsMediaDispatchError(
+        "rcs_dispatch_busy",
+        "RCS media dispatch capacity is temporarily exhausted",
+        refusal
+    );
 }
 
 function reservationFor(release: () => void): RcsMediaDispatchReservation {
@@ -109,8 +126,10 @@ function reservationFor(release: () => void): RcsMediaDispatchReservation {
  * settles, including its timeout/failure paths.
  *
  * Uploads may wait for capacity in arrival order ({@link reserve}), up to `maxWaiters` of them for at
- * most `maxWaitMs` each; immediate callers ({@link acquire}) never pass a waiting upload. Shutdown
- * {@link close}s the gate, which turns away everyone waiting and every later caller.
+ * most `maxWaitMs` each, counted from when each joins the line. Immediate callers ({@link acquire},
+ * the JSON sends) never wait and never pass a waiting upload, so while uploads keep arriving they are
+ * refused, for roughly as long as those uploads' relays take. Shutdown {@link close}s the gate, which
+ * turns away everyone waiting and every later caller.
  */
 export class RcsMediaDispatchGate {
     readonly #maxConcurrent: number;
@@ -133,6 +152,9 @@ export class RcsMediaDispatchGate {
         );
         this.#maxWaiters = nonNegativeSafeInteger(options.maxWaiters ?? 0, "maxWaiters");
         this.#maxWaitMs = positiveSafeInteger(options.maxWaitMs ?? RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS, "maxWaitMs");
+        if (this.#maxWaitMs > MAX_TIMER_DELAY_MS) {
+            throw new RangeError(`maxWaitMs must be at most ${MAX_TIMER_DELAY_MS}`);
+        }
     }
 
     get active(): number {
@@ -151,14 +173,16 @@ export class RcsMediaDispatchGate {
     /** Charge capacity now or refuse as busy; never passes an upload that is already waiting. */
     acquire(encodedBytes: number): () => void {
         this.#assertWithinBudget(encodedBytes);
-        if (this.#closed || this.#waiters.length > 0 || !this.#fits(encodedBytes)) throw busyError();
+        if (this.#closed) throw busyError("closed");
+        if (this.#waiters.length > 0 || !this.#fits(encodedBytes)) throw busyError("busy");
         return this.#charge(encodedBytes);
     }
 
     /**
-     * Reserve capacity for one upload, waiting in arrival order while it is busy. Rejects as busy
-     * when the line is full, after `maxWaitMs`, or once the gate is closed, and with the signal's
-     * reason when the caller gives up first.
+     * Reserve capacity for one upload, waiting in arrival order while it is busy. Rejects at once
+     * with `rcs_dispatch_too_large` when the upload exceeds the byte budget; as busy when the line
+     * is full, after `maxWaitMs`, or once the gate is closed; and with the signal's reason when the
+     * caller gives up first.
      */
     reserve(encodedBytes: number, signal?: AbortSignal): Promise<RcsMediaDispatchReservation> {
         try {
@@ -167,10 +191,11 @@ export class RcsMediaDispatchGate {
             return Promise.reject(error);
         }
         if (signal?.aborted) return Promise.reject(signal.reason);
-        if (!this.#closed && this.#waiters.length === 0 && this.#fits(encodedBytes)) {
+        if (this.#closed) return Promise.reject(busyError("closed"));
+        if (this.#waiters.length === 0 && this.#fits(encodedBytes)) {
             return Promise.resolve(reservationFor(this.#charge(encodedBytes)));
         }
-        if (this.#closed || this.#waiters.length >= this.#maxWaiters) return Promise.reject(busyError());
+        if (this.#waiters.length >= this.#maxWaiters) return Promise.reject(busyError("line_full"));
         return new Promise<RcsMediaDispatchReservation>((resolve, reject) => {
             const leave = (): void => {
                 clearTimeout(timer);
@@ -187,12 +212,12 @@ export class RcsMediaDispatchGate {
                 refuse: error => {
                     leave();
                     reject(error);
-                    // The next upload may fit now that this one has left the front of the line.
+                    // If this upload was first in line, the next one may fit now.
                     this.#admitWaiting();
                 }
             };
             const onAbort = (): void => waiter.refuse(signal?.reason);
-            const timer = setTimeout(() => waiter.refuse(busyError()), this.#maxWaitMs);
+            const timer = setTimeout(() => waiter.refuse(busyError("wait_limit")), this.#maxWaitMs);
             timer.unref?.();
             signal?.addEventListener("abort", onAbort, { once: true });
             this.#waiters.push(waiter);
@@ -205,7 +230,7 @@ export class RcsMediaDispatchGate {
      */
     close(): void {
         this.#closed = true;
-        for (const waiter of this.#waiters.slice()) waiter.refuse(busyError());
+        for (const waiter of this.#waiters.slice()) waiter.refuse(busyError("closed"));
     }
 
     #assertWithinBudget(encodedBytes: number): void {

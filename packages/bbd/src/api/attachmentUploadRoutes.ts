@@ -707,6 +707,13 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             if (request.raw.socket?.destroyed === true) onHangUp();
             try {
                 return await rcsMediaDispatchGate.reserve(encodedBytes, hangUp.signal);
+            } catch (error) {
+                // The client gets the same busy 503 for each limit; say which one turned it away.
+                if (error instanceof RcsMediaDispatchError && error.refusal !== undefined) {
+                    const refusal = error.refusal;
+                    logSafely(() => deps.logger.warn(`attachment rcs upload refused; cause=${refusal}`));
+                }
+                throw error;
             } finally {
                 reply.raw.off("close", onHangUp);
             }
@@ -1121,8 +1128,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     if (!admission) throw new Error("attachment upload routing invariant failed");
 
                     // The route owns the staged file, while the admitted RCS capability owns the
-                    // encoded-memory reservation and physical transport. The gateway acquires its
-                    // shared capacity before invoking this loader.
+                    // encoded-memory reservation and physical transport. Before invoking this
+                    // loader, the gateway takes over the media reservation this request waited
+                    // for, or acquires its own capacity when there is none.
                     if (admission.transport === "rcs") {
                         const attempt = admission.dispatch(
                             {

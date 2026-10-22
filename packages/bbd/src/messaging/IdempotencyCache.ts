@@ -589,7 +589,9 @@ export class IdempotencyCache<T> {
      * Whether `run` would answer this key from a recorded attempt (a replay, a join of work in
      * flight, or a retained unknown outcome) instead of starting new work. Like `run`, the lookup may
      * drop an expired or stale record. A lookup failure answers true so the caller goes straight to
-     * `run`, which reports it.
+     * `run`, which reports it. If that failure was only momentary, `run` may instead start new work
+     * that skipped the caller's wait; an RCS upload is then refused as busy while other uploads are
+     * waiting, and nothing is sent twice.
      */
     hasRecordedAttempt(key: string, fingerprint: string): boolean {
         try {
