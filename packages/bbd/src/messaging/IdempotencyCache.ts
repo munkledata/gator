@@ -590,8 +590,8 @@ export class IdempotencyCache<T> {
      * flight, or a retained unknown outcome) instead of starting new work. Like `run`, the lookup may
      * drop an expired or stale record. A lookup failure answers true so the caller goes straight to
      * `run`, which reports it. If that failure was only momentary, `run` may instead start new work
-     * that skipped the caller's wait; an RCS upload is then refused as busy while other uploads are
-     * waiting, and nothing is sent twice.
+     * that skipped the caller's wait; an RCS upload then does not wait and is refused as busy whenever
+     * the media slot is taken or other uploads are waiting. Nothing is sent twice.
      */
     hasRecordedAttempt(key: string, fingerprint: string): boolean {
         try {

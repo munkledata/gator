@@ -364,7 +364,10 @@ the ops-relevant summary of what the server half now does.
   client timeout and a later retry. Retries reuse the key, so the file is still sent once. JSON RCS
   sends (attachment, contact) never wait: they get that 503 whenever the slot is taken or anyone
   waits, so while a multi-file share keeps the line busy they are refused, for roughly as long as
-  its relays take. Gator sends RCS contact cards this way. If a
+  its relays take. bbd does not log why such a JSON send was refused. Gator sends RCS contact cards
+  this way, and its send-retry queue sends a refused contact card again later. A share of four
+  documents into an RCS chat (Gator 0.1.63 against 2.0.30, 2026-10-22) sent all four in share
+  order, none refused. If a
   preparation deadline or sender lifecycle transition settles the HTTP caller while a raw loader
   ignores cancellation, the route releases its ordinary upload slot and hands cleanup off without
   waiting for that loader. A lifecycle detach keeps its original lifecycle or generic response and

@@ -18,8 +18,9 @@ export const DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES = 4 * Math.ceil(RCS_ME
 export const RCS_MEDIA_DISPATCH_QUEUE_MAX_WAITERS = 4;
 /**
  * Longest one upload waits for the slot. Gator's uploader stops waiting for a response 60 s after it
- * finishes sending (a background retry allows 60 s for its whole attempt), so a refusal must reach
- * it well before that.
+ * finishes sending, so a refusal must reach it well before that. A background retry allows 60 s for
+ * its whole attempt, so for it this holds only when the upload itself is short; otherwise the app
+ * times out first and retries under the same key (see docs/RCS_RUNBOOK.md).
  */
 export const RCS_MEDIA_DISPATCH_QUEUE_MAX_WAIT_MS = 40_000;
 
@@ -48,9 +49,11 @@ export function base64EncodedByteLength(rawBytes: number): number {
 export type RcsMediaDispatchErrorType = "rcs_dispatch_too_large" | "rcs_dispatch_busy";
 
 /**
- * Why a busy request was turned away: the slot was taken (`busy`, for callers that never wait), no
- * room was left to wait (`line_full`), the wait reached its limit (`wait_limit`), or shutdown closed
- * the gate (`closed`). For bbd's own log only; clients get the same busy response for each.
+ * Why a busy request was turned away: an immediate caller found the slot taken or an upload already
+ * waiting (`busy`), no room was left to wait (`line_full`), the wait reached its limit
+ * (`wait_limit`), or shutdown closed the gate (`closed`). Clients get the same busy response for
+ * each. Only the upload route logs the reason, for uploads that waited in line; callers refused by
+ * {@link RcsMediaDispatchGate.acquire} are not logged.
  */
 export type RcsMediaDispatchRefusal = "busy" | "line_full" | "wait_limit" | "closed";
 
@@ -126,10 +129,11 @@ function reservationFor(release: () => void): RcsMediaDispatchReservation {
  * settles, including its timeout/failure paths.
  *
  * Uploads may wait for capacity in arrival order ({@link reserve}), up to `maxWaiters` of them for at
- * most `maxWaitMs` each, counted from when each joins the line. Immediate callers ({@link acquire},
- * the JSON sends) never wait and never pass a waiting upload, so while uploads keep arriving they are
- * refused, for roughly as long as those uploads' relays take. Shutdown {@link close}s the gate, which
- * turns away everyone waiting and every later caller.
+ * most `maxWaitMs` each, counted from when each joins the line. Immediate callers ({@link acquire}:
+ * the JSON sends, and an upload whose key already had a recorded attempt) never wait and never pass a
+ * waiting upload, so while uploads keep arriving they are refused, for roughly as long as those
+ * uploads' relays take. Shutdown {@link close}s the gate, which turns away everyone waiting and every
+ * later caller.
  */
 export class RcsMediaDispatchGate {
     readonly #maxConcurrent: number;

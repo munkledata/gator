@@ -4122,7 +4122,7 @@ test("an RCS upload whose client hangs up while waiting is never sent", async ()
         upload.request.end();
         await waitUntil("the second upload waits for its turn", () => rcsMediaDispatchGate.waiting === 1);
         upload.request.destroy();
-        await waitUntil("the abandoned upload left the line", () => rcsMediaDispatchGate.waiting === 0, 3_000);
+        await waitUntil("the abandoned upload left the line", () => rcsMediaDispatchGate.waiting === 0);
 
         sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
         await waitUntil("the first relay released its capacity", () => rcsMediaDispatchGate.active === 0);
@@ -4301,10 +4301,20 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
             await app.close();
         }
     };
+    let waiting: ReturnType<typeof startPartialUpload> | undefined;
     try {
-        await app.ready();
+        // A real listener, so stopping it waits for the waiting upload's open connection: closing the
+        // media line only after the listeners drained would hold this stop for the 40 s wait.
+        await app.listen({ port: 0, host: "127.0.0.1" });
         assert.equal((await rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-stop-1")).statusCode, 200);
-        const waiting = rcsUpload(app, RCS_UPLOAD_CHAT_GUID, "tmp-stop-2");
+        waiting = startPartialUpload(
+            app,
+            multipartBody(
+                { chatGuid: RCS_UPLOAD_CHAT_GUID, tempGuid: "tmp-stop-2" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
+        );
+        waiting.request.end();
         await waitUntil("the second upload waits for its turn", () => gate.waiting === 1);
 
         const stopping = stopBackendExternalAdmission({
@@ -4313,9 +4323,9 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
             listeners: [http]
         });
         // Well before the 40 s limit, while the first file is still being relayed.
-        const refused = await within("the refusal at shutdown", waiting);
+        const refused = await within("the refusal at shutdown", waiting.outcome);
         assert.equal(refused.statusCode, 503);
-        assert.equal(refused.json().error.type, "rcs_dispatch_busy");
+        assert.equal(JSON.parse(refused.body ?? "{}").error.type, "rcs_dispatch_busy");
         assert.equal(sidecar.pending.length, 1, "the waiting file was never sent");
         sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
         await within("the backend stop", stopping);
@@ -4324,6 +4334,8 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
             ["attachment rcs upload refused; cause=closed"]
         );
     } finally {
+        gate.close();
+        waiting?.request.destroy();
         for (const [index, pending] of sidecar.pending.entries()) {
             pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
         }
