@@ -94,14 +94,7 @@ import type { AdminCapabilityMatrixResult } from "./capabilities";
 import type { RendererLogEntry } from "./shell";
 import {
     AdminDashboardRoutes,
-    FIREBASE_SETUP_MISSING_CLIENT_MESSAGE,
     FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE,
-    FIREBASE_SETUP_START_FAILED_MESSAGE,
-    isCanonicalGloballyPublicIpv4,
-    isCanonicalLanServerAddress,
-    isBoundedAbsoluteFindMyImportPath,
-    isCredentialFreeHttpsUrl,
-    isGoogleFirebaseConsentUrl,
     isBoundedRcsPhoneId,
     isRcsPairingEmoji,
     isRcsLastPhoneResponse,
@@ -253,18 +246,6 @@ const isConfigSnapshotResult: RuntimeGuard<ConfigSnapshotResult> = (value): valu
     isConfigAuthority(value.authority) &&
     isSanitizedConfigResult(value.config);
 
-const isGenerateVapidKeysResult: RuntimeGuard<GenerateVapidKeysResult> = (
-    value: unknown
-): value is GenerateVapidKeysResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["success", "publicKey"]) &&
-    value.success === true &&
-    isBoundedString(value.publicKey, 512) &&
-    value.publicKey.length >= 1;
-
-const isWebPushMutationResult: RuntimeGuard<WebPushMutationResult> = (value: unknown): value is WebPushMutationResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["success"]) && value.success === true;
-
 const isBoundedString = (value: unknown, maximum: number): value is string =>
     isString(value) && value.length >= 1 && value.length <= maximum;
 
@@ -339,79 +320,6 @@ export function parseFcmServiceAccountCredential(input: unknown): SetFcmServiceA
     }
 }
 
-const isSetFcmServiceAccountResult: RuntimeGuard<SetFcmServiceAccountResult> = (
-    value
-): value is SetFcmServiceAccountResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["success", "projectId", "clientEmail"]) &&
-    value.success === true &&
-    isBoundedString(value.projectId, 256) &&
-    isBoundedString(value.clientEmail, 512);
-
-const isFcmMutationResult: RuntimeGuard<FcmMutationResult> = (value: unknown): value is FcmMutationResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["success"]) && value.success === true;
-
-const isPublicIpResult: RuntimeGuard<PublicIpResult> = (value): value is PublicIpResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["ip"]) && (value.ip === null || isCanonicalGloballyPublicIpv4(value.ip));
-
-const isCloudflareDdnsSyncResult: RuntimeGuard<CloudflareDdnsSyncResult> = (
-    value
-): value is CloudflareDdnsSyncResult => {
-    if (
-        !isRecord(value) ||
-        !isBoolean(value.ok) ||
-        !isBoolean(value.changed) ||
-        !isBoundedString(value.message, 2_048)
-    ) {
-        return false;
-    }
-    if (!value.ok) {
-        return hasExactOwnKeys(value, ["ok", "changed", "message"]);
-    }
-    if (!value.changed && hasExactOwnKeys(value, ["ok", "changed", "message"])) return true;
-    if (!value.changed) {
-        return (
-            hasExactOwnKeys(value, ["ok", "changed", "ip", "record", "message"]) &&
-            isCanonicalGloballyPublicIpv4(value.ip) &&
-            isBoundedString(value.record, 253)
-        );
-    }
-    return (
-        hasExactOwnKeys(value, ["ok", "changed", "ip", "record", "message"], ["previous"]) &&
-        isCanonicalGloballyPublicIpv4(value.ip) &&
-        isBoundedString(value.record, 253) &&
-        (value.previous === undefined || (isString(value.previous) && value.previous.length <= 45))
-    );
-};
-
-const isActivateLanResult: RuntimeGuard<ActivateLanResult> = (value): value is ActivateLanResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["success", "serverAddress", "proxyService", "tunnelProvider", "restartRequired"]) &&
-    value.success === true &&
-    isCanonicalLanServerAddress(value.serverAddress) &&
-    value.proxyService === "lan-url" &&
-    value.tunnelProvider === "none" &&
-    value.restartRequired === true;
-
-const isZrokStartResult: RuntimeGuard<ZrokStartResult> = (value): value is ZrokStartResult => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["running", "url", "available", "readiness"]) ||
-        !isBoolean(value.running) ||
-        !isBoolean(value.available) ||
-        !isString(value.readiness) ||
-        !["disabled", "unavailable", "ready", "timed_out", "exited", "error", "stopped"].includes(value.readiness) ||
-        (value.url !== null && !isCredentialFreeHttpsUrl(value.url))
-    ) {
-        return false;
-    }
-    if (value.readiness === "ready") return value.running && value.url !== null;
-    if (["disabled", "unavailable", "timed_out", "exited", "stopped"].includes(value.readiness)) {
-        return !value.running && value.url === null;
-    }
-    return value.running || value.url === null;
-};
-
 function checkedFcmOAuthClientInput(operation: string, input: unknown): SetFcmOAuthClientInput {
     try {
         const detached: unknown = structuredClone(input);
@@ -436,37 +344,6 @@ function checkedFcmOAuthClientInput(operation: string, input: unknown): SetFcmOA
         throw new AdminContractViolationError(`${operation} input`);
     }
 }
-
-const isSetFcmOAuthClientResult: RuntimeGuard<SetFcmOAuthClientResult> = (
-    value: unknown
-): value is SetFcmOAuthClientResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["success", "configured"]) &&
-    value.success === true &&
-    isBoolean(value.configured);
-
-const FIREBASE_SETUP_FAILURE_MESSAGES: ReadonlySet<string> = new Set([
-    FIREBASE_SETUP_MISSING_CLIENT_MESSAGE,
-    FIREBASE_SETUP_START_FAILED_MESSAGE
-]);
-const isStartFirebaseSetupResult: RuntimeGuard<StartFirebaseSetupResult> = (
-    value: unknown
-): value is StartFirebaseSetupResult => {
-    if (!isRecord(value)) return false;
-    if (value.success === true) {
-        return (
-            hasExactOwnKeys(value, ["success", "url"]) &&
-            isBoundedString(value.url, 2_048) &&
-            isGoogleFirebaseConsentUrl(value.url)
-        );
-    }
-    return (
-        value.success === false &&
-        hasExactOwnKeys(value, ["success", "message"]) &&
-        isString(value.message) &&
-        FIREBASE_SETUP_FAILURE_MESSAGES.has(value.message)
-    );
-};
 
 type NonErrorFirebaseSetupState = Exclude<FirebaseSetupState, { status: "error" }>;
 const isNonErrorFirebaseSetupState: RuntimeGuard<NonErrorFirebaseSetupState> = (
@@ -696,33 +573,6 @@ const isIssueLetsEncryptResult: RuntimeGuard<IssueLetsEncryptResult> = (value): 
     value.success === true &&
     isCanonicalIsoDateTime(value.certExpiry) &&
     isTlsRuntimeStatus(value.status);
-
-const isFindMyKeyStatus = (value: unknown): boolean =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["present", "valid"]) &&
-    isBoolean(value.present) &&
-    isBoolean(value.valid) &&
-    (!value.valid || value.present);
-
-const isFindMyKeysStatus: RuntimeGuard<FindMyKeysStatus> = (value): value is FindMyKeysStatus =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["LocalStorage", "FMIP", "FMF"]) &&
-    isFindMyKeyStatus(value.LocalStorage) &&
-    isFindMyKeyStatus(value.FMIP) &&
-    isFindMyKeyStatus(value.FMF);
-
-const isImportFindMyKeysInput: RuntimeGuard<ImportFindMyKeysInput> = (value): value is ImportFindMyKeysInput =>
-    isRecord(value) && hasExactOwnKeys(value, ["sourceDir"]) && isBoundedAbsoluteFindMyImportPath(value.sourceDir);
-
-const isFindMyKeyImportResult = (value: unknown): boolean =>
-    value === "imported" || value === "invalid" || value === "missing";
-
-const isImportFindMyKeysResult: RuntimeGuard<ImportFindMyKeysResult> = (value): value is ImportFindMyKeysResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["LocalStorage", "FMIP", "FMF"]) &&
-    isFindMyKeyImportResult(value.LocalStorage) &&
-    isFindMyKeyImportResult(value.FMIP) &&
-    isFindMyKeyImportResult(value.FMF);
 
 function isRcsPairResult(value: unknown, started: boolean): boolean {
     if (!isRecord(value) || (started && value.started !== true)) return false;
@@ -1203,8 +1053,9 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
  * checks every successful answer against its route's own output schema before sending it, which
  * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So the chat
  * picker, scheduled-message, webhook, device, device-credential, contact, alert, log, statistics,
- * permission-check, status and attachment-cache methods only shape their requests and return the
- * daemon's answer. The other methods still check their answers with the small guards above for now.
+ * permission-check, status, attachment-cache, notification, network and Find My methods only shape
+ * their requests and return the daemon's answer. The other methods still check their answers with
+ * the small guards above for now.
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
 type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
@@ -1314,36 +1165,33 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             const operation = AdminDashboardRoutes.generateVapidKeys;
             const input: GenerateVapidKeysInput =
                 subject === undefined ? {} : { subject: checkedWebPushSubject(operation.name, subject) };
-            return checkedRequest(operation, isGenerateVapidKeysResult, checkedValue, input);
+            return callWithBody<GenerateVapidKeysResult>(operation, input);
         },
         async setWebPushSubject(subject: string): Promise<WebPushMutationResult> {
             const operation = AdminDashboardRoutes.setWebPushSubject;
             const input: SetWebPushSubjectInput = {
                 subject: checkedWebPushSubject(operation.name, subject)
             };
-            return checkedRequest(operation, isWebPushMutationResult, checkedValue, input);
+            return callWithBody<WebPushMutationResult>(operation, input);
         },
-        disableWebPush: noBody(AdminDashboardRoutes.disableWebPush, isWebPushMutationResult),
-        setFcmServiceAccount: strictInput(
-            AdminDashboardRoutes.setFcmServiceAccount,
-            isSetFcmServiceAccountInput,
-            isSetFcmServiceAccountResult
-        ),
-        clearFcmServiceAccount: noBody(AdminDashboardRoutes.clearFcmServiceAccount, isFcmMutationResult),
+        disableWebPush: () => callWithoutBody<WebPushMutationResult>(AdminDashboardRoutes.disableWebPush),
+        setFcmServiceAccount: (input: SetFcmServiceAccountInput) =>
+            callWithBody<SetFcmServiceAccountResult>(AdminDashboardRoutes.setFcmServiceAccount, input),
+        clearFcmServiceAccount: () => callWithoutBody<FcmMutationResult>(AdminDashboardRoutes.clearFcmServiceAccount),
         async setFcmOAuthClient(input: SetFcmOAuthClientInput): Promise<SetFcmOAuthClientResult> {
             const operation = AdminDashboardRoutes.setFcmOAuthClient;
             const detached = checkedFcmOAuthClientInput(operation.name, input);
-            return checkedRequest(operation, isSetFcmOAuthClientResult, checkedValue, detached);
+            return callWithBody<SetFcmOAuthClientResult>(operation, detached);
         },
-        startFirebaseSetup: emptyBody(AdminDashboardRoutes.startFirebaseSetup, isStartFirebaseSetupResult),
+        startFirebaseSetup: () => callWithBody<StartFirebaseSetupResult>(AdminDashboardRoutes.startFirebaseSetup, {}),
         async getFirebaseSetupStatus(): Promise<FirebaseSetupState> {
             const operation = AdminDashboardRoutes.getFirebaseSetupStatus;
             return checkedFirebaseSetupState(operation.name, await transport(operation.method, operation.path));
         },
-        getPublicIp: noBody(AdminDashboardRoutes.getPublicIp, isPublicIpResult),
-        syncCloudflareDdns: emptyBody(AdminDashboardRoutes.syncCloudflareDdns, isCloudflareDdnsSyncResult),
-        activateLan: emptyBody(AdminDashboardRoutes.activateLan, isActivateLanResult),
-        startZrok: emptyBody(AdminDashboardRoutes.startZrok, isZrokStartResult, checkedPlainDataValue),
+        getPublicIp: () => callWithoutBody<PublicIpResult>(AdminDashboardRoutes.getPublicIp),
+        syncCloudflareDdns: () => callWithBody<CloudflareDdnsSyncResult>(AdminDashboardRoutes.syncCloudflareDdns, {}),
+        activateLan: () => callWithBody<ActivateLanResult>(AdminDashboardRoutes.activateLan, {}),
+        startZrok: () => callWithBody<ZrokStartResult>(AdminDashboardRoutes.startZrok, {}),
         listContacts: () => callWithoutBody<ContactsResult>(AdminDashboardRoutes.listContacts),
         queryContacts: (input: QueryContactsInput) =>
             callWithBody<ContactsResult>(AdminDashboardRoutes.queryContacts, input),
@@ -1370,13 +1218,9 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             }
             return checkedRequest(operation, isIssueLetsEncryptResult, checkedPlainDataValue, canonical);
         },
-        getFindMyKeyStatus: noBody(AdminDashboardRoutes.getFindMyKeyStatus, isFindMyKeysStatus, checkedPlainDataValue),
-        importFindMyKeys: strictInput(
-            AdminDashboardRoutes.importFindMyKeys,
-            isImportFindMyKeysInput,
-            isImportFindMyKeysResult,
-            checkedPlainDataValue
-        ),
+        getFindMyKeyStatus: () => callWithoutBody<FindMyKeysStatus>(AdminDashboardRoutes.getFindMyKeyStatus),
+        importFindMyKeys: (input: ImportFindMyKeysInput) =>
+            callWithBody<ImportFindMyKeysResult>(AdminDashboardRoutes.importFindMyKeys, input),
         getRcsStatus: noBody(AdminDashboardRoutes.getRcsStatus, isRcsStatusResult, checkedPlainDataValue),
         getRcsPairStatus: noBody(AdminDashboardRoutes.getRcsPairStatus, isRcsPairStatusResult, checkedPlainDataValue),
         startRcsPairing: strictInput(

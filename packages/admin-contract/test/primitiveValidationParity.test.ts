@@ -4,9 +4,7 @@ import {
     createAdminContractClient,
     parseMessageBackupStatusEvent,
     parseNewLogEvent,
-    CloudflareDdnsSyncResultSchema,
     MessageBackupStatusResultSchema,
-    CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE,
     MESSAGE_BACKUP_STATUS_FIXTURE,
     MESSAGE_BACKUP_STRING_MAX_LENGTH
 } from "../src/index";
@@ -20,13 +18,6 @@ interface StringFieldCase {
     invoke: (client: Client) => Promise<unknown>;
 }
 const fields: StringFieldCase[] = [
-    {
-        name: "previous DDNS address",
-        maximum: 45,
-        result: previous => ({ ...CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE, previous }),
-        schema: CloudflareDdnsSyncResultSchema,
-        invoke: client => client.syncCloudflareDdns()
-    },
     ...(["error", "snapshotName"] as const).map(key => ({
         name: `backup history ${key}`,
         maximum: MESSAGE_BACKUP_STRING_MAX_LENGTH,

@@ -141,12 +141,10 @@ describe("IpcUtils typed shell wrappers", () => {
 });
 
 describe("Find My key status shared-contract wrapper", () => {
-    it("uses the typed REST-only GET route and returns its detached exact result", async () => {
-        const mutable = structuredClone(FIND_MY_KEYS_STATUS_FIXTURE);
-        requestMock.mockResolvedValue(mutable);
+    it("uses the typed REST-only GET route and returns its exact result", async () => {
+        requestMock.mockResolvedValue(structuredClone(FIND_MY_KEYS_STATUS_FIXTURE));
 
         const result = await Ipc.getFindMyKeysStatus();
-        mutable.FMF.present = true;
 
         expect(result).toEqual(FIND_MY_KEYS_STATUS_FIXTURE);
         expect(requestMock).toHaveBeenCalledExactlyOnceWith(
@@ -155,26 +153,10 @@ describe("Find My key status shared-contract wrapper", () => {
         );
         expect(invokeMock).not.toHaveBeenCalled();
     });
-
-    it("rejects impossible or private response fields through one fixed boundary", async () => {
-        requestMock.mockResolvedValue({
-            ...FIND_MY_KEYS_STATUS_FIXTURE,
-            FMF: { present: false, valid: true },
-            privatePath: "PRIVATE_FINDMY_RESPONSE_CANARY"
-        });
-
-        const rejection = (await Ipc.getFindMyKeysStatus().catch(reason => reason)) as Error;
-
-        expect(rejection.message).toBe(
-            "The server returned an invalid response for admin-get-findmy-key-status"
-        );
-        expect(String(rejection)).not.toContain("PRIVATE_FINDMY_RESPONSE_CANARY");
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
 });
 
 describe("LAN activation shared-contract wrapper", () => {
-    it("uses one privileged typed route and returns the detached exact result", async () => {
+    it("uses one privileged typed route and returns the exact result", async () => {
         requestMock.mockResolvedValue(ACTIVATE_LAN_SUCCESS_FIXTURE);
 
         await expect(Ipc.activateLan()).resolves.toEqual(ACTIVATE_LAN_SUCCESS_FIXTURE);
@@ -184,22 +166,6 @@ describe("LAN activation shared-contract wrapper", () => {
             "/api/v1/admin/network/lan/activate",
             {}
         );
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects malformed success without exposing a backend canary", async () => {
-        requestMock.mockResolvedValue({
-            ...ACTIVATE_LAN_SUCCESS_FIXTURE,
-            restartRequired: false,
-            detail: "PRIVATE_LAN_RESPONSE_CANARY"
-        });
-
-        const error = await Ipc.activateLan().catch(reason => reason as Error);
-
-        expect(error).toBeInstanceOf(Error);
-        if (!(error instanceof Error)) throw new Error("expected LAN activation contract rejection");
-        expect(error.message).toBe("The server returned an invalid response for admin-activate-lan");
-        expect(error.message).not.toContain("PRIVATE_LAN_RESPONSE_CANARY");
         expect(invokeMock).not.toHaveBeenCalled();
     });
 });
@@ -546,22 +512,6 @@ describe("generateVapidKeys", () => {
             "/api/v1/admin/notifications/webpush/keys",
             {}
         );
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects a private response field behind the fixed shared-contract error", async () => {
-        requestMock.mockResolvedValue({
-            ...GENERATE_VAPID_KEYS_SUCCESS_FIXTURE,
-            privateKey: "VAPID_PRIVATE_KEY_CANARY"
-        });
-
-        const rejection: unknown = await Ipc.generateVapidKeys().catch(reason => reason as unknown);
-
-        expect(rejection).toBeInstanceOf(Error);
-        expect((rejection as Error).message).toBe(
-            "The server returned an invalid response for admin-generate-vapid-keys"
-        );
-        expect(String(rejection)).not.toContain("VAPID_PRIVATE_KEY_CANARY");
         expect(invokeMock).not.toHaveBeenCalled();
     });
 });

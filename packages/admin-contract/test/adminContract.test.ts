@@ -176,6 +176,7 @@ import {
     SetWebPushSubjectInputSchema,
     SetFcmOAuthClientInputSchema,
     SetFcmServiceAccountInputSchema,
+    SetFcmServiceAccountResultSchema,
     StartFirebaseSetupResultSchema,
     TestMessageBackupConnectionResultSchema,
     ZrokStartResultSchema,
@@ -2587,8 +2588,8 @@ test("browser client derives every migrated route from the descriptor map and va
         }),
         ISSUE_LETSENCRYPT_SUCCESS_FIXTURE
     );
-    assertDetachedEqual(await client.getFindMyKeyStatus(), FIND_MY_KEYS_STATUS_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(await client.getFindMyKeyStatus(), FIND_MY_KEYS_STATUS_FIXTURE);
+    assert.deepEqual(
         await client.importFindMyKeys({ sourceDir: "/Users/example/findmy-key-extractor/keys" }),
         FIND_MY_KEYS_IMPORT_FIXTURE
     );
@@ -2626,32 +2627,29 @@ test("browser client derives every migrated route from the descriptor map and va
         RCS_REAUTH_COOKIES_STAGED_FIXTURE
     );
     assert.deepEqual(await client.getStatisticsSnapshot("30-days"), STATISTICS_SNAPSHOT_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(
         await client.generateVapidKeys("  mailto:push@example.test  "),
         GENERATE_VAPID_KEYS_SUCCESS_FIXTURE
     );
-    assertDetachedEqual(
-        await client.setWebPushSubject("  https://example.test/push  "),
-        WEBPUSH_MUTATION_SUCCESS_FIXTURE
-    );
-    assertDetachedEqual(await client.disableWebPush(), WEBPUSH_MUTATION_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.setWebPushSubject("  https://example.test/push  "), WEBPUSH_MUTATION_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.disableWebPush(), WEBPUSH_MUTATION_SUCCESS_FIXTURE);
     const fcmAccount = {
         projectId: "example-firebase-project",
         clientEmail: "firebase@example.test",
         privateKey: "PRIVATE_INPUT_ONLY"
     };
-    assertDetachedEqual(await client.setFcmServiceAccount(fcmAccount), SET_FCM_SERVICE_ACCOUNT_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.clearFcmServiceAccount(), FCM_MUTATION_SUCCESS_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(await client.setFcmServiceAccount(fcmAccount), SET_FCM_SERVICE_ACCOUNT_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.clearFcmServiceAccount(), FCM_MUTATION_SUCCESS_FIXTURE);
+    assert.deepEqual(
         await client.setFcmOAuthClient({ clientId: "  example-client  ", clientSecret: "  secret  " }),
         SET_FCM_OAUTH_CLIENT_SUCCESS_FIXTURE
     );
-    assertDetachedEqual(await client.startFirebaseSetup(), START_FIREBASE_SETUP_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.startFirebaseSetup(), START_FIREBASE_SETUP_SUCCESS_FIXTURE);
     assertDetachedEqual(await client.getFirebaseSetupStatus(), FIREBASE_SETUP_IDLE_FIXTURE);
-    assertDetachedEqual(await client.getPublicIp(), PUBLIC_IP_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.syncCloudflareDdns(), CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE);
-    assertDetachedEqual(await client.activateLan(), ACTIVATE_LAN_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.startZrok(), START_ZROK_READY_FIXTURE);
+    assert.deepEqual(await client.getPublicIp(), PUBLIC_IP_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.syncCloudflareDdns(), CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE);
+    assert.deepEqual(await client.activateLan(), ACTIVATE_LAN_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.startZrok(), START_ZROK_READY_FIXTURE);
     assert.deepEqual(calls, [
         expectedCall(AdminDashboardOperations.getConfig),
         expectedCall(AdminDashboardOperations.getConfigSnapshot),
@@ -4680,7 +4678,7 @@ test("attachment cache results are safe integers and exact data", async () => {
     }
 });
 
-test("LAN activation accepts only the exact private restart-required result", async () => {
+test("LAN activation accepts only the exact private restart-required result", () => {
     for (const value of [
         { ...ACTIVATE_LAN_SUCCESS_FIXTURE, restartRequired: false },
         { ...ACTIVATE_LAN_SUCCESS_FIXTURE, serverAddress: "http://8.8.8.8:1234" },
@@ -4688,10 +4686,6 @@ test("LAN activation accepts only the exact private restart-required result", as
         { ...ACTIVATE_LAN_SUCCESS_FIXTURE, privateDetail: "PRIVATE_LAN_CANARY" }
     ]) {
         assert.equal(ActivateLanResultSchema.safeParse(value).success, false);
-        const client = createAdminContractClient(async () => value);
-        const error = await client.activateLan().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.doesNotMatch(error.message, /PRIVATE_LAN_CANARY|8\.8\.8\.8/);
     }
 });
 
@@ -4729,24 +4723,18 @@ test("Cloudflare contracts accept every truthful service state and reject drift 
         assert.equal(CloudflareDdnsSyncResultSchema.safeParse(value).success, false);
     }
 
-    const responses = [
-        PUBLIC_IP_SUCCESS_FIXTURE,
-        CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE,
-        { ip: "10.0.0.1" },
-        { ok: false, changed: false, message: "failed", privateToken: "PRIVATE_RESPONSE_CANARY" }
-    ];
+    // The previous address is limited to 45 characters.
+    const withPrevious = (previous: string) => ({ ...CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE, previous });
+    assert.equal(CloudflareDdnsSyncResultSchema.safeParse(withPrevious("x".repeat(45))).success, true);
+    assert.equal(CloudflareDdnsSyncResultSchema.safeParse(withPrevious("x".repeat(46))).success, false);
+
+    const responses = [PUBLIC_IP_SUCCESS_FIXTURE, CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE];
     const client = createAdminContractClient(async () => responses.shift());
-    const publicResult = await client.getPublicIp();
-    const syncResult = await client.syncCloudflareDdns();
-    assertDetachedEqual(publicResult, PUBLIC_IP_SUCCESS_FIXTURE);
-    assertDetachedEqual(syncResult, CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE);
-    await assert.rejects(() => client.getPublicIp(), AdminContractViolationError);
-    const error = await client.syncCloudflareDdns().catch(reason => reason as Error);
-    assert.ok(error instanceof AdminContractViolationError);
-    assert.doesNotMatch(error.message, /PRIVATE_RESPONSE_CANARY/);
+    assert.deepEqual(await client.getPublicIp(), PUBLIC_IP_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.syncCloudflareDdns(), CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE);
 });
 
-test("FCM contracts detach secrets, reject drift, and keep every accepted consent URL openable", async () => {
+test("FCM contracts reject drift and keep every accepted consent URL openable", async () => {
     assert.equal(START_FIREBASE_SETUP_SUCCESS_FIXTURE.success, true);
     if (!START_FIREBASE_SETUP_SUCCESS_FIXTURE.success) throw new Error("invalid success fixture");
     const fixtureConsentUrl = START_FIREBASE_SETUP_SUCCESS_FIXTURE.url;
@@ -4801,11 +4789,11 @@ test("FCM contracts detach secrets, reject drift, and keep every accepted consen
         (error: unknown) =>
             error instanceof AdminContractViolationError && error.operation === "admin-set-fcm-oauth-client input"
     );
-    assertDetachedEqual(await client.startFirebaseSetup(), {
+    assert.deepEqual(await client.startFirebaseSetup(), {
         success: true,
         url: expectedConsentUrl
     });
-    assertDetachedEqual(
+    assert.deepEqual(
         await client.setFcmServiceAccount({
             projectId: "project",
             clientEmail: "firebase@example.test",
@@ -4813,23 +4801,44 @@ test("FCM contracts detach secrets, reject drift, and keep every accepted consen
         }),
         { success: true, projectId: "project", clientEmail: "firebase@example.test" }
     );
+    assert.equal(
+        SetFcmServiceAccountResultSchema.safeParse({
+            success: true,
+            projectId: "project",
+            clientEmail: "firebase@example.test",
+            privateKey: "PRIVATE"
+        }).success,
+        false
+    );
 
-    for (const malformed of [
-        { success: true, projectId: "project", clientEmail: "firebase@example.test", privateKey: "PRIVATE" },
-        { success: true, url: "https://attacker.example/consent" }
+    // The dashboard opens this URL, so the schema accepts only Google's consent page with the exact
+    // setup query. Each refused form below breaks a rule of isGoogleFirebaseConsentUrl.
+    for (const url of [fixtureConsentUrl, expectedConsentUrl]) {
+        assert.equal(StartFirebaseSetupResultSchema.safeParse({ success: true, url }).success, true, url);
+    }
+    const consentOrigin = "https://accounts.google.com/";
+    for (const url of [
+        "https://attacker.example/consent",
+        fixtureConsentUrl.replace(consentOrigin, "https://accounts.google.com.attacker.example/"),
+        fixtureConsentUrl.replace(consentOrigin, "https://attacker.accounts.google.com/"),
+        fixtureConsentUrl.replace(consentOrigin, "http://accounts.google.com/"),
+        fixtureConsentUrl.replace(consentOrigin, "https://accounts.google.com:8443/"),
+        fixtureConsentUrl.replace(consentOrigin, "https://user@accounts.google.com/"),
+        fixtureConsentUrl.replace(consentOrigin, "https://:secret@accounts.google.com/"),
+        fixtureConsentUrl.replace("/o/oauth2/v2/auth", "/o/oauth2/auth"),
+        `${fixtureConsentUrl}#consent`,
+        `${fixtureConsentUrl}&extra=1`,
+        `${fixtureConsentUrl}&state=second-state`,
+        fixtureConsentUrl.replace("&prompt=consent", ""),
+        fixtureConsentUrl.replace("state=example-state", "other=example-state"),
+        fixtureConsentUrl.replace("state=example-state", "state="),
+        fixtureConsentUrl.replace("response_type=code", "response_type=token"),
+        fixtureConsentUrl.replace("code_challenge_method=S256", "code_challenge_method=plain"),
+        fixtureConsentUrl.replace("access_type=offline", "access_type=online"),
+        fixtureConsentUrl.replace("prompt=consent", "prompt=none"),
+        "not a URL"
     ]) {
-        const malformedClient = createAdminContractClient(async () => malformed);
-        const error = malformed.url
-            ? await malformedClient.startFirebaseSetup().catch(reason => reason as Error)
-            : await malformedClient
-                  .setFcmServiceAccount({
-                      projectId: "project",
-                      clientEmail: "firebase@example.test",
-                      privateKey: "PRIVATE_FCM_INPUT_CANARY"
-                  })
-                  .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.doesNotMatch(String(error), /PRIVATE|attacker/);
+        assert.equal(StartFirebaseSetupResultSchema.safeParse({ success: true, url }).success, false, url);
     }
 
     for (const providerError of ["PRIVATE_PROVIDER_ERROR", "Google sign-in was cancelled or denied."]) {
@@ -4857,7 +4866,7 @@ test("FCM contracts detach secrets, reject drift, and keep every accepted consen
     }
 });
 
-test("Web Push contracts normalize inputs and reject response drift without exposing private keys", async () => {
+test("Web Push contracts normalize inputs and reject response drift without exposing private keys", () => {
     assert.deepEqual(GenerateVapidKeysInputSchema.parse({ subject: "  mailto:push@example.test  " }), {
         subject: "mailto:push@example.test"
     });
@@ -4872,15 +4881,14 @@ test("Web Push contracts normalize inputs and reject response drift without expo
         assert.equal(GenerateVapidKeysInputSchema.safeParse(invalid).success, false);
     }
 
-    const client = createAdminContractClient(async () => ({
-        success: true,
-        publicKey: "PUBLIC",
-        privateKey: "VAPID_PRIVATE_KEY_CANARY"
-    }));
-    const error = await client.generateVapidKeys().catch(reason => reason as Error);
-    assert.ok(error instanceof AdminContractViolationError);
-    assert.equal(error.message, "The server returned an invalid response for admin-generate-vapid-keys");
-    assert.doesNotMatch(String(error), /VAPID_PRIVATE_KEY_CANARY/);
+    assert.equal(
+        GenerateVapidKeysResultSchema.safeParse({
+            success: true,
+            publicKey: "PUBLIC",
+            privateKey: "VAPID_PRIVATE_KEY_CANARY"
+        }).success,
+        false
+    );
 });
 
 test("runtime-status contracts reject shape drift", async () => {
@@ -5322,7 +5330,7 @@ test("Let's Encrypt issuance input and result are canonical, exact, detached, an
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.issueLetsEncrypt, canonicalInput)]);
 });
 
-test("Find My key status is exact, relational, detached, and non-reflective", async () => {
+test("Find My key status is exact and relational", async () => {
     const accepted = [
         FIND_MY_KEYS_STATUS_FIXTURE,
         {
@@ -5342,65 +5350,18 @@ test("Find My key status is exact, relational, detached, and non-reflective", as
     ];
     for (const value of malformed) {
         assert.equal(FindMyKeysStatusSchema.safeParse(value).success, false);
-        const client = createAdminContractClient(async () => value);
-        const error = await client.getFindMyKeyStatus().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-get-findmy-key-status");
-        assert.equal(error.message, "The server returned an invalid response for admin-get-findmy-key-status");
-        assert.doesNotMatch(error.message, /PRIVATE_FINDMY_PATH_CANARY/);
     }
 
-    let getterReads = 0;
-    const getterStatus = Object.defineProperty({ ...FIND_MY_KEYS_STATUS_FIXTURE }, "FMF", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return { present: false, valid: false };
-        }
-    });
-    const customPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_FINDMY_PROTOTYPE_CANARY" }),
-        FIND_MY_KEYS_STATUS_FIXTURE
-    );
-    const symbolStatus = { ...FIND_MY_KEYS_STATUS_FIXTURE };
-    Object.assign(symbolStatus, { [Symbol("PRIVATE_FINDMY_SYMBOL_CANARY")]: true });
-    const nonEnumerableStatus = { ...FIND_MY_KEYS_STATUS_FIXTURE };
-    Object.defineProperty(nonEnumerableStatus, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_FINDMY_NONENUMERABLE_CANARY"
-    });
-    for (const hostile of [
-        getterStatus,
-        new Proxy(FIND_MY_KEYS_STATUS_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_FINDMY_PROXY_CANARY");
-            }
-        }),
-        customPrototype,
-        symbolStatus,
-        nonEnumerableStatus
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.getFindMyKeyStatus().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.message, "The server returned an invalid response for admin-get-findmy-key-status");
-        assert.doesNotMatch(error.message, /PRIVATE_FINDMY_(?:PROXY|PROTOTYPE|SYMBOL|NONENUMERABLE)_CANARY/);
-    }
-    assert.equal(getterReads, 0, "the browser boundary rejects Find My accessors without evaluating them");
-
-    const mutable = structuredClone(FIND_MY_KEYS_STATUS_FIXTURE);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
-        return mutable;
+        return structuredClone(FIND_MY_KEYS_STATUS_FIXTURE);
     });
-    const snapshot = await client.getFindMyKeyStatus();
-    mutable.FMF.present = true;
-    assertDetachedEqual(snapshot, FIND_MY_KEYS_STATUS_FIXTURE);
+    assert.deepEqual(await client.getFindMyKeyStatus(), FIND_MY_KEYS_STATUS_FIXTURE);
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.getFindMyKeyStatus)]);
 });
 
-test("Find My key import is bounded, exact, detached, and non-reflective", async () => {
+test("Find My key import is bounded and exact", async () => {
     const sourceDir = "/Users/example/findmy-key-extractor/keys";
     const acceptedInputs = [{ sourceDir }, { sourceDir: `/${"é".repeat(2_047)}` }];
     for (const input of acceptedInputs) {
@@ -5426,94 +5387,14 @@ test("Find My key import is bounded, exact, detached, and non-reflective", async
     ];
     for (const result of malformedResults) {
         assert.equal(ImportFindMyKeysResultSchema.safeParse(result).success, false);
-        const client = createAdminContractClient(async () => result);
-        const error = await client.importFindMyKeys({ sourceDir }).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-import-findmy-keys");
-        assert.equal(error.message, "The server returned an invalid response for admin-import-findmy-keys");
-        assert.doesNotMatch(error.message, /PRIVATE_FINDMY_IMPORT_RESULT_CANARY|copied/);
     }
 
-    let inputGetterReads = 0;
-    const accessorInput = Object.defineProperty({}, "sourceDir", {
-        enumerable: true,
-        get() {
-            inputGetterReads += 1;
-            return sourceDir;
-        }
-    });
-    const inputCustomPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_FINDMY_IMPORT_PROTOTYPE_CANARY" }),
-        { sourceDir }
-    );
-    const inputWithSymbol = { sourceDir };
-    Object.assign(inputWithSymbol, { [Symbol("PRIVATE_FINDMY_IMPORT_SYMBOL_CANARY")]: true });
-    let transportCalls = 0;
-    const rejectingInputClient = createAdminContractClient(async () => {
-        transportCalls += 1;
-        return FIND_MY_KEYS_IMPORT_FIXTURE;
-    });
-    for (const hostile of [
-        accessorInput,
-        new Proxy(
-            { sourceDir },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_FINDMY_IMPORT_PROXY_CANARY");
-                }
-            }
-        ),
-        inputCustomPrototype,
-        inputWithSymbol,
-        { sourceDir, privatePath: "PRIVATE_FINDMY_IMPORT_EXTRA_CANARY" }
-    ]) {
-        const error = await rejectingInputClient.importFindMyKeys(hostile as never).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-import-findmy-keys input");
-        assert.doesNotMatch(error.message, /PRIVATE_FINDMY_IMPORT_(?:PROXY|PROTOTYPE|SYMBOL|EXTRA)_CANARY/);
-    }
-    assert.equal(inputGetterReads, 0, "the browser boundary rejects import accessors without evaluating them");
-    assert.equal(transportCalls, 0, "invalid import inputs are rejected before transport");
-
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({ FMIP: "invalid", FMF: "missing" }, "LocalStorage", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return "imported";
-        }
-    });
-    for (const hostile of [
-        accessorOutput,
-        new Proxy(FIND_MY_KEYS_IMPORT_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_FINDMY_IMPORT_OUTPUT_PROXY_CANARY");
-            }
-        }),
-        Object.assign(
-            Object.create({ privatePath: "PRIVATE_FINDMY_IMPORT_OUTPUT_PROTOTYPE_CANARY" }),
-            FIND_MY_KEYS_IMPORT_FIXTURE
-        )
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.importFindMyKeys({ sourceDir }).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-import-findmy-keys");
-        assert.doesNotMatch(error.message, /PRIVATE_FINDMY_IMPORT_OUTPUT_(?:PROXY|PROTOTYPE)_CANARY/);
-    }
-    assert.equal(outputGetterReads, 0, "the browser boundary rejects result accessors without evaluating them");
-
-    const mutableInput = { sourceDir };
-    const mutableResult = structuredClone(FIND_MY_KEYS_IMPORT_FIXTURE);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, body });
-        return mutableResult;
+        return structuredClone(FIND_MY_KEYS_IMPORT_FIXTURE);
     });
-    const snapshot = await client.importFindMyKeys(mutableInput);
-    mutableInput.sourceDir = "/changed/after/request";
-    mutableResult.LocalStorage = "missing";
-    assertDetachedEqual(snapshot, FIND_MY_KEYS_IMPORT_FIXTURE);
+    assert.deepEqual(await client.importFindMyKeys({ sourceDir }), FIND_MY_KEYS_IMPORT_FIXTURE);
     assertPlainDataEqual(calls, [expectedCall(AdminDashboardOperations.importFindMyKeys, { sourceDir })]);
 });
 
@@ -5661,7 +5542,7 @@ test("RCS cookie re-auth is exact, bounded, raw-preserving, detached, and non-re
     assert.notEqual(calls[0]?.body, mutableInput, "the secret input crosses transport as a detached snapshot");
 });
 
-test("Zrok start result is exact, relational, detached, and non-reflective", async () => {
+test("Zrok start result is exact and relational", async () => {
     const accepted = [
         START_ZROK_READY_FIXTURE,
         {
@@ -5699,61 +5580,14 @@ test("Zrok start result is exact, relational, detached, and non-reflective", asy
     ];
     for (const value of malformed) {
         assert.equal(ZrokStartResultSchema.safeParse(value).success, false);
-        const client = createAdminContractClient(async () => value);
-        const error = await client.startZrok().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-start-zrok");
-        assert.equal(error.message, "The server returned an invalid response for admin-start-zrok");
-        assert.doesNotMatch(error.message, /PRIVATE_ZROK_RESULT_CANARY|secret@/);
     }
 
-    let getterReads = 0;
-    const accessor = Object.defineProperty({ ...START_ZROK_READY_FIXTURE }, "url", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "https://share.example.test";
-        }
-    });
-    const customPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_ZROK_PROTOTYPE_CANARY" }),
-        START_ZROK_READY_FIXTURE
-    );
-    const symbolResult = { ...START_ZROK_READY_FIXTURE };
-    Object.assign(symbolResult, { [Symbol("PRIVATE_ZROK_SYMBOL_CANARY")]: true });
-    const nonEnumerableResult = { ...START_ZROK_READY_FIXTURE };
-    Object.defineProperty(nonEnumerableResult, "privatePath", {
-        enumerable: false,
-        value: "PRIVATE_ZROK_NONENUMERABLE_CANARY"
-    });
-    for (const hostile of [
-        accessor,
-        new Proxy(START_ZROK_READY_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_ZROK_PROXY_CANARY");
-            }
-        }),
-        customPrototype,
-        symbolResult,
-        nonEnumerableResult
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.startZrok().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.message, "The server returned an invalid response for admin-start-zrok");
-        assert.doesNotMatch(error.message, /PRIVATE_ZROK_(?:PROXY|PROTOTYPE|SYMBOL|NONENUMERABLE)_CANARY/);
-    }
-    assert.equal(getterReads, 0, "the browser boundary rejects Zrok accessors without evaluating them");
-
-    const mutable = structuredClone(START_ZROK_READY_FIXTURE);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
-        return mutable;
+        return structuredClone(START_ZROK_READY_FIXTURE);
     });
-    const snapshot = await client.startZrok();
-    mutable.url = "https://changed-after-validation.example.test";
-    assertDetachedEqual(snapshot, START_ZROK_READY_FIXTURE);
+    assert.deepEqual(await client.startZrok(), START_ZROK_READY_FIXTURE);
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.startZrok, {})]);
 });
 
