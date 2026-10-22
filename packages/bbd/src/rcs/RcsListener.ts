@@ -22,7 +22,7 @@ import {
     classifyRcsSidecarReactionSnapshot
 } from "./rcsMessageClassification";
 import {
-    rcsTmpIdShape,
+    ownFrameTmpIdShape,
     recordStoredOwnFrame,
     type RcsLiveFrameRefusal,
     type RcsOwnFrameDiagnostics
@@ -534,6 +534,14 @@ export class RcsListener implements Service {
         this.#acceptingFanout = true;
         this.#orphanRepairPending = true;
         this.#repairOrphanedConversationsIfReady();
+        const diagnostics = this.#deps.ownFrameDiagnostics;
+        if (diagnostics) {
+            try {
+                this.#deps.logger.warn(diagnostics.armedLine());
+            } catch {
+                // Diagnostics only.
+            }
+        }
         // Detached: never block the daemon's ordered startup on a long-lived stream.
         this.#loop = this.#runForever().catch(e => {
             this.#deps.logger.warn(`rcs-listener: loop crashed; ${formatSafeErrorMetadata(e)}`);
@@ -1053,8 +1061,19 @@ export class RcsListener implements Service {
             return;
         }
 
-        if (msg.senderIsMe) {
-            recordStoredOwnFrame(this.#deps.ownFrameDiagnostics, "live", this.#deps.cache, msg, providerEpoch);
+        // Worked out once, from the lookup above, for both the info line and the hourly counts.
+        const ownShape = msg.senderIsMe
+            ? ownFrameTmpIdShape(this.#deps.cache, msg, providerEpoch, { wire: incomingWire })
+            : undefined;
+        if (ownShape !== undefined) {
+            recordStoredOwnFrame(
+                this.#deps.ownFrameDiagnostics,
+                "live",
+                this.#deps.cache,
+                msg,
+                providerEpoch,
+                ownShape
+            );
         }
 
         // DELIBERATELY NO WATERMARK HERE. The watermark means "a sweep has proven we hold every
@@ -1074,7 +1093,7 @@ export class RcsListener implements Service {
                 `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}` +
                 // Our own frames also say which tmpID shape Google echoed, so a phone session can
                 // measure how often a send's attempt comes back. The id itself is never logged.
-                (msg.senderIsMe ? `; tmpIdShape=${rcsTmpIdShape(msg.tmpID, incomingWire)}` : "")
+                (ownShape !== undefined ? `; tmpIdShape=${ownShape}` : "")
         );
 
         // Track the app + attempt identities for this OUTBOUND message so a later status-only
@@ -1229,13 +1248,20 @@ export class RcsListener implements Service {
 
     /** Count a refused live message frame by its reason; ours when its raw senderIsMe is true. */
     #noteRefusedFrame(reason: RcsLiveFrameRefusal, evt: Record<string, unknown>): void {
-        this.#deps.ownFrameDiagnostics?.recordRefusedLiveFrame(reason, evt["senderIsMe"] === true);
+        this.#deps.ownFrameDiagnostics?.recordRefusedLiveFrame(reason, {
+            senderIsMe: evt["senderIsMe"],
+            tmpID: evt["tmpID"]
+        });
     }
 
     /** Write the hourly own-frame summary when one is due. Counts only, never ids or text. */
     #reportOwnFrameDiagnostics(): void {
-        const summary = this.#deps.ownFrameDiagnostics?.takeSummary();
-        if (summary) this.#deps.logger.warn(summary);
+        try {
+            const summary = this.#deps.ownFrameDiagnostics?.takeSummary();
+            if (summary) this.#deps.logger.warn(summary);
+        } catch {
+            // Diagnostics only: the current stream line is handled either way.
+        }
     }
 
     /** Read back the just-persisted row so fanout can expose only its safe decoded v2 ownership. */

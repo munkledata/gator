@@ -1,139 +1,283 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+    RCS_LIVE_FRAME_REFUSALS,
     RCS_OWN_FRAME_DIAGNOSTIC_WINDOW_MS,
     RcsOwnFrameDiagnostics,
+    ownFrameTmpIdShape,
     rcsTmpIdShape,
-    recordStoredOwnFrame
+    recordStoredOwnFrame,
+    type RcsOwnFrameCacheReads
 } from "../src/rcs/rcsOwnFrameDiagnostics";
-import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import { createRcsAttemptCorrelation, parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 
 const HOUR = RCS_OWN_FRAME_DIAGNOSTIC_WINDOW_MS;
+const OWN = { senderIsMe: true, tmpID: undefined };
+const OTHERS = { senderIsMe: false, tmpID: undefined };
 
-function clocked(start = 1_000_000): { diagnostics: RcsOwnFrameDiagnostics; advance: (ms: number) => void } {
+function clocked(
+    start = 1_000_000,
+    options: { mintedSinceStart?: () => number } = {}
+): { diagnostics: RcsOwnFrameDiagnostics; advance: (ms: number) => void } {
     let now = start;
     return {
-        diagnostics: new RcsOwnFrameDiagnostics({ now: () => now }),
+        diagnostics: new RcsOwnFrameDiagnostics({ now: () => now, ...options }),
         advance: ms => {
             now += ms;
         }
     };
 }
 
-test("the window is one hour", () => {
+test("the window is one hour, and the armed line says so", () => {
     assert.equal(HOUR, 60 * 60_000);
+    assert.equal(new RcsOwnFrameDiagnostics().armedLine(), "rcs-diagnostic: own message frames armed; window=60m");
 });
 
-test("tmpID shapes name what Google echoed without keeping it", () => {
+test("tmpID shapes name what came back without keeping it", () => {
     const envelope = createRcsAttemptCorrelation("temp-1", "11111111-1111-4111-8111-111111111111", 1).wireTmpId;
-    assert.equal(rcsTmpIdShape(undefined, undefined), "none");
-    assert.equal(rcsTmpIdShape("", undefined), "none");
-    assert.equal(rcsTmpIdShape("tmp_000000000001", envelope), "short-resolved");
-    assert.equal(rcsTmpIdShape("tmp_000000000001", undefined), "short-unknown");
-    assert.equal(rcsTmpIdShape(envelope, envelope), "envelope");
-    assert.equal(rcsTmpIdShape("temp-legacy", undefined), "other");
+    let asked = 0;
+    const minted = (answer: boolean) => () => {
+        asked += 1;
+        return answer;
+    };
+    assert.equal(rcsTmpIdShape(undefined, undefined, minted(true)), "none");
+    assert.equal(rcsTmpIdShape("", undefined, minted(true)), "none");
+    assert.equal(rcsTmpIdShape("tmp_000000000001", envelope, minted(false)), "short-resolved");
+    assert.equal(rcsTmpIdShape(envelope, envelope, minted(true)), "envelope");
+    assert.equal(rcsTmpIdShape("temp-legacy", "temp-legacy", minted(true)), "other");
+    assert.equal(asked, 0, "the second lookup happens only for a short id that did not resolve");
+    assert.equal(rcsTmpIdShape("tmp_000000000001", undefined, minted(true)), "short-minted-unmatched");
+    assert.equal(rcsTmpIdShape("tmp_000000000001", undefined, minted(false)), "short-foreign");
+    assert.equal(asked, 2);
 });
 
-test("nothing is reported before the window ends, or for a quiet window", () => {
+test("nothing is reported before the window ends, or for a window with nothing worth writing", () => {
     const { diagnostics, advance } = clocked();
-    diagnostics.recordOwnFrame("live", { shape: "none", phoneId: true, linked: false });
+    diagnostics.recordOwnFrame("live", { shape: "none", isOld: false, linked: false });
     advance(HOUR - 1);
     assert.equal(diagnostics.takeSummary(), undefined, "not before the hour");
 
     const quiet = clocked();
     quiet.advance(2 * HOUR);
-    assert.equal(quiet.diagnostics.takeSummary(), undefined, "a quiet window logs nothing");
+    assert.equal(quiet.diagnostics.takeSummary(), undefined, "a quiet window writes nothing");
+
+    const others = clocked();
+    others.diagnostics.recordRefusedLiveFrame("status", OTHERS);
+    others.diagnostics.recordRefusedLiveFrame("identity", OTHERS);
+    others.advance(HOUR);
+    assert.equal(others.diagnostics.takeSummary(), undefined, "only other people's refused frames write nothing");
 });
 
-test("one summary per window counts own frames by source, shape, phone id and link, and refused frames by field", () => {
-    const { diagnostics, advance } = clocked();
-    diagnostics.recordOwnFrame("live", { shape: "short-resolved", phoneId: true, linked: true });
-    diagnostics.recordOwnFrame("live", { shape: "short-resolved", phoneId: true, linked: false });
-    diagnostics.recordOwnFrame("live", { shape: "none", phoneId: true, linked: false });
-    diagnostics.recordOwnFrame("backfill", { shape: "other", phoneId: false, linked: false });
-    diagnostics.recordRefusedLiveFrame("status", true);
-    diagnostics.recordRefusedLiveFrame("identity", false);
-    diagnostics.recordRefusedLiveFrame("status", false);
+test("one summary per window counts own frames by source and shape, and refused frames all and ours", () => {
+    let minted = 4;
+    const { diagnostics, advance } = clocked(1_000_000, { mintedSinceStart: () => minted });
+    minted = 7;
+    diagnostics.recordOwnFrame("live", { shape: "short-resolved", isOld: false, linked: true });
+    diagnostics.recordOwnFrame("live", { shape: "short-minted-unmatched", isOld: false, linked: false });
+    diagnostics.recordOwnFrame("live", { shape: "short-foreign", isOld: true, linked: false });
+    diagnostics.recordOwnFrame("live", { shape: "none", isOld: false, linked: true });
+    diagnostics.recordOwnFrame("backfill", { shape: "other", isOld: true, linked: false });
+    diagnostics.recordRefusedLiveFrame("status", { senderIsMe: true, tmpID: "tmp_000000000002" });
+    diagnostics.recordRefusedLiveFrame("identity", OTHERS);
+    diagnostics.recordRefusedLiveFrame("status", OTHERS);
+    diagnostics.recordRefusedLiveFrame("identity", { senderIsMe: true, tmpID: "not-short" });
     advance(HOUR + 60_000);
 
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=61m; " +
-            "live=3 none=1 short-resolved=2 short-unknown=0 envelope=0 other=0 phoneID=3 linked=1; " +
+        "rcs-diagnostic: own message frames; window=61m; minted=3; " +
+            "live=4 none=1 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 isOld=1 linked=2; " +
             "sweep=0; " +
-            "backfill=1 none=0 short-resolved=0 short-unknown=0 envelope=0 other=1 phoneID=0 linked=0; " +
-            "refused=3 fromMe=1 status=2 identity=1"
+            "backfill=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=1 isOld=1 linked=0; " +
+            "refused=4 fromMe=2 fromMeShort=1 status=2/1 identity=2/1"
     );
     assert.equal(diagnostics.takeSummary(), undefined, "the counts start again");
 
-    diagnostics.recordOwnFrame("sweep", { shape: "envelope", phoneId: false, linked: true });
+    diagnostics.recordOwnFrame("sweep", { shape: "envelope", isOld: false, linked: true });
     advance(HOUR);
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; live=0; " +
-            "sweep=1 none=0 short-resolved=0 short-unknown=0 envelope=1 other=0 phoneID=0 linked=1; " +
+        "rcs-diagnostic: own message frames; window=60m; minted=0; live=0; " +
+            "sweep=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=1 other=0 isOld=0 linked=1; " +
             "backfill=0; refused=0"
     );
 });
 
-test("refused frames alone are reported too", () => {
-    const { diagnostics, advance } = clocked();
-    diagnostics.recordRefusedLiveFrame("phoneID", true);
+test("a window with sends but no frames back is written, so a missing echo shows", () => {
+    let minted = 0;
+    const { diagnostics, advance } = clocked(1_000_000, { mintedSinceStart: () => minted });
+    minted = 2;
     advance(HOUR);
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; live=0; sweep=0; backfill=0; refused=1 fromMe=1 phoneID=1"
+        "rcs-diagnostic: own message frames; window=60m; minted=2; live=0; sweep=0; backfill=0; refused=0"
     );
 });
 
-test("a clock set back starts a new window instead of reporting early", () => {
+test("refused frames of our own, or that may have been ours, are written on their own", () => {
+    const own = clocked();
+    own.diagnostics.recordRefusedLiveFrame("phoneID", OWN);
+    own.advance(HOUR);
+    assert.equal(
+        own.diagnostics.takeSummary(),
+        "rcs-diagnostic: own message frames; window=60m; minted=0; live=0; sweep=0; backfill=0; " +
+            "refused=1 fromMe=1 fromMeShort=0 phoneID=1/1"
+    );
+
+    for (const reason of ["record", "senderIsMe", "error"] as const) {
+        const unknown = clocked();
+        unknown.diagnostics.recordRefusedLiveFrame(reason, { senderIsMe: "maybe", tmpID: undefined });
+        unknown.advance(HOUR);
+        assert.match(
+            unknown.diagnostics.takeSummary() ?? "",
+            new RegExp(`; refused=1 fromMe=0 fromMeShort=0 ${reason}=1/0$`)
+        );
+    }
+});
+
+test("every refusal reason has its own name in the line", () => {
+    const { diagnostics, advance } = clocked();
+    for (const reason of RCS_LIVE_FRAME_REFUSALS) diagnostics.recordRefusedLiveFrame(reason, OWN);
+    advance(HOUR);
+    const summary = diagnostics.takeSummary() ?? "";
+    assert.equal(RCS_LIVE_FRAME_REFUSALS.length, 19);
+    for (const reason of RCS_LIVE_FRAME_REFUSALS) assert.ok(summary.includes(` ${reason}=1/1`), reason);
+    assert.ok(
+        summary.endsWith(
+            `; refused=19 fromMe=19 fromMeShort=0 ${RCS_LIVE_FRAME_REFUSALS.map(reason => `${reason}=1/1`).join(" ")}`
+        )
+    );
+});
+
+test("a clock set back drops the counts and starts a full new window", () => {
     let now = 10 * HOUR;
     const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
-    diagnostics.recordOwnFrame("live", { shape: "none", phoneId: true, linked: false });
+    diagnostics.recordOwnFrame("live", { shape: "none", isOld: false, linked: false });
     now = HOUR;
     assert.equal(diagnostics.takeSummary(), undefined);
-    now = 2 * HOUR - 1;
-    assert.equal(diagnostics.takeSummary(), undefined, "the new window is a full hour");
     now = 2 * HOUR;
-    assert.match(diagnostics.takeSummary() ?? "", /; live=1 none=1 /);
+    assert.equal(diagnostics.takeSummary(), undefined, "the count from before the change was dropped");
+    diagnostics.recordOwnFrame("live", { shape: "envelope", isOld: false, linked: true });
+    now = 3 * HOUR - 1;
+    assert.equal(diagnostics.takeSummary(), undefined, "the new window is a full hour");
+    now = 3 * HOUR;
+    assert.match(
+        diagnostics.takeSummary() ?? "",
+        /; live=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=1 /
+    );
 });
 
 test("counts stop at a bounded maximum", () => {
     let now = 0;
-    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now, countMax: 3 });
+    let minted = 0;
+    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now, countMax: 3, mintedSinceStart: () => minted });
     for (let i = 0; i < 5; i++) {
-        diagnostics.recordOwnFrame("live", { shape: "none", phoneId: true, linked: true });
-        diagnostics.recordRefusedLiveFrame("text", true);
+        diagnostics.recordOwnFrame("live", { shape: "none", isOld: true, linked: true });
+        diagnostics.recordRefusedLiveFrame("text", { senderIsMe: true, tmpID: "tmp_000000000003" });
     }
+    minted = 9;
     now = HOUR;
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; " +
-            "live=3 none=3 short-resolved=0 short-unknown=0 envelope=0 other=0 phoneID=3 linked=3; " +
-            "sweep=0; backfill=0; refused=3 fromMe=3 text=3"
+        "rcs-diagnostic: own message frames; window=60m; minted=3; " +
+            "live=3 none=3 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 isOld=3 linked=3; " +
+            "sweep=0; backfill=0; refused=3 fromMe=3 fromMeShort=3 text=3/3"
     );
 });
+
+test("a minted count that cannot be read counts as none", () => {
+    const { diagnostics, advance } = clocked(1_000_000, {
+        mintedSinceStart: () => {
+            throw new Error("cache closed");
+        }
+    });
+    diagnostics.recordOwnFrame("live", { shape: "none", isOld: false, linked: false });
+    advance(HOUR);
+    assert.match(diagnostics.takeSummary() ?? "", /; minted=0; live=1 /);
+});
+
+function fakeCache(over: Partial<RcsOwnFrameCacheReads> & { reads?: string[] } = {}): RcsOwnFrameCacheReads {
+    const reads = over.reads ?? [];
+    return {
+        resolveOutboundTmpId:
+            over.resolveOutboundTmpId ??
+            (() => {
+                reads.push("resolve");
+                return undefined;
+            }),
+        wasOutboundTmpIdMinted:
+            over.wasOutboundTmpIdMinted ??
+            (() => {
+                reads.push("minted");
+                return false;
+            }),
+        getOutboundAttempt:
+            over.getOutboundAttempt ??
+            (() => {
+                reads.push("attempt");
+                return undefined;
+            })
+    };
+}
 
 test("counting a stored frame never throws into ingestion, and reads nothing without a counter", () => {
     const frame = { messageID: "m1", conversationID: "c1", tmpID: "tmp_000000000001", phoneID: "phone-A" };
     const reads: string[] = [];
-    const cache = {
-        resolveOutboundTmpId: () => {
-            reads.push("resolve");
-            return "resolved";
-        },
+    const cache = fakeCache({
+        reads,
         getOutboundAttempt: () => {
             reads.push("attempt");
             throw new Error("database closed");
         }
-    };
+    });
     recordStoredOwnFrame(undefined, "live", cache, frame, "epoch");
     assert.deepEqual(reads, [], "no counter, no reads");
 
     let now = 0;
     const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
     assert.doesNotThrow(() => recordStoredOwnFrame(diagnostics, "live", cache, frame, "epoch"));
-    assert.deepEqual(reads, ["resolve", "attempt"]);
+    assert.deepEqual(reads, ["attempt"]);
     now = HOUR;
     assert.equal(diagnostics.takeSummary(), undefined, "a frame whose reads failed is not counted");
+});
+
+test("a stored frame counts as linked only when the exact attempt the app receives is stored", () => {
+    const exact = parseRcsAttemptCorrelation(
+        createRcsAttemptCorrelation("temp-exact", "22222222-2222-4222-8222-222222222222", 3).wireTmpId
+    );
+    const noGeneration = parseRcsAttemptCorrelation(
+        createRcsAttemptCorrelation("temp-v1", "22222222-2222-4222-8222-222222222222").wireTmpId
+    );
+    assert.ok(exact?.clientAttemptGeneration !== undefined && noGeneration?.attemptGuid !== undefined);
+    let now = 0;
+    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
+    for (const stored of [exact, noGeneration, { tempGuid: "temp-legacy" }, undefined]) {
+        recordStoredOwnFrame(
+            diagnostics,
+            "sweep",
+            fakeCache({ getOutboundAttempt: () => stored }),
+            { messageID: "m", conversationID: "c", phoneID: "phone-A" },
+            "epoch"
+        );
+    }
+    now = HOUR;
+    assert.match(diagnostics.takeSummary() ?? "", /; sweep=4 none=4 .* linked=1; /);
+});
+
+test("the live path's own lookup is reused, and the minted check runs only for an unresolved short id", () => {
+    const reads: string[] = [];
+    const cache = fakeCache({
+        reads,
+        wasOutboundTmpIdMinted: () => {
+            reads.push("minted");
+            return true;
+        }
+    });
+    const frame = { conversationID: "c1", tmpID: "tmp_000000000004" };
+    assert.equal(ownFrameTmpIdShape(cache, frame, "epoch", { wire: "resolved-envelope" }), "short-resolved");
+    assert.deepEqual(reads, [], "no second lookup");
+    assert.equal(ownFrameTmpIdShape(cache, frame, "epoch", { wire: undefined }), "short-minted-unmatched");
+    assert.deepEqual(reads, ["minted"]);
+    assert.equal(ownFrameTmpIdShape(cache, frame, "epoch"), "short-minted-unmatched");
+    assert.deepEqual(reads, ["minted", "resolve", "minted"], "without the caller's lookup it happens here");
 });

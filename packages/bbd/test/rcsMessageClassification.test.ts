@@ -156,9 +156,26 @@ test("the message boundary names the first field that refused a frame, and nothi
         isOld: false,
         attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" }]
     };
+    // Exactly what 2.0.31's classifyRcsSidecarMessageCore returned for this frame.
     const accepted = classifyRcsSidecarMessageCoreWithReason(valid);
-    assert.equal(accepted.refusal, undefined);
-    assert.deepEqual(accepted.core, classifyRcsSidecarMessageCore(valid));
+    assert.deepEqual(accepted, {
+        core: {
+            messageID: "m1",
+            conversationID: "c1",
+            sender: "me",
+            senderIsMe: true,
+            text: "hi",
+            timestampMs: 1,
+            type: "RCS",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE",
+            tmpID: "tmp_000000000001",
+            phoneID: "phone-A",
+            isOld: false,
+            attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" }]
+        }
+    });
+    assert.deepEqual(classifyRcsSidecarMessageCore(valid), accepted.core);
 
     const cases: Array<[Record<string, unknown> | unknown, string]> = [
         [null, "record"],
@@ -192,6 +209,8 @@ test("the message boundary names the first field that refused a frame, and nothi
         assert.equal(result.refusal, field);
         assert.equal(classifyRcsSidecarMessageCore(frame), undefined, field);
     }
+    // A proxy is refused by the record check before any of its traps run. The `error` reason is a
+    // safety net for a throw inside the checks; no known input reaches it.
     const throwing = new Proxy(
         {},
         {

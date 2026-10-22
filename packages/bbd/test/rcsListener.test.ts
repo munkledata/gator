@@ -4012,6 +4012,8 @@ test("RcsListener: our own frames log only the shape of their tmp id", async () 
             outbound("out-none"),
             outbound("out-ours", "tmp_000000000077"),
             outbound("out-theirs", "tmp_000000000078"),
+            // Minted here, but for another conversation.
+            outbound("out-elsewhere", "tmp_000000000079"),
             outbound("out-envelope", envelope),
             outbound("out-other", "legacy-temp-shape")
         ],
@@ -4023,6 +4025,10 @@ test("RcsListener: our own frames log only the shape of their tmp id", async () 
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
                 () => "tmp_000000000077"
             );
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv2", correlation: envelope },
+                () => "tmp_000000000079"
+            );
         }
     );
     try {
@@ -4030,9 +4036,16 @@ test("RcsListener: our own frames log only the shape of their tmp id", async () 
         const shapes = capture.entries
             .map(entry => /; tmpIdShape=([a-z-]+)$/.exec(entry.message)?.[1])
             .filter((shape): shape is string => shape !== undefined);
-        assert.deepEqual(shapes, ["none", "short-resolved", "short-unknown", "envelope", "other"]);
+        assert.deepEqual(shapes, [
+            "none",
+            "short-resolved",
+            "short-foreign",
+            "short-minted-unmatched",
+            "envelope",
+            "other"
+        ]);
         const retained = capture.entries.map(entry => entry.message).join("\n");
-        for (const id of ["tmp_000000000077", "tmp_000000000078", envelope, "legacy-temp-shape"]) {
+        for (const id of ["tmp_000000000077", "tmp_000000000078", "tmp_000000000079", envelope, "legacy-temp-shape"]) {
             assert.equal(retained.includes(id), false, "the tmp id itself never reaches the log");
         }
     } finally {
@@ -4114,26 +4127,14 @@ test("RcsListener: learning a send's exact attempt later is fanned out to the ap
     }
 });
 
-/** Adds up the counts of every own-frame summary line (a zero window reports at each line). */
-function sumOwnFrameSummaries(lines: string[]): Record<string, number> {
-    const totals: Record<string, number> = {};
-    for (const line of lines) {
-        for (const section of line.split("; ").slice(2)) {
-            const [head, ...rest] = section.split(" ");
-            const [group, count] = head!.split("=");
-            totals[group!] = (totals[group!] ?? 0) + Number(count);
-            for (const pair of rest) {
-                const [key, value] = pair.split("=");
-                totals[`${group}.${key}`] = (totals[`${group}.${key}`] ?? 0) + Number(value);
-            }
-        }
-    }
-    return totals;
-}
-
 test("RcsListener: our own live frames and refused frames are counted, and the summary is a warning with no ids", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-own-frame-diagnostics-"));
     const envelope = createRcsAttemptCorrelation("temp-diag", "56565656-5656-4565-8565-565656565656", 1).wireTmpId;
+    const elsewhere = createRcsAttemptCorrelation(
+        "temp-elsewhere",
+        "57575757-5757-4575-8575-575757575757",
+        1
+    ).wireTmpId;
     const capture = makeRcsLogCapture();
     const own = (messageID: string, tmpID?: string) =>
         msgLine({
@@ -4145,23 +4146,48 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
             statusRaw: "OUTGOING_COMPLETE",
             ...(tmpID === undefined ? {} : { tmpID })
         });
-    const h = runFixture(
+    // The window ends once the last frame is stored, so the heartbeat after it writes one summary
+    // holding everything (other people's refused frames are only written alongside ours).
+    let h: ReturnType<typeof runFixture> | undefined;
+    const HOUR_MS = 60 * 60_000;
+    const diagnostics = new RcsOwnFrameDiagnostics({
+        now: () => (h?.cache.getMessage("out-diag-last") ? HOUR_MS : 0)
+    });
+    h = runFixture(
         [
             own("out-diag-1", "tmp_000000000061"),
             own("out-diag-2"),
-            // Ours, but the frame came without a phone id.
+            // Minted by this server, but for another conversation.
+            own("out-diag-4", "tmp_000000000064"),
+            // A short id this server never minted.
+            own("out-diag-5", "tmp_000000000065"),
+            // Ours, carrying a short id, but without the phone id the identity check requires.
             msgLine({
                 messageID: "out-diag-3",
                 senderIsMe: true,
                 sender: "me",
                 status: "sent",
-                statusRaw: "OUTGOING_COMPLETE"
+                statusRaw: "OUTGOING_COMPLETE",
+                tmpID: "tmp_000000000063"
             }),
             // Someone else's message is stored but never counted.
-            msgLine({ messageID: "in-diag" }),
-            msgLine({ messageID: "bad-status", senderIsMe: true, sender: "me", status: "queued" }),
-            msgLine({ messageID: "other-epoch", providerEpoch: `gpe1_${"B".repeat(42)}A` }),
-            msgLine({ messageID: "bad-reactions", senderIsMe: true, sender: "me", reactions: "none" }),
+            msgLine({ messageID: "in-diag", phoneID: "test-phone" }),
+            msgLine({
+                messageID: "bad-status",
+                senderIsMe: true,
+                sender: "me",
+                status: "queued",
+                phoneID: "test-phone"
+            }),
+            msgLine({ messageID: "other-epoch", phoneID: "test-phone", providerEpoch: `gpe1_${"B".repeat(42)}A` }),
+            msgLine({
+                messageID: "bad-reactions",
+                senderIsMe: true,
+                sender: "me",
+                reactions: "none",
+                phoneID: "test-phone"
+            }),
+            own("out-diag-last"),
             JSON.stringify({ kind: "heartbeat", timestampMs: 3000 })
         ],
         dir,
@@ -4172,44 +4198,59 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
                 () => "tmp_000000000061"
             );
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv2", correlation: elsewhere },
+                () => "tmp_000000000064"
+            );
         },
         true,
-        { ownFrameDiagnostics: new RcsOwnFrameDiagnostics({ windowMs: 0 }) }
+        {
+            ownFrameDiagnostics: diagnostics,
+            // Production's rule: only the verified phone's frames are stored.
+            acceptsIdentity: (phoneId, providerEpoch) => phoneId === "test-phone" && providerEpoch === PROVIDER_EPOCH
+        }
     );
     try {
-        const summaries = () =>
-            capture.entries.filter(entry => entry.message.startsWith("rcs-diagnostic: own message frames;"));
-        await waitFor(() => (sumOwnFrameSummaries(summaries().map(e => e.message))["refused"] ?? 0) === 3);
-        assert.ok(
-            summaries().every(entry => entry.level === "warn"),
-            "written where production keeps it"
+        const diagnosticEntries = () => capture.entries.filter(entry => entry.message.startsWith("rcs-diagnostic:"));
+        await waitFor(() => diagnosticEntries().length === 2);
+        assert.deepEqual(
+            diagnosticEntries().map(entry => entry.message),
+            [
+                "rcs-diagnostic: own message frames armed; window=60m",
+                "rcs-diagnostic: own message frames; window=60m; minted=0; " +
+                    "live=5 none=2 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 isOld=0 linked=1; " +
+                    "sweep=0; backfill=0; " +
+                    "refused=4 fromMe=3 fromMeShort=1 reactions=1/1 status=1/1 identity=2/1"
+            ]
         );
-        const totals = sumOwnFrameSummaries(summaries().map(entry => entry.message));
         assert.equal(h.cache.getMessage("in-diag")?.senderIsMe, false, "the incoming message was stored");
-        assert.equal(totals["live"], 3);
-        assert.equal(totals["live.short-resolved"], 1);
-        assert.equal(totals["live.none"], 2);
-        assert.equal(totals["live.phoneID"], 2);
-        assert.equal(totals["live.linked"], 1, "the resolved short id linked its send");
-        assert.equal(totals["refused.fromMe"], 2);
-        assert.equal(totals["refused.status"], 1);
-        assert.equal(totals["refused.identity"], 1);
-        assert.equal(totals["refused.reactions"], 1);
-        const logged = summaries()
+
+        // The same rules as every reviewed listener log line.
+        assert.deepEqual(capture.childBindings, []);
+        for (const entry of diagnosticEntries()) {
+            assert.equal(entry.level, "warn", "written where production keeps it");
+            assert.deepEqual(entry.args, []);
+            assert.doesNotMatch(entry.message, /[\r\n]/);
+        }
+        const logged = diagnosticEntries()
             .map(entry => entry.message)
             .join("\n");
         for (const secret of [
+            ...RCS_PRIVATE_LOG_CANARIES,
             "out-diag",
             "in-diag",
-            "tmp_000000000061",
+            "tmp_0000000000",
             "test-phone",
             "conv1",
+            "conv2",
             "temp-diag",
             envelope,
+            elsewhere,
+            "+15551234567",
             "hello",
             "me;"
         ]) {
-            assert.equal(logged.includes(secret), false, `the summary never carries ${secret}`);
+            assert.equal(logged.includes(secret), false, `the diagnostic never carries ${secret}`);
         }
     } finally {
         await h.stop();
@@ -4217,7 +4258,45 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
     }
 });
 
-test("RcsListener: our own messages in a history page are counted as backfill", async () => {
+test("RcsListener: a logger that throws on the diagnostic never costs the stream line it was written on", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-own-frame-throwing-logger-"));
+    const capture = makeRcsLogCapture();
+    const logger: Logger = {
+        ...capture.logger,
+        warn: (message, ...args) => {
+            if (message.startsWith("rcs-diagnostic:")) throw new Error("log sink failed");
+            capture.logger.warn(message, ...args);
+        }
+    };
+    const own = (messageID: string) =>
+        msgLine({
+            messageID,
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "test-phone",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE"
+        });
+    // With a zero window the summary of the first frame is written on the second frame's line.
+    const h = runFixture(
+        [own("out-before"), own("out-on-the-summary-line")],
+        dir,
+        logger,
+        cache => cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH),
+        true,
+        { ownFrameDiagnostics: new RcsOwnFrameDiagnostics({ windowMs: 0 }) }
+    );
+    try {
+        await waitFor(() => h.cache.getMessage("out-on-the-summary-line") !== undefined);
+        assert.ok(h.cache.getMessage("out-before"));
+        assert.ok(h.cache.getMessage("out-on-the-summary-line"), "the frame on the failed summary's line was stored");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: our own messages in a history page are counted as backfill, linked when their short id resolves", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-own-frame-backfill-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const diagnostics = new RcsOwnFrameDiagnostics({ windowMs: 0 });
@@ -4232,17 +4311,21 @@ test("RcsListener: our own messages in a history page are counted as backfill", 
         lastMessageTimestampMs: 1,
         unread: false
     };
-    const page = [
+    const ownInHistory = (messageID: string, tmpID?: string) =>
         JSON.parse(
             msgLine({
-                messageID: "history-own",
+                messageID,
                 conversationID: "history-conv",
                 senderIsMe: true,
                 sender: "me",
                 status: "sent",
-                statusRaw: "OUTGOING_COMPLETE"
+                statusRaw: "OUTGOING_COMPLETE",
+                ...(tmpID === undefined ? {} : { tmpID })
             })
-        ),
+        );
+    const page = [
+        ownInHistory("history-own"),
+        ownInHistory("history-own-short", "tmp_000000000071"),
         JSON.parse(msgLine({ messageID: "history-in", conversationID: "history-conv" }))
     ];
     let eventCalls = 0;
@@ -4273,12 +4356,22 @@ test("RcsListener: our own messages in a history page are counted as backfill", 
     });
     try {
         cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+        cache.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "history-conv",
+                correlation: createRcsAttemptCorrelation("temp-history", "58585858-5858-4585-8585-585858585858", 1)
+                    .wireTmpId
+            },
+            () => "tmp_000000000071"
+        );
         listener.start();
         await waitFor(() => cache.getCursor("history-conv")?.backfilledComplete === true, 3_000);
         assert.equal(
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
-            "rcs-diagnostic: own message frames; live=0; sweep=0; " +
-                "backfill=1 none=1 short-resolved=0 short-unknown=0 envelope=0 other=0 phoneID=1 linked=0; refused=0"
+            "rcs-diagnostic: own message frames; minted=0; live=0; sweep=0; " +
+                "backfill=2 none=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 isOld=0 linked=1; " +
+                "refused=0"
         );
     } finally {
         await listener.stop();

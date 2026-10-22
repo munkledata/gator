@@ -3868,3 +3868,37 @@ test("rcs.db gets the short tmp id table and its index, in a new file and in an 
     }
 });
 
+test("the own-frame diagnostic can tell a short tmp id minted here from one that never was, and counts mints", () => {
+    withBoundStore((store, dbPath) => {
+        const correlation = createRcsAttemptCorrelation("temp-minted", SHORT_ATTEMPT, 1).wireTmpId;
+        assert.equal(store.shortTmpIdsMinted, 0);
+        const tmpId = store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation });
+        assert.ok(isRcsShortTmpId(tmpId));
+        assert.equal(store.shortTmpIdsMinted, 1);
+        assert.equal(
+            store.mintOutboundTmpId({
+                providerEpoch: REPLACEMENT_PROVIDER_EPOCH,
+                conversationId: "conv1",
+                correlation
+            }),
+            undefined
+        );
+        assert.equal(store.shortTmpIdsMinted, 1, "a send that kept no short id is not counted");
+
+        assert.equal(
+            store.resolveOutboundTmpId(tmpId, "conv2"),
+            undefined,
+            "it does not resolve in another conversation"
+        );
+        assert.equal(store.wasOutboundTmpIdMinted(tmpId), true, "but it was minted here");
+        assert.equal(store.wasOutboundTmpIdMinted("tmp_000000000099"), false);
+        assert.equal(store.wasOutboundTmpIdMinted("not-a-short-id"), false);
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
+        } finally {
+            raw.close();
+        }
+        assert.equal(store.wasOutboundTmpIdMinted(tmpId), false, "a table that cannot be read counts as not minted");
+    });
+});

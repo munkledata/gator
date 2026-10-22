@@ -331,24 +331,56 @@ retention bounds, so an exceptionally late status after its row is pruned falls 
 socket/webhook event rather than risking cross-attempt FCM deduplication. Short `tmpID` rows follow
 the same age and count bounds and are cleared on unpair or a new pairing. A paired phone must also
 prove that Google echoes the short `tmpID` for text and media, and that the matching FCM error reaches
-the app: each of our own frames logs `tmpIdShape=none|short-resolved|short-unknown|envelope|other`
-(never the id). `short-resolved` is a short id this server minted, `short-unknown` one it did not
-(for example a send made on the phone itself), so a phone session can count how often the echo of
-our own sends comes back. That is an info line, and production keeps only warnings and errors, so
-production instead gets at most one id-free warning an hour, written only when there was anything to
-count: `rcs-diagnostic: own message frames; window=<minutes>m; live=<n> none=… short-resolved=…
-short-unknown=… envelope=… other=… phoneID=… linked=…; sweep=…; backfill=…; refused=<n> fromMe=…
-<field>=…`. Per source (live event, reconcile sweep, history backfill) it counts our own frames, the
-shape of the tmpID they carried, how many came with a phone id, and how many have their exact attempt
-stored afterwards (`linked`); `refused` counts live message frames the listener dropped, how many of
-them were ours, and the first field that failed (`identity` is the phone and pairing check). `linked`
-counts frames whose message has its attempt stored by then, so later frames of a linked send count
-too. Read it this way: `none` alone is normal for later status updates, but own live frames that are
-never `short-resolved` or `envelope` mean Google did not echo our tmpID on any frame bbd stored;
-`short-resolved` or `envelope` frames while `linked` stays 0 mean bbd had the attempt but did not
-keep it (compare `phoneID`); `refused` with `fromMe` means some of our own frames were dropped before
-storage, and the field named after it says which check dropped them. Do not treat host mocks as that
-native/service evidence.
+the app: each live frame of our own that the cache stores logs
+`tmpIdShape=none|short-resolved|short-minted-unmatched|short-foreign|envelope|other` (never the id),
+so a phone session can count how often the echo of our own sends comes back. That is an info line,
+which production does not keep; production gets the hourly warning described next. Do not treat host
+mocks as that native/service evidence.
+
+### Own-frame diagnostic (temporary, from 2.0.32)
+
+Production keeps only warnings and errors, and over 7 days it stored no outbound correlation for any
+of our own messages (0 of 63). To find out why, bbd writes one id-free warning when the listener
+starts, `rcs-diagnostic: own message frames armed; window=60m`, and then at most one an hour:
+
+`rcs-diagnostic: own message frames; window=<minutes>m; minted=<n>; live=<n> none=… short-resolved=…
+short-minted-unmatched=… short-foreign=… envelope=… other=… isOld=… linked=…; sweep=…; backfill=…;
+refused=<n> fromMe=… fromMeShort=… <reason>=<all>/<ours> …`
+
+- `minted` is how many sends got a short tmpID in the window: the denominator.
+- Per source (live event, reconcile sweep, history backfill) it counts the frames of our own messages
+  that bbd stored, by the shape of their tmpID: none; `short-resolved` (a short id this server minted,
+  matched in this conversation and pairing); `short-minted-unmatched` (minted here, but not matched in
+  this conversation and pairing); `short-foreign` (no row for that id: made elsewhere, such as on the
+  phone, or pruned, or unreadable); the long `envelope`; or `other`. `isOld` counts history replays.
+  `linked` counts frames whose message has the exact attempt the app receives stored by then, so later
+  frames of a linked send count too. Sweep frames include re-reads of messages bbd already holds.
+- `refused` counts live message frames the listener dropped, `fromMe` how many were ours, and
+  `fromMeShort` how many of ours carried a short tmpID. Each `<reason>=<all>/<ours>` names the first
+  field that failed, or `reactions`, or `identity` (the phone and pairing check: an own frame without
+  the paired phone's id lands here).
+- The line is written only for an hour holding a send, one of our frames, or a refused frame that may
+  have been ours. No line in an hour after `armed` means nothing like that happened. `sweep=0` for more
+  than a day means the reconciler is not counting.
+
+Read it with at least one send from the app in the window (`minted` above 0):
+
+- Own live frames that are never `short-resolved` or `envelope`, mostly `none`: Google does not echo
+  our tmpID on the frames bbd stores (`none` alone is normal for later status updates).
+- `short-minted-unmatched`: our id came back, but in another conversation id or pairing, so bbd's
+  lookup is what loses the link.
+- `short-foreign` for sends made from the app: the id came back changed, by the helper or Google.
+- `refused` with `fromMe`, and especially `fromMeShort`: our echo frames are dropped before storage;
+  the reason names the check.
+- `short-resolved` frames are `linked` whenever the send named its exact attempt, as the app's sends
+  do, since bbd stores every attempt it can resolve.
+
+Remove it once a production line has shown which case applies and the release that fixes that cause
+has shipped, or after two weeks of lines, whichever comes first. Delete
+`packages/bbd/src/rcs/rcsOwnFrameDiagnostics.ts` and its test, the `ownFrameDiagnostics` fields and
+their call sites in `RcsListener.ts`, `RcsReconciler.ts` and `composeRcsControlRuntime.ts`,
+`RcsCacheStore.wasOutboundTmpIdMinted` and `shortTmpIdsMinted`, and this section. Keep
+`classifyRcsSidecarMessageCoreWithReason` only if something else uses it by then.
 
 ### Recovering idempotency capacity
 

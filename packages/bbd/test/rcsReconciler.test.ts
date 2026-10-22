@@ -14,6 +14,7 @@ import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { EventBus } from "../src/core/bus";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
+import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
@@ -577,34 +578,44 @@ test("THE ACCEPTANCE CASE: a conversation with a live snippet and zero stored me
     }
 });
 
-test("our own swept messages are counted as sweep frames, with their phone id and tmpID shape", async () => {
+test("our own swept messages are counted as sweep frames, linked when their short id resolves; expired ones are not", async () => {
     const diagnostics = new RcsOwnFrameDiagnostics({ windowMs: 0 });
+    let storeNow = 1_000;
+    const own = (id: string, over: Partial<RcsSidecarMessage> = {}) =>
+        message(id, "39", { senderIsMe: true, sender: "me", status: "sent", statusRaw: "OUTGOING_COMPLETE", ...over });
     const h = harness({
         routes: {
             "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("39", "749")],
             "folder=archive": [],
             "/conversations/39/messages": {
-                messages: [
-                    message("748", "39", {
-                        senderIsMe: true,
-                        sender: "me",
-                        status: "sent",
-                        statusRaw: "OUTGOING_COMPLETE"
-                    }),
-                    message("749", "39")
-                ]
+                messages: [own("747"), own("748", { tmpID: "tmp_000000000748" }), message("749", "39")]
             }
         },
-        ownFrameDiagnostics: diagnostics
+        ownFrameDiagnostics: diagnostics,
+        storeOptions: { now: () => storeNow, retentionMs: 100 }
     });
     try {
+        // 747 was stored before and removed by retention, so the sweep must not bring it back or count it.
+        h.store.upsertMessage(own("747"));
+        storeNow = 2_000;
+        assert.equal(h.store.runRetention().messagesRemoved, 1);
+        h.store.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "39",
+                correlation: createRcsAttemptCorrelation("temp-swept", "59595959-5959-4595-8595-595959595959", 1)
+                    .wireTmpId
+            },
+            () => "tmp_000000000748"
+        );
         await h.rec.tick();
+        assert.equal(h.store.getMessage("747"), undefined, "the expired message stays gone");
         assert.equal(h.store.countMessages("39"), 2);
         assert.equal(
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
-            "rcs-diagnostic: own message frames; live=0; " +
-                "sweep=1 none=1 short-resolved=0 short-unknown=0 envelope=0 other=0 phoneID=1 linked=0; " +
+            "rcs-diagnostic: own message frames; minted=0; live=0; " +
+                "sweep=1 none=0 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 isOld=0 linked=1; " +
                 "backfill=0; refused=0"
         );
     } finally {

@@ -68,7 +68,9 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
     };
 
     // One set of counts for live, sweep and history frames; the listener writes the summary.
-    const ownFrameDiagnostics = new RcsOwnFrameDiagnostics();
+    const ownFrameDiagnostics = new RcsOwnFrameDiagnostics({
+        mintedSinceStart: () => options.cache.shortTmpIdsMinted
+    });
     const listener = new RcsListener({
         source: options.sidecar,
         enabled: options.enabled,
