@@ -5,7 +5,7 @@ import net from "node:net";
 import path from "node:path";
 import { test } from "node:test";
 import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
-import { Supervisor } from "../src/core/lifecycle";
+import { LifecycleShutdownIncompleteError, Supervisor } from "../src/core/lifecycle";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { HelperLaunchMaterial, HelperProcessRunner } from "../src/host-platform/HelperInjector";
 import {
@@ -621,6 +621,76 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
             } finally {
                 await supervisor.stop();
                 await new Promise<void>(resolve => leftover.close(() => resolve()));
+                fs.rmSync(root, { recursive: true, force: true });
+            }
+        });
+    }
+});
+
+test("a strict stop clears the Messages socket and its receipt, or fails", async t => {
+    // A privacy erase starts only after a strict stop succeeds, and the erase itself never deletes
+    // the shared helper socket. So the helper's own stop must remove its socket and receipt, or fail.
+    for (const ending of ["own socket", "unreadable receipt"] as const) {
+        await t.test(ending, async () => {
+            const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-pa-strict-"));
+            const helperPath = path.join(root, "MessagesHelper.dylib");
+            fs.writeFileSync(helperPath, "reviewed Messages helper bytes");
+            const socketPath = path.join(root, "Messages", "bb-pa.sock");
+            const receiptPath = path.join(root, "receipts", "messages.json");
+            const faceTimeReceiptPath = path.join(root, "receipts", "facetime.json");
+            const runner: HelperProcessRunner = {
+                resolveAppBinary: appName => `/System/Applications/${appName}.app/Contents/MacOS/${appName}`,
+                killApp: async () => undefined,
+                hideApp: async () => undefined,
+                // The fake app keeps running until shutdown aborts it.
+                spawnInjected: (_binaryPath, _launch, signal) =>
+                    new Promise<void>(resolve => {
+                        if (signal?.aborted) resolve();
+                        else signal?.addEventListener("abort", () => resolve(), { once: true });
+                    })
+            };
+            const runtime = composePrivateApiRuntime({
+                messagesContainer: path.join(root, "Messages"),
+                faceTimeContainer: path.join(root, "FaceTime"),
+                privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
+                attachmentStager: new FakeAttachmentStager(),
+                verifiedMessagesHelper: {
+                    path: helperPath,
+                    sha256: createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex")
+                },
+                helperProcessRunner: runner,
+                logger: silent
+            });
+            // The real backend's supervised order for the helper services.
+            const supervisor = new Supervisor(
+                [
+                    runtime.services.messagesTransport,
+                    runtime.services.faceTimeNarrowTransport,
+                    runtime.services.injector
+                ],
+                silent
+            );
+
+            try {
+                const started = await supervisor.start();
+                if (!started.ok) assert.fail(`the helper services did not start: ${started.error.name}`);
+                assert.equal(fs.lstatSync(socketPath).isSocket(), true);
+                assert.equal(fs.existsSync(receiptPath), true);
+                assert.equal(fs.existsSync(faceTimeReceiptPath), false, "no FaceTime listener runs, so no receipt");
+
+                if (ending === "own socket") {
+                    await supervisor.stopStrict();
+                    assert.equal(fs.existsSync(socketPath), false, "the stop removes Gator's own socket");
+                    assert.equal(fs.existsSync(receiptPath), false, "and then its receipt");
+                } else {
+                    // Gator reads back only an owner-only receipt, so this stop cannot finish its cleanup.
+                    fs.chmodSync(receiptPath, 0o644);
+                    await assert.rejects(supervisor.stopStrict(), LifecycleShutdownIncompleteError);
+                    assert.equal(fs.existsSync(receiptPath), true, "the receipt stays, so no erase would start");
+                }
+                assert.equal(fs.existsSync(faceTimeReceiptPath), false);
+            } finally {
+                await supervisor.stop();
                 fs.rmSync(root, { recursive: true, force: true });
             }
         });
