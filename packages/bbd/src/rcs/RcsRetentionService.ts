@@ -1,4 +1,5 @@
 import type { HealthStatus } from "../core/lifecycle";
+import type { Logger } from "../core/logger";
 
 export interface RcsRetentionTarget {
     runRetention(): unknown;
@@ -16,6 +17,8 @@ export interface RcsRetentionServiceOptions {
     intervalMs?: number;
     /** Injectable timer seam for deterministic lifecycle tests. */
     scheduler?: RcsRetentionScheduler;
+    /** Says why metadata retention is degraded when a newer table's prune was skipped; counts only. */
+    logger: Pick<Logger, "warn">;
 }
 
 const DEFAULT_INTERVAL_MS = 60 * 60_000;
@@ -49,6 +52,7 @@ export class RcsRetentionService {
     #phase: RcsRetentionPhase = "new";
     #databaseOutcome: RcsRetentionOutcome = "unknown";
     #mediaOutcome: RcsRetentionOutcome = "unknown";
+    #skippingOptionalTables = false;
 
     constructor(options: RcsRetentionServiceOptions) {
         this.#options = options;
@@ -87,17 +91,43 @@ export class RcsRetentionService {
     }
 
     runOnce(): void {
+        let databaseResult: unknown;
         try {
-            this.#databaseOutcome = databaseRetentionOutcome(this.#options.database.runRetention());
+            databaseResult = this.#options.database.runRetention();
+            this.#databaseOutcome = databaseRetentionOutcome(databaseResult);
         } catch {
             this.#databaseOutcome = "failed";
             // Metadata retention is best-effort; media cleanup still gets its turn.
         }
+        this.#reportOptionalTables(databaseResult);
         try {
             this.#mediaOutcome = mediaRetentionOutcome(this.#options.media.runRetention());
         } catch {
             this.#mediaOutcome = "failed";
             // Decrypted-media retention is best-effort and retries on the next interval.
+        }
+    }
+
+    /**
+     * One warning when a metadata pass first skips a newer table's prune, and one when a clean pass
+     * follows, since the health row alone cannot say why it is degraded. Logging never stops
+     * retention.
+     */
+    #reportOptionalTables(result: unknown): void {
+        const skipped = skippedOptionalTables(result);
+        let line: string | undefined;
+        if (skipped > 0 && !this.#skippingOptionalTables) {
+            this.#skippingOptionalTables = true;
+            line = `rcs retention: a newer table could not be pruned; skipped=${skipped}`;
+        } else if (skipped === 0 && this.#skippingOptionalTables && this.#databaseOutcome === "clean") {
+            this.#skippingOptionalTables = false;
+            line = "rcs retention: newer tables are pruned again";
+        }
+        if (line === undefined) return;
+        try {
+            this.#options.logger.warn(line);
+        } catch {
+            // A logging failure must not stop retention.
         }
     }
 
@@ -146,6 +176,13 @@ function databaseRetentionOutcome(result: unknown): RcsRetentionOutcome {
     if (outcome !== "clean") return outcome;
     const skipped = (result as { optionalTablesSkipped?: unknown }).optionalTablesSkipped;
     return skipped === undefined || skipped === 0 ? "clean" : "failed";
+}
+
+/** The newer-table steps a pass that otherwise succeeded had to skip; 0 for any other result. */
+function skippedOptionalTables(result: unknown): number {
+    if (failedFlagOutcome(result) !== "clean") return 0;
+    const skipped = (result as { optionalTablesSkipped?: unknown }).optionalTablesSkipped;
+    return typeof skipped === "number" && Number.isSafeInteger(skipped) && skipped > 0 ? skipped : 0;
 }
 
 function mediaRetentionOutcome(result: unknown): RcsRetentionOutcome {

@@ -203,8 +203,10 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
              -- and in what order this build first saw them, so a part whose media Google replaces
              -- is listed once, under the media id it was first seen with. Reads use only rows of
              -- the pairing the cache is bound to and media rows that still exist, which also covers
-             -- rows an older build left behind: an older Gator ignores this table and never clears
-             -- or prunes it.
+             -- rows an older build left behind: an older Gator ignores this table and never deletes
+             -- or prunes these rows in place, though its successful unpair or re-pair file swap drops
+             -- the whole table, which this build then recreates empty. Gator 2.0.33 and later write
+             -- these five columns, so keep them for rollback.
              CREATE TABLE IF NOT EXISTS rcs_attachment_parts (
                  message_id     TEXT    NOT NULL,
                  media_id       TEXT    NOT NULL,

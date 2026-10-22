@@ -23,7 +23,10 @@ export interface OperationRegistryCompositionOptions {
     repairSnapshotFence: RepairSnapshotFence;
     messageState?: MessageStateOperationDeps;
     statsOperations: readonly Operation[];
-    action: ActionOperationDeps;
+    // The RCS cache is required here, unlike in the operations' own deps: without it RCS text and
+    // new-chat sends would quietly use the long tmp id again, new chats would not be cached, and
+    // every test would still pass.
+    action: ActionOperationDeps & Required<Pick<ActionOperationDeps, "rcsCache">>;
     handle: HandleOperationDeps;
     icloud: IcloudOperationDeps;
     imessageAccount: IMessageAccountOperationDeps;

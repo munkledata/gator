@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { RcsCacheStore, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
+import { RcsCacheStore, reportSkippedClearTables, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
 import { createRcsAttemptCorrelation, isRcsShortTmpId } from "../src/rcs/rcsAttemptCorrelation";
 import {
     rcsAttachmentsTable,
@@ -2448,7 +2448,8 @@ test("RCS unpair cleanup clears every local metadata table and removes canaries 
             reactionsRemoved: 1,
             journalRowsRemoved: 1,
             cursorsRemoved: 1,
-            syncStatesRemoved: 1
+            syncStatesRemoved: 1,
+            optionalTablesSkipped: 0
         });
         assert.equal(store.getConversation("unpair-conv"), undefined);
         assert.equal(store.getMessage("unpair-message"), undefined);
@@ -2573,7 +2574,8 @@ test("RCS phone epoch reset cannot merge a new phone into retained identifier-sc
             reactionsRemoved: 1,
             journalRowsRemoved: 1,
             cursorsRemoved: 1,
-            syncStatesRemoved: 1
+            syncStatesRemoved: 1,
+            optionalTablesSkipped: 0
         });
         assert.equal(store.providerEpochDisposition("phone-B", PROVIDER_EPOCH), "current");
         assert.equal(store.providerEpochDisposition("phone-C", PROVIDER_EPOCH), "reset-required");
@@ -3734,6 +3736,8 @@ test("unpair and a new pairing forget every short tmp id", () => {
         });
         assert.ok(isRcsShortTmpId(tmpId));
         assert.equal(rowsOnDisk(), 1);
+        // Each clear ends in a file swap that alone empties the file, so these counts cannot check the
+        // DELETE; the failed-swap test below pins it.
         store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
         assert.equal(rowsOnDisk(), 0, "a new pairing forgets it");
         store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
@@ -3747,7 +3751,7 @@ test("unpair and a new pairing forget every short tmp id", () => {
         assert.ok(isRcsShortTmpId(again));
         assert.equal(rowsOnDisk(), 1);
         store.clearForUnpair();
-        // No pairing is bound now, so a lookup would find nothing anyway: count the rows instead.
+        // No pairing is bound now, so a lookup would find nothing anyway: count the rows (see above).
         assert.equal(rowsOnDisk(), 0, "an unpair forgets it");
         store.upsertMessage(msg({ messageID: "m2", tmpID: again, phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m2", "phone-A"), undefined);
@@ -4674,7 +4678,7 @@ test("a short tmp id an older build saved as the attempt is looked up on the nex
     });
 });
 
-test("sends that could not keep a short tmp id are counted in the cache's health, without ids", () => {
+test("sends that could not keep a short tmp id are counted for the own-frame line and the cache's health", () => {
     withBoundStore((store, dbPath) => {
         const correlation = createRcsAttemptCorrelation("temp-health", SHORT_ATTEMPT, 1).wireTmpId;
         const mint = (fixed?: string) =>
@@ -4690,6 +4694,7 @@ test("sends that could not keep a short tmp id are counted in the cache's health
         );
         assert.equal(mint("tmp_000000000011"), "tmp_000000000011");
         assert.equal(store.health().detail, "RCS cache database is open");
+        assert.equal(store.shortTmpIdFallbacks, 0);
         // Counted: a mint that only repeats a taken id, one that gives a malformed id, and a table
         // that cannot be written.
         assert.equal(mint("tmp_000000000011"), undefined);
@@ -4707,6 +4712,7 @@ test("sends that could not keep a short tmp id are counted in the cache's health
             health.detail,
             "RCS cache database is open; 3 RCS sends used the long tmp id because no short one could be kept"
         );
+        assert.equal(store.shortTmpIdFallbacks, 3, "the own-frame line reads the same count");
     });
 });
 
@@ -4724,16 +4730,46 @@ for (const table of ["rcs_outbound_tmp_ids", "rcs_attachment_parts"] as const) {
                 }
             };
             store.upsertMessage(msg());
+            assert.equal(store.getMessage("m1")?.text, "hi", "stored before the clear");
             dropTable();
-            assert.doesNotThrow(() => store.clearForProviderEpoch("phone-A", REPLACEMENT_PROVIDER_EPOCH));
+            const newPairing = store.clearForProviderEpoch("phone-A", REPLACEMENT_PROVIDER_EPOCH);
+            assert.equal(newPairing.optionalTablesSkipped, 1, "the table that could not be emptied is counted");
             assert.equal(store.getMessage("m1"), undefined);
             store.upsertMessage(msg({ messageID: "m2" }));
+            assert.equal(store.getMessage("m2")?.text, "hi", "stored before the unpair");
             dropTable();
-            assert.doesNotThrow(() => store.clearForUnpair());
+            assert.equal(store.clearForUnpair().optionalTablesSkipped, 1);
             assert.equal(store.getMessage("m2"), undefined);
         });
     });
 }
+
+test("a clear that skipped a newer table says so once, without ids, and a logging failure never fails it", () => {
+    withBoundStore((store, dbPath) => {
+        const warnings: string[] = [];
+        const logger = { warn: (line: string) => warnings.push(line) };
+        reportSkippedClearTables(
+            logger,
+            "new-pairing",
+            store.clearForProviderEpoch("phone-A", REPLACEMENT_PROVIDER_EPOCH)
+        );
+        assert.deepEqual(warnings, [], "a clear that skipped nothing says nothing");
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_attachment_parts");
+        } finally {
+            raw.close();
+        }
+        reportSkippedClearTables(logger, "unpair", store.clearForUnpair());
+        assert.deepEqual(warnings, ["rcs cache: a newer table could not be emptied; clear=unpair; skipped=1"]);
+        const throwing = {
+            warn() {
+                throw new Error("log sink failed");
+            }
+        };
+        assert.doesNotThrow(() => reportSkippedClearTables(throwing, "unpair", { optionalTablesSkipped: 1 }));
+    });
+});
 
 test("a failure that ends the clear's whole transaction surfaces, and nothing is cleared", () => {
     withBoundStore((store, dbPath) => {

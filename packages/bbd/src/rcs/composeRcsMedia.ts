@@ -41,7 +41,8 @@ export function composeRcsMedia(options: RcsMediaCompositionOptions): RcsMediaCo
     });
     const retentionService = new RcsRetentionService({
         database: options.cache,
-        media: mediaCache
+        media: mediaCache,
+        logger: options.logger
     });
     const service: Service = {
         name: "rcs-media-cache",

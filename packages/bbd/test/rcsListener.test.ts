@@ -4236,7 +4236,8 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
     const HOUR_MS = 60 * 60_000;
     const diagnostics = new RcsOwnFrameDiagnostics({
         now: () => (h?.cache.getMessage("out-diag-last") ? HOUR_MS : 0),
-        mintedSinceStart: () => h?.cache.shortTmpIdsMinted ?? 0
+        mintedSinceStart: () => h?.cache.shortTmpIdsMinted ?? 0,
+        fallbacksSinceStart: () => h?.cache.shortTmpIdFallbacks ?? 0
     });
     let resolveCalls = 0;
     h = runFixture(
@@ -4300,6 +4301,11 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv2", correlation: elsewhere },
                 () => "tmp_000000000064"
             );
+            // A send whose short id could not be kept goes out with the long tmp id.
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
+                () => "not-a-tmp-id"
+            );
             const resolve = cache.resolveOutboundTmpId.bind(cache);
             cache.resolveOutboundTmpId = (...args) => {
                 resolveCalls += 1;
@@ -4320,7 +4326,7 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
             diagnosticEntries().map(entry => entry.message),
             [
                 "rcs-diagnostic: own message frames armed; window=60m",
-                "rcs-diagnostic: own message frames; window=60m; minted=2; " +
+                "rcs-diagnostic: own message frames; window=60m; minted=2; fallbacks=1; " +
                     "live=6 none=3 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 replays=1 linked=1; " +
                     "sweep=0; backfill=0; " +
                     "refused=4 fromMe=3 fromMeShort=1 reactions=1/1 status=1/1 identity=2/1"
@@ -4522,7 +4528,7 @@ test("RcsListener: our own messages in a history page are counted as backfill, l
         await waitFor(() => cache.getCursor("history-conv")?.backfilledComplete === true, 3_000);
         assert.equal(
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
-            "rcs-diagnostic: own message frames; minted=0; live=0; sweep=0; " +
+            "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; sweep=0; " +
                 "backfill=2 none=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=1; " +
                 "refused=0"
         );

@@ -88,6 +88,28 @@ interface RefusalCounts {
     fromMe: number;
 }
 
+/** Options for {@link RcsOwnFrameDiagnostics}. Production passes both send counters. */
+export interface RcsOwnFrameDiagnosticsOptions {
+    now?: () => number;
+    windowMs?: number;
+    countMax?: number;
+    /** RCS sends since start that got a short tmpID (`minted=`). */
+    mintedSinceStart?: () => number;
+    /** RCS sends since start that used the long tmpID because no short one could be kept (`fallbacks=`). */
+    fallbacksSinceStart?: () => number;
+}
+
+/** The two send counters production reads from the RCS cache, each from its own getter. */
+export function rcsOwnFrameSendCounters(cache: {
+    readonly shortTmpIdsMinted: number;
+    readonly shortTmpIdFallbacks: number;
+}): Required<Pick<RcsOwnFrameDiagnosticsOptions, "mintedSinceStart" | "fallbacksSinceStart">> {
+    return {
+        mintedSinceStart: () => cache.shortTmpIdsMinted,
+        fallbacksSinceStart: () => cache.shortTmpIdFallbacks
+    };
+}
+
 function emptySourceCounts(): SourceCounts {
     return {
         frames: 0,
@@ -110,17 +132,21 @@ function emptySourceCounts(): SourceCounts {
  * tmpID shape, history replays (`replays`), and whether the exact attempt the app receives is stored
  * after the frame (`linked`); it also counts live message frames the listener refused, by the first
  * field that failed, all and ours, and how many of ours carried a short tmpID. `minted` is the number
- * of sends that got a short tmpID in the window. At most one summary per window, written only when it
- * holds a send, one of our frames, or a refused frame that may have been ours. Counts only: never ids
- * or text. Temporary: the runbook's "Own-frame diagnostic" section says when to remove it.
+ * of sends that got a short tmpID in the window, and `fallbacks` the number that used the long
+ * envelope because no short one could be kept. At most one summary per window, written only when it
+ * holds a send (either count), one of our frames, or a refused frame that may have been ours. Counts
+ * only: never ids or text. Temporary: the runbook's "Own-frame diagnostic" section says when to
+ * remove it.
  */
 export class RcsOwnFrameDiagnostics {
     readonly #now: () => number;
     readonly #windowMs: number;
     readonly #countMax: number;
     readonly #mintedSinceStart: () => number;
+    readonly #fallbacksSinceStart: () => number;
     #windowStart: number;
     #mintedAtWindowStart: number;
+    #fallbacksAtWindowStart: number;
     #sources: Record<RcsOwnFrameSource, SourceCounts>;
     #refused = new Map<RcsLiveFrameRefusal, RefusalCounts>();
     #refusedTotal = 0;
@@ -128,15 +154,15 @@ export class RcsOwnFrameDiagnostics {
     #refusedFromMeShort = 0;
     #refusedOwnershipUnknown = 0;
 
-    constructor(
-        options: { now?: () => number; windowMs?: number; countMax?: number; mintedSinceStart?: () => number } = {}
-    ) {
+    constructor(options: RcsOwnFrameDiagnosticsOptions = {}) {
         this.#now = options.now ?? Date.now;
         this.#windowMs = options.windowMs ?? RCS_OWN_FRAME_DIAGNOSTIC_WINDOW_MS;
         this.#countMax = options.countMax ?? DEFAULT_COUNT_MAX;
         this.#mintedSinceStart = options.mintedSinceStart ?? (() => 0);
+        this.#fallbacksSinceStart = options.fallbacksSinceStart ?? (() => 0);
         this.#windowStart = this.#now();
-        this.#mintedAtWindowStart = this.#mintedReading();
+        this.#mintedAtWindowStart = counterReading(this.#mintedSinceStart);
+        this.#fallbacksAtWindowStart = counterReading(this.#fallbacksSinceStart);
         this.#sources = { live: emptySourceCounts(), sweep: emptySourceCounts(), backfill: emptySourceCounts() };
     }
 
@@ -183,18 +209,20 @@ export class RcsOwnFrameDiagnostics {
         }
         const elapsed = now - this.#windowStart;
         if (elapsed < this.#windowMs) return undefined;
-        const minted = Math.min(Math.max(this.#mintedReading() - this.#mintedAtWindowStart, 0), this.#countMax);
+        const minted = this.#windowCount(this.#mintedSinceStart, this.#mintedAtWindowStart);
+        const fallbacks = this.#windowCount(this.#fallbacksSinceStart, this.#fallbacksAtWindowStart);
         const worthWriting =
             minted > 0 ||
+            fallbacks > 0 ||
             SOURCES.some(source => this.#sources[source].frames > 0) ||
             this.#refusedFromMe > 0 ||
             this.#refusedOwnershipUnknown > 0;
-        const summary = worthWriting ? this.#format(elapsed, minted) : undefined;
+        const summary = worthWriting ? this.#format(elapsed, minted, fallbacks) : undefined;
         this.#reset(now);
         return summary;
     }
 
-    #format(elapsedMs: number, minted: number): string {
+    #format(elapsedMs: number, minted: number, fallbacks: number): string {
         const sections = SOURCES.map(source => {
             const counts = this.#sources[source];
             if (counts.frames === 0) return `${source}=0`;
@@ -218,6 +246,7 @@ export class RcsOwnFrameDiagnostics {
             "rcs-diagnostic: own message frames",
             `window=${Math.floor(elapsedMs / 60_000)}m`,
             `minted=${minted}`,
+            `fallbacks=${fallbacks}`,
             ...sections,
             refused
         ].join("; ");
@@ -225,7 +254,8 @@ export class RcsOwnFrameDiagnostics {
 
     #reset(now: number): void {
         this.#windowStart = now;
-        this.#mintedAtWindowStart = this.#mintedReading();
+        this.#mintedAtWindowStart = counterReading(this.#mintedSinceStart);
+        this.#fallbacksAtWindowStart = counterReading(this.#fallbacksSinceStart);
         this.#sources = { live: emptySourceCounts(), sweep: emptySourceCounts(), backfill: emptySourceCounts() };
         this.#refused = new Map();
         this.#refusedTotal = 0;
@@ -234,17 +264,23 @@ export class RcsOwnFrameDiagnostics {
         this.#refusedOwnershipUnknown = 0;
     }
 
-    #mintedReading(): number {
-        try {
-            const value = this.#mintedSinceStart();
-            return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-        } catch {
-            return 0;
-        }
+    /** How far a send counter moved since the window started, capped like every count. */
+    #windowCount(read: () => number, atWindowStart: number): number {
+        return Math.min(Math.max(counterReading(read) - atWindowStart, 0), this.#countMax);
     }
 
     #bump(value: number): number {
         return Math.min(value + 1, this.#countMax);
+    }
+}
+
+/** A send counter's reading. A throw or an invalid value reads as 0, so the diagnostic never fails. */
+function counterReading(read: () => number): number {
+    try {
+        const value = read();
+        return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    } catch {
+        return 0;
     }
 }
 

@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RcsRetentionService } from "../src/rcs/RcsRetentionService";
 
+const SILENT_LOGGER = { warn: () => {} };
+
 test("RCS retention runs both targets immediately and on one bounded idle timer", () => {
     const calls: string[] = [];
     const handle = { timer: "rcs-retention" };
@@ -9,6 +11,7 @@ test("RCS retention runs both targets immediately and on one bounded idle timer"
     let scheduledMs = 0;
     let cleared: object | undefined;
     const service = new RcsRetentionService({
+        logger: SILENT_LOGGER,
         database: { runRetention: () => calls.push("database") },
         media: { runRetention: () => calls.push("media") },
         intervalMs: 1234,
@@ -43,6 +46,7 @@ test("RCS retention runs both targets immediately and on one bounded idle timer"
 test("RCS retention contains each target and timer-host failure independently", () => {
     let mediaRuns = 0;
     const service = new RcsRetentionService({
+        logger: SILENT_LOGGER,
         database: {
             runRetention() {
                 throw new Error("database unavailable");
@@ -69,6 +73,7 @@ test("RCS retention contains each target and timer-host failure independently", 
     assert.equal(mediaRuns, 2);
 
     const badClear = new RcsRetentionService({
+        logger: SILENT_LOGGER,
         database: { runRetention() {} },
         media: { runRetention() {} },
         scheduler: {
@@ -82,16 +87,18 @@ test("RCS retention contains each target and timer-host failure independently", 
     assert.doesNotThrow(() => badClear.stop());
 });
 
-test("RCS metadata retention that skipped a newer table's prune reports degraded, not clean", () => {
-    let skipped = 1;
+test("RCS metadata retention that skipped a newer table's prune is degraded, and says so once", () => {
+    let result: object = { failed: false, optionalTablesSkipped: 1 };
+    const warnings: string[] = [];
     const service = new RcsRetentionService({
-        database: { runRetention: () => ({ failed: false, optionalTablesSkipped: skipped }) },
+        database: { runRetention: () => result },
         media: { runRetention: () => ({ failed: false, unsafeSkipped: 0 }) },
         intervalMs: 1234,
         scheduler: {
             setInterval: () => ({ timer: "rcs-retention" }),
             clearInterval: () => {}
-        }
+        },
+        logger: { warn: line => warnings.push(line) }
     });
     service.start();
     try {
@@ -100,10 +107,47 @@ test("RCS metadata retention that skipped a newer table's prune reports degraded
             detail: "RCS metadata retention will retry",
             classification: { state: "degraded", requirement: "required" }
         });
-        skipped = 0;
+        assert.deepEqual(warnings, ["rcs retention: a newer table could not be pruned; skipped=1"]);
+        result = { failed: false, optionalTablesSkipped: 2 };
+        service.runOnce();
+        assert.equal(warnings.length, 1, "a skip that goes on is not logged again");
+        result = { failed: true, optionalTablesSkipped: 0 };
+        service.runOnce();
+        assert.equal(warnings.length, 1, "a failed pass does not say the tables are pruned again");
+        result = { failed: false, optionalTablesSkipped: 0 };
         service.runOnce();
         assert.equal(service.health().ok, true, "a pass with nothing skipped is clean again");
+        assert.deepEqual(warnings.slice(1), ["rcs retention: newer tables are pruned again"]);
+        result = { failed: false };
+        service.runOnce();
+        assert.equal(service.health().ok, true, "a result without the count is clean, as before");
+        assert.equal(warnings.length, 2);
     } finally {
         service.stop();
     }
+});
+
+test("RCS retention keeps running when its logger throws", () => {
+    let mediaRuns = 0;
+    const service = new RcsRetentionService({
+        database: { runRetention: () => ({ failed: false, optionalTablesSkipped: 1 }) },
+        media: {
+            runRetention: () => {
+                mediaRuns += 1;
+                return { failed: false, unsafeSkipped: 0 };
+            }
+        },
+        scheduler: {
+            setInterval: () => ({ timer: "rcs-retention" }),
+            clearInterval: () => {}
+        },
+        logger: {
+            warn() {
+                throw new Error("log sink failed");
+            }
+        }
+    });
+    assert.doesNotThrow(() => service.start());
+    assert.equal(mediaRuns, 1, "media cleanup still ran");
+    service.stop();
 });

@@ -5,12 +5,12 @@ import { createRcsControlPlane, type RcsSidecarHandle } from "../api/operations/
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { Service } from "../core/lifecycle";
-import type { RcsCacheStore } from "./RcsCacheStore";
+import { reportSkippedClearTables, type RcsCacheStore } from "./RcsCacheStore";
 import { RcsListener, type RcsEventSource, type RcsFanoutSinks, type RcsListenerDeps } from "./RcsListener";
 import type { RcsMediaCache } from "./RcsMediaCache";
 import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import { RcsReconciler, type RcsReconcilerSource } from "./RcsReconciler";
-import { RcsOwnFrameDiagnostics } from "./rcsOwnFrameDiagnostics";
+import { RcsOwnFrameDiagnostics, rcsOwnFrameSendCounters } from "./rcsOwnFrameDiagnostics";
 import { RcsRefreshIpcService } from "./RcsRefreshIpcService";
 import type { RcsSender } from "./RcsSender";
 import { readFirefoxGoogleCookies } from "./firefoxCookies";
@@ -64,13 +64,15 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         // A readable replacement marker is not enough to prove the pathname swap survived a
         // crash: directory fsync happens after rename. Any cleanup error keeps writers paused and
         // makes the reconciler repeat the complete scrub before opening this phone epoch.
-        options.cache.clearForProviderEpoch(phoneId, providerEpoch);
+        reportSkippedClearTables(
+            options.logger,
+            "new-pairing",
+            options.cache.clearForProviderEpoch(phoneId, providerEpoch)
+        );
     };
 
     // One set of counts for live, sweep and history frames; the listener writes the summary.
-    const ownFrameDiagnostics = new RcsOwnFrameDiagnostics({
-        mintedSinceStart: () => options.cache.shortTmpIdsMinted
-    });
+    const ownFrameDiagnostics = new RcsOwnFrameDiagnostics(rcsOwnFrameSendCounters(options.cache));
     const listener = new RcsListener({
         source: options.sidecar,
         enabled: options.enabled,
@@ -260,7 +262,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                 );
             },
             clearDatabase: () => {
-                options.cache.clearForUnpair();
+                reportSkippedClearTables(options.logger, "unpair", options.cache.clearForUnpair());
             },
             clearMedia: () => {
                 const result = options.media.clear();

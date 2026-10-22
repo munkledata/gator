@@ -258,9 +258,12 @@ the ops-relevant summary of what the server half now does.
   diagnostic below counts whether it does); `rcs.db` keeps the envelope it stands for in
   `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves the echoed id
   from outbound frames. If that table cannot be written, the send carries the envelope itself, as
-  before, and the RCS cache's health line counts such sends ("N RCS sends used the long tmp id").
+  before, and the hourly own-frame line below counts such sends as `fallbacks` (the RCS cache's
+  health detail counts them too, but no screen or log shows a health detail).
   A later frame naming the exact attempt of the same send replaces its bare stored temp id, never a
-  different send's correlation, and that counts as a change the app hears about.
+  different send's correlation. A live frame then tells the app with a push, and a reconcile sweep
+  tells an app that is connected at the time; a history backfill only stores it, and the app sees it
+  with the message's next update.
   - A `failed` frame whose short id this server never minted (a send made on the phone itself, or in
     another Google Messages web session) is reported under the message's own guid, so the app marks
     that message failed instead of matching nothing.
@@ -270,8 +273,10 @@ the ops-relevant summary of what the server half now does.
     bubble), and a later failure of it is not matched to its bubble.
   - Rollback: Gator 2.0.30 and older read an echoed short id as a plain temp id. RCS sends made in
     the minutes before a rollback can therefore show twice, and one that later fails can keep
-    showing as sent; check those chats on the phone. After rolling forward again, the next frame of
-    such a send looks the saved short id up and restores its attempt.
+    showing as sent; check those chats on the phone. After rolling forward to a build with the lookup
+    of saved short ids (the release after 2.0.33), the next frame of such a send looks the saved short
+    id up and restores its attempt, as long as the older build made no unpair or re-pair. Gator 2.0.31
+    to 2.0.33 drop the saved short id on that send's next frame instead.
 - Each attachment from the sidecar also carries Google's id for its part of the message (`partID`,
   Google's ActionMessageID). Google can give a part a new `mediaID` later, most often when the phone
   re-uploads a picture this server sent. The part id is expected to stay the same across that
@@ -415,12 +420,20 @@ Production keeps only warnings and errors, and over 7 days it stored no outbound
 of our own messages (0 of 63). To find out why, bbd writes one id-free warning when the listener
 starts, `rcs-diagnostic: own message frames armed; window=60m`, and then at most one an hour:
 
-`rcs-diagnostic: own message frames; window=<minutes>m; minted=<n>; live=<n> none=… short-resolved=…
-short-minted-unmatched=… short-foreign=… envelope=… other=… replays=… linked=…; sweep=…; backfill=…;
-refused=<n> fromMe=… fromMeShort=… <reason>=<all>/<ours> …`
+`rcs-diagnostic: own message frames; window=<minutes>m; minted=<n>; fallbacks=<n>; live=<n> none=…
+short-resolved=… short-minted-unmatched=… short-foreign=… envelope=… other=… replays=… linked=…;
+sweep=…; backfill=…; refused=<n> fromMe=… fromMeShort=… <reason>=<all>/<ours> …`
 
-- `minted` is how many sends were handed to the bridge with a short tmpID in the window, including
-  any that then failed there: the denominator.
+Gator 2.0.32 and 2.0.33 print the same line without `fallbacks=`, and with `isOld=` where later builds
+print `replays=` (the per-source count just before `linked=`).
+
+- `minted` is how many RCS send attempts got a short tmpID in the window: the denominator. Text
+  sends get it at the bridge call; media sends get it before the media slot is taken and the file is
+  read, so a JSON attachment or contact card refused as busy counts too, and each retry counts again.
+- `fallbacks` is how many send attempts in the window could not keep a short tmpID, because `rcs.db`
+  could not write `rcs_outbound_tmp_ids` (for example a full disk, another process holding `rcs.db`
+  past its busy timeout, or a damaged table). It is counted at the same point as `minted`, so media
+  refused as busy and each retry count too.
 - Per source (live event, reconcile sweep, history backfill) it counts the frames of our own messages
   that bbd stored, by the shape of their tmpID: none; `short-resolved` (a short id this server minted,
   matched in this conversation and pairing); `short-minted-unmatched` (minted here, but not matched in
@@ -433,21 +446,26 @@ refused=<n> fromMe=… fromMeShort=… <reason>=<all>/<ours> …`
   `fromMeShort` how many of ours carried a short tmpID. Each `<reason>=<all>/<ours>` names the first
   field that failed, or `reactions`, or `identity` (the phone and pairing check: an own frame without
   the paired phone's id lands here).
-- The line is written only for an hour holding a send, one of our frames, or a refused frame that may
-  have been ours, and only when a stream line arrives. While the RCS stream is connected, no line in
-  an hour after `armed` means nothing like that happened; after a gap in the stream the next line
-  covers the whole gap (its `window=` is above 60m). With `rcsReconcileEnabled` on, `sweep=0` for more
-  than a day of sends means the reconciler is not counting.
+- The line is written only for an hour holding a send (`minted` or `fallbacks` above 0), one of our
+  frames, or a refused frame that may have been ours, and only when a stream line arrives. While the
+  RCS stream is connected, no line in an hour after `armed` means nothing like that happened; after a
+  gap in the stream the next line covers the whole gap (its `window=` is above 60m). With
+  `rcsReconcileEnabled` on, `sweep=0` for more than a day of sends means the reconciler is not
+  counting.
 
-Read it for a window with at least one send from the app (`minted` above 0) and no messages sent from
-the phone itself:
+Read it for a window with at least one send from the app (`minted` or `fallbacks` above 0) and no
+messages sent from the phone itself:
 
 - Own live frames that are never `short-resolved` or `envelope`, mostly `none`: Google does not echo
   our tmpID on the frames bbd stores (`none` alone is normal for later status updates).
 - `short-minted-unmatched`: our id came back, but in another conversation id or pairing, so bbd's
   lookup is what loses the link.
-- `minted` above 0 with `live=0`: no frame of those sends reached bbd; check for send errors first,
-  since a send that failed at the bridge still counts in `minted`.
+- `minted` above 0 with `live=0`: no frame of those sends reached bbd; check for send errors and busy
+  refusals first, since a send that failed at the bridge, or a JSON media send refused as busy (not
+  logged), still counts in `minted`.
+- `fallbacks` above 0: those that went out used the long tmpID, as before 2.0.31, so they can show
+  twice in the app. With `minted=0` too, no send could keep a short id: check free disk space, then
+  quit and reopen Gator, and keep the logs if it goes on.
 - `short-foreign` or `other` for sends made from the app: the id came back changed, by the helper or
   Google.
 - `refused` with `fromMe`, and especially `fromMeShort`: our echo frames are dropped before storage;
@@ -459,11 +477,18 @@ Remove it once a production line has shown which case applies and the release th
 has shipped, or after two weeks of lines, whichever comes first. Delete
 `packages/bbd/src/rcs/rcsOwnFrameDiagnostics.ts` and its test, the `ownFrameDiagnostics` fields and
 their call sites in `RcsListener.ts`, `RcsReconciler.ts` and `composeRcsControlRuntime.ts`,
-`RcsCacheStore.shortTmpIdsMinted`, and this section. The per-frame info line described above uses
+`RcsCacheStore.shortTmpIdsMinted` with its `#shortTmpIdsMinted` field and the increment in
+`mintOutboundTmpId`, the `RcsCacheStore.shortTmpIdFallbacks` getter (keep its `#shortTmpIdFallbacks`
+field, which the cache's health detail uses), and this section. No line shows the fallback count
+after that, so first check that `fallbacks` stayed 0, or give that count a warning of its own. Reword
+the text that names the diagnostic: the short tmp id paragraph above, the comment on
+`mintRcsShortTmpId` in `rcsAttemptCorrelation.ts`, the comment on the `#shortTmpIdFallbacks` field,
+and, if you keep `wasOutboundTmpIdMinted`, its comment. The per-frame info line described above uses
 `rcsTmpIdShape` and `ownFrameTmpIdShape` from that file: keep the line by moving both into
-`RcsListener.ts` (and keeping `RcsCacheStore.wasOutboundTmpIdMinted`), or drop its `tmpIdShape=` field,
-that paragraph and `wasOutboundTmpIdMinted`. Remove the diagnostic's tests in `rcsListener.test.ts`,
-`rcsReconciler.test.ts` (and the harness's default counter) and `rcsCacheStore.test.ts` with it. Keep
+`RcsListener.ts` (and keeping `RcsCacheStore.wasOutboundTmpIdMinted`), or drop its `tmpIdShape=`
+field, that paragraph and `wasOutboundTmpIdMinted`. Remove the diagnostic's tests in `rcsListener.test.ts`,
+`rcsReconciler.test.ts` (and the harness's default counter) and `rcsCacheStore.test.ts` (including
+the `shortTmpIdFallbacks` checks in its health-detail test) with it. Keep
 `classifyRcsSidecarMessageCoreWithReason` and its test in `rcsMessageClassification.test.ts` only if
 something else uses it by then.
 

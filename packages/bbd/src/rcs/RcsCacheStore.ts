@@ -7,6 +7,7 @@ import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { eq, and, desc, getTableColumns, sql } from "drizzle-orm";
 import type { HealthStatus } from "../core/lifecycle";
+import type { Logger } from "../core/logger";
 import {
     rcsConversationsTable,
     rcsMessagesTable,
@@ -81,6 +82,31 @@ export interface RcsCacheClearResult {
     journalRowsRemoved: number;
     cursorsRemoved: number;
     syncStatesRemoved: number;
+    /**
+     * How many of the short tmp id and attachment parts tables the clear could not empty. Only a
+     * damaged or tampered file causes this; everything else is still cleared, and the file swap
+     * replaces both.
+     */
+    optionalTablesSkipped: number;
+}
+
+/**
+ * Say in one id-free line that a clear skipped a short tmp id or attachment parts table it could not
+ * empty. The clear itself worked, so a logging failure never turns it into a failed one.
+ */
+export function reportSkippedClearTables(
+    logger: Pick<Logger, "warn">,
+    clear: "unpair" | "new-pairing",
+    result: Pick<RcsCacheClearResult, "optionalTablesSkipped">
+): void {
+    if (result.optionalTablesSkipped === 0) return;
+    try {
+        logger.warn(
+            `rcs cache: a newer table could not be emptied; clear=${clear}; skipped=${result.optionalTablesSkipped}`
+        );
+    } catch {
+        // A logging failure must not fail a clear that worked.
+    }
 }
 
 export type RcsPhoneEpochDisposition = "current" | "reset-required";
@@ -628,7 +654,10 @@ export class RcsCacheStore {
     #conversationWritesPaused = false;
     /** RCS sends since start that got a short tmp id; read by the own-frame diagnostic. */
     #shortTmpIdsMinted = 0;
-    /** RCS sends since start whose short tmp id could not be kept, so they used the long envelope. */
+    /**
+     * RCS sends since start whose short tmp id could not be kept, so they used the long envelope;
+     * read by the own-frame diagnostic's `fallbacks=` and the health detail.
+     */
     #shortTmpIdFallbacks = 0;
 
     constructor(dbPath: string, options: RcsCacheStoreOptions = {}) {
@@ -1155,6 +1184,11 @@ export class RcsCacheStore {
         return this.#shortTmpIdsMinted;
     }
 
+    /** RCS sends since start that used the long tmp id (for the own-frame diagnostic's `fallbacks=`). */
+    get shortTmpIdFallbacks(): number {
+        return this.#shortTmpIdFallbacks;
+    }
+
     /**
      * Whether a row for this short tmp id exists in any conversation or pairing, so a short id that
      * did not resolve can be told apart: minted here but not matched, or never minted here (or pruned).
@@ -1567,10 +1601,12 @@ export class RcsCacheStore {
     }
 
     /**
-     * Shared all-or-nothing logical erase and physical scrub for unpair and observed phone changes.
-     * The replacement database is a new file, so it gets fresh generation and seq rows from
-     * seedForwardState, and it optionally carries the new phone and provider-epoch markers in the
-     * same atomic pathname swap.
+     * Shared logical erase and physical scrub for unpair and observed phone changes. It is
+     * all-or-nothing, except that a short tmp id or attachment parts table that cannot be emptied
+     * (only a damaged or tampered file causes that) is skipped and counted in
+     * `optionalTablesSkipped`; everything else is still cleared. The replacement database is a new
+     * file, so it gets fresh generation and seq rows from seedForwardState, and it optionally carries
+     * the new phone and provider-epoch markers in the same atomic pathname swap.
      */
     #clearSessionData(identity?: { phoneId: string; providerEpoch: string }): RcsCacheClearResult {
         this.start();
@@ -1590,15 +1626,18 @@ export class RcsCacheStore {
             // only mean something within one pairing. The file swap below would drop them too, but
             // if that swap fails, this emptied file stays in use.
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
-            // Short tmp ids and attachment parts belong to the old pairing too. An older Gator does
-            // not have these tables, so either may be missing or damaged; each delete runs in a
-            // savepoint of its own and never stops the unpair, since the file swap below replaces
-            // both anyway. A failure that ends the whole transaction is rethrown.
+            // Short tmp ids and attachment parts belong to the old pairing too. This build creates
+            // both tables at startup and in every replacement file, so a delete fails only on a
+            // damaged or tampered file. Each runs in a savepoint of its own, so such a table is
+            // skipped and counted instead of stopping the unpair, and the file swap below replaces
+            // both. A failure that ends the whole transaction is rethrown.
+            let optionalTablesSkipped = 0;
             for (const table of ["rcs_outbound_tmp_ids", "rcs_attachment_parts"] as const) {
                 try {
                     this.#sqlite.transaction(() => this.#sqlite.prepare(`DELETE FROM ${table}`).run())();
                 } catch (error) {
                     if (!this.#sqlite.inTransaction) throw error;
+                    optionalTablesSkipped += 1;
                 }
             }
 
@@ -1609,7 +1648,8 @@ export class RcsCacheStore {
                 reactionsRemoved,
                 journalRowsRemoved,
                 cursorsRemoved,
-                syncStatesRemoved
+                syncStatesRemoved,
+                optionalTablesSkipped
             };
         })();
 

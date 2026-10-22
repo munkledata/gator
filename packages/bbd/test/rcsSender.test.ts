@@ -431,7 +431,10 @@ test("RcsSender admits only semantically valid sidecar success bodies", async ()
     };
     const { calls, fetchImpl } = makeFetch(() => ({ json: malformedConversation }));
     const cached: RcsSidecarConversation[] = [];
-    const { by } = setup({ fetchImpl, cache: { upsertConversation: conversation => cached.push(conversation) } });
+    const { by } = setup({
+        fetchImpl,
+        cache: { upsertConversation: conversation => cached.push(conversation), mintOutboundTmpId: () => undefined }
+    });
     const result = await executeOperation(
         by("new-chat"),
         {
@@ -1059,7 +1062,10 @@ test("attempt-aware RCS new-chat refuses absent and volatile retry ledgers befor
         ] as const) {
             const harness = setup({
                 fetchImpl,
-                cache: { upsertConversation: conversation => cached.push(conversation) },
+                cache: {
+                    upsertConversation: conversation => cached.push(conversation),
+                    mintOutboundTmpId: () => undefined
+                },
                 ...(idempotency ? { idempotency } : {})
             });
             const response = await executeOperation(
@@ -1115,7 +1121,7 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
               }
     );
     const cached: RcsSidecarConversation[] = [];
-    const cache: RcsChatCache = { upsertConversation: c => cached.push(c) };
+    const cache: RcsChatCache = { upsertConversation: c => cached.push(c), mintOutboundTmpId: () => undefined };
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-direct-"));
     const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
     try {
@@ -1222,7 +1228,7 @@ test("new-chat rejects missing or stale provider epochs before any effect", asyn
     const idempotency = new FailOnIdempotencyConsult();
     const harness = setup({
         fetchImpl,
-        cache: { upsertConversation: conversation => cached.push(conversation) },
+        cache: { upsertConversation: conversation => cached.push(conversation), mintOutboundTmpId: () => undefined },
         idempotency
     });
     const baseInput = {

@@ -615,7 +615,7 @@ test("our own swept messages are counted as sweep frames, linked when their shor
         assert.equal(h.store.countMessages("39"), 2);
         assert.equal(
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
-            "rcs-diagnostic: own message frames; minted=0; live=0; " +
+            "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; " +
                 "sweep=1 none=0 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=1; " +
                 "backfill=0; refused=0"
         );

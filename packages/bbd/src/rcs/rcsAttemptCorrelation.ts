@@ -126,9 +126,10 @@ export function isRcsShortTmpId(value: unknown): value is `tmp_${string}` {
 }
 
 /**
- * A fresh Google-shaped tmpID for one outbound send. Google echoes ids of its own shape reliably,
- * unlike the long correlation envelope, so the server sends this and keeps the envelope it stands
- * for in the RCS cache (see RcsCacheStore.mintOutboundTmpId).
+ * A fresh Google-shaped tmpID for one outbound send. Google is expected to echo ids of its own shape,
+ * unlike the long correlation envelope (the own-frame diagnostic counts whether it does), so the
+ * server sends this and keeps the envelope it stands for in the RCS cache (see
+ * RcsCacheStore.mintOutboundTmpId).
  */
 export function mintRcsShortTmpId(): string {
     return `tmp_${randomInt(0, RCS_SHORT_TMP_ID_SPACE).toString().padStart(12, "0")}`;

@@ -6,8 +6,10 @@ import {
     RcsOwnFrameDiagnostics,
     ownFrameTmpIdShape,
     rcsTmpIdShape,
+    rcsOwnFrameSendCounters,
     recordStoredOwnFrame,
-    type RcsOwnFrameCacheReads
+    type RcsOwnFrameCacheReads,
+    type RcsOwnFrameDiagnosticsOptions
 } from "../src/rcs/rcsOwnFrameDiagnostics";
 import { createRcsAttemptCorrelation, parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 
@@ -17,7 +19,7 @@ const OTHERS = { senderIsMe: false, tmpID: undefined };
 
 function clocked(
     start = 1_000_000,
-    options: { mintedSinceStart?: () => number } = {}
+    options: Omit<RcsOwnFrameDiagnosticsOptions, "now"> = {}
 ): { diagnostics: RcsOwnFrameDiagnostics; advance: (ms: number) => void } {
     let now = start;
     return {
@@ -70,8 +72,13 @@ test("nothing is reported before the window ends, or for a window with nothing w
 
 test("one summary per window counts own frames by source and shape, and refused frames all and ours", () => {
     let minted = 4;
-    const { diagnostics, advance } = clocked(1_000_000, { mintedSinceStart: () => minted });
+    let fallbacks = 1;
+    const { diagnostics, advance } = clocked(1_000_000, {
+        mintedSinceStart: () => minted,
+        fallbacksSinceStart: () => fallbacks
+    });
     minted = 7;
+    fallbacks = 3;
     diagnostics.recordOwnFrame("live", { shape: "short-resolved", isOld: false, linked: true });
     diagnostics.recordOwnFrame("live", { shape: "short-minted-unmatched", isOld: false, linked: false });
     diagnostics.recordOwnFrame("live", { shape: "short-foreign", isOld: true, linked: false });
@@ -86,7 +93,7 @@ test("one summary per window counts own frames by source and shape, and refused 
 
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=61m; minted=3; " +
+        "rcs-diagnostic: own message frames; window=61m; minted=3; fallbacks=2; " +
             "live=4 none=1 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 replays=1 linked=2; " +
             "sweep=0; " +
             "backfill=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=1 replays=1 linked=0; " +
@@ -98,7 +105,7 @@ test("one summary per window counts own frames by source and shape, and refused 
     advance(HOUR);
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; minted=0; live=0; " +
+        "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=0; live=0; " +
             "sweep=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=1 other=0 replays=0 linked=1; " +
             "backfill=0; refused=0"
     );
@@ -111,8 +118,30 @@ test("a window with sends but no frames back is written, so a missing echo shows
     advance(HOUR);
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; minted=2; live=0; sweep=0; backfill=0; refused=0"
+        "rcs-diagnostic: own message frames; window=60m; minted=2; fallbacks=0; live=0; sweep=0; backfill=0; refused=0"
     );
+});
+
+test("production's send counters read minted and fallbacks each from its own getter, live", () => {
+    const cache = { shortTmpIdsMinted: 2, shortTmpIdFallbacks: 1 };
+    const counters = rcsOwnFrameSendCounters(cache);
+    assert.deepEqual([counters.mintedSinceStart(), counters.fallbacksSinceStart()], [2, 1]);
+    cache.shortTmpIdsMinted = 5;
+    cache.shortTmpIdFallbacks = 3;
+    assert.deepEqual([counters.mintedSinceStart(), counters.fallbacksSinceStart()], [5, 3]);
+});
+
+test("a window whose sends all used the long tmpID is written, so a broken short-id table shows", () => {
+    let fallbacks = 5;
+    const { diagnostics, advance } = clocked(1_000_000, { fallbacksSinceStart: () => fallbacks });
+    fallbacks = 7;
+    advance(HOUR);
+    assert.equal(
+        diagnostics.takeSummary(),
+        "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=2; live=0; sweep=0; backfill=0; refused=0"
+    );
+    advance(HOUR);
+    assert.equal(diagnostics.takeSummary(), undefined, "the next window counts from where this one ended");
 });
 
 test("refused frames of our own, or that may have been ours, are written on their own", () => {
@@ -121,7 +150,7 @@ test("refused frames of our own, or that may have been ours, are written on thei
     own.advance(HOUR);
     assert.equal(
         own.diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; minted=0; live=0; sweep=0; backfill=0; " +
+        "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=0; live=0; sweep=0; backfill=0; " +
             "refused=1 fromMe=1 fromMeShort=0 phoneID=1/1"
     );
 
@@ -171,30 +200,38 @@ test("a clock set back drops the counts and starts a full new window", () => {
 test("counts stop at a bounded maximum", () => {
     let now = 0;
     let minted = 0;
-    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now, countMax: 3, mintedSinceStart: () => minted });
+    let fallbacks = 0;
+    const diagnostics = new RcsOwnFrameDiagnostics({
+        now: () => now,
+        countMax: 3,
+        mintedSinceStart: () => minted,
+        fallbacksSinceStart: () => fallbacks
+    });
     for (let i = 0; i < 5; i++) {
         diagnostics.recordOwnFrame("live", { shape: "none", isOld: true, linked: true });
         diagnostics.recordRefusedLiveFrame("text", { senderIsMe: true, tmpID: "tmp_000000000003" });
     }
     minted = 9;
+    fallbacks = 8;
     now = HOUR;
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; minted=3; " +
+        "rcs-diagnostic: own message frames; window=60m; minted=3; fallbacks=3; " +
             "live=3 none=3 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=3 linked=3; " +
             "sweep=0; backfill=0; refused=3 fromMe=3 fromMeShort=3 text=3/3"
     );
 });
 
-test("a minted count that cannot be read counts as none", () => {
+test("send counts that cannot be read count as none", () => {
     const { diagnostics, advance } = clocked(1_000_000, {
         mintedSinceStart: () => {
             throw new Error("cache closed");
-        }
+        },
+        fallbacksSinceStart: () => Number.NaN
     });
     diagnostics.recordOwnFrame("live", { shape: "none", isOld: false, linked: false });
     advance(HOUR);
-    assert.match(diagnostics.takeSummary() ?? "", /; minted=0; live=1 /);
+    assert.match(diagnostics.takeSummary() ?? "", /; minted=0; fallbacks=0; live=1 /);
 });
 
 function fakeCache(over: Partial<RcsOwnFrameCacheReads> & { reads?: string[] } = {}): RcsOwnFrameCacheReads {

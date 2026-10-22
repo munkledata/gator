@@ -52,8 +52,9 @@ export type RcsMediaDispatchErrorType = "rcs_dispatch_too_large" | "rcs_dispatch
  * Why a busy request was turned away: an immediate caller found the slot taken or an upload already
  * waiting (`busy`), no room was left to wait (`line_full`), the wait reached its limit
  * (`wait_limit`), or shutdown closed the gate (`closed`). Clients get the same busy response for
- * each. Only the upload route logs the reason, for uploads that waited in line; callers refused by
- * {@link RcsMediaDispatchGate.acquire} are not logged.
+ * each. Only the upload route logs the reason, for every upload the waiting line turns away
+ * (`line_full`, `wait_limit` or `closed`); callers refused by {@link RcsMediaDispatchGate.acquire}
+ * are not logged.
  */
 export type RcsMediaDispatchRefusal = "busy" | "line_full" | "wait_limit" | "closed";
 
@@ -130,10 +131,10 @@ function reservationFor(release: () => void): RcsMediaDispatchReservation {
  *
  * Uploads may wait for capacity in arrival order ({@link reserve}), up to `maxWaiters` of them for at
  * most `maxWaitMs` each, counted from when each joins the line. Immediate callers ({@link acquire}:
- * the JSON sends, and an upload whose key already had a recorded attempt) never wait and never pass a
- * waiting upload, so while uploads keep arriving they are refused, for roughly as long as those
- * uploads' relays take. Shutdown {@link close}s the gate, which turns away everyone waiting and every
- * later caller.
+ * the JSON sends, and an upload that skipped the line because its key looked recorded, when `run`
+ * then starts new work) never wait and never pass a waiting upload, so while uploads keep arriving
+ * they are refused, for roughly as long as those uploads' relays take. Shutdown {@link close}s the
+ * gate, which turns away everyone waiting and every later caller.
  */
 export class RcsMediaDispatchGate {
     readonly #maxConcurrent: number;
