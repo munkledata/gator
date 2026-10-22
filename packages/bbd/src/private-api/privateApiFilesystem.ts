@@ -76,8 +76,7 @@ export function createPrivateApiVolumeResolver(): PrivateApiVolumeResolver {
                 volumes.set(device, undefined);
                 const output = run("/usr/sbin/diskutil", ["info", "-plist", device]);
                 if (!output) return undefined;
-                // The shared resolver is bundled into both ESM daemon code and the CommonJS
-                // Electron shell. Use macOS's converter instead of an ESM-only parser dependency.
+                // Use macOS's own converter, so no plist parser dependency is needed.
                 const json = run("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", "-"], output);
                 if (!json) return undefined;
                 const parsed: unknown = JSON.parse(json);

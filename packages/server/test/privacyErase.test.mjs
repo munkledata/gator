@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
     chmodSync,
     existsSync,
     lstatSync,
     mkdirSync,
     mkdtempSync,
+    readdirSync,
     readFileSync,
     renameSync,
     rmSync,
@@ -44,23 +44,6 @@ const childProcessEnvJavaScript = ts.transpileModule(childProcessEnvSource, {
 }).outputText;
 const childProcessEnvModuleUrl = `data:text/javascript;base64,${Buffer.from(childProcessEnvJavaScript).toString("base64")}`;
 
-// Only this transpiled fixture module replaces disk discovery. Production has no test switch,
-// and every fake volume result is pinned to a fixture parent plus its current device number.
-const privateApiFilesystemJavaScript = `
-const volumes = new Map();
-export function registerPrivateApiFixtureVolume(parentPath, dev, volumeUuid) {
-    volumes.set(parentPath, { dev, volumeUuid });
-}
-export function createPrivateApiVolumeResolver() {
-    return (parentPath, dev) => {
-        const volume = volumes.get(parentPath);
-        return volume?.dev === dev ? volume.volumeUuid : undefined;
-    };
-}
-`;
-const privateApiFilesystemModuleUrl = `data:text/javascript;base64,${Buffer.from(privateApiFilesystemJavaScript).toString("base64")}`;
-const { registerPrivateApiFixtureVolume } = await import(privateApiFilesystemModuleUrl);
-
 // Exercise the TypeScript helper without loading Electron. The shared-contract import is replaced
 // with the actual values read above, while the real minimal-child-environment module stays active.
 const source = readFileSync(new URL("../src/privacyErase.ts", import.meta.url), "utf8");
@@ -70,22 +53,14 @@ const transpiled = ts.transpileModule(source, {
 const javaScript = transpiled
     .replace(
         /import \{ GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES,.*?\} from "@bluebubbles\/admin-contract";/u,
-        `import { PRIVATE_API_OWNERSHIP_RECEIPT_MAX_BYTES, matchesPrivateApiArtifactIdentity, parsePrivateApiOwnershipReceiptJson, serializePrivateApiOwnershipReceipt } from ${JSON.stringify(privateApiOwnershipModuleUrl)};\n` +
-            `const GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES = ${JSON.stringify(GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES)};\n` +
+        `const GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES = ${JSON.stringify(GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES)};\n` +
             `const GATOR_KEYCHAIN_SERVICE = ${JSON.stringify(GATOR_KEYCHAIN_SERVICE)};`
     )
     .replace(
         'import { minimalChildProcessEnv } from "./childProcessEnv";',
         `import { minimalChildProcessEnv } from ${JSON.stringify(childProcessEnvModuleUrl)};`
-    )
-    .replace(
-        'import { createPrivateApiVolumeResolver } from "../../bbd/src/private-api/privateApiFilesystem";',
-        `import { createPrivateApiVolumeResolver } from ${JSON.stringify(privateApiFilesystemModuleUrl)};`
     );
-assert.doesNotMatch(
-    javaScript,
-    /@bluebubbles\/admin-contract|from "\.\/childProcessEnv"|from "\.\.\/\.\.\/bbd\/src\/private-api\/privateApiFilesystem"/u
-);
+assert.doesNotMatch(javaScript, /@bluebubbles\/admin-contract|from "\.\/childProcessEnv"/u);
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(javaScript).toString("base64")}`;
 const {
     PrivacyEraseError,
@@ -148,73 +123,6 @@ function privateApiArtifactIdentity(target) {
         size: stats.size.toString(10),
         birthtimeNs: stats.birthtimeNs.toString(10)
     };
-}
-
-async function createMessagesPrivateApiReceipt(
-    f,
-    {
-        includeHandshake,
-        mismatchSocket,
-        volumeUuid,
-        resolvedVolumeUuid = volumeUuid,
-        changedReceiptDevice = false
-    }
-) {
-    const container = path.join(f.homePath, "Library", "Containers", "com.apple.MobileSMS", "Data");
-    const helper = path.join(container, "Library", "Application Support", "bluebubbles-helper");
-    const socketPath = path.join(container, "bb-pa.sock");
-    const handshakePath = path.join(helper, "handshake.json");
-    mkdirSync(helper, { recursive: true, mode: 0o700 });
-
-    const server = createServer();
-    await new Promise((resolve, reject) => {
-        const onError = error => reject(error);
-        server.once("error", onError);
-        server.listen(socketPath, () => {
-            server.off("error", onError);
-            resolve();
-        });
-    });
-    chmodSync(socketPath, 0o600);
-
-    const receiptedIdentity = target => {
-        const actual = privateApiArtifactIdentity(target);
-        if (volumeUuid !== undefined) {
-            registerPrivateApiFixtureVolume(path.dirname(target), BigInt(actual.dev), resolvedVolumeUuid);
-        }
-        return {
-            ...actual,
-            ...(changedReceiptDevice ? { dev: (BigInt(actual.dev) + 1n).toString(10) } : {}),
-            ...(volumeUuid === undefined ? {} : { volumeUuid })
-        };
-    };
-    let socket = receiptedIdentity(socketPath);
-    if (mismatchSocket) {
-        socket = { ...socket, ino: (BigInt(socket.ino) + 1n).toString(10) };
-    }
-    let handshake = null;
-    if (includeHandshake) {
-        const contents = Buffer.from('{"retiredPrivateApiFixture":true}\n', "utf8");
-        writeFileSync(handshakePath, contents, { mode: 0o600 });
-        handshake = {
-            ...receiptedIdentity(handshakePath),
-            sha256: createHash("sha256").update(contents).digest("hex")
-        };
-    }
-
-    const receiptDirectory = path.join(f.userDataPath, "private-api-ownership");
-    mkdirSync(receiptDirectory, { recursive: true, mode: 0o700 });
-    writeFileSync(
-        path.join(receiptDirectory, "messages.json"),
-        serializePrivateApiOwnershipReceipt({
-            version: volumeUuid === undefined ? 1 : 2,
-            role: "messages",
-            socket,
-            handshake
-        }),
-        { mode: 0o600 }
-    );
-    return { server, socketPath, handshakePath };
 }
 
 async function closeServer(server) {
@@ -311,87 +219,211 @@ test("staging-marker recovery succeeds, but a replaced target fails closed", asy
     assert.equal(existsSync(f.plan.markerPath), true, "path replacement cannot erase the retry record");
 });
 
-test("an exact Private API receipt removes only its matching shared artifacts", async t => {
+test("the erase never touches the shared Messages helper socket; the daemon's strict stop owns it", async t => {
     const f = fixture();
     t.after(f.cleanup);
-    const artifacts = await createMessagesPrivateApiReceipt(f, {
-        includeHandshake: true,
-        mismatchSocket: false
+    // A live socket at the Messages helper's fixed path, with an exact receipt for it (the older v1
+    // form, which needs no volume lookup). The erase never deletes the socket itself: it starts only
+    // after the daemon's strict stop has removed it. The receipt goes with the rest of userData.
+    const container = path.join(f.homePath, "Library", "Containers", "com.apple.MobileSMS", "Data");
+    mkdirSync(container, { recursive: true, mode: 0o700 });
+    const socketPath = path.join(container, "bb-pa.sock");
+    const server = createServer();
+    await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, () => {
+            server.off("error", reject);
+            resolve();
+        });
     });
     try {
+        chmodSync(socketPath, 0o600);
+        const receiptDirectory = path.join(f.userDataPath, "private-api-ownership");
+        mkdirSync(receiptDirectory, { mode: 0o700 });
+        writeFileSync(
+            path.join(receiptDirectory, "messages.json"),
+            serializePrivateApiOwnershipReceipt({
+                version: 1,
+                role: "messages",
+                socket: privateApiArtifactIdentity(socketPath),
+                handshake: null
+            }),
+            { mode: 0o600 }
+        );
+
         const snapshot = await preflightGatorPrivacyErase(f.plan);
         await commitGatorPrivacyErase(f.plan, snapshot);
         await executeCommittedGatorPrivacyErase(f.plan, successfulSecurityRunner());
 
-        assert.equal(existsSync(artifacts.socketPath), false);
-        assert.equal(existsSync(artifacts.handshakePath), false);
+        assert.equal(lstatSync(socketPath).isSocket(), true, "the erase leaves the shared socket to the daemon");
+        assert.equal(existsSync(f.userDataPath), false);
         assert.equal(existsSync(f.plan.markerPath), false);
     } finally {
-        await closeServer(artifacts.server);
+        await closeServer(server);
     }
 });
 
-test("a v2 Private API receipt removes exact artifacts after the device number changes", async t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    const artifacts = await createMessagesPrivateApiReceipt(f, {
-        includeHandshake: true,
-        mismatchSocket: false,
-        volumeUuid: "11111111-2222-3333-4444-555555555555",
-        changedReceiptDevice: true
-    });
-    try {
-        const snapshot = await preflightGatorPrivacyErase(f.plan);
-        await commitGatorPrivacyErase(f.plan, snapshot);
-        await executeCommittedGatorPrivacyErase(f.plan, successfulSecurityRunner());
+function parseTypeScriptSource(relativeUrl) {
+    const fileName = fileURLToPath(new URL(relativeUrl, import.meta.url));
+    const text = readFileSync(fileName, "utf8");
+    return ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+}
 
-        assert.equal(existsSync(artifacts.socketPath), false);
-        assert.equal(existsSync(artifacts.handshakePath), false);
-        assert.equal(existsSync(f.plan.markerPath), false);
-    } finally {
-        await closeServer(artifacts.server);
+function descendantsOf(root) {
+    const nodes = [];
+    const visit = node => {
+        nodes.push(node);
+        ts.forEachChild(node, visit);
+    };
+    visit(root);
+    return nodes;
+}
+
+const isCallTo = (node, name) =>
+    ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name;
+const isInside = (outer, inner) => inner.getStart() >= outer.getStart() && inner.getEnd() <= outer.getEnd();
+
+test("an erase starts only after a strict daemon stop, and a committed erase resumes before any daemon starts", () => {
+    const mainNodes = descendantsOf(parseTypeScriptSource("../src/main.ts"));
+    const mainFunction = name => {
+        const found = mainNodes.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+        assert.equal(found.length, 1, `main.ts declares ${name} once`);
+        return found[0];
+    };
+    const localFunction = (nodes, name) => {
+        const found = nodes.filter(node => ts.isVariableDeclaration(node) && node.name.getText() === name);
+        assert.equal(found.length, 1, `requestStrictBackendShutdown declares ${name} once`);
+        return found[0];
+    };
+
+    // The shell asks for the strict stop and waits for it before it commits (and so starts) the erase.
+    const eraseFunction = mainFunction("performNativeConfirmedPrivacyErase");
+    const erase = eraseFunction.body.getText();
+    const strictStop = erase.indexOf("await requestStrictBackendShutdown(");
+    assert.ok(strictStop >= 0, "the erase asks for the strict daemon stop");
+    assert.ok(erase.indexOf("await commitGatorPrivacyErase(") > strictStop, "the erase is committed only after it");
+    // A failed stop reaches the erase's own top-level catch; no inner try or wrapper function can swallow it.
+    const strictStopAwaits = descendantsOf(eraseFunction).filter(
+        node => ts.isAwaitExpression(node) && isCallTo(node.expression, "requestStrictBackendShutdown")
+    );
+    assert.equal(strictStopAwaits.length, 1, "the erase awaits one strict stop");
+    const strictStopAwait = strictStopAwaits[0];
+    const guardsStrictStop = node => ts.isTryStatement(node) && isInside(node.tryBlock, strictStopAwait);
+    let nearestTry = strictStopAwait.parent;
+    while (nearestTry !== eraseFunction && !guardsStrictStop(nearestTry)) {
+        assert.ok(!ts.isFunctionLike(nearestTry), "the erase awaits the strict stop itself, not inside another function");
+        nearestTry = nearestTry.parent;
     }
+    assert.ok(nearestTry.parent === eraseFunction.body, "the strict stop runs in the erase's own top-level try");
+    // The commit sits in that same try, so a failed stop skips it, and that try's catch rethrows the failure.
+    const commitAwaits = descendantsOf(eraseFunction).filter(
+        node => ts.isAwaitExpression(node) && isCallTo(node.expression, "commitGatorPrivacyErase")
+    );
+    assert.equal(commitAwaits.length, 1, "the erase awaits one commit");
+    assert.ok(isInside(nearestTry.tryBlock, commitAwaits[0]), "the commit runs in the same try as the strict stop");
+    const lastCatchStatement = nearestTry.catchClause?.block.statements.at(-1);
+    assert.ok(
+        lastCatchStatement !== undefined && ts.isThrowStatement(lastCatchStatement),
+        "that try's catch ends in a throw, so a failed stop also fails the erase"
+    );
+    // No crashed daemon is respawned before the commit: the erase sets isQuitting first, and the strict
+    // stop ends the old daemon's authority before it asks that daemon to stop.
+    const quitting = erase.indexOf("isQuitting = true;");
+    assert.ok(quitting >= 0 && quitting < strictStop, "the erase sets isQuitting before the strict stop");
+    const shutdownFunction = mainFunction("requestStrictBackendShutdown");
+    const shutdown = shutdownFunction.getText();
+    const fence = shutdown.indexOf("invalidateBackendAuthority(child)");
+    assert.ok(
+        fence >= 0 && fence < shutdown.indexOf("new Promise<void>("),
+        "the strict stop ends the daemon's authority before it asks for the stop"
+    );
+
+    // The strict stop succeeds only on the daemon's matching "complete" answer plus the child's exit.
+    const shutdownNodes = descendantsOf(shutdownFunction);
+    const succeedIfComplete = localFunction(shutdownNodes, "succeedIfComplete");
+    // Every use of resolve other than the executor's parameter, called or passed on (say, as a timer
+    // callback), must sit inside succeedIfComplete.
+    const resolves = shutdownNodes.filter(
+        node => ts.isIdentifier(node) && node.text === "resolve" && !ts.isParameter(node.parent)
+    );
+    assert.ok(resolves.length > 0, "the strict stop can succeed");
+    assert.ok(
+        resolves.every(node => isInside(succeedIfComplete, node)),
+        "only succeedIfComplete resolves the strict stop"
+    );
+    assert.match(
+        succeedIfComplete.getText(),
+        /if \(settled \|\| !receivedCompleteReceipt \|\| !childExited\) return;[\s\S]*resolve\(\);/u
+    );
+    assert.match(
+        localFunction(shutdownNodes, "onMessage").getText(),
+        /if \(result\.outcome !== "complete"\) \{\s*fail\(\);\s*return;\s*\}\s*receivedCompleteReceipt = true;/u,
+        "any other daemon answer fails the strict stop"
+    );
+
+    // The daemon answers "complete" only after its own strict stop has resolved.
+    const entryNodes = descendantsOf(parseTypeScriptSource("../../bbd/src/daemon-entry.ts"));
+    const completeAnswers = entryNodes.filter(
+        node =>
+            isCallTo(node, "createDaemonPrivacyEraseShutdownResult") &&
+            node.arguments[1]?.getText() === '"complete"'
+    );
+    assert.equal(completeAnswers.length, 1, "the daemon builds one complete answer");
+    const strictStopThen = entryNodes.filter(
+        node => ts.isCallExpression(node) && node.expression.getText() === "running.stopStrict().then"
+    );
+    assert.equal(strictStopThen.length, 1, "the daemon runs one strict stop for the erase");
+    assert.ok(
+        isInside(strictStopThen[0].arguments[0], completeAnswers[0]),
+        "the complete answer is sent only from the strict stop's success callback"
+    );
+
+    // At launch a committed erase is resumed, and the app exits, before any daemon starts.
+    const startCalls = mainNodes.filter(node => isCallTo(node, "startBackend"));
+    assert.equal(startCalls.length, 1, "the first daemon starts in one place");
+    // Only startBackend and the crash-respawn timer, which stays shut while quitting, fork a daemon.
+    // A use by name (say, as a callback) counts too.
+    const forkUses = mainNodes.filter(
+        node => ts.isIdentifier(node) && node.text === "forkBackend" && !ts.isFunctionDeclaration(node.parent)
+    );
+    assert.equal(forkUses.length, 2, "main.ts forks a daemon in two places only");
+    for (const name of ["startBackend", "onUnexpectedExit"]) {
+        assert.ok(forkUses.some(use => isInside(mainFunction(name), use)), `${name} forks a daemon`);
+    }
+    const readyHandlers = mainNodes.filter(
+        node => ts.isCallExpression(node) && node.expression.getText() === "app.whenReady().then"
+    );
+    assert.equal(readyHandlers.length, 1);
+    const readyHandler = readyHandlers[0].arguments[0];
+    assert.ok(isInside(readyHandler, startCalls[0]), "the daemon starts from the app's ready handler");
+    const ready = readyHandler.getText();
+    const resume = ready.indexOf("if (await resumeCommittedPrivacyEraseAtStartup()) return;");
+    assert.ok(resume >= 0, "a committed erase is resumed at launch");
+    assert.ok(ready.indexOf("startBackend()") > resume, "the daemon starts only after that check");
 });
 
-test("a v2 Private API receipt preserves artifacts on a different volume", async t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    const artifacts = await createMessagesPrivateApiReceipt(f, {
-        includeHandshake: true,
-        mismatchSocket: false,
-        volumeUuid: "11111111-2222-3333-4444-555555555555",
-        resolvedVolumeUuid: "99999999-2222-3333-4444-555555555555"
+test("no Electron shell source imports daemon (bbd) code", () => {
+    const sourceDirectory = new URL("../src/", import.meta.url);
+    const daemonDirectory = fileURLToPath(new URL("../../bbd/", import.meta.url));
+    // Every .ts file under src, in any subfolder.
+    const sources = readdirSync(sourceDirectory, { recursive: true }).filter(name => name.endsWith(".ts"));
+    assert.ok(sources.includes("privacyErase.ts"), "the scan sees the shell's own sources");
+    // The path of every static, bare side-effect, dynamic and require import.
+    const importPaths = /(?:\bfrom\s+|\bimport\s+|\bimport\s*\(\s*|\brequire\s*\(\s*)["']([^"']+)["']/gu;
+    // A relative path counts wherever it lands inside packages/bbd, however it is spelled.
+    const isDaemonCode = (file, importPath) => {
+        if (importPath === "@bluebubbles/bbd" || importPath.startsWith("@bluebubbles/bbd/")) return true;
+        if (!importPath.startsWith(".")) return false;
+        const relative = path.relative(daemonDirectory, path.resolve(path.dirname(file), importPath));
+        return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    };
+    const offenders = sources.filter(name => {
+        const file = fileURLToPath(new URL(name, sourceDirectory));
+        return [...readFileSync(file, "utf8").matchAll(importPaths)].some(([, importPath]) =>
+            isDaemonCode(file, importPath)
+        );
     });
-    try {
-        const snapshot = await preflightGatorPrivacyErase(f.plan);
-        await commitGatorPrivacyErase(f.plan, snapshot);
-        await executeCommittedGatorPrivacyErase(f.plan, successfulSecurityRunner());
-
-        assert.equal(existsSync(artifacts.socketPath), true);
-        assert.equal(existsSync(artifacts.handshakePath), true);
-        assert.equal(existsSync(f.plan.markerPath), false);
-    } finally {
-        await closeServer(artifacts.server);
-    }
-});
-
-test("a mismatched Private API receipt preserves the shared artifact", async t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    const artifacts = await createMessagesPrivateApiReceipt(f, {
-        includeHandshake: false,
-        mismatchSocket: true
-    });
-    try {
-        const snapshot = await preflightGatorPrivacyErase(f.plan);
-        await commitGatorPrivacyErase(f.plan, snapshot);
-        await executeCommittedGatorPrivacyErase(f.plan, successfulSecurityRunner());
-
-        assert.equal(existsSync(artifacts.socketPath), true);
-        assert.equal(existsSync(f.plan.markerPath), false);
-    } finally {
-        await closeServer(artifacts.server);
-    }
+    assert.deepEqual(offenders, [], "these shell sources import daemon code");
 });
 
 test("the detached eraser accepts no deletion paths and retains the same fixed boundaries", t => {
