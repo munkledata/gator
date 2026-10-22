@@ -412,9 +412,8 @@ describe("ContactsLayout (read-only)", () => {
 
     test("an initial load failure uses fixed guidance instead of arbitrary prose or a false empty state", async () => {
         const privateCanary = "CONTACT_DATABASE_CANARY_3c19 /Users/example/AddressBook-v22.abcddb";
-        requestMock
-            .mockRejectedValueOnce(new Error(privateCanary))
-            .mockResolvedValue({ contacts: makeContacts() });
+        // Only the first contacts load fails; later requests keep setApiResponses' per-route answers.
+        requestMock.mockRejectedValueOnce(new Error(privateCanary));
         const { container } = renderWithProviders(<ContactsLayout />);
 
         expect(await screen.findByRole("alert")).toHaveTextContent(

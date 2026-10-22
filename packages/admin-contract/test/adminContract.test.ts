@@ -26,6 +26,7 @@ import {
     AdminContractViolationError,
     CLEAR_ALERTS_SUCCESS_FIXTURE,
     CLEAR_LOGS_SUCCESS_FIXTURE,
+    ClearAlertsResultSchema,
     ClearLogsResultSchema,
     CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE,
     CloudflareDdnsSyncResultSchema,
@@ -33,7 +34,9 @@ import {
     type ConfigPatch,
     CONTACTS_SUCCESS_FIXTURE,
     CONTACT_PERMISSION_SUCCESS_FIXTURE,
+    ContactPermissionResultSchema,
     ContactSchema,
+    ContactsResultSchema,
     CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE,
     CREATE_WEBHOOK_INPUT_FIXTURE,
     CreateScheduledMessageInputSchema,
@@ -90,6 +93,7 @@ import {
     ListAlertsResultSchema,
     LIST_ALERTS_SUCCESS_FIXTURE,
     MARK_ALERTS_READ_SUCCESS_FIXTURE,
+    MarkAlertsReadResultSchema,
     MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE,
     MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE,
     MESSAGE_BACKUP_STATUS_FIXTURE,
@@ -193,8 +197,7 @@ import {
     WebPushStatusSchema,
     WebPushMutationResultSchema,
     createAdminContractClient,
-    parseFirebaseSetupState,
-    type QueryContactsInput
+    parseFirebaseSetupState
 } from "../src/index";
 import { AdminDashboardRoutes } from "../src/routes";
 
@@ -1132,6 +1135,36 @@ test("dashboard objects reject extra fields and timestamps that are not numeric 
 
 test("dashboard result schemas reject malformed values", () => {
     assert.equal(PurgeDevicesResultSchema.safeParse({ removed: -1 }).success, false);
+    const contact = CONTACTS_SUCCESS_FIXTURE.contacts[0];
+    assert.equal(
+        ContactsResultSchema.safeParse({ contacts: [{ ...contact, avatarEtag: "not-an-etag" }] }).success,
+        false
+    );
+    assert.equal(ContactsResultSchema.safeParse({ contacts: [{ id: 7, displayName: "Only a name" }] }).success, false);
+    // That partial contact breaks several rules at once; a numeric id and each missing field are also checked alone.
+    assert.equal(ContactSchema.safeParse({ ...contact, id: 7 }).success, false);
+    for (const key of Object.keys(ContactSchema.shape)) {
+        const missing: Record<string, unknown> = { ...contact };
+        delete missing[key];
+        assert.equal(ContactSchema.safeParse(missing).success, false, `Zod requires contact ${key}`);
+    }
+    assert.equal(ContactPermissionResultSchema.safeParse({ status: "Authorized" }).success, false);
+    assert.equal(ContactPermissionResultSchema.safeParse({ permission: "authorized" }).success, false);
+    // { permission } has no status and an extra key; the next two lines check each of those rules alone.
+    assert.equal(ContactPermissionResultSchema.safeParse({}).success, false);
+    assert.equal(ContactPermissionResultSchema.safeParse({ status: "authorized", unexpected: true }).success, false);
+    assert.equal(
+        ListAlertsResultSchema.safeParse({ alerts: [{ ...ADMIN_ALERT_FIXTURE, created: "not-milliseconds" }] }).success,
+        false
+    );
+    assert.equal(ClearAlertsResultSchema.safeParse({ removed: -1 }).success, false);
+    assert.equal(MarkAlertsReadResultSchema.safeParse({ updated: 1, unexpected: true }).success, false);
+    assert.equal(ClearLogsResultSchema.safeParse({ ...CLEAR_LOGS_SUCCESS_FIXTURE, complete: "yes" }).success, false);
+
+    // Alert text is limited to 16,384 characters.
+    const alertText = (value: string) => ({ alerts: [{ ...ADMIN_ALERT_FIXTURE, value }] });
+    assert.equal(ListAlertsResultSchema.safeParse(alertText("x".repeat(16_384))).success, true);
+    assert.equal(ListAlertsResultSchema.safeParse(alertText("x".repeat(16_385))).success, false);
 });
 
 test("admin single-device removal binds the result to the requested ID", async () => {
@@ -1737,7 +1770,7 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
     assert.equal(dashboardPatch.setup_state, "complete");
 });
 
-test("typed client uses reviewed routes and returns validated data", async () => {
+test("typed client uses reviewed routes and returns the daemon's answer", async () => {
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
@@ -1748,7 +1781,7 @@ test("typed client uses reviewed routes and returns validated data", async () =>
     const query = { addresses: ["person@example.test"] };
 
     assert.deepEqual(await client.listDevices(), LIST_DEVICES_SUCCESS_FIXTURE);
-    assert.deepEqual(structuredClone(await client.queryContacts(query)), CONTACTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.queryContacts(query), CONTACTS_SUCCESS_FIXTURE);
     assertPlainDataEqual(calls, [
         expectedCall(AdminDashboardOperations.listDevices),
         expectedCall(AdminDashboardOperations.queryContacts, query)
@@ -2278,20 +2311,6 @@ test("simple client wrappers preserve Promise timing, extraction, arity, and fre
         assert.ok(pending instanceof Promise, `${methodName} returns a Promise`);
         assert.deepEqual(structuredClone(await pending), response);
         assertPlainDataEqual(calls, [[operation.method, operation.path, input]]);
-        assert.notEqual(calls[0]?.[2], input, `${methodName} sends a detached input snapshot`);
-
-        let invalidTransportCalls = 0;
-        const invalidClient = createAdminContractClient(async () => {
-            invalidTransportCalls += 1;
-            return response;
-        });
-        const invalidMethod = invalidClient[methodName] as (value: unknown) => Promise<unknown>;
-        const error = await invalidMethod({ ...input, privateCanary: "PRIVATE_SIMPLE_WRAPPER_CANARY" }).catch(
-            reason => reason as Error
-        );
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, `${operation.name} input`);
-        assert.equal(invalidTransportCalls, 0, `${methodName} rejects invalid input before transport`);
     }
 
     const synchronousFailure = new Error("transport failed synchronously");
@@ -2546,17 +2565,17 @@ test("browser client derives every migrated route from the descriptor map and va
         revokeDeviceCredentialFixture
     );
     assert.deepEqual(await client.purgeDevices(), PURGE_DEVICES_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.listContacts(), CONTACTS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.queryContacts(query), CONTACTS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.contactPermissionStatus(), CONTACT_PERMISSION_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.requestContactPermission(), CONTACT_PERMISSION_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.listAlerts(), LIST_ALERTS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.clearAlerts(), CLEAR_ALERTS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.markAlertsAsRead(markRead), MARK_ALERTS_READ_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.clearLogs(), CLEAR_LOGS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.listContacts(), CONTACTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.queryContacts(query), CONTACTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.contactPermissionStatus(), CONTACT_PERMISSION_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.requestContactPermission(), CONTACT_PERMISSION_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.listAlerts(), LIST_ALERTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.clearAlerts(), CLEAR_ALERTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.markAlertsAsRead(markRead), MARK_ALERTS_READ_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.clearLogs(), CLEAR_LOGS_SUCCESS_FIXTURE);
     assert.deepEqual(await client.sendTestNotification(), SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.getPermissions(), PERMISSIONS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.getPrivateApiRequirements(), PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.getPermissions(), PERMISSIONS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.getPrivateApiRequirements(), PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE);
     assertDetachedEqual(await client.getPrivateApiStatus(), PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE);
     assertDetachedEqual(await client.reinjectHelper(), REINJECT_HELPER_SUCCESS_FIXTURE);
     assertDetachedEqual(await client.getTlsStatus(), TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
@@ -2606,7 +2625,7 @@ test("browser client derives every migrated route from the descriptor map and va
         await client.reauthRcsCookies({ cookies: "  SID=raw-cookie; HSID=raw-cookie  " }),
         RCS_REAUTH_COOKIES_STAGED_FIXTURE
     );
-    assertDetachedEqual(await client.getStatisticsSnapshot("30-days"), STATISTICS_SNAPSHOT_FIXTURE);
+    assert.deepEqual(await client.getStatisticsSnapshot("30-days"), STATISTICS_SNAPSHOT_FIXTURE);
     assertDetachedEqual(
         await client.generateVapidKeys("  mailto:push@example.test  "),
         GENERATE_VAPID_KEYS_SUCCESS_FIXTURE
@@ -2738,7 +2757,7 @@ test("browser client derives every migrated route from the descriptor map and va
     ].map(wireCall));
 });
 
-test("statistics snapshots are exact, relational, detached, and non-reflective", async () => {
+test("statistics schemas are exact and relational, and the client binds answers to the requested range", async () => {
     for (const range of STATS_RANGES) {
         assert.deepEqual(StatisticsSnapshotInputSchema.parse({ range }), { range });
         const result = {
@@ -2747,7 +2766,7 @@ test("statistics snapshots are exact, relational, detached, and non-reflective",
             after: range === "all-time" ? null : Number.MAX_SAFE_INTEGER
         };
         assert.deepEqual(StatisticsSnapshotResultSchema.parse(result), result);
-        assertDetachedEqual(await createAdminContractClient(async () => result).getStatisticsSnapshot(range), result);
+        assert.deepEqual(await createAdminContractClient(async () => result).getStatisticsSnapshot(range), result);
     }
     for (const input of [
         {},
@@ -2798,13 +2817,6 @@ test("statistics snapshots are exact, relational, detached, and non-reflective",
     ];
     for (const result of invalidResults) {
         assert.equal(StatisticsSnapshotResultSchema.safeParse(result).success, false);
-        const error = await createAdminContractClient(async () => result)
-            .getStatisticsSnapshot("30-days")
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "get-statistics-snapshot");
-        assert.equal(error.message, "The server returned an invalid response for get-statistics-snapshot");
-        assert.doesNotMatch(error.message, /PRIVATE_STATS/);
     }
 
     const mismatch = await createAdminContractClient(async () => ({
@@ -2814,54 +2826,15 @@ test("statistics snapshots are exact, relational, detached, and non-reflective",
         .getStatisticsSnapshot("30-days")
         .catch(reason => reason as Error);
     assert.ok(mismatch instanceof AdminContractViolationError);
+    assert.equal(mismatch.operation, "get-statistics-snapshot");
 
-    const mutable = { ...STATISTICS_SNAPSHOT_FIXTURE };
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
-        return mutable;
+        return { ...STATISTICS_SNAPSHOT_FIXTURE };
     });
-    const snapshot = await client.getStatisticsSnapshot("30-days");
-    mutable.topGroup = "changed-after-validation";
-    assertDetachedEqual(snapshot, STATISTICS_SNAPSHOT_FIXTURE);
+    assert.deepEqual(await client.getStatisticsSnapshot("30-days"), STATISTICS_SNAPSHOT_FIXTURE);
     assertPlainDataEqual(calls, [expectedCall(AdminDashboardOperations.getStatisticsSnapshot, { range: "30-days" })]);
-
-    let getterReads = 0;
-    const accessor = Object.defineProperty({ ...STATISTICS_SNAPSHOT_FIXTURE }, "topGroup", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_STATS_ACCESSOR_CANARY";
-        }
-    });
-    const nonEnumerable = { ...STATISTICS_SNAPSHOT_FIXTURE };
-    Object.defineProperty(nonEnumerable, "privateCanary", {
-        enumerable: false,
-        value: "PRIVATE_STATS_NONENUMERABLE_CANARY"
-    });
-    const symbol = { ...STATISTICS_SNAPSHOT_FIXTURE, [Symbol("PRIVATE_STATS_SYMBOL_CANARY")]: true };
-    const customPrototype = Object.assign(
-        Object.create({ privateCanary: "PRIVATE_STATS_PROTOTYPE_CANARY" }),
-        STATISTICS_SNAPSHOT_FIXTURE
-    );
-    const proxy = new Proxy(
-        { ...STATISTICS_SNAPSHOT_FIXTURE },
-        {
-            ownKeys() {
-                throw new Error("PRIVATE_STATS_PROXY_CANARY");
-            }
-        }
-    );
-    for (const value of [accessor, nonEnumerable, symbol, customPrototype, proxy]) {
-        const error = await createAdminContractClient(async () => value)
-            .getStatisticsSnapshot("30-days")
-            .catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "get-statistics-snapshot");
-        assert.equal(error.message, "The server returned an invalid response for get-statistics-snapshot");
-        assert.doesNotMatch(error.message, /PRIVATE_STATS/);
-    }
-    assert.equal(getterReads, 0, "the browser boundary rejects statistics accessors without evaluating them");
 });
 
 test("RCS pairing is exact, relational, bounded, detached, and non-reflective", async () => {
@@ -5237,13 +5210,8 @@ test("Web Push contracts normalize inputs and reject response drift without expo
     assert.doesNotMatch(String(error), /VAPID_PRIVATE_KEY_CANARY/);
 });
 
-test("runtime-status contracts reject shape drift and keep browser results detached", async () => {
+test("runtime-status contracts reject shape drift", async () => {
     const malformed = new Map<string, unknown>([
-        [
-            operationKey(AdminDashboardOperations.getPermissions),
-            [{ name: "Full Disk Access", pass: true, detail: "PRIVATE_PERMISSION_CANARY" }]
-        ],
-        [operationKey(AdminDashboardOperations.getPrivateApiRequirements), [{ name: "Helper connected", pass: false }]],
         [
             operationKey(AdminDashboardOperations.getPrivateApiStatus),
             {
@@ -5256,8 +5224,6 @@ test("runtime-status contracts reject shape drift and keep browser results detac
         malformed.get(operationKey({ method, path }))
     );
 
-    await assert.rejects(() => malformedClient.getPermissions(), AdminContractViolationError);
-    await assert.rejects(() => malformedClient.getPrivateApiRequirements(), AdminContractViolationError);
     await assert.rejects(() => malformedClient.getPrivateApiStatus(), AdminContractViolationError);
 
     for (const invalidStatus of [
@@ -5279,17 +5245,20 @@ test("runtime-status contracts reject shape drift and keep browser results detac
         await assert.rejects(() => invalidStatusClient.getPrivateApiStatus(), AdminContractViolationError);
     }
 
-    const sparsePermissions = new Array(1);
-    const sparseClient = createAdminContractClient(async () => sparsePermissions);
-    await assert.rejects(() => sparseClient.getPermissions(), AdminContractViolationError);
+    const permissionWithDetail = [{ name: "Full Disk Access", pass: true, detail: "PRIVATE_PERMISSION_CANARY" }];
+    assert.equal(PermissionsResultSchema.safeParse(permissionWithDetail).success, false);
+    for (const requirementsWithoutSolution of [
+        [{ name: "Helper connected", pass: false }],
+        [{ name: "Trusted helper available", pass: false }]
+    ]) {
+        assert.equal(PrivateApiRequirementsResultSchema.safeParse(requirementsWithoutSolution).success, false);
+    }
 
     for (const oversized of [
         [{ name: "n".repeat(129), pass: true }],
         Array.from({ length: 33 }, (_, index) => ({ name: `Permission ${index}`, pass: true }))
     ]) {
         assert.equal(PermissionsResultSchema.safeParse(oversized).success, false);
-        const oversizedClient = createAdminContractClient(async () => oversized);
-        await assert.rejects(() => oversizedClient.getPermissions(), AdminContractViolationError);
     }
 
     for (const oversized of [
@@ -5302,15 +5271,7 @@ test("runtime-status contracts reject shape drift and keep browser results detac
         }))
     ]) {
         assert.equal(PrivateApiRequirementsResultSchema.safeParse(oversized).success, false);
-        const oversizedClient = createAdminContractClient(async () => oversized);
-        await assert.rejects(() => oversizedClient.getPrivateApiRequirements(), AdminContractViolationError);
     }
-
-    const response = PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE.map(item => ({ ...item }));
-    const client = createAdminContractClient(async () => response);
-    const snapshot = await client.getPrivateApiRequirements();
-    response[0]!.name = "changed after validation";
-    assertDetachedEqual(snapshot, PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE);
 });
 
 test("helper reinjection contract is exact, bounded, detached, and non-reflective", async () => {
@@ -6132,41 +6093,4 @@ test("test-notification schema enforces truthful arithmetic", () => {
     ]) {
         assert.equal(SendTestNotificationResultSchema.safeParse(malformed).success, false);
     }
-});
-
-test("browser contact query guard rejects sparse address slots", async () => {
-    const client = createAdminContractClient(async () => CONTACTS_SUCCESS_FIXTURE);
-    const sparseAddresses = new Array(1) as string[];
-    await assert.rejects(
-        () => client.queryContacts({ addresses: sparseAddresses }),
-        (error: unknown) => error instanceof AdminContractViolationError && error.operation === "query-contacts input"
-    );
-});
-
-test("browser client rejects strict-shape drift, malformed nested values, and invalid query input", async () => {
-    const responses: unknown[] = [
-        { contacts: [{ ...CONTACTS_SUCCESS_FIXTURE.contacts[0], avatarEtag: "not-an-etag" }] },
-        { status: "Authorized" },
-        { alerts: [{ ...ADMIN_ALERT_FIXTURE, created: "not-milliseconds" }] },
-        { removed: -1 },
-        { updated: 1, unexpected: true },
-        { ...CLEAR_LOGS_SUCCESS_FIXTURE, complete: "yes" }
-    ];
-    const client = createAdminContractClient(async () => responses.shift());
-
-    await assert.rejects(() => client.listContacts(), AdminContractViolationError);
-    await assert.rejects(() => client.contactPermissionStatus(), AdminContractViolationError);
-    await assert.rejects(() => client.listAlerts(), AdminContractViolationError);
-    await assert.rejects(() => client.clearAlerts(), AdminContractViolationError);
-    await assert.rejects(() => client.markAlertsAsRead({ ids: [ADMIN_ALERT_FIXTURE.id] }), AdminContractViolationError);
-    await assert.rejects(() => client.clearLogs(), AdminContractViolationError);
-    await assert.rejects(
-        () => client.queryContacts({ addresses: [] } as QueryContactsInput),
-        (error: unknown) => error instanceof AdminContractViolationError && error.operation === "query-contacts input"
-    );
-    await assert.rejects(
-        () => client.markAlertsAsRead({ ids: [""] }),
-        (error: unknown) =>
-            error instanceof AdminContractViolationError && error.operation === "mark-alerts-as-read input"
-    );
 });

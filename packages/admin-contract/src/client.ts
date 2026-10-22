@@ -6,7 +6,6 @@ import {
 } from "./configFields";
 import type {
     ActivateLanResult,
-    AdminAlert,
     AdminHealthResult,
     AdminRemoveDeviceInput,
     AdminRemoveDeviceResult,
@@ -19,7 +18,6 @@ import type {
     ConfigAuthority,
     ConfigPatch,
     ConfigSnapshotResult,
-    Contact,
     ContactPermissionResult,
     ContactsResult,
     CreateScheduledMessageInput,
@@ -303,10 +301,6 @@ const isAdminHealthResult: RuntimeGuard<AdminHealthResult> = (value): value is A
     );
 };
 
-const MAX_RUNTIME_STATUS_ITEMS = 32;
-const MAX_RUNTIME_STATUS_NAME_LENGTH = 128;
-const MAX_PRIVATE_API_SOLUTION_LENGTH = 2_048;
-
 const isGenerateVapidKeysResult: RuntimeGuard<GenerateVapidKeysResult> = (
     value: unknown
 ): value is GenerateVapidKeysResult =>
@@ -539,39 +533,6 @@ const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["ra
     value === "30-days" ||
     value === "180-days" ||
     value === "365-days";
-
-const isStatisticsSnapshotResult = (
-    value: unknown,
-    expectedRange: StatisticsSnapshotInput["range"]
-): value is StatisticsSnapshotResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, [
-        "range",
-        "after",
-        "messageCount",
-        "chatCount",
-        "handleCount",
-        "attachmentCount",
-        "imageCount",
-        "videoCount",
-        "locationCount",
-        "topGroup",
-        "bestFriend"
-    ]) &&
-    value.range === expectedRange &&
-    isStatisticsRange(value.range) &&
-    (value.range === "all-time" ? value.after === null : isNonNegativeSafeInteger(value.after)) &&
-    isNonNegativeSafeInteger(value.messageCount) &&
-    isNonNegativeSafeInteger(value.chatCount) &&
-    isNonNegativeSafeInteger(value.handleCount) &&
-    isNonNegativeSafeInteger(value.attachmentCount) &&
-    isNonNegativeSafeInteger(value.imageCount) &&
-    isNonNegativeSafeInteger(value.videoCount) &&
-    isNonNegativeSafeInteger(value.locationCount) &&
-    isString(value.topGroup) &&
-    value.topGroup.length <= 2_048 &&
-    isString(value.bestFriend) &&
-    value.bestFriend.length <= 2_048;
 
 const isSetFcmServiceAccountInput: RuntimeGuard<SetFcmServiceAccountInput> = (
     value
@@ -807,70 +768,6 @@ function checkedFirebaseSetupState(operation: string, value: unknown): FirebaseS
     if (parsed !== null) return parsed;
     throw new AdminContractViolationError(operation);
 }
-
-const isContact: RuntimeGuard<Contact> = (value: unknown): value is Contact => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, [
-            "id",
-            "displayName",
-            "firstName",
-            "lastName",
-            "phoneNumbers",
-            "emails",
-            "hasAvatar",
-            "avatarEtag"
-        ])
-    )
-        return false;
-    return (
-        isString(value.id) &&
-        value.id.length >= 1 &&
-        isString(value.displayName) &&
-        (value.firstName === null || isString(value.firstName)) &&
-        (value.lastName === null || isString(value.lastName)) &&
-        isDenseArray(value.phoneNumbers, (item): item is string => isString(item)) &&
-        isDenseArray(value.emails, (item): item is string => isString(item)) &&
-        isBoolean(value.hasAvatar) &&
-        (value.avatarEtag === null || (isString(value.avatarEtag) && /^[a-f0-9]{40}$/.test(value.avatarEtag)))
-    );
-};
-
-const isContactsResult: RuntimeGuard<ContactsResult> = (value: unknown): value is ContactsResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["contacts"]) && isDenseArray(value.contacts, isContact);
-
-const PERMISSION_STATUSES = new Set(["authorized", "denied", "restricted", "not determined"]);
-const isContactPermissionResult: RuntimeGuard<ContactPermissionResult> = (
-    value: unknown
-): value is ContactPermissionResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["status"]) &&
-    isString(value.status) &&
-    PERMISSION_STATUSES.has(value.status);
-
-const isPermissionStatus = (value: unknown): value is PermissionsResult[number] =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["name", "pass"]) &&
-    isBoundedString(value.name, MAX_RUNTIME_STATUS_NAME_LENGTH) &&
-    value.name.length >= 1 &&
-    isBoolean(value.pass);
-
-const isPermissionsResult: RuntimeGuard<PermissionsResult> = (value): value is PermissionsResult =>
-    Array.isArray(value) && value.length <= MAX_RUNTIME_STATUS_ITEMS && isDenseArray(value, isPermissionStatus);
-
-const isPrivateApiRequirement = (value: unknown): value is PrivateApiRequirementsResult[number] =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["name", "pass", "solution"]) &&
-    isBoundedString(value.name, MAX_RUNTIME_STATUS_NAME_LENGTH) &&
-    value.name.length >= 1 &&
-    isBoolean(value.pass) &&
-    isBoundedString(value.solution, MAX_PRIVATE_API_SOLUTION_LENGTH) &&
-    value.solution.length >= 1;
-
-const isPrivateApiRequirementsResult: RuntimeGuard<PrivateApiRequirementsResult> = (
-    value
-): value is PrivateApiRequirementsResult =>
-    Array.isArray(value) && value.length <= MAX_RUNTIME_STATUS_ITEMS && isDenseArray(value, isPrivateApiRequirement);
 
 const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is PrivateApiStatus => {
     if (
@@ -1459,62 +1356,6 @@ const isRcsReauthCookiesResult: RuntimeGuard<RcsReauthCookiesResult> = (value): 
     );
 };
 
-const isQueryContactsInput: RuntimeGuard<QueryContactsInput> = (value: unknown): value is QueryContactsInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["addresses"]) &&
-    Array.isArray(value.addresses) &&
-    value.addresses.length > 0 &&
-    isDenseArray(value.addresses, (address): address is string => isString(address) && address.length > 0);
-
-const isAdminAlert: RuntimeGuard<AdminAlert> = (value: unknown): value is AdminAlert => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, ["id", "type", "value", "created", "isRead"])) {
-        return false;
-    }
-    return (
-        isBoundedString(value.id, 256) &&
-        value.id.length >= 1 &&
-        isBoundedString(value.type, 64) &&
-        value.type.length >= 1 &&
-        isString(value.value) &&
-        value.value.length <= 16_384 &&
-        isNonNegativeSafeInteger(value.created) &&
-        isBoolean(value.isRead)
-    );
-};
-
-const isListAlertsResult: RuntimeGuard<ListAlertsResult> = (value: unknown): value is ListAlertsResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["alerts"]) && isDenseArray(value.alerts, isAdminAlert);
-
-const isClearAlertsResult: RuntimeGuard<ClearAlertsResult> = (value: unknown): value is ClearAlertsResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["removed"]) && isNonNegativeSafeInteger(value.removed);
-
-const isMarkAlertsReadInput: RuntimeGuard<MarkAlertsReadInput> = (value: unknown): value is MarkAlertsReadInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["ids"]) &&
-    Array.isArray(value.ids) &&
-    value.ids.length <= 1_000 &&
-    isDenseArray(value.ids, (id): id is string => isBoundedString(id, 256) && id.length >= 1);
-
-const isMarkAlertsReadResult: RuntimeGuard<MarkAlertsReadResult> = (value: unknown): value is MarkAlertsReadResult =>
-    isRecord(value) && hasExactOwnKeys(value, ["updated"]) && isNonNegativeSafeInteger(value.updated);
-
-const isClearLogsResult: RuntimeGuard<ClearLogsResult> = (value: unknown): value is ClearLogsResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, [
-        "memoryEntriesRemoved",
-        "diskFilesRemoved",
-        "diskBytesRemoved",
-        "memoryCleared",
-        "diskCleared",
-        "complete"
-    ]) &&
-    isNonNegativeSafeInteger(value.memoryEntriesRemoved) &&
-    isNonNegativeSafeInteger(value.diskFilesRemoved) &&
-    isNonNegativeSafeInteger(value.diskBytesRemoved) &&
-    isBoolean(value.memoryCleared) &&
-    isBoolean(value.diskCleared) &&
-    isBoolean(value.complete);
-
 function checkedValue<T>(operation: string, guard: RuntimeGuard<T>, value: unknown): T {
     try {
         // Snapshot only captured own data descriptors. The source graph is never reread after a
@@ -1619,9 +1460,9 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
  * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. The daemon also
  * checks every successful answer against its route's own output schema before sending it, which
  * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So the chat
- * picker, scheduled-message, webhook, device and device-credential methods only shape their
- * requests and return the daemon's answer. The other methods still check their answers with the
- * small guards above for now.
+ * picker, scheduled-message, webhook, device, device-credential, contact, alert, log, statistics
+ * and permission-check methods only shape their requests and return the daemon's answer. The
+ * other methods still check their answers with the small guards above for now.
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
 type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
@@ -1789,15 +1630,16 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         syncCloudflareDdns: emptyBody(AdminDashboardRoutes.syncCloudflareDdns, isCloudflareDdnsSyncResult),
         activateLan: emptyBody(AdminDashboardRoutes.activateLan, isActivateLanResult),
         startZrok: emptyBody(AdminDashboardRoutes.startZrok, isZrokStartResult, checkedPlainDataValue),
-        listContacts: noBody(AdminDashboardRoutes.listContacts, isContactsResult),
-        queryContacts: strictInput(AdminDashboardRoutes.queryContacts, isQueryContactsInput, isContactsResult),
-        contactPermissionStatus: noBody(AdminDashboardRoutes.contactPermissionStatus, isContactPermissionResult),
-        requestContactPermission: noBody(AdminDashboardRoutes.requestContactPermission, isContactPermissionResult),
-        getPermissions: noBody(AdminDashboardRoutes.getPermissions, isPermissionsResult),
-        getPrivateApiRequirements: noBody(
-            AdminDashboardRoutes.getPrivateApiRequirements,
-            isPrivateApiRequirementsResult
-        ),
+        listContacts: () => callWithoutBody<ContactsResult>(AdminDashboardRoutes.listContacts),
+        queryContacts: (input: QueryContactsInput) =>
+            callWithBody<ContactsResult>(AdminDashboardRoutes.queryContacts, input),
+        contactPermissionStatus: () =>
+            callWithoutBody<ContactPermissionResult>(AdminDashboardRoutes.contactPermissionStatus),
+        requestContactPermission: () =>
+            callWithoutBody<ContactPermissionResult>(AdminDashboardRoutes.requestContactPermission),
+        getPermissions: () => callWithoutBody<PermissionsResult>(AdminDashboardRoutes.getPermissions),
+        getPrivateApiRequirements: () =>
+            callWithoutBody<PrivateApiRequirementsResult>(AdminDashboardRoutes.getPrivateApiRequirements),
         getPrivateApiStatus: noBody(AdminDashboardRoutes.getPrivateApiStatus, isPrivateApiStatus),
         reinjectHelper: emptyBody(AdminDashboardRoutes.reinjectHelper, isReinjectHelperResult, checkedPlainDataValue),
         getTlsStatus: noBody(AdminDashboardRoutes.getTlsStatus, isTlsRuntimeStatus, checkedPlainDataValue),
@@ -1898,18 +1740,15 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             if (!isStatisticsRange(range)) {
                 throw new AdminContractViolationError(`${operation.name} input`);
             }
-            return checkedRequest(operation, value => isStatisticsSnapshotResult(value, range), checkedPlainDataValue, {
-                range
-            });
+            const result = await callWithBody<StatisticsSnapshotResult>(operation, { range });
+            if (result.range !== range) throw new AdminContractViolationError(operation.name);
+            return result;
         },
-        listAlerts: noBody(AdminDashboardRoutes.listAlerts, isListAlertsResult),
-        clearAlerts: noBody(AdminDashboardRoutes.clearAlerts, isClearAlertsResult),
-        markAlertsAsRead: strictInput(
-            AdminDashboardRoutes.markAlertsAsRead,
-            isMarkAlertsReadInput,
-            isMarkAlertsReadResult
-        ),
-        clearLogs: noBody(AdminDashboardRoutes.clearLogs, isClearLogsResult)
+        listAlerts: () => callWithoutBody<ListAlertsResult>(AdminDashboardRoutes.listAlerts),
+        clearAlerts: () => callWithoutBody<ClearAlertsResult>(AdminDashboardRoutes.clearAlerts),
+        markAlertsAsRead: (input: MarkAlertsReadInput) =>
+            callWithBody<MarkAlertsReadResult>(AdminDashboardRoutes.markAlertsAsRead, input),
+        clearLogs: () => callWithoutBody<ClearLogsResult>(AdminDashboardRoutes.clearLogs)
     };
 }
 

@@ -16,9 +16,10 @@ describe("clearServerLogs", () => {
         expect(request).toHaveBeenCalledWith("DELETE", "/api/v1/diagnostics/logs");
     });
 
-    it("rejects an incompatible diagnostics result before UI state is changed", async () => {
-        request.mockResolvedValue({ ...CLEAR_LOGS_SUCCESS_FIXTURE, complete: "yes" });
+    it("passes the daemon's rejection through before UI state is changed", async () => {
+        const rejection = new Error("operation returned an invalid response");
+        request.mockRejectedValue(rejection);
 
-        await expect(clearServerLogs()).rejects.toThrow("invalid response for diagnostics-clear-logs");
+        await expect(clearServerLogs()).rejects.toBe(rejection);
     });
 });

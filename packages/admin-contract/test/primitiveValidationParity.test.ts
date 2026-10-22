@@ -5,14 +5,10 @@ import {
     parseMessageBackupStatusEvent,
     parseNewLogEvent,
     WebPushStatusSchema,
-    StatisticsSnapshotResultSchema,
     CloudflareDdnsSyncResultSchema,
     MessageBackupStatusResultSchema,
-    ListAlertsResultSchema,
-    STATISTICS_SNAPSHOT_FIXTURE,
     CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE,
     MESSAGE_BACKUP_STATUS_FIXTURE,
-    ADMIN_ALERT_FIXTURE,
     MESSAGE_BACKUP_STRING_MAX_LENGTH
 } from "../src/index";
 
@@ -32,13 +28,6 @@ const fields: StringFieldCase[] = [
         schema: WebPushStatusSchema,
         invoke: client => client.getWebPushStatus()
     },
-    ...(["topGroup", "bestFriend"] as const).map(key => ({
-        name: `statistics ${key}`,
-        maximum: 2_048,
-        result: (value: unknown) => ({ ...STATISTICS_SNAPSHOT_FIXTURE, [key]: value }),
-        schema: StatisticsSnapshotResultSchema,
-        invoke: (client: Client) => client.getStatisticsSnapshot(STATISTICS_SNAPSHOT_FIXTURE.range)
-    })),
     {
         name: "previous DDNS address",
         maximum: 45,
@@ -55,14 +44,7 @@ const fields: StringFieldCase[] = [
         }),
         schema: MessageBackupStatusResultSchema,
         invoke: (client: Client) => client.getMessageBackupStatus()
-    })),
-    {
-        name: "alert text",
-        maximum: 16_384,
-        result: value => ({ alerts: [{ ...ADMIN_ALERT_FIXTURE, value }] }),
-        schema: ListAlertsResultSchema,
-        invoke: client => client.listAlerts()
-    }
+    }))
 ];
 for (const field of fields) {
     test(`browser preserves empty and bounded ${field.name}`, async () => {

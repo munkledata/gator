@@ -254,15 +254,13 @@ describe.each([
         name: "macOS permissions",
         path: "/api/v1/system/permissions",
         read: Ipc.checkPermissions,
-        valid: PERMISSIONS_SUCCESS_FIXTURE,
-        malformed: [{ name: "Full Disk Access", pass: true, detail: "PRIVATE_PERMISSION_CANARY" }]
+        valid: PERMISSIONS_SUCCESS_FIXTURE
     },
     {
         name: "Private API requirements",
         path: "/api/v1/private-api/requirements",
         read: Ipc.getPrivateApiRequirements,
-        valid: PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE,
-        malformed: [{ name: "Trusted helper available", pass: false }]
+        valid: PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE
     },
     {
         name: "Private API status",
@@ -272,7 +270,7 @@ describe.each([
         malformed: { ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE, helperPath: "PRIVATE_HELPER_PATH_CANARY" }
     }
 ])("$name shared-contract operation", ({ path, read, valid, malformed }) => {
-    it("uses the first-class GET route and returns its strict detached snapshot", async () => {
+    it("uses the first-class GET route and returns the daemon's answer", async () => {
         requestMock.mockResolvedValue(valid);
 
         await expect(read()).resolves.toEqual(valid);
@@ -281,15 +279,17 @@ describe.each([
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
-    it("rejects malformed private fields with a fixed shared-contract error", async () => {
-        requestMock.mockResolvedValue(malformed);
+    if (malformed !== undefined) {
+        it("rejects malformed private fields with a fixed shared-contract error", async () => {
+            requestMock.mockResolvedValue(malformed);
 
-        const rejection = (await read().catch(reason => reason)) as Error;
+            const rejection = (await read().catch(reason => reason)) as Error;
 
-        expect(rejection.message).toMatch(/The server returned an invalid response for admin-get-/);
-        expect(String(rejection)).not.toMatch(/PRIVATE_PERMISSION_CANARY|PRIVATE_HELPER_PATH_CANARY/);
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
+            expect(rejection.message).toMatch(/The server returned an invalid response for admin-get-/);
+            expect(String(rejection)).not.toMatch(/PRIVATE_HELPER_PATH_CANARY/);
+            expect(invokeMock).not.toHaveBeenCalled();
+        });
+    }
 
     it("preserves the exact route rejection", async () => {
         const rejection = new Error("ROUTE_REJECTION_PRIVATE_CANARY");
@@ -1072,14 +1072,6 @@ describe("alert REST operation", () => {
         expect(requestMock).toHaveBeenCalledWith("GET", "/api/v1/alerts");
         expect(invokeMock).not.toHaveBeenCalled();
     });
-
-    it("rejects malformed alert history instead of passing it into startup state", async () => {
-        requestMock.mockResolvedValue({
-            alerts: [{ ...LIST_ALERTS_SUCCESS_FIXTURE.alerts[0], created: "not-milliseconds" }]
-        });
-
-        await expect(Ipc.getAlerts()).rejects.toThrow("invalid response for get-alerts");
-    });
 });
 
 describe("contacts REST operation", () => {
@@ -1088,11 +1080,6 @@ describe("contacts REST operation", () => {
         await expect(Ipc.getContacts()).resolves.toEqual(CONTACTS_SUCCESS_FIXTURE.contacts);
         expect(requestMock).toHaveBeenCalledWith("GET", "/api/v1/contact");
         expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects obsolete partial contact shapes instead of silently coercing them", async () => {
-        requestMock.mockResolvedValue({ contacts: [{ id: 7, displayName: "Only a name" }] });
-        await expect(Ipc.getContacts()).rejects.toThrow("invalid response for get-contacts");
     });
 
     it("reads and requests the typed permission status through first-class routes", async () => {
@@ -1105,19 +1092,6 @@ describe("contacts REST operation", () => {
         expect(requestMock).toHaveBeenNthCalledWith(1, "GET", "/api/v1/contact/permission");
         expect(requestMock).toHaveBeenNthCalledWith(2, "POST", "/api/v1/contact/permission/request");
         expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects malformed permission responses instead of coercing them into UI state", async () => {
-        for (const malformed of [
-            { permission: "authorized" },
-            { status: "Authorized" },
-            { status: "authorized", unexpected: true }
-        ]) {
-            requestMock.mockResolvedValueOnce(malformed);
-            await expect(Ipc.getContactPermissionStatus()).rejects.toThrow(
-                "invalid response for contact-permission-status"
-            );
-        }
     });
 });
 
