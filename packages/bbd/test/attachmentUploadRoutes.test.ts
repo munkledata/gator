@@ -4276,6 +4276,7 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
     const app = Fastify();
     app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
     attachmentWrites.mountRoutes(app, {
+        mintRcsShortTmpId: () => undefined,
         // Never used: every request here is an RCS upload.
         sender: {} as unknown as MessageSender,
         rcsSender: new RcsSender({

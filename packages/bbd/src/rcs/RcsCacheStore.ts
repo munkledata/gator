@@ -622,6 +622,8 @@ export class RcsCacheStore {
     #conversationWritesPaused = false;
     /** RCS sends since start that got a short tmp id; read by the own-frame diagnostic. */
     #shortTmpIdsMinted = 0;
+    /** RCS sends since start whose short tmp id could not be kept, so they used the long envelope. */
+    #shortTmpIdFallbacks = 0;
 
     constructor(dbPath: string, options: RcsCacheStoreOptions = {}) {
         this.#now = options.now ?? Date.now;
@@ -902,7 +904,13 @@ export class RcsCacheStore {
                 incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
             const incomingPhoneId =
                 msg.senderIsMe && isBoundedRcsPhoneId(msg.phoneID) && msg.phoneID.length > 0 ? msg.phoneID : undefined;
-            const storedCorrelation = existing?.outboundCorrelation ?? undefined;
+            const storedRawCorrelation = existing?.outboundCorrelation ?? undefined;
+            // An older Gator, running during a rollback, saves an echoed short tmp id as if it were a
+            // plain temp id. Look it up like an echo, so that send gets its exact attempt back.
+            const storedCorrelation =
+                storedRawCorrelation === undefined
+                    ? undefined
+                    : this.resolveOutboundTmpId(storedRawCorrelation, msg.conversationID, msg.providerEpoch);
             const storedPhoneId = existing?.outboundCorrelationPhoneId ?? undefined;
             const storedPairIsValid = Boolean(
                 storedCorrelation &&
@@ -929,9 +937,10 @@ export class RcsCacheStore {
                 }
             }
             // The app learns the attempt only from a message event, so newly learning it is a change.
+            // A short id that was saved is not something the app could match, so it counts as unknown.
             const correlationLearned =
                 existing != null &&
-                !isExactCorrelation(storedPairIsValid ? storedCorrelation! : null) &&
+                !isExactCorrelation(storedPairIsValid ? storedRawCorrelation! : null) &&
                 isExactCorrelation(retainedCorrelation);
             const row = {
                 id: msg.messageID,
@@ -1111,7 +1120,10 @@ export class RcsCacheStore {
                 const createdAt = this.#retentionNow();
                 for (let attempt = 0; attempt < OUTBOUND_TMP_ID_MINT_TRIES; attempt++) {
                     const tmpId = mint();
-                    if (!isRcsShortTmpId(tmpId)) return undefined;
+                    if (!isRcsShortTmpId(tmpId)) {
+                        this.#shortTmpIdFallbacks += 1;
+                        return undefined;
+                    }
                     const added = insert.run(
                         tmpId,
                         input.providerEpoch,
@@ -1121,11 +1133,13 @@ export class RcsCacheStore {
                     ).changes;
                     if (added === 1) return tmpId;
                 }
+                this.#shortTmpIdFallbacks += 1;
                 return undefined;
             })();
             if (minted !== undefined) this.#shortTmpIdsMinted += 1;
             return minted;
         } catch {
+            this.#shortTmpIdFallbacks += 1;
             return undefined;
         }
     }
@@ -1158,7 +1172,8 @@ export class RcsCacheStore {
      * The attempt envelope a short tmpID stands for, only inside the pairing the cache is bound to
      * (and the frame's own pairing, when it names one) and the conversation it was sent in. Any other
      * tmpID passes through unchanged. Read-only and fail-soft: a short id that is unknown, or that
-     * cannot be looked up, gives undefined, and the frame is still stored.
+     * cannot be looked up, gives undefined, and the frame is still stored. Only a failure that ended
+     * the caller's transaction is rethrown, since the caller's later writes would run outside it.
      */
     resolveOutboundTmpId(
         tmpId: string | undefined,
@@ -1166,6 +1181,7 @@ export class RcsCacheStore {
         frameProviderEpoch?: string
     ): string | undefined {
         if (!isRcsShortTmpId(tmpId)) return tmpId;
+        const inTransaction = this.#sqlite.inTransaction;
         try {
             const correlation = this.#sqlite
                 .prepare(
@@ -1177,7 +1193,8 @@ export class RcsCacheStore {
                 .pluck()
                 .get(tmpId, conversationId, frameProviderEpoch ?? null, frameProviderEpoch ?? null);
             return typeof correlation === "string" ? correlation : undefined;
-        } catch {
+        } catch (error) {
+            if (inTransaction && !this.#sqlite.inTransaction) throw error;
             return undefined;
         }
     }
@@ -1252,12 +1269,12 @@ export class RcsCacheStore {
     }
 
     /**
-     * Retention for the attachment parts table, which an older Gator does not have, in its own
-     * savepoint: a table that cannot be used (missing, or without these columns) undoes only its own
-     * statements, so messages, keys, reactions and conversations are still pruned. A failure that ends
-     * the whole transaction is rethrown.
+     * Retention for the tables an older Gator does not have (attachment parts, short tmp ids), each
+     * in its own savepoint: a table that cannot be used (missing, or without these columns) undoes only
+     * its own statements, so messages, keys, reactions and conversations are still pruned. A failure
+     * that ends the whole transaction is rethrown.
      */
-    #pruneTablesOlderBuildsLack(): number {
+    #pruneTablesOlderBuildsLack(now: number, cutoff: number): number {
         const steps: Array<() => number> = [
             // Parts of messages that are gone (pruned above, or by an older build) or of another pairing.
             () =>
@@ -1270,7 +1287,36 @@ export class RcsCacheStore {
                     .prepare(
                         "DELETE FROM rcs_attachment_parts WHERE provider_epoch IS NOT (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')"
                     )
-                    .run().changes
+                    .run().changes,
+            // Short tmp ids follow the message rules: a future time is pulled back to now, then ids
+            // older than the window, or beyond the newest maxMessages, go.
+            () => {
+                this.#sqlite
+                    .prepare(
+                        `UPDATE rcs_outbound_tmp_ids
+                         SET created_at_ms = ?
+                         WHERE typeof(created_at_ms) = 'integer'
+                           AND created_at_ms > ?`
+                    )
+                    .run(now, now);
+                return (
+                    this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_outbound_tmp_ids
+                             WHERE typeof(created_at_ms) <> 'integer' OR created_at_ms < ?`
+                        )
+                        .run(cutoff).changes +
+                    this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id IN (
+                                 SELECT tmp_id FROM rcs_outbound_tmp_ids
+                                 ORDER BY created_at_ms DESC, tmp_id DESC
+                                 LIMIT -1 OFFSET ?
+                             )`
+                        )
+                        .run(this.#maxMessages).changes
+                );
+            }
         ];
         let removed = 0;
         for (const step of steps) {
@@ -1409,33 +1455,7 @@ export class RcsCacheStore {
                     ]) {
                         dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
                     }
-                    dependentRowsRemoved += this.#pruneTablesOlderBuildsLack();
-
-                    // Short tmp ids follow the message rules: a future time is pulled back to now, then
-                    // ids older than the window, or beyond the newest maxMessages, go.
-                    this.#sqlite
-                        .prepare(
-                            `UPDATE rcs_outbound_tmp_ids
-                         SET created_at_ms = ?
-                         WHERE typeof(created_at_ms) = 'integer'
-                           AND created_at_ms > ?`
-                        )
-                        .run(now, now);
-                    dependentRowsRemoved += this.#sqlite
-                        .prepare(
-                            `DELETE FROM rcs_outbound_tmp_ids
-                         WHERE typeof(created_at_ms) <> 'integer' OR created_at_ms < ?`
-                        )
-                        .run(cutoff).changes;
-                    dependentRowsRemoved += this.#sqlite
-                        .prepare(
-                            `DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id IN (
-                             SELECT tmp_id FROM rcs_outbound_tmp_ids
-                             ORDER BY created_at_ms DESC, tmp_id DESC
-                             LIMIT -1 OFFSET ?
-                         )`
-                        )
-                        .run(this.#maxMessages).changes;
+                    dependentRowsRemoved += this.#pruneTablesOlderBuildsLack(now, cutoff);
 
                     const conversationsRemoved = this.#sqlite
                         .prepare(
@@ -2172,10 +2192,15 @@ export class RcsCacheStore {
     /** Report retained handle ownership only; schema/security verification remains startup work. */
     health(): HealthStatus {
         const open = !this.#closed && this.#sqlite.open;
+        const fallbacks = this.#shortTmpIdFallbacks;
         return open
             ? {
                   ok: true,
-                  detail: "RCS cache database is open",
+                  detail:
+                      fallbacks === 0
+                          ? "RCS cache database is open"
+                          : `RCS cache database is open; ${fallbacks} RCS ${fallbacks === 1 ? "send" : "sends"} used ` +
+                            "the long tmp id because no short one could be kept",
                   classification: { state: "healthy", requirement: "required" }
               }
             : {

@@ -2184,6 +2184,87 @@ test("RcsListener recovered outbound frames preserve exact ownership and route t
     }
 });
 
+test("RcsListener recovered outbound frames that carry a short tmp id fan out its exact attempt", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-recovered-short-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const sendErrors: Array<{
+        guid: string;
+        chatGuid: string;
+        error: number;
+        attemptGuid?: string;
+        clientAttemptGeneration?: number;
+    }> = [];
+    const attemptGuid = "12121212-1212-4212-8212-121212121212";
+    const correlation = createRcsAttemptCorrelation("temp-recovered-short", attemptGuid, 8);
+    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    const tmpId = cache.mintOutboundTmpId(
+        { providerEpoch: PROVIDER_EPOCH, conversationId: "conv-recovered", correlation: correlation.wireTmpId },
+        () => "tmp_000000000081"
+    );
+    assert.equal(tmpId, "tmp_000000000081");
+    // No phone id came with the swept frame, so the store keeps no attempt and the fan-out has to
+    // look the short id up itself.
+    const sent = JSON.parse(
+        msgLine({
+            messageID: "out-recovered-short",
+            conversationID: "conv-recovered",
+            sender: "me",
+            senderIsMe: true,
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE",
+            tmpID: tmpId
+        })
+    );
+    cache.upsertMessageFromSweep(sent);
+    assert.equal(cache.getOutboundAttempt("out-recovered-short", "test-phone"), undefined);
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {},
+            sendError: (guid, chatGuid, error, recoveredAttemptGuid, clientAttemptGeneration) => {
+                sendErrors.push({
+                    guid,
+                    chatGuid,
+                    error,
+                    ...(recoveredAttemptGuid ? { attemptGuid: recoveredAttemptGuid } : {}),
+                    ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {})
+                });
+            }
+        },
+        logger: silent
+    });
+
+    try {
+        listener.fanoutRecovered(sent, true);
+        assert.equal(emitted.length, 1);
+        assert.equal(emitted[0]!.data.tempGuid, "temp-recovered-short");
+        assert.equal(emitted[0]!.data.attemptGuid, attemptGuid);
+        assert.equal(emitted[0]!.data.clientAttemptGeneration, 8);
+
+        const failed = { ...sent, status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC" };
+        cache.upsertMessageFromSweep(failed);
+        listener.fanoutRecovered(failed, false);
+        assert.deepEqual(sendErrors, [
+            {
+                guid: "temp-recovered-short",
+                chatGuid: rcsChatGuid("conv-recovered", PROVIDER_EPOCH),
+                error: 1,
+                attemptGuid,
+                clientAttemptGeneration: 8
+            }
+        ]);
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + rcs-alert", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -4122,6 +4203,8 @@ test("RcsListener: learning a send's exact attempt later is fanned out to the ap
         assert.equal(updated["tempGuid"], "temp-late");
         assert.equal(updated["attemptGuid"], lateAttempt);
         assert.equal(updated["clientAttemptGeneration"], 2);
+        await waitFor(() => h.notifyCalls.length >= 2);
+        assert.deepEqual(h.notifyCalls, ["new-message", "updated-message"], "learning the attempt also pushes");
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -4414,3 +4497,39 @@ test("RcsListener: a picture Google gives a new media id keeps its name in the a
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: a failed send with a short tmp id this server never minted is reported on the message itself", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-foreign-short-failed-"));
+    // For example a send made on the phone itself, which carries Google's own tmp_ id.
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-phone-made",
+                senderIsMe: true,
+                sender: "me",
+                tmpID: "tmp_000000000099",
+                phoneID: "test-phone",
+                status: "failed",
+                statusRaw: "OUTGOING_FAILED_GENERIC"
+            })
+        ],
+        dir,
+        silent,
+        cache => cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH)
+    );
+    try {
+        await waitFor(() => h.sendErrors.length >= 1);
+        assert.deepEqual(h.sendErrors, [
+            {
+                guid: rcsMessageGuid("out-phone-made", PROVIDER_EPOCH),
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
+                error: 1
+            }
+        ]);
+        assert.equal(h.cache.getOutboundAttempt("out-phone-made", "test-phone"), undefined, "no attempt is kept for it");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+

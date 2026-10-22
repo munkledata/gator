@@ -254,12 +254,24 @@ the ops-relevant summary of what the server half now does.
   returns `409 idempotency_key_reused`.
 - Each admitted RCS send receives one server-owned UUID attempt identity. BBD combines that identity
   with the logical `tempGuid` in an attempt envelope. The sidecar's `tmpID` is a short Google-shaped
-  id (`tmp_` and 12 random digits), which Google echoes like its own; `rcs.db` keeps the envelope it
-  stands for in `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves
-  the echoed id from outbound frames. If that table cannot be written, the send carries the envelope
-  itself, as before. A later frame naming the exact attempt of the same send replaces its bare
-  stored temp id, never a different send's correlation, and that counts as a change the app hears
-  about.
+  id (`tmp_` and 12 random digits), which Google is expected to echo like its own (the own-frame
+  diagnostic below counts whether it does); `rcs.db` keeps the envelope it stands for in
+  `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves the echoed id
+  from outbound frames. If that table cannot be written, the send carries the envelope itself, as
+  before, and the RCS cache's health line counts such sends ("N RCS sends used the long tmp id").
+  A later frame naming the exact attempt of the same send replaces its bare stored temp id, never a
+  different send's correlation, and that counts as a change the app hears about.
+  - A `failed` frame whose short id this server never minted (a send made on the phone itself, or in
+    another Google Messages web session) is reported under the message's own guid, so the app marks
+    that message failed instead of matching nothing.
+  - `rcs.db` commits with SQLite's NORMAL durability, which survives a crash of Gator but can lose
+    the last commits on a power cut or kernel panic. A send made just before one can lose its short
+    id row after the message went to Google; its echo then resolves to nothing (the old duplicate
+    bubble), and a later failure of it is not matched to its bubble.
+  - Rollback: Gator 2.0.30 and older read an echoed short id as a plain temp id. RCS sends made in
+    the minutes before a rollback can therefore show twice, and one that later fails can keep
+    showing as sent; check those chats on the phone. After rolling forward again, the next frame of
+    such a send looks the saved short id up and restores its attempt.
 - Each attachment from the sidecar also carries Google's id for its part of the message (`partID`,
   Google's ActionMessageID). Google can give a part a new `mediaID` later, most often when the phone
   re-uploads a picture this server sent. The part id is expected to stay the same across that

@@ -475,7 +475,10 @@ folder alone. If the older app cannot start because the newer one changed its da
 [restore block](OPERATOR_RUNBOOK.md#restore-or-rollback-application-state) with the step 7 backup.
 Do the same if the dashboard misbehaves after going back to an older Electron (for example from
 2.0.17's Electron 44 to 2.0.16's Electron 42): an older Chromium may not read the browser data a
-newer one wrote. Gator's own databases are not affected by that.
+newer one wrote. Gator's own databases are not affected by that. Going back from 2.0.31 or later to
+2.0.30 or older: RCS sends made in the minutes before the rollback can show twice in the app, and one
+that later fails can keep showing as sent, so check those chats on the phone
+([RCS runbook](RCS_RUNBOOK.md)).
 
 Turn the reopen watchdog back on once Gator answers again (the older app, or the newer one if
 rollback.sh refused): first

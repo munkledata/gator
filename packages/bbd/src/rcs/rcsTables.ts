@@ -10,8 +10,9 @@ import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core"
  * is the real datastore; this cache keeps history queryable while the phone naps and is
  * what Prompt 6 serves through the frozen v1 read endpoints.
  *
- * rcs_ingest_log, rcs_meta and rcs_expired_messages are used only through raw SQL, so their
- * CREATE TABLE statements in rcsCacheSchema.ts are their only definition.
+ * rcs_ingest_log, rcs_meta, rcs_expired_messages, rcs_outbound_tmp_ids and rcs_attachment_parts
+ * are used only through raw SQL, so their CREATE TABLE statements in rcsCacheSchema.ts are their only
+ * definition.
  */
 
 /** One Google Messages conversation (SMS or RCS — no type filtering). */

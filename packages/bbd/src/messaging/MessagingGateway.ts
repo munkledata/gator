@@ -18,7 +18,11 @@ import {
     type RcsPreparedMediaSendInput
 } from "../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
-import { createRcsAttemptCorrelation, RCS_SEND_ATTEMPT_REPLAY_TTL_MS } from "../rcs/rcsAttemptCorrelation";
+import {
+    createRcsAttemptCorrelation,
+    isRcsShortTmpId,
+    RCS_SEND_ATTEMPT_REPLAY_TTL_MS
+} from "../rcs/rcsAttemptCorrelation";
 import type { RcsMediaDispatchReservation } from "../rcs/rcsMediaDispatchGate";
 
 /** Minimal extension → MIME map for RCS media send (the sidecar requires a non-empty mimeType). */
@@ -361,11 +365,14 @@ interface PreparedRcsMediaDispatchAttempt {
 export function createMessagingGateway(deps: MessagingGatewayDependencies): MessagingGateway {
     /**
      * The tmpID an RCS send carries: a short Google-shaped id the RCS cache keeps for this attempt,
-     * which Google echoes, or the attempt envelope itself when none can be minted.
+     * which Google is expected to echo like its own, or the attempt envelope itself when none can be
+     * minted.
      */
     const wireTmpIdFor = (envelope: string, providerEpoch: string, conversationId: string): string => {
         try {
-            return deps.mintRcsShortTmpId?.({ providerEpoch, conversationId, correlation: envelope }) ?? envelope;
+            const minted = deps.mintRcsShortTmpId?.({ providerEpoch, conversationId, correlation: envelope });
+            // An empty tmpID would let the sidecar choose its own, and the attempt would be lost.
+            return isRcsShortTmpId(minted) ? minted : envelope;
         } catch {
             return envelope;
         }

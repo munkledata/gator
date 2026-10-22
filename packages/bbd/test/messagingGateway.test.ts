@@ -507,6 +507,22 @@ test("an RCS text send carries the cache's short tmp id, or its envelope when no
     assert.equal(parseRcsAttemptCorrelation(tmpIds[2])?.tempGuid, "temp-throws", "a failing cache never blocks a send");
 });
 
+test("an RCS send keeps its envelope when the cache answers with anything but a short tmp id", async () => {
+    for (const answer of ["", "not-a-tmp-id", "tmp_123"]) {
+        const tmpIds: string[] = [];
+        const { gateway } = shortIdGateway(tmpIds, () => answer);
+        const admission = gateway.admitTextSend({
+            chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+            text: "hi",
+            tempGuid: "temp-shape",
+            clientAttemptGeneration: 1
+        });
+        assert.equal(admission.kind, "ready");
+        if (admission.kind === "ready") await admission.dispatch();
+        assert.equal(parseRcsAttemptCorrelation(tmpIds[0])?.tempGuid, "temp-shape", JSON.stringify(answer));
+    }
+});
+
 test("an RCS picture send carries the cache's short tmp id", async () => {
     const tmpIds: string[] = [];
     const { gateway, minted } = shortIdGateway(tmpIds, () => "tmp_000000000008");

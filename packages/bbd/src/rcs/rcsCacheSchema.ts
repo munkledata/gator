@@ -187,7 +187,10 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
              -- pairing and conversation it was sent in and the attempt envelope it stands for, so an
              -- echoed short id restores the exact attempt. A lookup outside its pairing and
              -- conversation finds nothing, which also covers rows an older build left after an
-             -- unpair: an older Gator ignores this table and its index, and never clears or prunes them.
+             -- unpair: an older Gator ignores this table and its index and never deletes or prunes
+             -- these rows in place, though its successful unpair or re-pair file swap drops the whole
+             -- table, which this build then recreates empty. Gator 2.0.31 and later create this index
+             -- at startup and write these five columns, so keep them for rollback.
              CREATE TABLE IF NOT EXISTS rcs_outbound_tmp_ids (
                  tmp_id         TEXT PRIMARY KEY,
                  provider_epoch TEXT    NOT NULL,

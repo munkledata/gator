@@ -34,10 +34,12 @@ export type AttachmentWriteRouteOptions = Pick<
     | "rcsReady"
     | "rcsProviderEpoch"
     | "onRcsSendError"
-    | "mintRcsShortTmpId"
     | "idempotency"
     | "auth"
 > &
+    // Required here, unlike in the route's own options: without it picture sends would quietly use
+    // the long tmp id again, and every test would still pass.
+    Required<Pick<AttachmentUploadDeps, "mintRcsShortTmpId">> &
     Pick<GroupIconRoutesDeps, "groupPhoto" | "chatReader">;
 
 export interface AttachmentWriteComposition {

@@ -19,6 +19,7 @@ import {
 import type { RcsSidecarAttachment, RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
 interface NativeDatabasePrototype {
+    prepare: Database.Database["prepare"];
     pragma: Database.Database["pragma"];
     transaction: Database.Database["transaction"];
     close: Database.Database["close"];
@@ -346,6 +347,43 @@ function assertOlderBuildsCanOpen(dbPath: string): void {
             columns.map(column => column.name),
             ["seq"]
         );
+    } finally {
+        raw.close();
+    }
+}
+
+/**
+ * What later rollback targets need from the tables they added: Gator 2.0.31 creates the
+ * created_at_ms index of rcs_outbound_tmp_ids at startup and writes its five columns, and the
+ * attachment-by-part build writes the five columns of rcs_attachment_parts. A later build that
+ * renamed or dropped one of them would leave that build unable to open rcs.db or keep its rows. Their
+ * own statements run here, in a transaction that is then undone.
+ */
+function assertRollbackTargetsCanUseTheirTables(dbPath: string): void {
+    const raw = new Database(dbPath, { fileMustExist: true });
+    try {
+        raw.exec("BEGIN");
+        try {
+            raw.exec(
+                "CREATE INDEX IF NOT EXISTS idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms)"
+            );
+            raw.prepare(
+                `INSERT OR IGNORE INTO rcs_outbound_tmp_ids
+                     (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
+                 VALUES (?, ?, ?, ?, ?)`
+            ).run("tmp_000000000001", PROVIDER_EPOCH, "conv-pin", "correlation-pin", 1);
+            raw.prepare(
+                `INSERT INTO rcs_attachment_parts (message_id, media_id, part_id, provider_epoch, first_seen)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (message_id, media_id) DO UPDATE SET
+                     part_id = excluded.part_id,
+                     provider_epoch = excluded.provider_epoch,
+                     first_seen = excluded.first_seen
+                 WHERE provider_epoch IS NOT excluded.provider_epoch`
+            ).run("message-pin", "media-pin", "part-pin", PROVIDER_EPOCH, 1);
+        } finally {
+            raw.exec("ROLLBACK");
+        }
     } finally {
         raw.close();
     }
@@ -3552,8 +3590,15 @@ test("a short tmp id resolves only in the conversation and pairing it was minted
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
+        assert.ok(isRcsShortTmpId(tmpId));
         store.upsertMessage(msg({ messageID: "m-other-conv", conversationID: "conv2", tmpID: tmpId, phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m-other-conv", "phone-A"), undefined);
+        store.upsertMessage(msg({ messageID: "m-same-conv", tmpID: tmpId, phoneID: "phone-A" }));
+        assert.equal(
+            store.getOutboundAttempt("m-same-conv", "phone-A")?.attemptGuid,
+            SHORT_ATTEMPT,
+            "it does resolve in its own conversation"
+        );
 
         // A row an older build left behind after an unpair carries the old pairing.
         const raw = new Database(dbPath);
@@ -3669,14 +3714,25 @@ test("retention forgets old short tmp ids and keeps their number bounded", () =>
 });
 
 test("unpair and a new pairing forget every short tmp id", () => {
-    withBoundStore(store => {
+    withBoundStore((store, dbPath) => {
+        const rowsOnDisk = (): unknown => {
+            const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                return raw.prepare("SELECT COUNT(*) FROM rcs_outbound_tmp_ids").pluck().get();
+            } finally {
+                raw.close();
+            }
+        };
         const created = createRcsAttemptCorrelation("temp-forgotten", SHORT_ATTEMPT, 1);
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
+        assert.ok(isRcsShortTmpId(tmpId));
+        assert.equal(rowsOnDisk(), 1);
         store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        assert.equal(rowsOnDisk(), 0, "a new pairing forgets it");
         store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
 
@@ -3685,7 +3741,11 @@ test("unpair and a new pairing forget every short tmp id", () => {
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
+        assert.ok(isRcsShortTmpId(again));
+        assert.equal(rowsOnDisk(), 1);
         store.clearForUnpair();
+        // No pairing is bound now, so a lookup would find nothing anyway: count the rows instead.
+        assert.equal(rowsOnDisk(), 0, "an unpair forgets it");
         store.upsertMessage(msg({ messageID: "m2", tmpID: again, phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m2", "phone-A"), undefined);
     });
@@ -3862,6 +3922,7 @@ test("rcs.db gets the short tmp id table and its index, in a new file and in an 
                 raw.close();
             }
             assertOlderBuildsCanOpen(dbPath);
+            assertRollbackTargetsCanUseTheirTables(dbPath);
         }
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -4330,6 +4391,7 @@ test("rcs.db gets the attachment parts table, in a new file and in an upgraded o
                 raw.close();
             }
             assertOlderBuildsCanOpen(dbPath);
+            assertRollbackTargetsCanUseTheirTables(dbPath);
         }
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -4435,3 +4497,209 @@ test("a parts retention failure that ends the whole transaction fails the pass, 
     );
 });
 
+// ---- short tmp ids: failures and rollbacks ----
+
+for (const [table, damage] of [
+    ["rcs_outbound_tmp_ids", "missing"],
+    ["rcs_outbound_tmp_ids", "damaged"]
+] as const) {
+    test(`retention still removes aged messages when ${table} is ${damage}`, () => {
+        let now = 1_000;
+        withBoundStore(
+            (store, dbPath) => {
+                store.upsertMessage(msg({ messageID: "aged" }));
+                const raw = new Database(dbPath);
+                try {
+                    raw.exec(`DROP TABLE ${table}`);
+                    // A table of that name without the columns retention uses.
+                    if (damage === "damaged") raw.exec(`CREATE TABLE ${table} (unrelated INTEGER)`);
+                } finally {
+                    raw.close();
+                }
+                now = 2_000;
+                const result = store.runRetention();
+                assert.equal(result.failed, false, "the rest of the pass completes");
+                assert.equal(result.messagesRemoved, 1);
+                assert.equal(store.getMessage("aged"), undefined);
+            },
+            { now: () => now, retentionMs: 100 }
+        );
+    });
+}
+
+test("a short tmp id retention step that fails part way undoes its own earlier statements", () => {
+    let now = 1_000;
+    withBoundStore(
+        (store, dbPath) => {
+            const raw = new Database(dbPath);
+            try {
+                raw.exec("DROP TABLE rcs_outbound_tmp_ids");
+                // It has the time column, so the first statements run, but not tmp_id, so the last fails.
+                raw.exec("CREATE TABLE rcs_outbound_tmp_ids (created_at_ms INTEGER)");
+                raw.exec("INSERT INTO rcs_outbound_tmp_ids (created_at_ms) VALUES (5000)");
+            } finally {
+                raw.close();
+            }
+            now = 2_000;
+            assert.equal(store.runRetention().failed, false);
+            const check = new Database(dbPath, { readonly: true });
+            try {
+                assert.equal(
+                    check.prepare("SELECT created_at_ms FROM rcs_outbound_tmp_ids").pluck().get(),
+                    5_000,
+                    "the future time pulled back to now was undone with the failed step"
+                );
+            } finally {
+                check.close();
+            }
+        },
+        { now: () => now, retentionMs: 100 }
+    );
+});
+
+test("a short tmp id retention failure that ends the whole transaction fails the pass, and nothing of it is kept", () => {
+    let now = 1_000;
+    withBoundStore(
+        (store, dbPath) => {
+            store.upsertConversation({
+                conversationID: "c-old",
+                type: "RCS",
+                name: "Old",
+                participants: ["+1"],
+                isGroup: false,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 1,
+                unread: false
+            });
+            const tmpId = store.mintOutboundTmpId({
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "conv1",
+                correlation: createRcsAttemptCorrelation("temp-ends-retention", SHORT_ATTEMPT, 1).wireTmpId
+            });
+            assert.ok(isRcsShortTmpId(tmpId));
+            const raw = new Database(dbPath);
+            try {
+                raw.exec(`CREATE TRIGGER end_retention BEFORE DELETE ON rcs_outbound_tmp_ids
+                          BEGIN SELECT RAISE(ROLLBACK, 'injected transaction failure'); END`);
+            } finally {
+                raw.close();
+            }
+            now = 2_000;
+            assert.equal(store.runRetention().failed, true);
+            // The aged, empty conversation is pruned after the short tmp ids: had the failure been
+            // swallowed, that later step would have run outside any transaction and been kept.
+            assert.equal(store.getConversation("c-old")?.conversationID, "c-old");
+        },
+        { now: () => now, retentionMs: 100 }
+    );
+});
+
+test("a short tmp id lookup whose failure ends the upsert's transaction surfaces it, and nothing is stored", () => {
+    withBoundStore(store => {
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-lookup-failure", SHORT_ATTEMPT, 1).wireTmpId
+        });
+        assert.ok(isRcsShortTmpId(tmpId));
+        const nativePrototype = nativeDatabasePrototype();
+        const originalPrepare = nativePrototype.prepare;
+        const failLookup = (endTransaction: boolean) =>
+            function (this: Database.Database, source: string) {
+                if (source.includes("SELECT correlation FROM rcs_outbound_tmp_ids")) {
+                    // Like a disk or memory error after which SQLite has rolled the transaction back.
+                    if (endTransaction && this.inTransaction) this.exec("ROLLBACK");
+                    throw new Error("injected lookup failure");
+                }
+                return originalPrepare.call(this, source);
+            } as typeof originalPrepare;
+        nativePrototype.prepare = failLookup(true);
+        try {
+            assert.throws(() => store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" })), /injected lookup failure/);
+        } finally {
+            nativePrototype.prepare = originalPrepare;
+        }
+        assert.equal(store.getMessage("m1"), undefined, "nothing of the frame was kept");
+
+        // A failure that leaves the transaction open stays fail-soft: the frame is stored.
+        nativePrototype.prepare = failLookup(false);
+        try {
+            store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
+            assert.equal(store.resolveOutboundTmpId(tmpId, "conv1"), undefined);
+        } finally {
+            nativePrototype.prepare = originalPrepare;
+        }
+        assert.equal(store.getMessage("m1")?.text, "hi");
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
+    });
+});
+
+test("a short tmp id an older build saved as the attempt is looked up on the next frame of that send", () => {
+    withBoundStore((store, dbPath) => {
+        const tmpId = store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-rolled-back", SHORT_ATTEMPT, 1).wireTmpId
+        });
+        assert.ok(isRcsShortTmpId(tmpId));
+        store.upsertMessage(msg({ phoneID: "phone-A" }));
+        store.upsertMessage(msg({ messageID: "m-foreign", phoneID: "phone-A" }));
+        // During a rollback an older Gator reads an echoed short id as a plain temp id and saves it.
+        const raw = new Database(dbPath);
+        try {
+            const save = raw.prepare(
+                "UPDATE rcs_messages SET outbound_correlation = ?, outbound_correlation_phone_id = 'phone-A' WHERE id = ?"
+            );
+            save.run(tmpId, "m1");
+            // A short id this server never minted, such as one from a send made on the phone.
+            save.run("tmp_000000000098", "m-foreign");
+        } finally {
+            raw.close();
+        }
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined, "the saved short id alone names no attempt");
+
+        // Rolled forward: a later frame of the same send, with no tmpID and nothing else new.
+        assert.equal(store.upsertMessage(msg({ phoneID: "phone-A" })).changed, true, "the app hears about the attempt");
+        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
+        assert.equal(store.upsertMessage(msg({ phoneID: "phone-A" })).changed, false, "only once");
+
+        assert.equal(store.upsertMessage(msg({ messageID: "m-foreign", phoneID: "phone-A" })).changed, false);
+        assert.equal(store.getOutboundAttempt("m-foreign", "phone-A"), undefined);
+    });
+});
+
+test("sends that could not keep a short tmp id are counted in the cache's health, without ids", () => {
+    withBoundStore((store, dbPath) => {
+        const correlation = createRcsAttemptCorrelation("temp-health", SHORT_ATTEMPT, 1).wireTmpId;
+        const mint = (fixed?: string) =>
+            store.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation },
+                fixed === undefined ? undefined : () => fixed
+            );
+        assert.equal(store.health().detail, "RCS cache database is open");
+        // Not counted: a send of a pairing the cache is not bound to, and a send that keeps its id.
+        assert.equal(
+            store.mintOutboundTmpId({ providerEpoch: REPLACEMENT_PROVIDER_EPOCH, conversationId: "conv1", correlation }),
+            undefined
+        );
+        assert.equal(mint("tmp_000000000011"), "tmp_000000000011");
+        assert.equal(store.health().detail, "RCS cache database is open");
+        // Counted: a mint that only repeats a taken id, one that gives a malformed id, and a table
+        // that cannot be written.
+        assert.equal(mint("tmp_000000000011"), undefined);
+        assert.equal(mint("not-a-tmp-id"), undefined);
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
+        } finally {
+            raw.close();
+        }
+        assert.equal(mint(), undefined);
+        const health = store.health();
+        assert.equal(health.ok, true);
+        assert.equal(
+            health.detail,
+            "RCS cache database is open; 3 RCS sends used the long tmp id because no short one could be kept"
+        );
+    });
+});
