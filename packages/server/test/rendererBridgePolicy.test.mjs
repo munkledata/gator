@@ -1121,6 +1121,27 @@ test("configuration reset states its exact boundary instead of claiming to erase
     });
 });
 
+test("the local-data erase warning says what happens to the shared helper files", () => {
+    assert.deepEqual(policy.nativeConfirmationFor({ kind: "shell", channel: "erase-all-local-data" }), {
+        title: "Erase all local Gator data?",
+        message: "Permanently erase Gator's owned local data and quit?",
+        detail:
+            "This deletes Gator application state, configuration, RCS state and decrypted media, imported Find My " +
+            "keys, generated certificates, caches, error reports, logs, browser session/crash/preferences data, " +
+            "owned upload staging, the built-in Auto Start file, and Gator's exact com.gator.server Keychain items. " +
+            "It does not delete Apple Messages/Find My data, BlueBubbles data or its legacy Keychain items, custom " +
+            "certificate files, import sources, or message exports/backups that are outside Gator-owned roots, Zrok " +
+            "enrollment, the Gator app, macOS privacy-permission grants, unproven or receipt-mismatched shared " +
+            "Private API helper files, " +
+            "legacy OS temporary remnants, or operator-installed watchdog/RCS-refresh jobs. An operator watchdog may " +
+            "relaunch Gator and create fresh state. Gator's own helper sockets are removed when its server stops, before " +
+            "the erase begins. A handshake.json left by an older Gator version is not removed. The retired runtime " +
+            "launches no Messages or FaceTime process. After Gator quits, a separate eraser waits for its captured " +
+            "processes to exit before finishing. This cannot be undone.",
+        confirmLabel: "Erase local Gator data and quit"
+    });
+});
+
 test("daemon log messages use the one closed cross-process shape", () => {
     assert.deepEqual(policy.parseDaemonLogMessage({ type: "new-log", entry: { message: "ready", type: "info" } }), {
         type: "new-log",

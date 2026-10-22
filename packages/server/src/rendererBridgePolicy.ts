@@ -600,7 +600,8 @@ const PRIVACY_ERASE_CONFIRMATION: NativeConfirmation = {
         "enrollment, the Gator app, macOS privacy-permission grants, unproven or receipt-mismatched shared " +
         "Private API helper files, " +
         "legacy OS temporary remnants, or operator-installed watchdog/RCS-refresh jobs. An operator watchdog may " +
-        "relaunch Gator and create fresh state. Receipt-matched shared helper files are removed. The retired runtime " +
+        "relaunch Gator and create fresh state. Gator's own helper sockets are removed when its server stops, before " +
+        "the erase begins. A handshake.json left by an older Gator version is not removed. The retired runtime " +
         "launches no Messages or FaceTime process. After Gator quits, a separate eraser waits for its captured " +
         "processes to exit before finishing. This cannot be undone.",
     confirmLabel: "Erase local Gator data and quit"

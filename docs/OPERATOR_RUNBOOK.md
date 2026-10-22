@@ -1313,11 +1313,13 @@ one taken before the erase. To make such backups unreadable, also delete that on
 Keychain Access (service `bluebubbles-server`, account `__bbd_secrets_data_key__`). A watchdog can
 relaunch Gator and create fresh state, so disable an operator-managed watchdog first when the goal
 is for Gator to remain stopped. For the shared Private
-API socket/handshake names, Gator keeps a path-free receipt containing exact filesystem identity and
-the handshake-byte digest. Gator's own shutdown removes a shared file only while it still matches
-that receipt, and a privacy erase starts only after that shutdown has finished cleanly; the erase
-itself never deletes these shared files. Missing, malformed, or mismatched evidence preserves the
-shared file rather than guessing ownership in a directory shared with BlueBubbles. The disabled
+API socket names, Gator keeps a path-free receipt containing the socket's exact filesystem identity.
+Gator's own shutdown removes a shared file only while it still matches that receipt, and a privacy
+erase starts only after that shutdown has finished cleanly; the erase itself never deletes these
+shared files. Missing, malformed, or mismatched evidence preserves the shared file rather than
+guessing ownership in a directory shared with BlueBubbles. Older Gator versions also wrote a
+handshake file (`handshake.json`, or `handshake-ft.json` for FaceTime) in the shared helper folder;
+current Gator never reads, writes or deletes it, even when an old receipt names it. The disabled
 runtime launches no Messages or FaceTime process and never issues the old blanket process-name kill.
 
 New sensitive scratch work is created beneath Gator's erased `cache/private-temp` root. Older builds

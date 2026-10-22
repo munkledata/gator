@@ -24,8 +24,8 @@ const HANDSHAKE = '{"secret":"a"}\n';
 
 /**
  * Recreate what an older Gator left behind: it also wrote a handshake file and extended the
- * receipt with that file's exact identity and SHA-256. Gator no longer writes the file, but it
- * must still remove a copy that such a receipt proves it created.
+ * receipt with that file's exact identity and SHA-256. Gator never touches that file now, even
+ * when such a receipt names it.
  */
 function writeLegacyHandshake(handshakeFilePath: string, receiptPath: string): void {
     fs.writeFileSync(handshakeFilePath, HANDSHAKE, { mode: 0o600, flag: "wx" });
@@ -113,20 +113,18 @@ function withoutVolume(identity: PrivateApiArtifactIdentity): PrivateApiArtifact
 }
 
 test("v2 ownership recovers the same volume after its transient device number changes", async t => {
-    const fixture = await createFixture(t);
+    const fixture = await createFixture(t, "socket");
     const receipt = fixture.readReceipt();
     assert.equal(receipt.version, 2);
     assert.equal(receipt.socket.volumeUuid, VOLUME_A);
     fixture.writeReceipt({
         ...receipt,
-        socket: withDifferentDev(receipt.socket),
-        handshake: { ...withDifferentDev(receipt.handshake!), sha256: receipt.handshake!.sha256 }
+        socket: withDifferentDev(receipt.socket)
     });
     const before = fixture.resolverScopes();
     fixture.freshOwnership().prepareForStart();
     assert.equal(fixture.resolverScopes(), before + 1, "one fresh resolver scopes the whole cleanup");
     assert.equal(fs.existsSync(fixture.socketPath), false);
-    assert.equal(fs.existsSync(fixture.handshakeFilePath), false);
     assert.equal(fs.existsSync(fixture.receiptPath), false);
 });
 
@@ -140,29 +138,6 @@ test("a different volume preserves both shared artifacts and their ownership rec
     assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
     assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
     assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
-});
-
-test("changed handshake metadata or bytes cannot authorize cleanup or receipt loss", async t => {
-    for (const change of ["replacement", "same-size-bytes"] as const) {
-        await t.test(change, async child => {
-            const fixture = await createFixture(child);
-            const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
-            if (change === "replacement") {
-                const replacementPath = path.join(fixture.root, "replacement");
-                fs.writeFileSync(replacementPath, HANDSHAKE, { mode: 0o600 });
-                fs.renameSync(replacementPath, fixture.handshakeFilePath);
-            } else {
-                fs.writeFileSync(fixture.handshakeFilePath, '{"secret":"b"}\n');
-            }
-            const changedBytes = fs.readFileSync(fixture.handshakeFilePath, "utf8");
-            const fresh = fixture.freshOwnership();
-            assert.throws(() => fresh.prepareForStart(), PrivateApiArtifactOwnershipConflictError);
-            assert.throws(() => fresh.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
-            assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
-            assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), changedBytes);
-            assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
-        });
-    }
 });
 
 test("unavailable volume identity fails closed for cleanup and new ownership publication", async t => {
@@ -238,7 +213,7 @@ test("legacy v1 ownership requires the same device number even when a UUID is av
                 fresh.prepareForStart();
                 assert.equal(fs.existsSync(fixture.receiptPath), false);
                 assert.equal(fs.existsSync(fixture.socketPath), false);
-                assert.equal(fs.existsSync(fixture.handshakeFilePath), false);
+                assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
             }
         });
     }
@@ -257,5 +232,67 @@ test("a handshake file without a receipt no longer blocks start or cleanup, and 
             assert.equal(fs.existsSync(fixture.receiptPath), false, "the receipt is cleared");
             assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE, "the unproven file is kept");
         });
+    }
+});
+
+test("an older Gator's receipt that also names a handshake file still lets Gator reclaim its own socket, and never touches that file", async t => {
+    for (const state of ["exact", "changed bytes", "replaced", "missing", "symlink"] as const) {
+        for (const step of ["next start", "shutdown cleanup"] as const) {
+            await t.test(`${state}, ${step}`, async child => {
+                const fixture = await createFixture(child);
+                const canaryPath = path.join(fixture.root, "outside-canary");
+                if (state === "changed bytes") {
+                    fs.writeFileSync(fixture.handshakeFilePath, '{"secret":"b"}\n');
+                } else if (state === "replaced") {
+                    const replacementPath = path.join(fixture.root, "replacement");
+                    fs.writeFileSync(replacementPath, HANDSHAKE, { mode: 0o600 });
+                    fs.renameSync(replacementPath, fixture.handshakeFilePath);
+                } else if (state === "missing") {
+                    fs.rmSync(fixture.handshakeFilePath);
+                } else if (state === "symlink") {
+                    fs.writeFileSync(canaryPath, "outside", { mode: 0o600 });
+                    fs.rmSync(fixture.handshakeFilePath);
+                    fs.symlinkSync(canaryPath, fixture.handshakeFilePath);
+                }
+                const before = state === "missing" ? null : fs.lstatSync(fixture.handshakeFilePath, { bigint: true });
+                const bytesBefore = state === "missing" ? null : fs.readFileSync(fixture.handshakeFilePath);
+                const fresh = fixture.freshOwnership();
+
+                if (step === "next start") fresh.prepareForStart();
+                else fresh.removeOwnedArtifacts();
+
+                assert.equal(fs.existsSync(fixture.socketPath), false, "Gator's own leftover socket is removed");
+                assert.equal(fs.existsSync(fixture.receiptPath), false, "and its receipt is cleared");
+                if (before === null) {
+                    assert.throws(() => fs.lstatSync(fixture.handshakeFilePath), { code: "ENOENT" });
+                } else {
+                    const after = fs.lstatSync(fixture.handshakeFilePath, { bigint: true });
+                    assert.equal(after.ino, before.ino, "the same file is still there");
+                    assert.equal(after.mtimeNs, before.mtimeNs, "and it was not modified");
+                    assert.equal(after.isSymbolicLink(), state === "symlink");
+                    assert.deepEqual(fs.readFileSync(fixture.handshakeFilePath), bytesBefore);
+                }
+                if (state === "symlink") {
+                    assert.equal(fs.readlinkSync(fixture.handshakeFilePath), canaryPath);
+                    assert.equal(fs.readFileSync(canaryPath, "utf8"), "outside", "the link's target is untouched");
+                }
+
+                if (step === "next start") {
+                    // The rest of a start: a new listener at the same path, then its socket-only receipt.
+                    const listener = net.createServer();
+                    await new Promise<void>((resolve, reject) => {
+                        listener.once("error", reject);
+                        listener.listen(fixture.socketPath, () => resolve());
+                    });
+                    try {
+                        fs.chmodSync(fixture.socketPath, 0o600);
+                        fresh.publishSocketOwnership();
+                        assert.equal(fixture.readReceipt().handshake, null);
+                    } finally {
+                        await new Promise<void>(resolve => listener.close(() => resolve()));
+                    }
+                }
+            });
+        }
     }
 });
