@@ -213,6 +213,7 @@ The Zod, Mantine and build-tool major migrations below remain explicit compatibi
 no dated historical clean scan is evidence that a present dependency is unaffected.
 (The move to Zod 4.5.4, which retired `zod-to-json-schema`, was made on 2026-10-15; see the direct
 npm runtime matrix below.)
+(The move to Zod 4.6.7 was made on 2026-10-23; see "Zod 4.6.7" below.)
 
 ### Retired build-tool exception — NPM-DEV-01 (2026-10-11)
 
@@ -354,6 +355,25 @@ finding. The UI workspace now asks for Vite `^7.3.7`, Vitest `^4.1.12` and `@vit
 Vitest stays hoisted at the root, where `@testing-library/jest-dom` finds it. The Vite 7 and Vitest 4
 compatibility hold below still applies.
 
+### Zod 4.6.7 (2026-10-23)
+
+Both `npm audit` gates started failing on Zod 4.5.4 with the high-severity
+[GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5): validating an oversized
+collection against a schema with a size limit can exhaust memory. The advisory was published on
+2026-10-01, and on 2026-10-23 its affected range was widened to every release before 4.6.6. Zod is a
+runtime dependency, because bbd bundles it into the daemon and checks incoming data with it, so the
+runtime gate blocks a release until it is patched. 4.6.6 is the first patched release; Gator uses
+4.6.7, the newest 4.6 patch (published 2026-10-12). bbd and admin-contract now require `^4.6.7`. The
+lockfile changes Zod's own entry in place and the two workspace ranges, and nothing else; Zod stays
+a single copy at the root.
+
+The published API document changes in seven places, all in how Zod describes rules that were already
+there: the email pattern is rewritten without lookaheads and accepts the same addresses (five places),
+`pushEncryptionPreviousKeyExpiresAt` in the device response now shows its real `minimum` of 0
+(`nonnegative()`) instead of the safe-integer bound, and the download-grant `url` gains
+`"format": "starts_with"`. Validation itself is unchanged. The document digest pinned in
+`packages/bbd/test/openapi.test.ts` was updated after a before-and-after `BBD_OPENAPI_DUMP` diff.
+
 ## Direct dependency review — 2026-08-30
 
 This is the historical August direct-dependency decision record, not an `npm outdated` transcript. Registry
@@ -398,7 +418,7 @@ and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
 | `jpeg-js` + `pngjs`                          | 0.4.4 / 7.0.0       | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits.                                                                                                                                                                                                                                                                   |
 | `plist`                                      | 5.0.0               | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
 | Socket.IO server + client                    | 4.8.3 / 4.8.3       | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions.                                                                                                                                                                                                                                                                          |
-| Zod                                          | 4.5.4               | One copy shared by bbd and admin-contract (moved from 3.25.76 on 2026-10-15). bbd builds its OpenAPI document with Zod's own `z.toJSONSchema`, so the archived `zod-to-json-schema` converter is removed. The move is not identical; the validation corpus and OpenAPI document were diffed before and after it, and each difference was reviewed: `.int()` fields refuse whole numbers of 2^53 or more, numbers refuse Infinity and -Infinity, string length limits count code points (an emoji counts once) except on three saved fields the server re-checks in UTF-16 units, 400 messages use Zod 4's issue codes and wording, and the document gained format patterns and safe-integer bounds. |
+| Zod                                          | 4.6.7               | One copy shared by bbd and admin-contract (moved from 3.25.76 on 2026-10-15, and to 4.6.7 on 2026-10-23). bbd builds its OpenAPI document with Zod's own `z.toJSONSchema`, so the archived `zod-to-json-schema` converter is removed. The move is not identical; the validation corpus and OpenAPI document were diffed before and after it, and each difference was reviewed: `.int()` fields refuse whole numbers of 2^53 or more, numbers refuse Infinity and -Infinity, string length limits count code points (an emoji counts once) except on three saved fields the server re-checks in UTF-16 units, 400 messages use Zod 4's issue codes and wording, and the document gained format patterns and safe-integer bounds. |
 | React + React DOM                            | 19.2.8 / 19.2.8     | Current stable patch; keep aligned.                                                                                                                                                                                                                                                                                                                                            |
 | Redux Toolkit + React Redux                  | 2.12.0 / 9.3.0      | Current supported releases; migration is complete.                                                                                                                                                                                                                                                                                                                             |
 | Mantine core/hooks/notifications             | 7.17.8              | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence.                                                                                                                                                                                                        |
@@ -410,7 +430,7 @@ by navigation. Exact source families and license attribution are retained in
 `docs/UI_ICON_PROVENANCE.md`, and the complete notices ship in
 `packages/server/appResources/THIRD_PARTY_NOTICES.txt`.
 
-The lock holds a single Zod, 4.5.4, at the root. bbd and admin-contract require `^4.5.4`, and the
+The lock holds a single Zod, 4.6.7, at the root. bbd and admin-contract require `^4.6.7`, and the
 development-only ESLint React plugin accepts Zod 3 or 4, so all three share that copy. It is a
 production dependency, not a development-only one: bbd bundles it into the daemon build
 (`packages/bbd/scripts/build.mjs`).
