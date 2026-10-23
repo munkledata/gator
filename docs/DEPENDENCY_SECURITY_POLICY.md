@@ -307,6 +307,28 @@ reported 5.12.5). The other 5.12.6 backports (route-lookup method types, a set-c
 than stored, string-body decoding, child-logger levels, the content-type cache, `reply.mediaType` and
 empty HTTP QUERY bodies) touch nothing Gator uses. The lockfile changes only Fastify's own entry.
 
+### Vite 7.3.7 and Vitest 4.1.12 (2026-10-23)
+
+The full-graph `npm audit` started failing on four advisories in build and test tools, published on
+2026-10-20 and 2026-10-21:
+
+- Vite 7.3.6 carries launch-editor code with two advisories:
+  [GHSA-698v-4r3x-3vcv](https://github.com/advisories/GHSA-698v-4r3x-3vcv) (`%` is not escaped on
+  Windows) and [GHSA-r825-w8mm-5pxw](https://github.com/advisories/GHSA-r825-w8mm-5pxw) (an editor
+  flag can be read as a command). Both are in Vite's development server, which `vite build` does not
+  start. 7.3.7 is the patched 7.x release.
+- Vitest 4.1.11's `@vitest/mocker` has two advisories:
+  [GHSA-qxg6-89mg-rqv8](https://github.com/advisories/GHSA-qxg6-89mg-rqv8) (code injection through
+  unauthenticated mock registration) and
+  [GHSA-xp26-3454-mjgp](https://github.com/advisories/GHSA-xp26-3454-mjgp) (a Windows path bypass of
+  its redirect allowlist). 4.1.12 is the patched 4.x release, and `@vitest/coverage-v8` moves with it.
+
+None of these packages ships in the app, but the build-tool rule above blocks a release on any
+finding. The UI workspace now asks for Vite `^7.3.7`, Vitest `^4.1.12` and `@vitest/coverage-v8`
+`^4.1.12`. The lockfile changes Vite's entry and the nine Vitest entries in place, and nothing else;
+Vitest stays hoisted at the root, where `@testing-library/jest-dom` finds it. The Vite 7 and Vitest 4
+compatibility hold below still applies.
+
 ## Direct dependency review — 2026-08-30
 
 This is the historical August direct-dependency decision record, not an `npm outdated` transcript. Registry
