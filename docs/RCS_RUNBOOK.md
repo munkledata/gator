@@ -447,6 +447,74 @@ so a phone session can count how often the echo of our own sends comes back. Tha
 which production does not keep; production gets the hourly warning described next. Do not treat host
 mocks as that native/service evidence.
 
+### Large pictures: full-size requests (from the release after 2.0.34)
+
+- Google sends a large picture (above roughly 21 KB) as a preview first. The full picture comes only
+  after a client asks for it (libgm `GetFullSizeImage`), and it arrives as an update of the same
+  message, under the same part. Before this release, gator-rcs dropped the preview and never asked,
+  so large pictures were stored with no file. Background: `docs/RCS_FULL_SIZE_PICTURES.md`.
+- gator-rcs asks once per message part per helper run, in the background:
+    - always, for a new live frame;
+    - for a swept, backfilled or replayed message, only when it is from the last 30 days;
+    - one request at a time, at least 30 seconds apart, a waiting live request first, and at most
+      30 in any rolling hour, of which at most 20 for swept, backfilled or replayed messages,
+      because each request makes the phone upload one full picture. The limits start afresh with
+      each helper run;
+    - each request is one call with a 5-second deadline and no token-refresh retry, so it never
+      delays shutdown. A request that failed, timed out or hit an auth error is asked again once,
+      the next time a frame, sweep or backfill shows the part at least an hour after the failure.
+- Previews are never stored or shown. When the full picture arrives, bbd counts it as a change: the
+  app gets it as an update with a silent push, and a sweep reports it to the app.
+- Upstream asks only for incoming and phone-sent pictures. Whether the phone answers for a picture
+  sent from Gator is proven only by the device check below.
+- Large pictures the owner sends show twice in the app, as small ones already do, until sends link
+  to the server's copy. The owner accepted this.
+- Pictures that are already lost come back only if their message is re-read, it is from the last 30
+  days, and the phone still has the full image. After a deploy these re-reads can queue up to 20
+  requests an hour. The re-reads are:
+    - both sweeps, the daily deep sweep (the newest 50 messages of every known conversation) and the
+      sweep of a conversation with new activity, which run only with `rcsReconcileEnabled` on (off by
+      default);
+    - a backfill page;
+    - Google's replay of older messages after a reconnect.
+- bbd.log gets one counts line per hour, and only in an hour when something was counted. The counts
+  of the hour so far are also written when the helper stops. It is a warning, so it is there without
+  `persistLogs`. The fields appear in alphabetical order:
+  `rcs sidecar: RCS picture parts in the last hour; fullsize_arrived_incoming=0; fullsize_arrived_own=1; fullsize_deduped=0; fullsize_failed=0; fullsize_limited=0; fullsize_requested=1; fullsize_timed_out=0; fullsize_too_old=0; parts_full=2; parts_inline=0; parts_not_ready=0; parts_preview=1`
+    - `parts_*` count the media parts of each frame by kind, so a message seen in three frames
+      counts three times:
+        - `full`: has a full media id;
+        - `preview`: has only a preview id;
+        - `inline`: carries its bytes inline, which is not supported;
+        - `not_ready`: has neither id yet.
+    - Request outcomes:
+        - `fullsize_requested`: Google answered the request;
+        - `fullsize_failed`: the request returned an error;
+        - `fullsize_timed_out`: no answer came within the call deadline. Requests made during the
+          reconnect that follows the first cookie refresh after a start can time out this way.
+    - `fullsize_arrived_own` and `fullsize_arrived_incoming` count full pictures that arrived after
+      a request, for our own messages and for other people's.
+    - `fullsize_deduped` counts parts already asked about in this run.
+    - `fullsize_limited` counts parts over the hourly cap or with a full queue; they are asked again
+      when seen later.
+    - `fullsize_too_old` counts swept or replayed parts from messages older than 30 days.
+- Device check after a deploy:
+    - Wait 5 minutes after the helper starts, so that one cookie refresh has run, then send one
+      ~1 MB JPEG to the self-chat. The "Cookie reauth applied" line is info level, so bbd.log does
+      not keep it by default.
+    - It passes when check8 shows that message with a file whose size is above 0 and close to the
+      uploaded size.
+    - The next counts line should show `fullsize_requested` ≥ 1 and `fullsize_arrived_own` ≥ 1.
+      If `fullsize_requested` rises but `fullsize_arrived_own` stays 0, the phone does not send
+      the full picture for our own sends.
+    - If large pictures still arrive without a file while `parts_preview=0`, the preview
+      explanation is wrong for them. Look at `parts_not_ready` and `parts_inline`; either one needs
+      a different fix.
+    - If `fullsize_failed` or `fullsize_timed_out` is above 0, look for "Phone not responding"
+      lines.
+- A full picture arrives under a new media id, so the app gets one silent push for it even when
+  nothing new shows on screen yet. That is expected.
+
 ### Own-frame diagnostic (temporary, from 2.0.32)
 
 Production keeps only warnings and errors, and over 7 days it stored no outbound correlation for any
