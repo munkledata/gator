@@ -19,7 +19,8 @@ import type { ChatV1 } from "@bluebubbles/protocol";
 import {
     classifyRcsSidecarMessageCore,
     classifyRcsSidecarMessageCoreWithReason,
-    classifyRcsSidecarReactionSnapshot
+    classifyRcsSidecarReactionSnapshot,
+    isOutgoingStatusRaw
 } from "./rcsMessageClassification";
 import {
     ownFrameTmpIdShape,
@@ -937,7 +938,7 @@ export class RcsListener implements Service {
                 }
                 if (!this.#deps.acceptsIdentity(core.phoneID, core.providerEpoch)) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
-                    this.#noteRefusedFrame("identity", evt);
+                    this.#noteRefusedFrame("identity", { ...evt, senderIsMe: core.senderIsMe });
                     return;
                 }
                 this.#ingestMessage({ ...core, reactions: reactionSnapshot.reactions }, generation);
@@ -1254,10 +1255,11 @@ export class RcsListener implements Service {
         return true;
     }
 
-    /** Count a refused live message frame by its reason; ours when its raw senderIsMe is true. */
+    /** Count a refused frame; ours by its IsMe flag or, as for stored frames, by an outgoing status. */
     #noteRefusedFrame(reason: RcsLiveFrameRefusal, evt: Record<string, unknown>): void {
+        const statusRaw = evt["statusRaw"];
         this.#deps.ownFrameDiagnostics?.recordRefusedLiveFrame(reason, {
-            senderIsMe: evt["senderIsMe"],
+            senderIsMe: evt["senderIsMe"] === true || (typeof statusRaw === "string" && isOutgoingStatusRaw(statusRaw)),
             tmpID: evt["tmpID"]
         });
     }

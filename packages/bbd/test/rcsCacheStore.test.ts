@@ -1520,10 +1520,12 @@ test("repairOrphanedConversations rebuilds a chat row for a thread that only has
             msg({
                 messageID: "o1",
                 conversationID: "822",
-                sender: "(302) 308-2950",
+                sender: "+15550100001",
                 senderIsMe: false,
-                text: "Hi, is this Jeff?",
-                timestampMs: 5000
+                text: "Hello there",
+                timestampMs: 5000,
+                status: "received",
+                statusRaw: "INCOMING_COMPLETE"
             })
         );
         store.upsertMessage(
@@ -1550,7 +1552,7 @@ test("repairOrphanedConversations rebuilds a chat row for a thread that only has
         assert.equal(conv?.lastMessageSnippet, "Who are you?");
         // ...but the PARTICIPANT must be the counterparty, never us — otherwise the thread
         // titles itself with our own address and is useless in the inbox.
-        assert.deepEqual(conv?.participants, ["(302) 308-2950"]);
+        assert.deepEqual(conv?.participants, ["+15550100001"]);
         assert.equal(store.listConversations().length, 1, "and get-chats can now see it");
     });
 });
@@ -3426,7 +3428,9 @@ test("upsertMessageFromSweep guards every field a partial page can degrade", () 
                 statusRaw: "OUTGOING_DISPLAYED"
             })
         );
-        // A partial re-read: no text, no timestamp, no sender, senderIsMe absent, staler status.
+        // A partial re-read: no text, no timestamp, no sender, senderIsMe absent, staler status. Its
+        // status says neither way (an OUTGOING_ one would make it ours already, in the boundary), so
+        // only the store's own guard keeps this message ours.
         store.upsertMessageFromSweep(
             msg({
                 messageID: "m1",
@@ -3435,7 +3439,7 @@ test("upsertMessageFromSweep guards every field a partial page can degrade", () 
                 text: "",
                 timestampMs: 0,
                 status: "sent",
-                statusRaw: "OUTGOING_COMPLETE"
+                statusRaw: "STATUS_UNKNOWN"
             })
         );
         const m = store.getMessage("m1");

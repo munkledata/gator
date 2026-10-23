@@ -98,6 +98,15 @@ export type RcsMessageRefusal =
     | "attachment"
     | "error";
 
+/**
+ * Google's outgoing statuses are codes 1 to 99. The library the helper ships names the ones it knows
+ * (1 to 22) `OUTGOING_…`; a newer code it does not know arrives as its number. Upstream treats every
+ * code in that range as ours, whatever else the frame says, and so does this.
+ */
+export function isOutgoingStatusRaw(statusRaw: string): boolean {
+    return statusRaw.startsWith("OUTGOING_") || /^[1-9][0-9]?$/.test(statusRaw);
+}
+
 /** Validate and detach the message fields admitted by the RCS persistence boundary. */
 export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSidecarMessageCore | undefined {
     return classifyRcsSidecarMessageCoreWithReason(value).core;
@@ -176,7 +185,12 @@ export function classifyRcsSidecarMessageCoreWithReason(
             conversationID: conversationID.value,
             ...(providerEpoch.present ? { providerEpoch: providerEpoch.value as string } : {}),
             sender: sender.value,
-            senderIsMe: senderIsMe.value,
+            // Google can leave SenderParticipant.IsMe unset on our own frames (the own-frame
+            // diagnostic points to the first echo of a send, the one that carries our tmpID), and
+            // the helper then reports them as not ours. Upstream decides the direction by status
+            // instead, so an outgoing status makes a frame ours. Promote only: any other status
+            // keeps the frame's own flag.
+            senderIsMe: senderIsMe.value || isOutgoingStatusRaw(statusRaw.value),
             text: text.value,
             timestampMs: timestampMs.value,
             type: type.value,

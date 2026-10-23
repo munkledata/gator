@@ -260,3 +260,43 @@ test("the boundary keeps a valid attachment part id, drops an invalid one, and n
         assert.deepEqual(withReason.core, classifyRcsSidecarMessageCore(frame(attachment)));
     }
 });
+
+test("a frame with an outgoing status is ours even when the helper says it is not; nothing is made incoming", () => {
+    const direction = (senderIsMe: boolean, statusRaw: string, status: string): boolean | undefined =>
+        classifyRcsSidecarMessageCore({
+            messageID: "m1",
+            conversationID: "c1",
+            sender: "+15551234567",
+            senderIsMe,
+            text: "hi",
+            timestampMs: 1,
+            type: "RCS",
+            status,
+            statusRaw,
+            isOld: false,
+            attachments: []
+        })?.senderIsMe;
+    // A first echo as the 2.0.32 diagnostic suggests Google sends it: IsMe unset, but an outgoing status.
+    assert.equal(direction(false, "OUTGOING_YET_TO_SEND", "sending"), true);
+    assert.equal(direction(false, "OUTGOING_SENDING", "sending"), true);
+    assert.equal(direction(false, "OUTGOING_COMPLETE", "sent"), true);
+    assert.equal(direction(false, "OUTGOING_FAILED_GENERIC", "failed"), true);
+    assert.equal(direction(true, "OUTGOING_COMPLETE", "sent"), true);
+    // Never demoted, and a status that is not OUTGOING_ keeps the frame's own flag.
+    assert.equal(direction(false, "INCOMING_COMPLETE", "received"), false);
+    assert.equal(direction(true, "INCOMING_COMPLETE", "received"), true);
+    assert.equal(direction(false, "STATUS_UNKNOWN", "sent"), false);
+    assert.equal(direction(false, "TOMBSTONE_PARTICIPANT_JOINED", "received"), false);
+    assert.equal(direction(false, "MESSAGE_DELETED", "received"), false);
+    // Only the exact prefix counts.
+    assert.equal(direction(false, "outgoing_complete", "sent"), false);
+    assert.equal(direction(false, "XOUTGOING_COMPLETE", "sent"), false);
+    // A code the helper's library does not know arrives as its number; 1 to 99 are outgoing codes.
+    assert.equal(direction(false, "23", "sent"), true);
+    assert.equal(direction(false, "99", "sent"), true);
+    assert.equal(direction(false, "0", "sent"), false);
+    assert.equal(direction(false, "023", "sent"), false);
+    assert.equal(direction(false, "100", "received"), false);
+    assert.equal(direction(false, "200", "received"), false);
+    assert.equal(direction(false, "300", "received"), false);
+});

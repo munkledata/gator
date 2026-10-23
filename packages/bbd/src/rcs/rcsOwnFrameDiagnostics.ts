@@ -182,7 +182,10 @@ export class RcsOwnFrameDiagnostics {
         if (sample.linked) counts.linked = this.#bump(counts.linked);
     }
 
-    /** Count a refused live frame; ours when its raw senderIsMe is true. Its tmpID is only checked for shape. */
+    /**
+     * Count a refused live frame; ours when the caller passes true for senderIsMe (its IsMe flag or
+     * an outgoing status). Its tmpID is only checked for shape.
+     */
     recordRefusedLiveFrame(reason: RcsLiveFrameRefusal, frame: { senderIsMe: unknown; tmpID: unknown }): void {
         const fromMe = frame.senderIsMe === true;
         this.#refusedTotal = this.#bump(this.#refusedTotal);

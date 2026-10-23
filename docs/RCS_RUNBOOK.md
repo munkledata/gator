@@ -267,6 +267,17 @@ the ops-relevant summary of what the server half now does.
   - A `failed` frame whose short id this server never minted (a send made on the phone itself, or in
     another Google Messages web session) is reported under the message's own guid, so the app marks
     that message failed instead of matching nothing.
+  - Google can leave its "is me" flag unset on our own frames (bbd's store already allowed for
+    that in history sweeps), and the 2.0.32 diagnostic points to the first echo of a send, the one
+    that carries our short tmpID, as one of them. bbd therefore treats a frame with an outgoing
+    status as ours: a named `OUTGOING_` status, or a code from 1 to 99 that arrives as digits
+    because the helper's library does not know it. That is the one part of upstream's rule bbd
+    follows: unlike upstream, it keeps the frame's own flag for `INCOMING_` statuses, tombstones,
+    `STATUS_UNKNOWN` and `MESSAGE_DELETED`, and has no participant-id fallback. Gator 2.0.32 and
+    2.0.33 store such a frame as an incoming message and never look its tmpID up, which fits both
+    the duplicates and a diagnostic that shows every own live frame as `none` with `linked=0`. The
+    release after 2.0.33 fixes this; its diagnostic shows `short-resolved` and `linked` above 0 if
+    this was the cause.
   - `rcs.db` commits with SQLite's NORMAL durability, which survives a crash of Gator but can lose
     the last commits on a power cut or kernel panic. A send made just before one can lose its short
     id row after the message went to Google; its echo then resolves to nothing (the old duplicate
@@ -442,10 +453,11 @@ print `replays=` (the per-source count just before `linked=`).
   replays (frames the helper marked `isOld`; `isOld` in the refused section is that field failing).
   `linked` counts frames whose message has the exact attempt the app receives stored by then, so later
   frames of a linked send count too. Sweep frames include re-reads of messages bbd already holds.
-- `refused` counts live message frames the listener dropped, `fromMe` how many were ours, and
-  `fromMeShort` how many of ours carried a short tmpID. Each `<reason>=<all>/<ours>` names the first
-  field that failed, or `reactions`, or `identity` (the phone and pairing check: an own frame without
-  the paired phone's id lands here).
+- `refused` counts live message frames the listener dropped, `fromMe` how many were ours (by the
+  "is me" flag, or, from the release after 2.0.33, by an outgoing status), and `fromMeShort` how
+  many of ours carried a short tmpID. Each `<reason>=<all>/<ours>` names the first field that
+  failed, or `reactions`, or `identity` (the phone and pairing check: an own frame without the
+  paired phone's id lands here).
 - The line is written only for an hour holding a send (`minted` or `fallbacks` above 0), one of our
   frames, or a refused frame that may have been ours, and only when a stream line arrives. While the
   RCS stream is connected, no line in an hour after `armed` means nothing like that happened; after a
@@ -456,8 +468,9 @@ print `replays=` (the per-source count just before `linked=`).
 Read it for a window with at least one send from the app (`minted` or `fallbacks` above 0) and no
 messages sent from the phone itself:
 
-- Own live frames that are never `short-resolved` or `envelope`, mostly `none`: Google does not echo
-  our tmpID on the frames bbd stores (`none` alone is normal for later status updates).
+- Own live frames that are never `short-resolved` or `envelope`, mostly `none`: this can come from
+  the "is me" problem above (the release after 2.0.33 changes that) or from Google not echoing our
+  tmpID on the frames bbd stores (`none` alone is normal for later status updates).
 - `short-minted-unmatched`: our id came back, but in another conversation id or pairing, so bbd's
   lookup is what loses the link.
 - `minted` above 0 with `live=0`: no frame of those sends reached bbd; check for send errors and busy

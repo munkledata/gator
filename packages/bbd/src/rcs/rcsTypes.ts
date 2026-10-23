@@ -81,7 +81,11 @@ export interface RcsSidecarMessage {
     type: string;
     /** Collapsed status: sending|sent|delivered|read|failed|received. */
     status: string;
-    /** The raw libgm MessageStatusType name (diagnostics only). */
+    /**
+     * The raw libgm MessageStatusType name, or its number when the helper's library does not know
+     * it. An outgoing value (`OUTGOING_…`, or a number from 1 to 99) makes the frame ours, and sweeps
+     * skip `MESSAGE_DELETED`.
+     */
     statusRaw: string;
     /**
      * The opaque tmpID libgm echoes back on OUTBOUND (from-me) frames. Current BBD versions send a

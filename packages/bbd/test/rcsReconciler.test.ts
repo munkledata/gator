@@ -2707,3 +2707,28 @@ test("a 502 from the sidecar is retried once; a 400 is not", async () => {
         h2.cleanup();
     }
 });
+
+test("a swept frame with an outgoing status but no IsMe is stored and counted as ours", async () => {
+    let now = 0;
+    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "500")],
+            "folder=archive": [],
+            "/conversations/c1/messages": {
+                messages: [message("500", "c1", { senderIsMe: false, status: "sent", statusRaw: "OUTGOING_COMPLETE" })]
+            }
+        },
+        ownFrameDiagnostics: diagnostics
+    });
+    try {
+        h.store.advanceWatermark("c1", "400", 10, "p1");
+        await h.rec.tick();
+        assert.equal(h.store.getMessage("500")?.senderIsMe, true);
+        now = 60 * 60_000;
+        assert.match(diagnostics.takeSummary() ?? "", /; sweep=1 none=1 /);
+    } finally {
+        h.cleanup();
+    }
+});

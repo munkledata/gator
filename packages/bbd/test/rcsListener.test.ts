@@ -4608,3 +4608,116 @@ test("RcsListener: a failed send with a short tmp id this server never minted is
     }
 });
 
+test("RcsListener: a refused frame with an outgoing status counts as ours even without IsMe", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-refused-ours-"));
+    let now = 0;
+    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
+    const h = runFixture(
+        [
+            // Refused by the classifier (its text is not a string): ours by its outgoing status.
+            msgLine({
+                messageID: "out-refused-text",
+                senderIsMe: false,
+                sender: "+15550100003",
+                text: 42,
+                tmpID: "tmp_000000000048",
+                phoneID: "test-phone",
+                status: "sending",
+                statusRaw: "OUTGOING_SENDING"
+            }),
+            // Refused by the identity check, which passes the promoted value it already has.
+            msgLine({
+                messageID: "out-refused-identity",
+                senderIsMe: false,
+                sender: "+15550100003",
+                phoneID: "other-phone",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE"
+            }),
+            msgLine({ messageID: "in-after-refused", phoneID: "test-phone" })
+        ],
+        dir,
+        silent,
+        cache => cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH),
+        true,
+        {
+            ownFrameDiagnostics: diagnostics,
+            acceptsIdentity: (phoneId, providerEpoch) => phoneId === "test-phone" && providerEpoch === PROVIDER_EPOCH
+        }
+    );
+    try {
+        await waitFor(() => h.emitted.some(entry => entry.event === "new-message"));
+        now = 60 * 60_000;
+        assert.match(diagnostics.takeSummary() ?? "", /; refused=2 fromMe=2 fromMeShort=1 text=1\/1 identity=1\/1$/);
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a first echo without IsMe (what the 2.0.32 diagnostic points to) is ours, linked to its attempt, and the app gets it as ours", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-first-echo-"));
+    const attempt = "47474747-4747-4474-8474-474747474747";
+    const envelope = createRcsAttemptCorrelation("temp-first-echo", attempt, 3).wireTmpId;
+    let now = 0;
+    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
+    const h = runFixture(
+        [
+            // A first echo as the 2.0.32 diagnostic suggests Google sends it: our short tmpID and an
+            // outgoing status, but no IsMe.
+            msgLine({
+                messageID: "out-first-echo",
+                senderIsMe: false,
+                sender: "+15551230000",
+                tmpID: "tmp_000000000047",
+                phoneID: "test-phone",
+                status: "sending",
+                statusRaw: "OUTGOING_SENDING"
+            }),
+            // A later status update: IsMe set, no tmpID.
+            msgLine({
+                messageID: "out-first-echo",
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE"
+            })
+        ],
+        dir,
+        silent,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
+                () => "tmp_000000000047"
+            );
+        },
+        true,
+        { ownFrameDiagnostics: diagnostics }
+    );
+    try {
+        await waitFor(
+            () =>
+                h.emitted.some(entry => entry.event === "new-message") &&
+                h.emitted.some(entry => entry.event === "updated-message")
+        );
+        const created = h.emitted.find(entry => entry.event === "new-message")!.data as Record<string, unknown>;
+        assert.equal(created["isFromMe"], true, "the app never sees our own send as an incoming message");
+        assert.equal(created["tempGuid"], "temp-first-echo", "so it can merge it into the sending bubble");
+        assert.equal(created["attemptGuid"], attempt);
+        assert.equal(created["clientAttemptGeneration"], 3);
+        const updated = h.emitted.find(entry => entry.event === "updated-message")!.data as Record<string, unknown>;
+        assert.equal(updated["tempGuid"], "temp-first-echo", "a later frame without tmpID keeps the attempt");
+        assert.equal(h.cache.getMessage("out-first-echo")?.senderIsMe, true);
+        assert.equal(h.cache.getOutboundAttempt("out-first-echo", "test-phone")?.attemptGuid, attempt);
+        now = 60 * 60_000;
+        assert.match(
+            diagnostics.takeSummary() ?? "",
+            /; live=2 none=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=2;/
+        );
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
