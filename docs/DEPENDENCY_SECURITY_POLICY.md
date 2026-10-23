@@ -208,7 +208,8 @@ Independent decoder checks cover ASCII, UTF-8, the 2,953-byte limit and rejectio
 Electron 42 support ends **2026-10-20** on the [official schedule](https://releases.electronjs.org/schedule).
 The patch does not replace the required supported-major migration before that deadline. Native
 module rebuild, packaged runtime checks and the existing release pause remain separate gates.
-(The migration to Electron 44.7.0 was made on 2026-10-11; see "Electron 44 upgrade" below.)
+(The migration to Electron 44.7.0 was made on 2026-10-11; see "Electron 44 upgrade" below. The move to
+Electron 44.9.3 was made on 2026-10-23; see "Electron 44.9.3" below.)
 The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
 no dated historical clean scan is evidence that a present dependency is unaffected.
 (The move to Zod 4.5.4, which retired `zod-to-json-schema`, was made on 2026-10-15; see the direct
@@ -320,6 +321,29 @@ The repository maintainer reviews npm/Go registry versions, primary maintainer a
 support dates weekly and before selecting any candidate. Record the date and result here, assign
 follow-up deadlines, and keep Electron 44's 2027-03-02 support deadline visible. This responsibility does
 not create a scheduled task or authorize production updates.
+
+### Electron 44.9.3 (2026-10-23)
+
+The full-graph `npm audit` started failing on Electron 44.7.0 with the high-severity
+[GHSA-jr5w-w6x2-84p9](https://github.com/advisories/GHSA-jr5w-w6x2-84p9), published on 2026-10-23:
+Electron releases of the 44 line before 44.9.1 lack the mitigation for compromised eMudhra
+intermediate certificates. npm counts Electron as a development dependency, so the runtime gate stays
+clean, but Electron is the runtime the packaged app ships and the daemon runs on, so the advisory
+applies to Gator as shipped. Gator now pins **44.9.3** (Node 24.22.0, Chromium 152.0.7977.167,
+native-module ABI 149, the same ABI as 44.7.0), the newest 44 release (published 2026-10-21). The
+server package, the packager's `electronVersion`, the packaged-app verifier and its tests move
+together, and the root test still checks that they agree. The lockfile changes Electron's own entry
+in place and the server workspace's range, and nothing else. The same-ABI move keeps the
+`better-sqlite3` Node-API prebuild and the two Mac addons' ABI unchanged.
+
+The release notes from 44.7.1 to 44.9.3 have no breaking changes, and the fixes that touch Gator help
+it: messages a `utilityProcess` posts just before it exits are delivered (44.8.0), `net.fetch` recovers
+after Chromium's network service restarts (44.8.0), and Node 24.22.0 fixes `AbortSignal.any()` and
+`Readable.toWeb()` cancellation and makes `child.kill()` on a child that never started return `false`.
+The same eMudhra incident is GO-2026-6809 for the Go binaries (see "Go 1.26.10" above). 44.9.0's macOS
+app-shim backport rewrote the native dialog and window code without changing ordinary windows, so the
+first deploy's check opens one native confirmation sheet and the folder picker. The framework gains
+one helper, `app_shim_loader`, which the packager signs without entitlements.
 
 ### Fastify 5.12.7 (2026-10-23)
 
@@ -481,7 +505,7 @@ These are support decisions, not vulnerability waivers. A newly affected version
 removed immediately under the zero-exception security policy above.
 
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
-  "Electron 44 upgrade" above). Electron 44 support ends on **2027-03-02**; do not release an
+  "Electron 44 upgrade" above); Gator has run 44.9.3 since 2026-10-23 (see "Electron 44.9.3" above). Electron 44 support ends on **2027-03-02**; do not release an
   unsupported Electron line.
 - **Babel 7.29.7:** Babel 7 receives security fixes only through **June 2027**. Owner: release owner.
   Migrate the complete shell compiler to Babel 8 before that deadline, accounting for its ESM-only

@@ -25,7 +25,7 @@ const temporaryRoots = [];
 const COMMIT = "a".repeat(40);
 const VERSION = "2.0.15";
 const NODE_VERSION = "24.19.0";
-const ELECTRON_VERSION = "44.7.0";
+const ELECTRON_VERSION = "44.9.3";
 
 afterEach(() => {
     for (const root of temporaryRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -92,7 +92,7 @@ test("reviewed input validation rejects version drift, ranges, and incomplete in
     assert.throws(() => validateReviewedBuildInputs(drifted), /ui package version is not in lockstep/);
 
     const rangedElectron = reviewedFixture();
-    rangedElectron.manifests.find(entry => entry.name === "server").manifest.devDependencies.electron = "^44.7.0";
+    rangedElectron.manifests.find(entry => entry.name === "server").manifest.devDependencies.electron = "^44.9.3";
     assert.throws(() => validateReviewedBuildInputs(rangedElectron), /exact X\.Y\.Z/);
 
     const driftedLock = reviewedFixture();
