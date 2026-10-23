@@ -291,7 +291,7 @@ contributor docs now name Go 1.26.10.
 gator-rcs was rebuilt with the manifest's recipe and `GOTOOLCHAIN=go1.26.10`, and two builds are
 identical. There is no earlier Go 1.26.10 binary to calibrate against. The same recipe with Go 1.26.9
 first reproduced the previous binary byte for byte, and the release owner rebuilds independently and
-compares.
+compares. Run the recipe with the pinned Go itself first on `PATH`: its build step sets `GOSUMDB=off`, under which the go command refuses to switch to another toolchain.
 
 **Owner:** Gator repository maintainer. **Follow-up:** as for GO-MAINT-01. Go 1.26 receives fixes
 until Go 1.28 is released (expected February 2027), and `govulncheck` runs on both retained Go modules
