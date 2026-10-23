@@ -439,6 +439,15 @@ type Bridge struct {
 	listConvsFn func(count int, folder gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error)
 	fetchMsgsFn func(convID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
 
+	// The libgm full-size picture request, as an injectable seam like the two above.
+	fullSizeFn func(messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error)
+	// Overrides the full-size request's own deadline when > 0. Only fullSizeDeadline reads it, so a
+	// test that sets it proves the request uses that deadline and not the shared RPC one.
+	fullSizeTimeoutOverride time.Duration
+
+	// Asks Google for the full picture of each preview-only part a frame or a fetched page shows.
+	fullSize *fullSizeRequester
+
 	// Overrides rpcTimeout when > 0. Tests set a few milliseconds so the timeout
 	// assertions run instantly instead of waiting out the real 30s cap.
 	rpcTimeoutOverride time.Duration
@@ -564,7 +573,7 @@ func (b *Bridge) clientForProviderIdentity(identity providerIdentitySnapshot) (*
 }
 
 func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
-	return &Bridge{
+	b := &Bridge{
 		log:             log,
 		sessionFile:     sessionFile,
 		state:           StateIdle,
@@ -573,6 +582,8 @@ func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
 		droppedEvents:   make(map[int]int),
 		mutations:       newMutationGate(),
 	}
+	b.fullSize = newFullSizeRequester(log, b.requestFullSizeImage, time.Now)
+	return b
 }
 
 func (b *Bridge) beginMutation() (*mutationLease, error) {
@@ -1609,6 +1620,7 @@ func (b *Bridge) Shutdown() {
 	b.lifecycleMu.Lock()
 	b.shutdownRequested = true
 	b.lifecycleMu.Unlock()
+	b.fullSize.close()
 
 	// A handler may have returned its finite logical timeout while its retained libgm child still
 	// runs. Drain that physical ownership before taking sessionMu, disconnecting, or persisting.
@@ -1822,6 +1834,7 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 		cursor = &gmproto.Cursor{LastItemID: cursorID, LastItemTimestamp: cursorTS}
 	}
 	var out []NormMessage
+	var raw []*gmproto.Message
 	var next *gmproto.Cursor
 	var total int64
 	err := b.withReadReauthRetry("fetch-messages", func() error {
@@ -1849,6 +1862,7 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 			return errSessionIdentityChanged
 		}
 		msgs := resp.GetMessages()
+		raw = msgs
 		out = make([]NormMessage, 0, len(msgs))
 		// libgm returns newest-first; reverse to oldest->newest.
 		for i := len(msgs) - 1; i >= 0; i-- {
@@ -1862,6 +1876,11 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 	})
 	if err != nil {
 		return nil, nil, 0, identity.epoch, err
+	}
+	// Sweeps and backfill page through here. Only the page that succeeded is shown, so a retried
+	// attempt is not counted twice; preview-only parts within the sweep window are asked for in full.
+	for _, m := range raw {
+		b.fullSize.observe(m, identity, false)
 	}
 	return out, next, total, identity.epoch, nil
 }
@@ -2120,6 +2139,46 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 	return out, err
 }
 
+// requestFullSizeImage asks Google, through the phone, for the full picture of one preview-only
+// part (libgm GetFullSizeImage; upstream requestFullMedia). The answer carries nothing we use: the
+// full picture arrives later as an update of the message. It is refused once shutdown has begun or
+// when the pairing that saw the part is no longer current. It is a single call with its own short
+// deadline, holding no lifecycle lease and running no auth-retry ladder, so a background request
+// never delays teardown or triggers a reconnect; any failure, an auth error included, is retried
+// once an hour later by the requester.
+func (b *Bridge) requestFullSizeImage(job fullSizeJob) error {
+	b.lifecycleMu.RLock()
+	closed := b.shutdownRequested
+	b.lifecycleMu.RUnlock()
+	if closed {
+		return errMutationAdmissionClosed
+	}
+	if !b.providerIdentityIsCurrent(job.identity) {
+		return errSessionIdentityChanged
+	}
+	call := b.fullSizeFn
+	if call == nil {
+		cli, err := b.clientForProviderIdentity(job.identity)
+		if err != nil {
+			return err
+		}
+		call = cli.GetFullSizeImage
+	}
+	_, err := callRPC(b.fullSizeDeadline(), func() (*gmproto.GetFullSizeImageResponse, error) {
+		return call(job.key.messageID, job.key.partID)
+	})
+	return err
+}
+
+// fullSizeDeadline is the full-size request's own deadline; tests shorten it with
+// fullSizeTimeoutOverride.
+func (b *Bridge) fullSizeDeadline() time.Duration {
+	if b.fullSizeTimeoutOverride > 0 {
+		return b.fullSizeTimeoutOverride
+	}
+	return fullSizeRequestDeadline
+}
+
 // MarkRead marks a conversation read up to messageID (libgm
 // Client.MarkRead(conversationID, messageID) — verified methods.go). libgm
 // requires a concrete messageID; when the caller omits it we look up the
@@ -2285,6 +2344,14 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 		message.PhoneID = b.phoneID
 		message.ProviderEpoch = b.providerEpoch
 		b.broadcast("message", message)
+		// A preview-only picture part is asked for in full, in the background. b.mu is held here, so
+		// the pairing is read from the fields directly. A message Google replays from history asks
+		// only within the sweep window.
+		b.fullSize.observe(evt.Message, providerIdentitySnapshot{
+			generation: b.sessionGeneration,
+			client:     b.cli,
+			epoch:      b.providerEpoch,
+		}, !evt.IsOld)
 	case *gmproto.Conversation:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
