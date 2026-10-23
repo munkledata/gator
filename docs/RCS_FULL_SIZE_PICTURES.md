@@ -159,7 +159,7 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
 
 - It ships as its own release.
 - The tracked sidecar binary is rebuilt with the native-binary manifest's calibrated recipe:
-  `GOTOOLCHAIN=go1.26.9`, `go mod vendor`, `CGO_ENABLED=0`, and
+  `GOTOOLCHAIN=go1.26.10` (go1.26.9 until the GO-2026-6809 update), `go mod vendor`, `CGO_ENABLED=0`, and
   `-mod=vendor -trimpath -buildvcs=false`.
 - The manifest hash and the corresponding source are updated to match. The release job's offline
   rebuild must match the binary byte for byte.

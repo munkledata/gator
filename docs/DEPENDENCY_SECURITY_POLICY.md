@@ -272,6 +272,31 @@ when its stdin closed, exactly like the previous binary.
 (expected February 2027). Move both modules to a supported release before then, and run `govulncheck`
 on both retained Go modules at every weekly review.
 
+### Go 1.26.10 — GO-2026-6809 (2026-10-23)
+
+On 2026-10-23 `govulncheck` v1.6.0, run as CI runs it, reported one called standard-library
+vulnerability in both RCS modules on Go 1.26.9: [GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809),
+"Distrust compromised intermediate certificates in `crypto/x509`". It is fixed in Go 1.26.10, which was
+released on 2026-10-19; the advisory followed on 2026-10-21. The reported traces reach
+`x509.Certificate.Verify` from the sidecar's `http.Server.Serve` (`main.go:247`) and from the spike's
+`main.go:209`. The owner approved the update for the release after 2.0.34.
+
+Both modules now declare **Go 1.26.10**. No module requirement changed, and `go mod tidy -diff` reports
+nothing. After the change `govulncheck` reports no called vulnerabilities in either module. The only
+remaining finding is again [GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932), the unmaintained
+`golang.org/x/crypto/openpgp` package, which neither module imports and which has no fix. The
+manifest's build command, the toolchain pins in both CI workflows (which stay disabled) and the
+contributor docs now name Go 1.26.10.
+
+gator-rcs was rebuilt with the manifest's recipe and `GOTOOLCHAIN=go1.26.10`, and two builds are
+identical. There is no earlier Go 1.26.10 binary to calibrate against. The same recipe with Go 1.26.9
+first reproduced the previous binary byte for byte, and the release owner rebuilds independently and
+compares.
+
+**Owner:** Gator repository maintainer. **Follow-up:** as for GO-MAINT-01. Go 1.26 receives fixes
+until Go 1.28 is released (expected February 2027), and `govulncheck` runs on both retained Go modules
+at every weekly review.
+
 ### Electron 44 upgrade (2026-10-11)
 
 Electron 42 reaches end of support on 2026-10-20. Gator moved from 42.11.10 straight to **Electron
@@ -423,11 +448,12 @@ packer emits multiple identical files at one deduplicated offset.
 
 | Module or group               | Reviewed state           | Decision                                                                                                                                                                               |
 | ----------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Go toolchain                  | 1.26.10 in both modules  | Current Go 1.26 patch, required for GO-2026-6809 (see "Go 1.26.10 — GO-2026-6809" above). Go 1.26 receives fixes until Go 1.28 is released.                                            |
 | `github.com/google/uuid`      | 1.6.0 in both modules    | Current; keep.                                                                                                                                                                         |
-| `github.com/rs/zerolog`       | 1.35.1 in both modules   | Current; its Go floor is satisfied by the declared Go 1.25 baseline.                                                                                                                   |
+| `github.com/rs/zerolog`       | 1.35.1 in both modules   | Current; its Go floor is satisfied by the declared Go 1.26 baseline.                                                                                                                   |
 | `go.mau.fi/mautrix-gmessages` | 0.2605.0 in both modules | Supported pre-1.0 hold. Upstream requires reaching 0.2608 before later upgrades; move both modules together with RCS send, receive, media, avatar, and session compatibility evidence. |
-| `golang.org/x/sys`            | 0.47.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
-| `x/text`, `x/net`, `x/crypto` | 0.41.0 / 0.57.0 / 0.55.0 | Both module graphs use the coordinated releases required by `x/crypto` 0.55.0; GO-2026-6303 no longer applies to the retained module version.                                          |
+| `golang.org/x/sys`            | 0.48.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
+| `x/text`, `x/net`, `x/crypto` | 0.42.0 / 0.60.0 / 0.57.0 | Both module graphs use the coordinated releases required by `x/net` 0.60.0 (GO-MAINT-01); GO-2026-6303 no longer applies to the retained module version.                               |
 
 ### Explicit support holds
 
