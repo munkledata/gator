@@ -197,6 +197,7 @@ Primary records: [Engine.IO protocol confusion advisory](https://github.com/sock
 [fast-uri malformed IPv6 advisory](https://github.com/fastify/fast-uri/security/advisories/GHSA-hrr3-gc8f-f4qj),
 [fast-uri validation advisory](https://github.com/fastify/fast-uri/security/advisories/GHSA-jvvf-x445-j334),
 and [Electron 42.11.10](https://releases.electronjs.org/release/v42.11.10).
+(The move to Fastify 5.12.7 was made on 2026-10-23; see "Fastify 5.12.7" below.)
 
 The QR replacement uses the [maintainer's documented byte-mode API](https://qr.davidje13.com/docs/)
 and pins the reviewed npm tarball integrity in the lockfile. It has no lifecycle scripts or runtime
@@ -293,6 +294,18 @@ The repository maintainer reviews npm/Go registry versions, primary maintainer a
 support dates weekly and before selecting any candidate. Record the date and result here, assign
 follow-up deadlines, and keep Electron 44's 2027-03-02 support deadline visible. This responsibility does
 not create a scheduled task or authorize production updates.
+
+### Fastify 5.12.7 (2026-10-23)
+
+`npm audit --omit=dev` started failing on Fastify 5.12.5 with the low-severity
+[header validation advisory](https://github.com/fastify/fastify/security/advisories/GHSA-389g-gv7q-r4x8):
+from 5.12.2, header names listed in a `propertyNames` `enum` or `const` are not lowercased, so an allow- or
+deny-list that names headers with capital letters never matches. Gator is not affected, because no route
+validates header names with a schema, but the runtime audit gate must pass. 5.12.6 is the patched release;
+Gator pins **5.12.7 exact**, which is the same code with its reported version corrected (5.12.6 still
+reported 5.12.5). The other 5.12.6 backports (route-lookup method types, a set-cookie array copied rather
+than stored, string-body decoding, child-logger levels, the content-type cache, `reply.mediaType` and
+empty HTTP QUERY bodies) touch nothing Gator uses. The lockfile changes only Fastify's own entry.
 
 ## Direct dependency review — 2026-08-30
 
