@@ -4843,3 +4843,74 @@ test("a stale part row from another pairing never stops a lone older picture fro
         assert.deepEqual(listedPictures(store), [["B", "A"]]);
     });
 });
+
+test("a live frame never turns a message of ours into an incoming one, and an incoming one stays incoming", () => {
+    withStore(store => {
+        store.upsertMessage(
+            msg({ messageID: "own1", senderIsMe: true, sender: "me", status: "sent", statusRaw: "OUTGOING_COMPLETE" })
+        );
+        // Later frames without IsMe whose status says neither way, or even incoming (a self-chat could
+        // reuse the id for its received side).
+        for (const [status, statusRaw] of [
+            ["sent", "STATUS_UNKNOWN"],
+            ["received", "MESSAGE_DELETED"],
+            ["received", "INCOMING_COMPLETE"]
+        ] as const) {
+            store.upsertMessage(
+                msg({ messageID: "own1", senderIsMe: false, sender: "+15551234567", status, statusRaw })
+            );
+            assert.equal(store.getMessage("own1")?.senderIsMe, true, statusRaw);
+        }
+        store.upsertMessage(
+            msg({
+                messageID: "in1",
+                senderIsMe: false,
+                sender: "+15551234567",
+                status: "received",
+                statusRaw: "INCOMING_COMPLETE"
+            })
+        );
+        store.upsertMessage(
+            msg({
+                messageID: "in1",
+                senderIsMe: false,
+                sender: "+15551234567",
+                status: "sent",
+                statusRaw: "STATUS_UNKNOWN"
+            })
+        );
+        assert.equal(store.getMessage("in1")?.senderIsMe, false, "a message that was never ours stays incoming");
+    });
+});
+
+test("a later frame without IsMe still has its short tmp id looked up and its phone kept, for a message of ours", () => {
+    withBoundStore(store => {
+        store.upsertMessage(
+            msg({
+                messageID: "own2",
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "phone-A",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE"
+            })
+        );
+        const correlation = createRcsAttemptCorrelation("temp-guarded", SHORT_ATTEMPT, 1).wireTmpId;
+        const tmpId = store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation });
+        assert.ok(isRcsShortTmpId(tmpId));
+        const result = store.upsertMessage(
+            msg({
+                messageID: "own2",
+                senderIsMe: false,
+                sender: "+15550100002",
+                phoneID: "phone-A",
+                tmpID: tmpId,
+                status: "sent",
+                statusRaw: "STATUS_UNKNOWN"
+            })
+        );
+        assert.equal(result.changed, true, "learning the attempt is a change the app hears about");
+        assert.equal(store.getOutboundAttempt("own2", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
+        assert.equal(store.getMessage("own2")?.senderIsMe, true);
+    });
+});

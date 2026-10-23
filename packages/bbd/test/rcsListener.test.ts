@@ -4721,3 +4721,42 @@ test("RcsListener: a first echo without IsMe (what the 2.0.32 diagnostic points 
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: a later frame without IsMe never shows the app our own message as incoming", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-stays-ours-"));
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-stays-ours",
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "test-phone",
+                text: "first",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE"
+            }),
+            // A later frame of the same message without IsMe, whose status says neither way.
+            msgLine({
+                messageID: "out-stays-ours",
+                senderIsMe: false,
+                sender: "+15551230000",
+                phoneID: "test-phone",
+                text: "edited",
+                status: "sent",
+                statusRaw: "STATUS_UNKNOWN"
+            })
+        ],
+        dir,
+        silent,
+        cache => cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH)
+    );
+    try {
+        await waitFor(() => h.emitted.some(entry => entry.event === "updated-message"));
+        const updated = h.emitted.find(entry => entry.event === "updated-message")!.data as Record<string, unknown>;
+        assert.equal(updated["isFromMe"], true, "the app keeps the bubble on our side");
+        assert.equal(h.cache.getMessage("out-stays-ours")?.senderIsMe, true);
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

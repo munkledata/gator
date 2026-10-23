@@ -278,6 +278,28 @@ the ops-relevant summary of what the server half now does.
     the duplicates and a diagnostic that shows every own live frame as `none` with `linked=0`. The
     release after 2.0.33 fixes this; its diagnostic shows `short-resolved` and `linked` above 0 if
     this was the cause.
+  - From the release after 2.0.33, a message bbd still holds as ours stays ours, for live frames,
+    history backfill and sweeps alike. On 2.0.33 and older, a later live or backfill frame without
+    IsMe could flip one back to incoming (sweeps were already guarded).
+  - Limits of the direction rule, left for later:
+    - The listener still uses each frame's own flag, not the stored one, for its own counts (the
+      own-frame diagnostic and the per-frame info line), its read-back fallback, and its
+      send-failure and attempt checks, live and recovered. In practice only the send-failure check
+      matters.
+    - A later live or backfill frame without IsMe whose status is not outgoing still replaces a
+      message's delivered or read status, as before. A sweep keeps the higher status; only
+      `failed` ranks above it.
+    - A sweep that turns an older message stored as incoming into ours, and changes nothing else,
+      fixes `rcs.db` but does not tell the app; when the same write also changes its status, text
+      or attempt, the app hears about it. Otherwise a row stored as incoming before the release
+      after 2.0.33 reaches the app as ours only with a later live update or a chat reload.
+    - A live `failed` frame of a send made elsewhere now counts as ours by its status. If it
+      carries a tmpID that is not one of ours and not Google's short shape, the failure can be
+      reported under that id rather than under the message's guid; an unknown short id goes to the
+      message's guid, as above. Nothing has been seen to trigger this.
+    - A live or backfill `MESSAGE_DELETED` frame for a message bbd no longer holds (for example one
+      retention removed) is stored as a new, empty message, incoming when it has no IsMe, and a live
+      one reaches the app; sweeps skip such frames. Nothing has been seen to trigger this.
   - `rcs.db` commits with SQLite's NORMAL durability, which survives a crash of Gator but can lose
     the last commits on a power cut or kernel panic. A send made just before one can lose its short
     id row after the message went to Google; its echo then resolves to nothing (the old duplicate

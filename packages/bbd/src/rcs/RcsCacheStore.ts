@@ -911,6 +911,7 @@ export class RcsCacheStore {
      * status or text actually advanced, so the listener can push a status update (delivered/read/
      * edit) but SKIP a re-delivery that changed nothing but the reaction snapshot (reactions ride
      * on message frames and are relayed separately — pushing them would wake the device for nothing).
+     * A message stored as ours stays ours: a later frame without IsMe never makes it incoming.
      */
     upsertMessage(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
         const classified = classifyRcsSidecarMessageCore(msg);
@@ -925,6 +926,8 @@ export class RcsCacheStore {
                     id: rcsMessagesTable.id,
                     status: rcsMessagesTable.status,
                     text: rcsMessagesTable.text,
+                    senderIsMe: rcsMessagesTable.senderIsMe,
+                    senderIsMeStorageClass: sql<string>`typeof(${rcsMessagesTable.senderIsMe})`,
                     outboundCorrelation: rcsMessagesTable.outboundCorrelation,
                     outboundCorrelationPhoneId: rcsMessagesTable.outboundCorrelationPhoneId,
                     cachedAtMs: rcsMessagesTable.cachedAtMs
@@ -932,13 +935,20 @@ export class RcsCacheStore {
                 .from(rcsMessagesTable)
                 .where(eq(rcsMessagesTable.id, msg.messageID))
                 .get();
-            const incomingWire = msg.senderIsMe
+            // A message stored as ours stays ours. Google can leave IsMe unset on any later frame (only
+            // an outgoing status says ours on its own: a named OUTGOING_ one, or a code from 1 to 99
+            // that arrives as digits), and a from-me message misattributed as incoming changes which
+            // side its bubble is on. Live frames, history backfill and sweeps all reach this guard.
+            const senderIsMe =
+                msg.senderIsMe ||
+                (existing?.senderIsMeStorageClass === "integer" && booleanFromSqliteFlag(existing.senderIsMe) === true);
+            const incomingWire = senderIsMe
                 ? this.resolveOutboundTmpId(msg.tmpID, msg.conversationID, msg.providerEpoch)
                 : undefined;
             const incomingCorrelation =
                 incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
             const incomingPhoneId =
-                msg.senderIsMe && isBoundedRcsPhoneId(msg.phoneID) && msg.phoneID.length > 0 ? msg.phoneID : undefined;
+                senderIsMe && isBoundedRcsPhoneId(msg.phoneID) && msg.phoneID.length > 0 ? msg.phoneID : undefined;
             const storedRawCorrelation = existing?.outboundCorrelation ?? undefined;
             // An older Gator, running during a rollback, saves an echoed short tmp id as if it were a
             // plain temp id. Look it up like an echo, so that send gets its exact attempt back.
@@ -981,7 +991,7 @@ export class RcsCacheStore {
                 id: msg.messageID,
                 convId: msg.conversationID,
                 sender: msg.sender,
-                senderIsMe: msg.senderIsMe ? 1 : 0,
+                senderIsMe: senderIsMe ? 1 : 0,
                 text: msg.text ? msg.text : null,
                 tsMs: msg.timestampMs ?? 0,
                 type: msg.type,
@@ -2168,11 +2178,15 @@ export class RcsCacheStore {
      * A sweep re-reads history, and the phone can hand back a staler view of a message than the
      * live stream already gave us — a page reporting `sent` for something we know is `read`.
      * Applied raw, the user would watch read receipts vanish during a recovery, and a message
-     * whose text the page omits would be blanked. So two guards, and only two:
+     * whose text the page omits would be blanked. So it guards each field a stale page can degrade:
      *
      *   - status (and its raw twin, which must stay consistent with it) only ever advances, by
      *     {@link statusRank};
-     *   - non-empty stored text is never replaced by empty incoming text.
+     *   - non-empty stored text is never replaced by empty incoming text;
+     *   - a stored timestamp or sender is never replaced by a missing one.
+     *
+     * Direction is guarded in the shared write path, where a message stored as ours stays ours for
+     * live frames, history backfill and sweeps alike.
      *
      * It then delegates to the same already-classified write path as the live upsert, so the
      * attachment COALESCE merge — which is what stops a keyless re-delivery erasing a learned
@@ -2192,9 +2206,7 @@ export class RcsCacheStore {
                 statusRaw: rcsMessagesTable.statusRaw,
                 text: rcsMessagesTable.text,
                 tsMs: rcsMessagesTable.tsMs,
-                sender: rcsMessagesTable.sender,
-                senderIsMe: rcsMessagesTable.senderIsMe,
-                senderIsMeStorageClass: sql<string>`typeof(${rcsMessagesTable.senderIsMe})`
+                sender: rcsMessagesTable.sender
             })
             .from(rcsMessagesTable)
             .where(eq(rcsMessagesTable.id, msg.messageID))
@@ -2228,16 +2240,6 @@ export class RcsCacheStore {
         if (!msg.timestampMs && isNonnegativeSafeInteger(existing.tsMs) && existing.tsMs > 0)
             guarded.timestampMs = existing.tsMs;
         if (!msg.sender && existingSender) guarded.sender = existingSender;
-        // senderIsMe false is indistinguishable from "absent" on the wire, so only ever let it
-        // move false -> true; a from-me message misattributed as incoming changes who a bubble
-        // belongs to.
-        if (
-            !msg.senderIsMe &&
-            existing.senderIsMeStorageClass === "integer" &&
-            booleanFromSqliteFlag(existing.senderIsMe) === true
-        ) {
-            guarded.senderIsMe = true;
-        }
         return this.#upsertClassifiedMessage(guarded);
     }
 
