@@ -1057,6 +1057,53 @@ test("RcsListener eagerly prefetches each arriving attachment by exact message/m
     }
 });
 
+test("RcsListener: a full picture that arrives after its message reaches the app with one silent push", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-late-picture-"));
+    const full = {
+        mediaID: "media-full",
+        partID: "part-1",
+        mimeType: "image/png",
+        fileName: "picture.png",
+        sizeBytes: 1873422,
+        decryptionKey: "S0VZ"
+    };
+    // A large picture's first frames carry only a preview, which gator-rcs does not emit. The full
+    // picture comes later with the same status and text, and the last frame repeats it.
+    const frame = (attachments: unknown[]) =>
+        msgLine({
+            messageID: "late-picture",
+            senderIsMe: true,
+            sender: "me",
+            text: "",
+            phoneID: "test-phone",
+            status: "delivered",
+            statusRaw: "OUTGOING_DELIVERED",
+            attachments
+        });
+    const h = runFixture([frame([]), frame([full]), frame([full])], dir, silent, cache => {
+        cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    });
+    try {
+        await waitFor(() => h.emitted.filter(entry => entry.event === "updated-message").length >= 2);
+        const updates = h.emitted.filter(entry => entry.event === "updated-message");
+        for (const update of updates) {
+            const attachments = (update.data as { attachments?: unknown[] }).attachments ?? [];
+            assert.equal(attachments.length, 1, "each update carries the stored picture");
+        }
+        // The push follows the emit; wait for it, then long enough for a wrong extra push to show.
+        await waitFor(() => h.notifyCalls.length >= 2);
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.deepEqual(
+            h.notifyCalls,
+            ["new-message", "updated-message"],
+            "the picture pushes once; the repeat does not"
+        );
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener: a down-alert fires ONE bridge-down push, deduped per type until recovery", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-down-"));
     const lines = [

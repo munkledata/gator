@@ -687,6 +687,53 @@ test("RcsReconciler rejects malformed reactions before recovery persistence", as
     }
 });
 
+test("RcsReconciler: a sweep that brings a stored message's full picture tells the app once", async () => {
+    const full = {
+        mediaID: "media-full",
+        partID: "part-1",
+        mimeType: "image/png",
+        fileName: "picture.png",
+        sizeBytes: 1873422,
+        decryptionKey: "S0VZ"
+    };
+    const delivered = { senderIsMe: true, text: "", status: "delivered" as const, statusRaw: "OUTGOING_DELIVERED" };
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "700")],
+            "folder=archive": [],
+            "/conversations/c1/messages": { messages: [message("700", "c1", { ...delivered, attachments: [full] })] }
+        }
+    });
+
+    try {
+        // Stored from live frames before its full picture arrived: the preview was never emitted.
+        h.store.upsertMessage(message("700", "c1", delivered));
+        await h.rec.tick();
+        assert.deepEqual(
+            h.store.getAttachments("700").map(att => att.mediaID),
+            ["media-full"]
+        );
+        assert.deepEqual(
+            h.recovered.map(row => [row.id, row.isNew]),
+            [["700", false]],
+            "the picture is a change the app hears about"
+        );
+
+        // Past the daily deep sweep, which reads the newest page of every known conversation again.
+        h.setNow(1_000_000 + 24 * 60 * 60_000 + 1);
+        await h.rec.tick();
+        assert.equal(
+            h.calls.filter(call => call.includes("/conversations/c1/messages")).length,
+            2,
+            "the page was read a second time"
+        );
+        assert.equal(h.recovered.length, 1, "a later sweep of the same page is not a change");
+    } finally {
+        h.cleanup();
+    }
+});
+
 test("RcsReconciler: a journal write that would fail no longer fails a sweep or hides a recovered message", async () => {
     const capture = captureLogger();
     const h = harness({

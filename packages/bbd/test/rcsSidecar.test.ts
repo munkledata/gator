@@ -1700,6 +1700,46 @@ test("a forwarded bridge line keeps only reviewed fields whose values are short 
     assert.doesNotMatch(JSON.stringify(captured), /alice|text_length/);
 });
 
+test("the hourly picture-part counts line is forwarded at warn with every number field", async () => {
+    const { fc, svc, captured } = await startSidecarWithCapturedLogs();
+    try {
+        // A warning, so that it reaches bbd.log without persistLogs. The fields in zerolog's order.
+        fc.emitStdout(
+            bridgeLogLine("WRN", "RCS picture parts in the last hour", {
+                fullsize_arrived_incoming: "1",
+                fullsize_arrived_own: "2",
+                fullsize_deduped: "0",
+                fullsize_failed: "0",
+                fullsize_limited: "0",
+                fullsize_requested: "3",
+                fullsize_timed_out: "1",
+                fullsize_too_old: "1",
+                parts_full: "5",
+                parts_inline: "0",
+                parts_not_ready: "0",
+                parts_preview: "4"
+            })
+        );
+    } finally {
+        await svc.stop();
+    }
+
+    assert.deepEqual(
+        captured.filter(call => String(call.args[0]).startsWith("rcs sidecar: ")),
+        [
+            {
+                level: "warn",
+                args: [
+                    "rcs sidecar: RCS picture parts in the last hour; fullsize_arrived_incoming=1; " +
+                        "fullsize_arrived_own=2; fullsize_deduped=0; fullsize_failed=0; fullsize_limited=0; " +
+                        "fullsize_requested=3; fullsize_timed_out=1; fullsize_too_old=1; parts_full=5; " +
+                        "parts_inline=0; parts_not_ready=0; parts_preview=4"
+                ]
+            }
+        ]
+    );
+});
+
 test("an unknown coloured WRN line from the sidecar is summarised at warn without its text", async () => {
     const { fc, svc, captured } = await startSidecarWithCapturedLogs();
     try {

@@ -4682,6 +4682,36 @@ test("a short tmp id an older build saved as the attempt is looked up on the nex
     });
 });
 
+test("a full picture that arrives after its message is a change the app hears about, once", () => {
+    withBoundStore(store => {
+        // A large picture's first frames carry only a preview, which gator-rcs does not emit.
+        const delivered = { status: "delivered" as const, statusRaw: "OUTGOING_DELIVERED", text: "" };
+        assert.deepEqual(store.upsertMessage(msg(delivered)), { isNew: true, changed: false });
+        const full = {
+            mediaID: "media-full",
+            partID: "part-1",
+            mimeType: "image/png",
+            fileName: "picture.png",
+            sizeBytes: 1873422,
+            decryptionKey: "S0VZ"
+        };
+
+        // Status and text stay the same; only the picture is new.
+        assert.deepEqual(store.upsertMessage(msg({ ...delivered, attachments: [full] })), {
+            isNew: false,
+            changed: true
+        });
+        assert.deepEqual(
+            store.getAttachments("m1").map(att => att.mediaID),
+            ["media-full"]
+        );
+        assert.deepEqual(store.upsertMessage(msg({ ...delivered, attachments: [full] })), {
+            isNew: false,
+            changed: false
+        });
+    });
+});
+
 test("sends that could not keep a short tmp id are counted for the own-frame line and the cache's health", () => {
     withBoundStore((store, dbPath) => {
         const correlation = createRcsAttemptCorrelation("temp-health", SHORT_ATTEMPT, 1).wireTmpId;

@@ -908,9 +908,11 @@ export class RcsCacheStore {
      * Idempotent upsert by messageID. Returns `isNew:true` on a first insert, `false` when the
      * row already existed (a status/text advance) — the listener uses this to fan the event out
      * as `new-message` vs `updated-message`. Also returns `changed:true` when an EXISTING row's
-     * status or text actually advanced, so the listener can push a status update (delivered/read/
-     * edit) but SKIP a re-delivery that changed nothing but the reaction snapshot (reactions ride
-     * on message frames and are relayed separately — pushing them would wake the device for nothing).
+     * status, text or attempt actually advanced, or the frame brought a media id the store did not
+     * have for it (the full picture Google sends after a preview), so the listener can push a status
+     * update (delivered/read/edit/picture) but SKIP a re-delivery that changed nothing but the
+     * reaction snapshot (reactions ride on message frames and are relayed separately — pushing them
+     * would wake the device for nothing).
      * A message stored as ours stays ours: a later frame without IsMe never makes it incoming.
      */
     upsertMessage(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
@@ -1056,8 +1058,14 @@ export class RcsCacheStore {
                     .run();
             }
             this.#recordAttachmentParts(msg.messageID, msg.attachments ?? [], newMediaIds);
+            // A picture that arrives after its message (the full picture Google sends after a preview)
+            // is a change too, so the app hears about it even when status and text stay the same.
             const changed =
-                existing != null && (existing.status !== row.status || existing.text !== row.text || correlationLearned);
+                existing != null &&
+                (existing.status !== row.status ||
+                    existing.text !== row.text ||
+                    correlationLearned ||
+                    newMediaIds.size > 0);
             return { isNew: existing == null, changed };
         })();
     }

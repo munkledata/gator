@@ -446,6 +446,8 @@ export const FORWARDED_SIDECAR_MESSAGES: readonly string[] = [
     "Failed to save the session during shutdown",
     "Dropping events for slow /events consumer",
     "Slow /events consumer caught up after dropping events",
+    // Hourly counts of picture parts and full-size picture requests (fullsize.go), numbers only.
+    "RCS picture parts in the last hour",
     // The child exits with this when another program already holds its loopback port.
     "Failed to bind loopback listener"
 ];
@@ -459,7 +461,20 @@ const FORWARDED_SIDECAR_FIELDS = new Set([
     "attempt",
     "count",
     "missing_count",
-    "connected"
+    "connected",
+    // The hourly picture-part counts.
+    "parts_full",
+    "parts_preview",
+    "parts_inline",
+    "parts_not_ready",
+    "fullsize_requested",
+    "fullsize_failed",
+    "fullsize_timed_out",
+    "fullsize_deduped",
+    "fullsize_limited",
+    "fullsize_too_old",
+    "fullsize_arrived_own",
+    "fullsize_arrived_incoming"
 ]);
 const SAFE_SIDECAR_FIELD_VALUE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
