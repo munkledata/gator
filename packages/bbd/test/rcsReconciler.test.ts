@@ -617,7 +617,71 @@ test("our own swept messages are counted as sweep frames, linked when their shor
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
             "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; " +
                 "sweep=1 none=0 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=1; " +
-                "backfill=0; refused=0"
+                "backfill=0; notOurs=0; heldOurs=0; unread=0; refused=0"
+        );
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("swept frames not taken as ours that carry a tmpID are counted by the message bbd stored", async () => {
+    const diagnostics = new RcsOwnFrameDiagnostics({ windowMs: 0 });
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("39", "749")],
+            "folder=archive": [],
+            "/conversations/39/messages": {
+                messages: [
+                    // A later frame without IsMe, carrying our id, of a message bbd already holds as ours.
+                    message("746", "39", { status: "sent", statusRaw: "STATUS_UNKNOWN", tmpID: "tmp_000000000746" }),
+                    // Our minted short id on a frame with neither IsMe nor an outgoing status.
+                    message("747", "39", { status: "sent", statusRaw: "STATUS_UNKNOWN", tmpID: "tmp_000000000747" }),
+                    // A short id this server never minted.
+                    message("748", "39", { tmpID: "tmp_000000000748" }),
+                    // Without a tmpID the frame is not counted.
+                    message("749", "39")
+                ]
+            }
+        },
+        ownFrameDiagnostics: diagnostics
+    });
+    try {
+        h.store.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "39",
+                correlation: createRcsAttemptCorrelation("temp-not-ours", "5c5c5c5c-5c5c-45c5-85c5-5c5c5c5c5c5c", 1)
+                    .wireTmpId
+            },
+            () => "tmp_000000000747"
+        );
+        h.store.upsertMessage(
+            message("746", "39", { senderIsMe: true, sender: "me", status: "sent", statusRaw: "OUTGOING_COMPLETE" })
+        );
+        h.store.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "39",
+                correlation: createRcsAttemptCorrelation("temp-held", "5e5e5e5e-5e5e-45e5-85e5-5e5e5e5e5e5e", 1)
+                    .wireTmpId
+            },
+            () => "tmp_000000000746"
+        );
+        await h.rec.tick();
+        assert.equal(h.store.countMessages("39"), 4);
+        assert.equal(
+            h.store.getOutboundAttempt("746", "p1")?.attemptGuid,
+            "5e5e5e5e-5e5e-45e5-85e5-5e5e5e5e5e5e",
+            "the held frame's id was looked up and linked"
+        );
+        assert.equal(h.store.getMessage("747")?.senderIsMe, false, "counting does not make the frame ours");
+        assert.equal(
+            diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
+            "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; sweep=0; backfill=0; " +
+                "notOurs=2 live=0 sweep=2 backfill=0 short-resolved=1 short-minted-unmatched=0 short-foreign=1 envelope=0 other=0 " +
+                "status-outgoing=0 status-incoming=1 status-unknown=1 status-tombstone=0 status-other=0; " +
+                "heldOurs=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0; unread=0; refused=0"
         );
     } finally {
         h.cleanup();

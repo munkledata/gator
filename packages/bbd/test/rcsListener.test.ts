@@ -4376,7 +4376,7 @@ test("RcsListener: our own live frames and refused frames are counted, and the s
                 "rcs-diagnostic: own message frames; window=60m; minted=2; fallbacks=1; " +
                     "live=6 none=3 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 replays=1 linked=1; " +
                     "sweep=0; backfill=0; " +
-                    "refused=4 fromMe=3 fromMeShort=1 reactions=1/1 status=1/1 identity=2/1"
+                    "notOurs=0; heldOurs=0; unread=0; refused=4 fromMe=3 fromMeShort=1 reactions=1/1 status=1/1 identity=2/1"
             ]
         );
         assert.equal(h.cache.getMessage("in-diag")?.senderIsMe, false, "the incoming message was stored");
@@ -4532,7 +4532,17 @@ test("RcsListener: our own messages in a history page are counted as backfill, l
     const page = [
         ownInHistory("history-own"),
         ownInHistory("history-own-short", "tmp_000000000071"),
-        JSON.parse(msgLine({ messageID: "history-in", conversationID: "history-conv" }))
+        JSON.parse(msgLine({ messageID: "history-in", conversationID: "history-conv" })),
+        // Not ours (neither IsMe nor an outgoing status), yet carrying a short id minted here.
+        JSON.parse(
+            msgLine({
+                messageID: "history-in-short",
+                conversationID: "history-conv",
+                status: "sent",
+                statusRaw: "STATUS_UNKNOWN",
+                tmpID: "tmp_000000000073"
+            })
+        )
     ];
     let eventCalls = 0;
     const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
@@ -4571,16 +4581,120 @@ test("RcsListener: our own messages in a history page are counted as backfill, l
             },
             () => "tmp_000000000071"
         );
+        cache.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "history-conv",
+                correlation: createRcsAttemptCorrelation("temp-history-2", "5b5b5b5b-5b5b-45b5-85b5-5b5b5b5b5b5b", 1)
+                    .wireTmpId
+            },
+            () => "tmp_000000000073"
+        );
         listener.start();
         await waitFor(() => cache.getCursor("history-conv")?.backfilledComplete === true, 3_000);
         assert.equal(
             diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
             "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; sweep=0; " +
                 "backfill=2 none=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=1; " +
-                "refused=0"
+                "notOurs=1 live=0 sweep=0 backfill=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 " +
+                "status-outgoing=0 status-incoming=0 status-unknown=1 status-tombstone=0 status-other=0; " +
+                "heldOurs=0; unread=0; refused=0"
         );
     } finally {
         await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: frames not taken as ours that carry a tmpID are counted by the message bbd stored", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-not-ours-diagnostics-"));
+    const capture = makeRcsLogCapture();
+    // The window ends once the last frame is stored, so the heartbeat after it writes one summary.
+    let h: ReturnType<typeof runFixture> | undefined;
+    const HOUR_MS = 60 * 60_000;
+    const diagnostics = new RcsOwnFrameDiagnostics({
+        now: () => (h?.cache.getMessage("not-ours-last") ? HOUR_MS : 0)
+    });
+    h = runFixture(
+        [
+            // A message bbd already holds as ours, then a later frame of it without IsMe that carries
+            // our id: the store looks that id up and links the send, so it counts in heldOurs.
+            msgLine({
+                messageID: "held-own",
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE"
+            }),
+            msgLine({
+                messageID: "held-own",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "STATUS_UNKNOWN",
+                tmpID: "tmp_000000000083"
+            }),
+            // Our minted short id on a frame with neither IsMe nor an outgoing status: the frame the
+            // count is for. The helper sends an unknown status as "sent".
+            msgLine({
+                messageID: "not-ours-minted",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "STATUS_UNKNOWN",
+                tmpID: "tmp_000000000081"
+            }),
+            // A short id this server never minted, on an ordinary incoming frame.
+            msgLine({ messageID: "not-ours-foreign", phoneID: "test-phone", tmpID: "tmp_000000000082" }),
+            // Without a tmpID the frame is not counted.
+            msgLine({ messageID: "not-ours-last", phoneID: "test-phone" }),
+            JSON.stringify({ kind: "heartbeat", timestampMs: 3000 })
+        ],
+        dir,
+        capture.logger,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            cache.mintOutboundTmpId(
+                {
+                    providerEpoch: PROVIDER_EPOCH,
+                    conversationId: "conv1",
+                    correlation: createRcsAttemptCorrelation("temp-not-ours", "5a5a5a5a-5a5a-45a5-85a5-5a5a5a5a5a5a", 1)
+                        .wireTmpId
+                },
+                () => "tmp_000000000081"
+            );
+            cache.mintOutboundTmpId(
+                {
+                    providerEpoch: PROVIDER_EPOCH,
+                    conversationId: "conv1",
+                    correlation: createRcsAttemptCorrelation("temp-held", "5d5d5d5d-5d5d-45d5-85d5-5d5d5d5d5d5d", 1)
+                        .wireTmpId
+                },
+                () => "tmp_000000000083"
+            );
+        },
+        true,
+        { ownFrameDiagnostics: diagnostics }
+    );
+    try {
+        const diagnosticEntries = () => capture.entries.filter(entry => entry.message.startsWith("rcs-diagnostic:"));
+        await waitFor(() => diagnosticEntries().length === 2);
+        assert.equal(
+            diagnosticEntries()[1]?.message,
+            "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=0; " +
+                "live=1 none=1 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=0; " +
+                "sweep=0; backfill=0; " +
+                "notOurs=2 live=2 sweep=0 backfill=0 short-resolved=1 short-minted-unmatched=0 short-foreign=1 envelope=0 other=0 " +
+                "status-outgoing=0 status-incoming=1 status-unknown=1 status-tombstone=0 status-other=0; " +
+                "heldOurs=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0; unread=0; refused=0"
+        );
+        assert.equal(h.cache.getMessage("not-ours-minted")?.senderIsMe, false, "counting does not make the frame ours");
+        assert.equal(
+            h.cache.getOutboundAttempt("held-own", "test-phone")?.attemptGuid,
+            "5d5d5d5d-5d5d-45d5-85d5-5d5d5d5d5d5d",
+            "the held frame's id was looked up and linked, so it is not a lost link"
+        );
+    } finally {
+        await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

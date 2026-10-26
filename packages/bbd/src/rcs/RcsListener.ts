@@ -24,6 +24,7 @@ import {
 } from "./rcsMessageClassification";
 import {
     ownFrameTmpIdShape,
+    recordStoredNotOursFrame,
     rcsTmpIdShape,
     recordStoredOwnFrame,
     type RcsLiveFrameRefusal,
@@ -1083,6 +1084,8 @@ export class RcsListener implements Service {
                 providerEpoch,
                 ownShape
             );
+        } else {
+            recordStoredNotOursFrame(this.#deps.ownFrameDiagnostics, "live", this.#deps.cache, msg, providerEpoch);
         }
 
         // DELIBERATELY NO WATERMARK HERE. The watermark means "a sweep has proven we hold every
@@ -1563,6 +1566,14 @@ export class RcsListener implements Service {
                         this.#deps.cache.upsertMessage(m);
                         if (m.senderIsMe) {
                             recordStoredOwnFrame(
+                                this.#deps.ownFrameDiagnostics,
+                                "backfill",
+                                this.#deps.cache,
+                                m,
+                                providerEpoch
+                            );
+                        } else {
+                            recordStoredNotOursFrame(
                                 this.#deps.ownFrameDiagnostics,
                                 "backfill",
                                 this.#deps.cache,

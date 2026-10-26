@@ -5,11 +5,14 @@ import {
     RCS_OWN_FRAME_DIAGNOSTIC_WINDOW_MS,
     RcsOwnFrameDiagnostics,
     ownFrameTmpIdShape,
+    rcsStatusClass,
     rcsTmpIdShape,
     rcsOwnFrameSendCounters,
+    recordStoredNotOursFrame,
     recordStoredOwnFrame,
     type RcsOwnFrameCacheReads,
-    type RcsOwnFrameDiagnosticsOptions
+    type RcsOwnFrameDiagnosticsOptions,
+    type RcsStatusClass
 } from "../src/rcs/rcsOwnFrameDiagnostics";
 import { createRcsAttemptCorrelation, parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 
@@ -97,7 +100,7 @@ test("one summary per window counts own frames by source and shape, and refused 
             "live=4 none=1 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 replays=1 linked=2; " +
             "sweep=0; " +
             "backfill=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=1 replays=1 linked=0; " +
-            "refused=4 fromMe=2 fromMeShort=1 status=2/1 identity=2/1"
+            "notOurs=0; heldOurs=0; unread=0; refused=4 fromMe=2 fromMeShort=1 status=2/1 identity=2/1"
     );
     assert.equal(diagnostics.takeSummary(), undefined, "the counts start again");
 
@@ -107,7 +110,7 @@ test("one summary per window counts own frames by source and shape, and refused 
         diagnostics.takeSummary(),
         "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=0; live=0; " +
             "sweep=1 none=0 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=1 other=0 replays=0 linked=1; " +
-            "backfill=0; refused=0"
+            "backfill=0; notOurs=0; heldOurs=0; unread=0; refused=0"
     );
 });
 
@@ -118,7 +121,7 @@ test("a window with sends but no frames back is written, so a missing echo shows
     advance(HOUR);
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; minted=2; fallbacks=0; live=0; sweep=0; backfill=0; refused=0"
+        "rcs-diagnostic: own message frames; window=60m; minted=2; fallbacks=0; live=0; sweep=0; backfill=0; notOurs=0; heldOurs=0; unread=0; refused=0"
     );
 });
 
@@ -138,7 +141,7 @@ test("a window whose sends all used the long tmpID is written, so a broken short
     advance(HOUR);
     assert.equal(
         diagnostics.takeSummary(),
-        "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=2; live=0; sweep=0; backfill=0; refused=0"
+        "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=2; live=0; sweep=0; backfill=0; notOurs=0; heldOurs=0; unread=0; refused=0"
     );
     advance(HOUR);
     assert.equal(diagnostics.takeSummary(), undefined, "the next window counts from where this one ended");
@@ -151,7 +154,7 @@ test("refused frames of our own, or that may have been ours, are written on thei
     assert.equal(
         own.diagnostics.takeSummary(),
         "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=0; live=0; sweep=0; backfill=0; " +
-            "refused=1 fromMe=1 fromMeShort=0 phoneID=1/1"
+            "notOurs=0; heldOurs=0; unread=0; refused=1 fromMe=1 fromMeShort=0 phoneID=1/1"
     );
 
     for (const reason of ["record", "senderIsMe", "error"] as const) {
@@ -210,6 +213,9 @@ test("counts stop at a bounded maximum", () => {
     for (let i = 0; i < 5; i++) {
         diagnostics.recordOwnFrame("live", { shape: "none", isOld: true, linked: true });
         diagnostics.recordRefusedLiveFrame("text", { senderIsMe: true, tmpID: "tmp_000000000003" });
+        diagnostics.recordNotOursFrame("sweep", { shape: "short-resolved", statusClass: "unknown" });
+        diagnostics.recordHeldOursFrame({ shape: "short-resolved" });
+        diagnostics.recordUnreadFrame();
     }
     minted = 9;
     fallbacks = 8;
@@ -218,7 +224,11 @@ test("counts stop at a bounded maximum", () => {
         diagnostics.takeSummary(),
         "rcs-diagnostic: own message frames; window=60m; minted=3; fallbacks=3; " +
             "live=3 none=3 short-resolved=0 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=3 linked=3; " +
-            "sweep=0; backfill=0; refused=3 fromMe=3 fromMeShort=3 text=3/3"
+            "sweep=0; backfill=0; " +
+            "notOurs=3 live=0 sweep=3 backfill=0 short-resolved=3 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 " +
+            "status-outgoing=0 status-incoming=0 status-unknown=3 status-tombstone=0 status-other=0; " +
+            "heldOurs=3 short-resolved=3 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0; unread=3; " +
+            "refused=3 fromMe=3 fromMeShort=3 text=3/3"
     );
 });
 
@@ -254,6 +264,12 @@ function fakeCache(over: Partial<RcsOwnFrameCacheReads> & { reads?: string[] } =
             (() => {
                 reads.push("attempt");
                 return undefined;
+            }),
+        getMessage:
+            over.getMessage ??
+            (() => {
+                reads.push("message");
+                return { senderIsMe: false };
             })
     };
 }
@@ -318,4 +334,132 @@ test("the live path's own lookup is reused, and the minted check runs only for a
     assert.deepEqual(reads, ["minted"]);
     assert.equal(ownFrameTmpIdShape(cache, frame, "epoch"), "short-minted-unmatched");
     assert.deepEqual(reads, ["minted", "resolve", "minted"], "without the caller's lookup it happens here");
+});
+
+test("status classes follow Google's ranges, by name or by number", () => {
+    const cases: [unknown, RcsStatusClass][] = [
+        ["STATUS_UNKNOWN", "unknown"],
+        ["0", "unknown"],
+        ["OUTGOING_DELIVERED", "outgoing"],
+        ["99", "outgoing"],
+        ["INCOMING_COMPLETE", "incoming"],
+        ["100", "incoming"],
+        ["199", "incoming"],
+        ["TOMBSTONE_PARTICIPANT_JOINED", "tombstone"],
+        ["MESSAGE_STATUS_TOMBSTONE_PARTICIPANT_REMOVED_FROM_GROUP", "tombstone"],
+        ["MESSAGE_DELETED", "tombstone"],
+        ["200", "tombstone"],
+        ["300", "tombstone"],
+        ["301", "other"],
+        ["01", "other"],
+        ["", "other"],
+        [undefined, "other"],
+        [7, "other"]
+    ];
+    for (const [statusRaw, want] of cases) assert.equal(rcsStatusClass(statusRaw), want, String(statusRaw));
+});
+
+test("frames not taken as ours that carry a tmpID are counted by source, shape and status, and written on their own", () => {
+    const { diagnostics, advance } = clocked();
+    diagnostics.recordNotOursFrame("live", { shape: "short-resolved", statusClass: "unknown" });
+    diagnostics.recordNotOursFrame("live", { shape: "short-foreign", statusClass: "incoming" });
+    diagnostics.recordNotOursFrame("sweep", { shape: "short-minted-unmatched", statusClass: "tombstone" });
+    diagnostics.recordNotOursFrame("backfill", { shape: "envelope", statusClass: "other" });
+    diagnostics.recordNotOursFrame("backfill", { shape: "other", statusClass: "incoming" });
+    diagnostics.recordHeldOursFrame({ shape: "short-minted-unmatched" });
+    diagnostics.recordUnreadFrame();
+    advance(HOUR);
+    assert.equal(
+        diagnostics.takeSummary(),
+        "rcs-diagnostic: own message frames; window=60m; minted=0; fallbacks=0; live=0; sweep=0; backfill=0; " +
+            "notOurs=5 live=2 sweep=1 backfill=2 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=1 other=1 " +
+            "status-outgoing=0 status-incoming=2 status-unknown=1 status-tombstone=1 status-other=1; " +
+            "heldOurs=1 short-resolved=0 short-minted-unmatched=1 short-foreign=0 envelope=0 other=0; unread=1; refused=0"
+    );
+    assert.equal(diagnostics.takeSummary(), undefined, "the counts start again");
+    advance(HOUR);
+    assert.equal(diagnostics.takeSummary(), undefined, "the next window, with nothing new, writes nothing");
+    diagnostics.recordHeldOursFrame({ shape: "short-resolved" });
+    advance(HOUR);
+    assert.match(
+        diagnostics.takeSummary() ?? "",
+        /; notOurs=0; heldOurs=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0; unread=0; refused=0$/
+    );
+    diagnostics.recordUnreadFrame();
+    advance(HOUR);
+    assert.match(diagnostics.takeSummary() ?? "", /; notOurs=0; heldOurs=0; unread=1; refused=0$/);
+});
+
+test("a stored frame not taken as ours is counted only with a tmpID, by its stored message, and never throws", () => {
+    const reads: string[] = [];
+    const quietCache = fakeCache({ reads });
+    const frame = (tmpID: string | undefined, statusRaw: string, messageID = "m1") => ({
+        messageID,
+        conversationID: "c1",
+        tmpID,
+        statusRaw
+    });
+    recordStoredNotOursFrame(undefined, "live", quietCache, frame("tmp_000000000001", "STATUS_UNKNOWN"), "epoch");
+    assert.deepEqual(reads, [], "no counter, no reads");
+
+    let now = 0;
+    const skipped = new RcsOwnFrameDiagnostics({ now: () => now });
+    recordStoredNotOursFrame(skipped, "live", quietCache, frame(undefined, "INCOMING_COMPLETE"), "epoch");
+    recordStoredNotOursFrame(skipped, "live", quietCache, frame("", "INCOMING_COMPLETE"), "epoch");
+    assert.deepEqual(reads, [], "a frame without a tmpID reads nothing, not even its stored message");
+    now = HOUR;
+    assert.equal(skipped.takeSummary(), undefined, "nothing was counted");
+
+    // A message bbd holds as ours had its tmpID looked up by the store, so it counts in heldOurs by the
+    // shape of that tmpID. A missing message counts as unread, and so does anything that throws (the
+    // real store's tmpID lookups are fail-soft, so only its stored-message read can); none of it throws.
+    const sorted = new RcsOwnFrameDiagnostics({ now: () => now });
+    const held = fakeCache({
+        getMessage: () => ({ senderIsMe: true }),
+        resolveOutboundTmpId: tmpId => (tmpId === "tmp_000000000006" ? "wire" : undefined)
+    });
+    recordStoredNotOursFrame(sorted, "live", held, frame("tmp_000000000006", "STATUS_UNKNOWN"), "epoch");
+    recordStoredNotOursFrame(sorted, "live", held, frame("tmp_000000000008", "STATUS_UNKNOWN"), "epoch");
+    const missing = fakeCache({ getMessage: () => undefined });
+    recordStoredNotOursFrame(sorted, "live", missing, frame("tmp_000000000007", "STATUS_UNKNOWN"), "epoch");
+    const failingReads = [
+        fakeCache({
+            getMessage: () => {
+                throw new Error("database closed");
+            }
+        }),
+        fakeCache({
+            resolveOutboundTmpId: () => {
+                throw new Error("database closed");
+            }
+        })
+    ];
+    for (const failing of failingReads) {
+        assert.doesNotThrow(() =>
+            recordStoredNotOursFrame(sorted, "sweep", failing, frame("tmp_000000000002", "STATUS_UNKNOWN"), "epoch")
+        );
+    }
+    now = 2 * HOUR;
+    assert.match(
+        sorted.takeSummary() ?? "",
+        /; notOurs=0; heldOurs=2 short-resolved=1 short-minted-unmatched=0 short-foreign=1 envelope=0 other=0; unread=3; refused=0$/
+    );
+
+    const counted = new RcsOwnFrameDiagnostics({ now: () => now });
+    const lookups: string[] = [];
+    const cache = fakeCache({
+        reads: lookups,
+        resolveOutboundTmpId: (tmpId, conversationId, epoch) =>
+            tmpId === "tmp_000000000003" && conversationId === "c1" && epoch === "epoch" ? "wire" : undefined,
+        wasOutboundTmpIdMinted: tmpId => tmpId === "tmp_000000000004"
+    });
+    recordStoredNotOursFrame(counted, "sweep", cache, frame("tmp_000000000003", "STATUS_UNKNOWN", "m3"), "epoch");
+    recordStoredNotOursFrame(counted, "sweep", cache, frame("tmp_000000000004", "INCOMING_COMPLETE", "m4"), "epoch");
+    recordStoredNotOursFrame(counted, "backfill", cache, frame("tmp_000000000005", "MESSAGE_DELETED", "m5"), "epoch");
+    assert.deepEqual(lookups, ["message", "message", "message"], "one stored-message read per frame");
+    now = 3 * HOUR;
+    assert.match(
+        counted.takeSummary() ?? "",
+        / notOurs=3 live=0 sweep=2 backfill=1 short-resolved=1 short-minted-unmatched=1 short-foreign=1 envelope=0 other=0 status-outgoing=0 status-incoming=1 status-unknown=1 status-tombstone=1 status-other=0; heldOurs=0; unread=0; refused=0$/
+    );
 });

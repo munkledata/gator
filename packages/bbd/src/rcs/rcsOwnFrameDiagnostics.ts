@@ -4,7 +4,7 @@ import {
     parseRcsAttemptCorrelation,
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
-import type { RcsMessageRefusal } from "./rcsMessageClassification";
+import { isOutgoingStatusRaw, type RcsMessageRefusal } from "./rcsMessageClassification";
 
 /** Where the server got a frame for one of our own messages. */
 export type RcsOwnFrameSource = "live" | "sweep" | "backfill";
@@ -12,6 +12,9 @@ export type RcsOwnFrameSource = "live" | "sweep" | "backfill";
 /** What a frame's tmpID looked like. The id itself is never kept. */
 export type RcsTmpIdShape =
     "none" | "short-resolved" | "short-minted-unmatched" | "short-foreign" | "envelope" | "other";
+
+/** How a frame's raw status reads: Google's ranges, by name or by number. */
+export type RcsStatusClass = "outgoing" | "incoming" | "unknown" | "tombstone" | "other";
 
 /** Why the listener refused a live message frame: the first field that failed, or the identity gate. */
 export type RcsLiveFrameRefusal = RcsMessageRefusal | "reactions" | "identity";
@@ -50,7 +53,17 @@ const REFUSAL_LABELS = {
     error: true,
     identity: true
 } as const satisfies Record<RcsLiveFrameRefusal, true>;
+const STATUS_CLASS_LABELS = {
+    outgoing: true,
+    incoming: true,
+    unknown: true,
+    tombstone: true,
+    other: true
+} as const satisfies Record<RcsStatusClass, true>;
 const SHAPES = Object.keys(SHAPE_LABELS) as RcsTmpIdShape[];
+/** The shapes a frame that carries a tmpID can have. */
+const TMPID_SHAPES = SHAPES.filter(shape => shape !== "none");
+const STATUS_CLASSES = Object.keys(STATUS_CLASS_LABELS) as RcsStatusClass[];
 /** Every refusal reason, in the order the summary names them. */
 export const RCS_LIVE_FRAME_REFUSALS: readonly RcsLiveFrameRefusal[] = Object.keys(
     REFUSAL_LABELS
@@ -58,6 +71,33 @@ export const RCS_LIVE_FRAME_REFUSALS: readonly RcsLiveFrameRefusal[] = Object.ke
 const SOURCES: readonly RcsOwnFrameSource[] = ["live", "sweep", "backfill"];
 /** Refusals whose raw senderIsMe cannot say whose frame it was, so the frame may have been ours. */
 const OWNERSHIP_UNKNOWN: ReadonlySet<RcsLiveFrameRefusal> = new Set(["record", "senderIsMe", "error"]);
+
+/**
+ * The class of a frame's raw status by Google's ranges, whether the helper sends the name or, for a
+ * code its library does not know, the number. Outgoing is 1 to 99 by bbd's own rule, so a frame of
+ * that class is always taken as ours; incoming is 100 to 199; tombstones are 200 to 300 (names from
+ * 221 start `MESSAGE_STATUS_TOMBSTONE_`, and MESSAGE_DELETED is 300). STATUS_UNKNOWN or 0 is
+ * unknown, and anything else is other.
+ */
+export function rcsStatusClass(statusRaw: unknown): RcsStatusClass {
+    if (typeof statusRaw !== "string") return "other";
+    if (statusRaw === "STATUS_UNKNOWN" || statusRaw === "0") return "unknown";
+    if (isOutgoingStatusRaw(statusRaw)) return "outgoing";
+    if (statusRaw.startsWith("INCOMING_")) return "incoming";
+    if (
+        statusRaw.startsWith("TOMBSTONE_") ||
+        statusRaw.startsWith("MESSAGE_STATUS_TOMBSTONE_") ||
+        statusRaw === "MESSAGE_DELETED"
+    ) {
+        return "tombstone";
+    }
+    if (/^[1-9][0-9]{2}$/.test(statusRaw)) {
+        const code = Number(statusRaw);
+        if (code < 200) return "incoming";
+        if (code <= 300) return "tombstone";
+    }
+    return "other";
+}
 
 /**
  * A fixed label for the shape of an outbound frame's tmpID: a short id this server resolved
@@ -81,6 +121,20 @@ interface SourceCounts {
     /** Frames the sidecar marked isOld (history replays); printed as `replays=`. */
     replays: number;
     linked: number;
+}
+
+/** Stored frames whose own flags say someone else's, carrying a tmpID, for a message bbd does not hold as ours. */
+interface NotOursCounts {
+    frames: number;
+    sources: Record<RcsOwnFrameSource, number>;
+    shapes: Record<RcsTmpIdShape, number>;
+    statuses: Record<RcsStatusClass, number>;
+}
+
+/** The same kind of frame for a message bbd already held as ours, whose tmpID its store looked up. */
+interface HeldOursCounts {
+    frames: number;
+    shapes: Record<RcsTmpIdShape, number>;
 }
 
 interface RefusalCounts {
@@ -126,6 +180,19 @@ function emptySourceCounts(): SourceCounts {
     };
 }
 
+function emptyNotOursCounts(): NotOursCounts {
+    return {
+        frames: 0,
+        sources: { live: 0, sweep: 0, backfill: 0 },
+        shapes: emptySourceCounts().shapes,
+        statuses: { outgoing: 0, incoming: 0, unknown: 0, tombstone: 0, other: 0 }
+    };
+}
+
+function emptyHeldOursCounts(): HeldOursCounts {
+    return { frames: 0, shapes: emptySourceCounts().shapes };
+}
+
 /**
  * Counts the frames for our own RCS messages so a production log, which keeps only warnings and
  * errors, shows why a send's attempt is or is not linked to its server copy. Per source it counts the
@@ -134,9 +201,15 @@ function emptySourceCounts(): SourceCounts {
  * field that failed, all and ours, and how many of ours carried a short tmpID. `minted` is the number
  * of sends that got a short tmpID in the window, and `fallbacks` the number that used the long
  * envelope because no short one could be kept. At most one summary per window, written only when it
- * holds a send (either count), one of our frames, or a refused frame that may have been ours. Counts
- * only: never ids or text. Temporary: the runbook's "Own-frame diagnostic" section says when to
- * remove it.
+ * holds a send (either count), one of our frames, a frame in the `notOurs`, `heldOurs` or `unread`
+ * section, or a refused frame that may have been ours. Those three sections count the stored frames
+ * whose own flags say someone else's that still carried a tmpID, each in exactly one of them by the
+ * message bbd stored: `notOurs` for a message bbd does not hold as ours, by source, tmpID shape and
+ * status class (bbd never looks such a frame's tmpID up, so a short id minted here on one means Google
+ * sent our id where bbd lost it, which would explain sends that never link); `heldOurs` for a message
+ * it already held as ours, by tmpID shape (its store looked the tmpID up, so a `short-resolved` one
+ * gave it the send's attempt); and `unread` when the stored message could not be read. Counts only:
+ * never ids or text. Temporary: the runbook's "Own-frame diagnostic" section says when to remove it.
  */
 export class RcsOwnFrameDiagnostics {
     readonly #now: () => number;
@@ -148,6 +221,9 @@ export class RcsOwnFrameDiagnostics {
     #mintedAtWindowStart: number;
     #fallbacksAtWindowStart: number;
     #sources: Record<RcsOwnFrameSource, SourceCounts>;
+    #notOurs = emptyNotOursCounts();
+    #heldOurs = emptyHeldOursCounts();
+    #unread = 0;
     #refused = new Map<RcsLiveFrameRefusal, RefusalCounts>();
     #refusedTotal = 0;
     #refusedFromMe = 0;
@@ -180,6 +256,27 @@ export class RcsOwnFrameDiagnostics {
         counts.shapes[sample.shape] = this.#bump(counts.shapes[sample.shape]);
         if (sample.isOld) counts.replays = this.#bump(counts.replays);
         if (sample.linked) counts.linked = this.#bump(counts.linked);
+    }
+
+    /** Count a frame, carrying a tmpID, for a message bbd does not hold as ours: source, shape, status class. */
+    recordNotOursFrame(source: RcsOwnFrameSource, sample: { shape: RcsTmpIdShape; statusClass: RcsStatusClass }): void {
+        const counts = this.#notOurs;
+        counts.frames = this.#bump(counts.frames);
+        counts.sources[source] = this.#bump(counts.sources[source]);
+        counts.shapes[sample.shape] = this.#bump(counts.shapes[sample.shape]);
+        counts.statuses[sample.statusClass] = this.#bump(counts.statuses[sample.statusClass]);
+    }
+
+    /** Count the same kind of frame for a message bbd held as ours: the shape of its tmpID. */
+    recordHeldOursFrame(sample: { shape: RcsTmpIdShape }): void {
+        const counts = this.#heldOurs;
+        counts.frames = this.#bump(counts.frames);
+        counts.shapes[sample.shape] = this.#bump(counts.shapes[sample.shape]);
+    }
+
+    /** Count the same kind of frame when its stored message could not be read back. */
+    recordUnreadFrame(): void {
+        this.#unread = this.#bump(this.#unread);
     }
 
     /**
@@ -218,6 +315,9 @@ export class RcsOwnFrameDiagnostics {
             minted > 0 ||
             fallbacks > 0 ||
             SOURCES.some(source => this.#sources[source].frames > 0) ||
+            this.#notOurs.frames > 0 ||
+            this.#heldOurs.frames > 0 ||
+            this.#unread > 0 ||
             this.#refusedFromMe > 0 ||
             this.#refusedOwnershipUnknown > 0;
         const summary = worthWriting ? this.#format(elapsed, minted, fallbacks) : undefined;
@@ -232,6 +332,21 @@ export class RcsOwnFrameDiagnostics {
             const shapes = SHAPES.map(shape => `${shape}=${counts.shapes[shape]}`).join(" ");
             return `${source}=${counts.frames} ${shapes} replays=${counts.replays} linked=${counts.linked}`;
         });
+        const notOurs = this.#notOurs;
+        const notOursSection =
+            notOurs.frames === 0
+                ? "notOurs=0"
+                : [
+                      `notOurs=${notOurs.frames}`,
+                      ...SOURCES.map(source => `${source}=${notOurs.sources[source]}`),
+                      ...TMPID_SHAPES.map(shape => `${shape}=${notOurs.shapes[shape]}`),
+                      ...STATUS_CLASSES.map(status => `status-${status}=${notOurs.statuses[status]}`)
+                  ].join(" ");
+        const held = this.#heldOurs;
+        const heldOursSection =
+            held.frames === 0
+                ? "heldOurs=0"
+                : [`heldOurs=${held.frames}`, ...TMPID_SHAPES.map(shape => `${shape}=${held.shapes[shape]}`)].join(" ");
         const reasons = RCS_LIVE_FRAME_REFUSALS.flatMap(reason => {
             const counts = this.#refused.get(reason);
             return counts ? [`${reason}=${counts.all}/${counts.fromMe}`] : [];
@@ -251,6 +366,9 @@ export class RcsOwnFrameDiagnostics {
             `minted=${minted}`,
             `fallbacks=${fallbacks}`,
             ...sections,
+            notOursSection,
+            heldOursSection,
+            `unread=${this.#unread}`,
             refused
         ].join("; ");
     }
@@ -260,6 +378,9 @@ export class RcsOwnFrameDiagnostics {
         this.#mintedAtWindowStart = counterReading(this.#mintedSinceStart);
         this.#fallbacksAtWindowStart = counterReading(this.#fallbacksSinceStart);
         this.#sources = { live: emptySourceCounts(), sweep: emptySourceCounts(), backfill: emptySourceCounts() };
+        this.#notOurs = emptyNotOursCounts();
+        this.#heldOurs = emptyHeldOursCounts();
+        this.#unread = 0;
         this.#refused = new Map();
         this.#refusedTotal = 0;
         this.#refusedFromMe = 0;
@@ -296,6 +417,7 @@ export interface RcsOwnFrameCacheReads {
     ): string | undefined;
     wasOutboundTmpIdMinted(tmpId: string): boolean;
     getOutboundAttempt(messageId: string, phoneId: string | undefined): RcsAttemptCorrelation | undefined;
+    getMessage(messageId: string): { senderIsMe: boolean } | undefined;
 }
 
 /**
@@ -343,5 +465,41 @@ export function recordStoredOwnFrame(
         });
     } catch {
         // Diagnostics only: a failed attempt read leaves this frame uncounted.
+    }
+}
+
+/**
+ * Count one stored frame whose own flags say someone else's (neither IsMe nor an outgoing status) when
+ * it carries a tmpID; a frame without one reads nothing and is not counted. Called after the frame is
+ * stored, so the stored message says whether bbd holds it as ours, which the frame itself cannot
+ * change. The tmpID's shape comes from the same read-only lookups as for our own frames; they are
+ * fail-soft, so a lookup that fails reads as short-minted-unmatched or short-foreign. A message bbd
+ * holds as ours counts in `heldOurs` (its store looked the tmpID up), any other in `notOurs` with its
+ * source and status class, and a missing message, or anything that throws, in `unread`. Never throws,
+ * so diagnostics cannot affect ingestion.
+ */
+export function recordStoredNotOursFrame(
+    diagnostics: RcsOwnFrameDiagnostics | undefined,
+    source: RcsOwnFrameSource,
+    cache: RcsOwnFrameCacheReads,
+    frame: { messageID: string; conversationID: string; tmpID?: string; statusRaw?: unknown },
+    providerEpoch: string
+): void {
+    if (!diagnostics || typeof frame.tmpID !== "string" || frame.tmpID.length === 0) return;
+    try {
+        const stored = cache.getMessage(frame.messageID);
+        if (stored === undefined) {
+            diagnostics.recordUnreadFrame();
+            return;
+        }
+        const shape = ownFrameTmpIdShape(cache, frame, providerEpoch);
+        if (stored.senderIsMe === true) {
+            diagnostics.recordHeldOursFrame({ shape });
+        } else {
+            diagnostics.recordNotOursFrame(source, { shape, statusClass: rcsStatusClass(frame.statusRaw) });
+        }
+    } catch {
+        // Diagnostics only: anything that throws is counted, never thrown into ingestion.
+        diagnostics.recordUnreadFrame();
     }
 }

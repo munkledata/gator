@@ -7,7 +7,7 @@ import type { RcsCacheStore } from "./RcsCacheStore";
 import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "./rcsTypes";
 import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
-import { recordStoredOwnFrame, type RcsOwnFrameDiagnostics } from "./rcsOwnFrameDiagnostics";
+import { recordStoredNotOursFrame, recordStoredOwnFrame, type RcsOwnFrameDiagnostics } from "./rcsOwnFrameDiagnostics";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 import {
@@ -1262,6 +1262,8 @@ export class RcsReconciler implements Service {
             if (res.expired) return res;
             if (m.senderIsMe) {
                 recordStoredOwnFrame(this.#deps.ownFrameDiagnostics, "sweep", this.#deps.cache, m, providerEpoch);
+            } else {
+                recordStoredNotOursFrame(this.#deps.ownFrameDiagnostics, "sweep", this.#deps.cache, m, providerEpoch);
             }
             // Only replace reactions when the incoming snapshot is non-empty: an empty list is
             // indistinguishable from "no data" on this path, and wiping a live snapshot would be
