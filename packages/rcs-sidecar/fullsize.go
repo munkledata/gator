@@ -311,10 +311,8 @@ func (r *fullSizeRequester) work() {
 			return
 		default:
 		}
-		job, ok := r.nextJob()
-		if !ok {
-			return
-		}
+		// The gap is waited out before the next job is chosen, so a live job that arrives meanwhile
+		// still goes ahead of history.
 		if !last.IsZero() {
 			if wait := r.gap - r.now().Sub(last); wait > 0 {
 				select {
@@ -323,6 +321,10 @@ func (r *fullSizeRequester) work() {
 				case <-r.after(wait):
 				}
 			}
+		}
+		job, ok := r.nextJob()
+		if !ok {
+			return
 		}
 		last = r.now()
 		err := r.request(job)

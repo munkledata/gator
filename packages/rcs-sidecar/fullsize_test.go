@@ -353,11 +353,20 @@ func TestFullSizeRequesterCountsArrivalsByDirection(t *testing.T) {
 
 func TestFullSizeRequesterSpacesRequests(t *testing.T) {
 	clock := &fakeClock{now: testNow}
-	r, calls := recordingRequester(clock)
+	var mu sync.Mutex
+	var events []string
+	record := func(event string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, event)
+	}
+	r := newFullSizeRequester(zerolog.Nop(), func(job fullSizeJob) error {
+		record("request " + job.key.messageID)
+		return nil
+	}, clock.Now)
 	r.gap = 30 * time.Second
-	waits := make(chan time.Duration, 4)
 	r.after = func(d time.Duration) <-chan time.Time {
-		waits <- d
+		record("wait " + d.String())
 		ready := make(chan time.Time, 1)
 		ready <- time.Time{}
 		return ready
@@ -366,17 +375,22 @@ func TestFullSizeRequesterSpacesRequests(t *testing.T) {
 
 	r.observe(pictureMessage("message-1", testNow, previewPart("part")), providerIdentitySnapshot{}, true)
 	r.observe(pictureMessage("message-2", testNow, previewPart("part")), providerIdentitySnapshot{}, true)
-	expectCalls(t, calls, fullSizeKey{"message-1", "part"}, fullSizeKey{"message-2", "part"})
-	select {
-	case d := <-waits:
-		if d != 30*time.Second {
-			t.Fatalf("waited %v between requests, want 30s", d)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n >= 3 || time.Now().After(deadline) {
+			break
 		}
-	default:
-		t.Fatal("the second request did not wait for the gap")
+		time.Sleep(5 * time.Millisecond)
 	}
-	if len(waits) != 0 {
-		t.Fatalf("the first request waited too")
+	mu.Lock()
+	defer mu.Unlock()
+	// The first request goes at once; the second only after the full gap.
+	want := []string{"request message-1", "wait 30s", "request message-2"}
+	if len(events) < len(want) || fmt.Sprint(events[:len(want)]) != fmt.Sprint(want) {
+		t.Fatalf("events = %v, want them to start %v", events, want)
 	}
 }
 
@@ -447,22 +461,75 @@ func TestFullSizeRequesterServesLiveFramesFirst(t *testing.T) {
 		r.observe(pictureMessage(id, testNow, previewPart("part")), providerIdentitySnapshot{}, false)
 	}
 
-	// The worker is busy with the first history request while 19 more and one live request queue.
+	// The worker is busy with the first history request while 19 more and ten live requests queue.
 	history("history-0")
 	expectCalls(t, calls, fullSizeKey{"history-0", "part"})
 	for i := 1; i < 20; i++ {
 		history(fmt.Sprintf("history-%d", i))
 	}
-	r.observe(pictureMessage("live", testNow, previewPart("part")), providerIdentitySnapshot{}, true)
-	close(gate)
-	select {
-	case got := <-calls:
-		if got != (fullSizeKey{"live", "part"}) {
-			t.Fatalf("next request was %+v, want the live one ahead of history", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no request after the first one")
+	for i := range 10 {
+		r.observe(pictureMessage(fmt.Sprintf("live-%d", i), testNow, previewPart("part")), providerIdentitySnapshot{}, true)
 	}
+	close(gate)
+	// A choice that only favoured live jobs by chance would pass ten draws in a row about once in 1,000.
+	for i := range 10 {
+		select {
+		case got := <-calls:
+			if got.messageID != fmt.Sprintf("live-%d", i) {
+				t.Fatalf("request %d was %+v, want every live request ahead of history", i+1, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d requests after the first one", i)
+		}
+	}
+}
+
+func TestFullSizeRequesterServesALiveJobThatArrivesDuringTheGap(t *testing.T) {
+	clock := &fakeClock{now: testNow}
+	calls := make(chan fullSizeKey, 16)
+	r := newFullSizeRequester(zerolog.Nop(), func(job fullSizeJob) error {
+		calls <- job.key
+		return nil
+	}, clock.Now)
+	r.gap = 30 * time.Second
+	waiting, release := make(chan struct{}, 4), make(chan time.Time)
+	r.after = func(time.Duration) <-chan time.Time {
+		waiting <- struct{}{}
+		return release
+	}
+	defer r.close()
+	history := func(id string) {
+		r.observe(pictureMessage(id, testNow, previewPart("part")), providerIdentitySnapshot{}, false)
+	}
+
+	// Every wait is bounded, so a worker that never waits fails the test instead of hanging it.
+	awaitGap := func() {
+		t.Helper()
+		select {
+		case <-waiting:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the worker did not wait out the gap")
+		}
+	}
+	endGap := func() {
+		t.Helper()
+		select {
+		case release <- time.Time{}:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the worker was not waiting out the gap")
+		}
+	}
+
+	history("history-1")
+	expectCalls(t, calls, fullSizeKey{"history-1", "part"})
+	history("history-2")
+	awaitGap() // the worker is waiting out the gap after history-1
+	r.observe(pictureMessage("live", testNow, previewPart("part")), providerIdentitySnapshot{}, true)
+	endGap()
+	expectCalls(t, calls, fullSizeKey{"live", "part"})
+	awaitGap()
+	endGap()
+	expectCalls(t, calls, fullSizeKey{"history-2", "part"})
 }
 
 func TestFullSizeRequesterCountsOnlyHistoryAgainstItsCap(t *testing.T) {

@@ -48,8 +48,8 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
         - each (message, part) is asked for at most once per helper run, in a bounded in-memory set;
         - a request that failed or timed out is asked again once, the next time a frame, sweep or backfill shows the part at least an hour after the failure. There is no timer;
         - requests run one at a time, at least 30 seconds apart, so the phone is never asked for a
-          burst of uploads while it also answers the long-poll's pings. A waiting live request goes
-          before history;
+          burst of uploads while it also answers the long-poll's pings. A live request goes before
+          history, even one that arrives while the worker waits out the gap;
         - at most 30 requests in any rolling hour, of which at most 20 for swept, backfilled or
           replayed messages, so a new picture is still asked for while history is re-read after a
           deploy;
@@ -122,9 +122,9 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
     - the part classifier (full, preview only, inline, not ready);
     - the requester: once per part; one retry, when the part is seen again an hour after a
       failure; the rolling hour; room kept for live frames, and only history counted against its
-      cap of 20; live requests served before history; the 30-second gap; timeouts counted apart from
-      errors; arrivals counted once, own apart from incoming; the counts reported when it closes;
-      never called under the bridge lock;
+      cap of 20; live requests served before history, including one that arrives during the gap;
+      the 30-second gap; timeouts counted apart from errors; arrivals counted once, own apart from
+      incoming; the counts reported when it closes; never called under the bridge lock;
     - the request: refused for a stale pairing or after shutdown; one call with its own 5-second
       deadline, no auth-retry ladder; Shutdown does not wait for one in flight;
     - `handleEvent` asks only for preview-only parts;
@@ -134,14 +134,14 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
     - the forwarded sentence and every field, at warning level;
     - a new media id counts as a change, for both the live push gate and the sweep's `onRecovered`;
     - a stored message that gains a full picture lists it once and fans it out once.
-- **Planted breaks**, each of which must fail a test (38 in gator-rcs, 5 in bbd), including:
+- **Planted breaks**, each of which must fail a test (40 in gator-rcs, 5 in bbd), including:
     - no request is made, or a request is repeated;
     - a part that already has a full id is asked for;
     - the hourly limit, the gap or the window is off;
     - a failure is never retried, retried within the hour, or retried more than once;
     - a timeout is counted as a plain error, or an arrival is miscounted;
     - the hour never rolls or rolls too soon; history has no cap, or live counts against it;
-    - live requests are not served first;
+    - live requests are not served first, or one that arrives during the gap waits behind history;
     - the report is logged below warning level, or close skips the last report;
     - the request holds the lifecycle lease, runs the auth-retry ladder or uses the shared
       30-second deadline;

@@ -2144,8 +2144,9 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 // full picture arrives later as an update of the message. It is refused once shutdown has begun or
 // when the pairing that saw the part is no longer current. It is a single call with its own short
 // deadline, holding no lifecycle lease and running no auth-retry ladder, so a background request
-// never delays teardown or triggers a reconnect; any failure, an auth error included, is retried
-// once an hour later by the requester.
+// never delays teardown or triggers a reconnect. Any failure, an auth error included, is retried
+// once by the requester: the next time a frame, sweep or backfill shows the part at least an hour
+// after the failure. There is no timer.
 func (b *Bridge) requestFullSizeImage(job fullSizeJob) error {
 	b.lifecycleMu.RLock()
 	closed := b.shutdownRequested
