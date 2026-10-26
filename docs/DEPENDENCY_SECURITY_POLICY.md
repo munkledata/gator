@@ -398,6 +398,50 @@ there: the email pattern is rewritten without lookaheads and accepts the same ad
 `"format": "starts_with"`. Validation itself is unchanged. The document digest pinned in
 `packages/bbd/test/openapi.test.ts` was updated after a before-and-after `BBD_OPENAPI_DUMP` diff.
 
+### fast-uri 3.1.9 and 4.2.3, undici 6.29.1 and 7.30.1 (2026-10-26)
+
+Both `npm audit` gates started failing after the 2.0.35 checks on seven advisories that GitHub
+published on 2026-10-23 between 21:36 and 22:14 UTC. npm's audit data did not report them yet when
+the last 2.0.35 check ran at 22:55 UTC.
+
+- fast-uri is a runtime dependency: bbd bundles four copies, through Fastify's schema compiler, its
+  serializer and `ajv-formats`. [GHSA-w74x-v6f9-j3xg](https://github.com/advisories/GHSA-w74x-v6f9-j3xg)
+  (moderate: a percent-encoded scheme is decoded, so `%6Aavascript:` reads as `javascript:`),
+  [GHSA-wjr9-j795-jxcr](https://github.com/advisories/GHSA-wjr9-j795-jxcr) (moderate: host confusion
+  through unchecked WHATWG host canonicalization),
+  [GHSA-xhq7-xmqj-769h](https://github.com/advisories/GHSA-xhq7-xmqj-769h) (low: leading `..` segments
+  of a relative reference are dropped) and
+  [GHSA-333x-w4r6-6crp](https://github.com/advisories/GHSA-333x-w4r6-6crp) (low: a colon in the first
+  segment of a suffix reference can turn into a scheme). 3.1.9 and 4.2.3 are the patched releases
+  (published 2026-10-19).
+- undici is a build and test tool only: jsdom for the UI unit tests, node-gyp, and `@electron/get`
+  when a proxy is set. [GHSA-xjj6-f33q-929c](https://github.com/advisories/GHSA-xjj6-f33q-929c) (high: a
+  response with too many content-encodings leaves an unhandled error that can crash the process),
+  [GHSA-4qv8-2p9j-2685](https://github.com/advisories/GHSA-4qv8-2p9j-2685) (moderate: unbounded memory
+  in the EventSource parser) and [GHSA-f72v-6w45-q472](https://github.com/advisories/GHSA-f72v-6w45-q472)
+  (moderate, 7.x only: an upper-case algorithm name skips the Subresource Integrity check). 6.29.1 and
+  7.30.1 are the patched releases (published 2026-10-15).
+
+Outside input does not reach fast-uri in Gator. bbd validates requests and responses with Zod, no
+Fastify route has a `schema`, and nothing calls `addSchema` or the compile helpers, so Fastify never
+builds an Ajv or fast-json-stringify instance: fast-uri is loaded but never called. `ajv-formats` checks
+`uri` with regular expressions, not with fast-uri. The runtime gate blocks a release all the same, so
+the patch ships. No npm undici ships in the app: the daemon bundle has no undici module and `app.asar`
+does not contain it.
+
+Both fixed versions sit inside the ranges that are already asked for, so no `package.json` changes. The
+lockfile changes the version, `resolved` and `integrity` of seven fast-uri entries and two undici
+entries in place, and nothing else. Each new tarball matched its lockfile `integrity`, and a read-only
+review of both diffs found only the fixes and a few small hardening backports: no new dependencies or
+install scripts, and no new file, process or network access.
+
+Follow-up: the Node.js inside Electron 44.9.3 has its own copy of undici behind the global `fetch`, and
+that copy still has the content-encodings code that GHSA-xjj6-f33q-929c fixes. npm audit cannot see it,
+and only an Electron release with a patched Node can fix it. bbd's global `fetch` reaches only fixed
+services (Google push and OAuth, Cloudflare, the ACME directory and the local gator-rcs sidecar). Link
+previews, webhooks and Web Push use `outboundRequest.ts`, which is built on `node:https`. Check the
+next Electron 44 releases for a Node with undici 7.30.1 or later.
+
 ## Direct dependency review — 2026-08-30
 
 This is the historical August direct-dependency decision record, not an `npm outdated` transcript. Registry
