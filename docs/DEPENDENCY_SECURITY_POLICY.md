@@ -436,13 +436,14 @@ entries in place, and nothing else. Each new tarball matched its lockfile `integ
 review of both diffs found only the fixes and a few small hardening backports: no new dependencies or
 install scripts, and no new file, process or network access.
 
-Follow-up (closed on 2026-10-28 by Electron 44.10.0, whose Node.js bundles undici 7.30.1; see
-"Electron 44.10.0" below): the Node.js inside Electron 44.9.3 has its own copy of undici behind the
-global `fetch`, and that copy still has the content-encodings code that GHSA-xjj6-f33q-929c fixes. npm
-audit cannot see it, and only an Electron release with a patched Node can fix it. bbd's global `fetch`
-reaches only fixed services (Google push and OAuth, Cloudflare, the ACME directory and the local
-gator-rcs sidecar). Link previews, webhooks and Web Push use `outboundRequest.ts`, which is built on
-`node:https`. Check the next Electron 44 releases for a Node with undici 7.30.1 or later.
+Follow-up (closed by Electron 44.10.0, pinned on 2026-10-28 and first shipped in 2.0.36, whose Node.js
+bundles undici 7.30.1; see "Electron 44.10.0" below): the Node.js inside Electron 44.9.3 has its own
+copy of undici behind the global `fetch`, and that copy still has the content-encodings code that
+GHSA-xjj6-f33q-929c fixes. npm audit cannot see it, and only an Electron release with a patched Node
+can fix it. bbd's global `fetch` reaches only fixed services (Google push and OAuth, Cloudflare, the
+ACME directory and the local gator-rcs sidecar). Link previews, webhooks and Web Push use
+`outboundRequest.ts`, which is built on `node:https`. Check the next Electron 44 releases for a Node
+with undici 7.30.1 or later.
 
 ### Electron 44.10.0 (2026-10-28)
 
@@ -477,11 +478,13 @@ The full-graph `npm audit` started failing after the 2.0.35 deploy with the low-
 no patched release exists (the newest deepmerge is 4.3.1, from 2023). GitHub published it on 2026-09-18,
 but npm audit reported it only after 2026-10-26. The runtime gate stayed clean. deepmerge reached Gator
 only through `fork-ts-checker-webpack-plugin`, which type-checked the shell during its webpack build.
-That check was redundant: the full check already runs the server package's `tsc --noEmit`, against the
-same `tsconfig.json`, right before the build step. The owner chose removing the plugin over a
-time-bounded exception. The lockfile drops it, deepmerge and 21 other build-only packages it alone
-used, and adds nothing; the packaged app never contained any of them. A type error in the shell now
-fails the typecheck step instead of the webpack build.
+It repeated the server package's `tsc --noEmit`, against the same `tsconfig.json`, which the full
+check runs right before the build step. The owner chose removing the plugin over a time-bounded
+exception. The lockfile drops it, deepmerge and 21 other build-only packages it alone used, and adds
+nothing; the packaged app never contained any of them. The plugin was also the only type check inside
+the packaging commands (`package:local-signed`, `package:smoke`, `dist`), so the server's `build`
+script now runs that typecheck first: a type error in the shell still stops every production build,
+including the signed release build.
 
 ## Direct dependency review — 2026-08-30
 
@@ -551,7 +554,7 @@ production dependency, not a development-only one: bbd bundles it into the daemo
 | ESLint / TypeScript-ESLint / Prettier   | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6                                   | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint.                                                 |
 | TypeScript                              | 5.6.3 exact in every compiling workspace                                                  | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only.                                                                                                                                                           |
 | SQLite/DOM type-test adapters           | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1                          | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests.               |
-| Babel / Webpack shell compiler          | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3, fork checker 9.1.0 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron target (44 since 2026-10-11). |
+| Babel / Webpack shell compiler          | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron target (44 since 2026-10-11). |
 | Electron packaging                      | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0           | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification.                                                                  |
 | Vite/Vitest/browser tools               | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1                         | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence.     |
 | jsdom                                   | 29.1.1                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
@@ -590,7 +593,7 @@ These are support decisions, not vulnerability waivers. A newly affected version
 removed immediately under the zero-exception security policy above.
 
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
-  "Electron 44 upgrade" above); Gator has run 44.10.0 since 2026-10-28 (see "Electron 44.10.0" above). Electron 44 support ends on **2027-03-02**; do not release an
+  "Electron 44 upgrade" above); Gator has pinned 44.10.0 since 2026-10-28, first shipped in 2.0.36 (see "Electron 44.10.0" above). Electron 44 support ends on **2027-03-02**; do not release an
   unsupported Electron line.
 - **Babel 7.29.7:** Babel 7 receives security fixes only through **June 2027**. Owner: release owner.
   Migrate the complete shell compiler to Babel 8 before that deadline, accounting for its ESM-only
