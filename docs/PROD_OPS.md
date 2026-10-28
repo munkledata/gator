@@ -184,13 +184,21 @@ lines compare with the new requirement. Never overwrite the file just to make a 
 pass.
 
 Also make sure the build holds this release's daemon: the first line below counts the version stamp
-that every daemon build carries and must not print 0. If
-`git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src` is not empty
-(`git tag -l 'production/*'` lists the deploy tags), also pick a quoted string from it, such as a new
-log message, and count it the same way; an empty diff, as for 2.0.17, means there is no new daemon
-code to look for. For a release that changes gator-rcs, the second line must show the Go version in
-`packages/rcs-sidecar/go.mod`. The last two lines zip the app outside the repository and print the
-zip's checksum.
+that every daemon build carries and must not print 0. The daemon can change even when
+`packages/bbd/src` does not, because bbd bundles code from `packages/admin-contract` and
+`packages/protocol`. It bundles only the code bbd uses: no types, and no dashboard-only code such as
+`createAdminContractClient` in `client.ts`, so a string or name from those prints 0 even in a good
+build. So if
+`git diff production/<last deploy>.."$COMMIT" -- packages/bbd/src packages/admin-contract/src packages/protocol/src`
+is not empty (`git tag -l 'production/*'` lists the deploy tags), also pick a quoted string from code
+bbd uses, best from `packages/bbd/src` (the diff lists the other two folders first), such as a new log
+message, and count it the same way. Some releases add no new quoted string (a pure removal or a
+refactor). Then count a distinctive name that the diff adds or removes, such as a function name or a
+module's file name (`grep -F` also counts a name inside longer names): an added one must not print 0,
+and a removed one must print 0 unless other code still uses that name. An empty diff, as for 2.0.17,
+means there is no new daemon code to look for. For a release that changes gator-rcs, the second line
+must show the Go version in `packages/rcs-sidecar/go.mod`. The last two lines zip the app outside
+the repository and print the zip's checksum.
 
 ```bash
 grep -cF "\"$VERSION-bbd\"" "$APP/Contents/Resources/bbd/daemon-entry.cjs"
@@ -246,6 +254,7 @@ ditto -x -k Gator-$VERSION.zip stage
 ```bash
 cat /Applications/Gator.app/Contents/Resources/gator-build-metadata.json
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 3 ~/Library/Logs/gator-reopen.log
 stat -f %z ~/Library/Logs/Gator/startup-error.log
 ps -axww -o pid=,comm= | awk '$2 == "/Applications/Gator.app/Contents/MacOS/Gator" {print $1}'
@@ -256,7 +265,11 @@ The lines show, in order:
 - the version installed now;
 - the reopen watchdog (section 1): `state = not running` (it runs for a moment every 30 s), a
   `runs` count and `last exit code = 0`;
-- its last log lines: the newest should be `gator=healthy`. If it is anything else, find out why
+- how long ago its last check ended (every check saves its state file as it ends): want under
+  35 s. If not, run the `echo` line again 30 s later; if it is still 35 s or more, find out why
+  before deploying (section 1);
+- its last log lines, only a hint: the watchdog writes a line only when something changes, so the
+  newest can be days old. It should still be `gator=healthy`; if it is anything else, find out why
   before deploying (section 1);
 - the size of `startup-error.log`: note it for step 9;
 - the Gator main PID: expect exactly one.
@@ -387,13 +400,16 @@ launchctl enable gui/$(id -u)/com.gator.reopen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
 sleep 5
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 2 ~/Library/Logs/gator-reopen.log
 ```
 
-Want `runs = 1` or more and `last exit code = 0`, and a newest log line of `gator=healthy`. If
-`launchctl print` says `Could not find service`, the watchdog is still off: run the block again,
-and if it fails twice, see section 1. The first line undoes a `launchctl disable` (section 1) and
-is harmless otherwise.
+Want `runs = 1` or more, `last exit code = 0` and `last check` under 35 s (if not, run the `echo`
+line again 30 s later). The log lines are only a hint: the watchdog writes a line only when
+something changes, so the newest can be days old. It should still be `gator=healthy`. If
+`launchctl print` says `Could not find service`, the watchdog is still off: run the block again. If
+that fails twice, or `last check` stays at 35 s or more, see section 1. The first line undoes a
+`launchctl disable` (section 1) and is harmless otherwise.
 
 **10. Look at the privacy grants and send a test message (Gator window, then the phone).** Only
 look; change nothing.
@@ -490,6 +506,7 @@ launchctl enable gui/$(id -u)/com.gator.reopen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
 sleep 5
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 2 ~/Library/Logs/gator-reopen.log
 ```
 
@@ -511,11 +528,12 @@ Mac:
 ```bash
 rm -rf ~/.gator-deploy-<version> "$HOME/Library/Application Support/gator-state-backups/pre-<version>-<time>"
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 ```
 
-The second line shows that the reopen watchdog is on again: want a `runs` count and
-`last exit code = 0`. If it says `Could not find service`, turn it back on with the last block of
-step 9.
+The last two lines show that the reopen watchdog is on again: want a `runs` count,
+`last exit code = 0` and `last check` under 35 s (if not, run the `echo` line again 30 s later). If
+`launchctl print` says `Could not find service`, turn it back on with the last block of step 9.
 
 On the build Mac:
 
@@ -623,32 +641,41 @@ launchctl enable gui/$(id -u)/com.gator.reopen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
 sleep 5
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|run interval|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 3 ~/Library/Logs/gator-reopen.log
 ls -l ~/Library/Logs/gator-reopen.log "$HOME/Library/Application Support/gator-reopen/state"
 ls -ld "$HOME/Library/Application Support/gator-reopen"
 ```
 
 Want: nothing from the `ls … | grep` line (the old files are gone), `OK` from `plutil`,
-`script parses`, `run interval = 30 seconds`, `runs = 1`, `last exit code = 0`, the log lines
-`… gator-reopen: watching` and `… gator-reopen: gator=healthy`, `-rw-------` for the log and
-`state`, and `drwx------` for their folder. macOS may show a "Background Items Added" notice (the
-item may be called `bash`): that is this job; leave it allowed in **System Settings → General →
-Login Items & Extensions**. launchd keeps the old label disabled in its override database; that is
-harmless. Keep the install folder for the acceptance drill below.
+`script parses`, `run interval = 30 seconds`, `runs = 1`, `last exit code = 0`, `last check` under
+35 s (if not, run the `echo` line again 30 s later), the log lines `… gator-reopen: watching` and
+`… gator-reopen: gator=healthy` (at a first install there is no state file yet, so the first check
+writes both), `-rw-------` for the log and `state`, and `drwx------` for their folder. macOS may
+show a "Background Items Added" notice (the item may be called `bash`): that is this job; leave it
+allowed in **System Settings → General → Login Items & Extensions**. launchd keeps the old label
+disabled in its override database; that is harmless. Keep the install folder for the acceptance
+drill below.
 
 **Check it.**
 
 ```bash
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|run interval|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 20 ~/Library/Logs/gator-reopen.log
 ```
+
+Want a `runs` count, `last exit code = 0` and `last check` under 35 s. Every check saves the state
+file as it ends, so its age shows that the checks still run; if it is 35 s or more, run the `echo`
+line again 30 s later. The log is only a hint: a line is written only when something changes, so
+the newest can be days old.
 
 Log lines (UTC). The word after `ping=` is `refused` (nothing listens on 1235), `timeout` (no answer
 in 5 s), `wrong-answer`, `no-answer` or `ok`.
 
 | Line                                            | Meaning                                                                 | What to do                                                                                                                     |
 | ----------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `watching`                                      | the first check after a restart of the Mac, a login, a pause or a reset | nothing                                                                                                                        |
+| `watching`                                      | the first check after more than 90 s without one, or after a reset      | nothing; a restart, a login or a pause that leaves more than 90 s between two checks leads to it                               |
 | `gator=healthy`                                 | Gator answers (written when this becomes true)                          | nothing                                                                                                                        |
 | `gator=not-answering; ping=…`                   | Gator runs but does not answer (written when this becomes true)         | nothing in the first minute after Gator opens; if it lasts, see [Gator won't start](OPERATOR_RUNBOOK.md#gator-wont-start)      |
 | `gator=not-running`                             | the first check that found no Gator                                     | nothing; the next check decides                                                                                                |
@@ -689,12 +716,15 @@ launchctl enable gui/$(id -u)/com.gator.reopen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
 sleep 5
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 2 ~/Library/Logs/gator-reopen.log
 ```
 
-Want `runs = 1` or more and `last exit code = 0`, and, while Gator runs, a newest log line of
-`gator=healthy`. If `launchctl print` says `Could not find service`, run the block again. If it
-fails twice, check that the plist is there and valid
+Want `runs = 1` or more, `last exit code = 0` and `last check` under 35 s (if not, run the `echo`
+line again 30 s later). While Gator runs, the newest log line should be `gator=healthy`, but that
+is only a hint: a line is written only when something changes, so it can be days old. If
+`launchctl print` says `Could not find service`, run the block again. If that fails twice, or
+`last check` stays at 35 s or more, check that the plist is there and valid
 (`plutil -lint ~/Library/LaunchAgents/com.gator.reopen.plist`) and that **System Settings →
 General → Login Items & Extensions** still allows the item (it may be called `bash`).
 
@@ -724,6 +754,7 @@ launchctl enable gui/$(id -u)/com.gator.reopen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.reopen.plist
 sleep 5
 launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
 tail -n 2 ~/Library/Logs/gator-reopen.log
 ```
 
@@ -737,6 +768,24 @@ Gator runs, but reopening still works. Update the script first anyway: pause the
 
 **After a restart of the Mac** nothing runs until someone unlocks FileVault at the keyboard and
 logs in; the watchdog cannot help at that screen. About 30 s after login it opens Gator.
+
+**After a macOS update.** The production Mac installs macOS updates by itself: macOS 27.2 arrived
+that way on 2026-10-27 and restarted the Mac, and Gator came back by itself. If an update's restart
+waits at the FileVault screen instead, someone must unlock it at the keyboard, as after any restart.
+After an update, check on the production Mac:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 http://127.0.0.1:1235/api/v1/ping
+launchctl print gui/$(id -u)/com.gator.reopen | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-reopen/state") )) s ago"
+nvram boot-args
+```
+
+Want `200` from the ping (Gator answers), the watchdog lines as in **Check it**, with `last check`
+under 35 s, and `boot-args`, a tab and exactly `-arm64e_preview_abi amfi_get_out_of_my_way=1`. If
+`nvram boot-args` prints anything else, stop and ask before changing anything: the AMFI-off setup
+(section 0, step 10) depends on it. Then send one iMessage and one RCS message from the Gator app on
+the phone, and check that each arrives.
 
 **Uninstall.**
 
@@ -1025,12 +1074,26 @@ bytes — this was a real bug fixed in 2.0.15):
 With the reopen watchdog installed, pause it first (section 1) and turn it back on afterwards with
 the block at the end of section 0's step 9.
 
+Then stop Gator the way section 0 does (steps 5 and 6), never with `osascript`. Run the two lines
+below in a folder that holds `stop.sh`: a deploy folder that step 13 has not deleted yet
+(`~/.gator-deploy-<version>`), or one you copy `docs/ops/deploy/stop.sh` into as in step 4. The
+first line prints Gator's main PID; pass it to the second.
+
 ```bash
-osascript -e 'quit app "Gator"'      # stop first, then:
+ps -axww -o pid=,comm= | awk '$2 == "/Applications/Gator.app/Contents/MacOS/Gator" {print $1}'
+bash stop.sh <PID from the first line>
+```
+
+Want `all Gator processes exited`. If it prints `STILL RUNNING`, or someone at the Mac quit Gator
+from its menu bar icon instead, go on only when
+`ps -axww -o pid=,comm= | grep -F /Applications/Gator.app/` prints nothing. Then purge and open
+Gator again:
+
+```bash
 sqlite3 ~/Library/Application\ Support/gator-server/config.db \
   "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
 chmod 600 ~/Library/Application\ Support/gator-server/config.db*
-open -a Gator
+open /Applications/Gator.app
 ```
 
 > **Never delete the `__bbd_secrets_data_key__` Keychain item.** Every envelope is encrypted under
