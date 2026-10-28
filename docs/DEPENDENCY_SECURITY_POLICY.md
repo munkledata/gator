@@ -209,7 +209,8 @@ Electron 42 support ends **2026-10-20** on the [official schedule](https://relea
 The patch does not replace the required supported-major migration before that deadline. Native
 module rebuild, packaged runtime checks and the existing release pause remain separate gates.
 (The migration to Electron 44.7.0 was made on 2026-10-11; see "Electron 44 upgrade" below. The move to
-Electron 44.9.3 was made on 2026-10-23; see "Electron 44.9.3" below.)
+Electron 44.9.3 was made on 2026-10-23; see "Electron 44.9.3" below. The move to Electron 44.10.0 was
+made on 2026-10-28; see "Electron 44.10.0" below.)
 The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
 no dated historical clean scan is evidence that a present dependency is unaffected.
 (The move to Zod 4.5.4, which retired `zod-to-json-schema`, was made on 2026-10-15; see the direct
@@ -435,12 +436,38 @@ entries in place, and nothing else. Each new tarball matched its lockfile `integ
 review of both diffs found only the fixes and a few small hardening backports: no new dependencies or
 install scripts, and no new file, process or network access.
 
-Follow-up: the Node.js inside Electron 44.9.3 has its own copy of undici behind the global `fetch`, and
-that copy still has the content-encodings code that GHSA-xjj6-f33q-929c fixes. npm audit cannot see it,
-and only an Electron release with a patched Node can fix it. bbd's global `fetch` reaches only fixed
-services (Google push and OAuth, Cloudflare, the ACME directory and the local gator-rcs sidecar). Link
-previews, webhooks and Web Push use `outboundRequest.ts`, which is built on `node:https`. Check the
-next Electron 44 releases for a Node with undici 7.30.1 or later.
+Follow-up (closed on 2026-10-28 by Electron 44.10.0, whose Node.js bundles undici 7.30.1; see
+"Electron 44.10.0" below): the Node.js inside Electron 44.9.3 has its own copy of undici behind the
+global `fetch`, and that copy still has the content-encodings code that GHSA-xjj6-f33q-929c fixes. npm
+audit cannot see it, and only an Electron release with a patched Node can fix it. bbd's global `fetch`
+reaches only fixed services (Google push and OAuth, Cloudflare, the ACME directory and the local
+gator-rcs sidecar). Link previews, webhooks and Web Push use `outboundRequest.ts`, which is built on
+`node:https`. Check the next Electron 44 releases for a Node with undici 7.30.1 or later.
+
+### Electron 44.10.0 (2026-10-28)
+
+Electron 44.10.0 (published 2026-10-27) moves Electron's own Node.js from 24.22.0 to **24.22.1**, the
+Node.js security release of 2026-10-21. It fixes the high-severity CVE-2026-111497
+([Node.js October 2026 security releases](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases)),
+an out-of-bounds write in the Brotli decoder that can crash the process, disclose memory or possibly run
+code. bbd runs on Electron's Node.js, and its link-preview proxy asks websites for Brotli
+(`Accept-Encoding: gzip, deflate, br`) and decodes it with `node:zlib`, so a link to a hostile site in a
+message could reach the decoder; Electron builds Node.js's own Brotli copy and does not patch it. npm
+audit cannot see this, because the bug is in the runtime rather than in a package. Node.js 24.22.1 also
+bundles undici 7.30.1, which closes the follow-up recorded above. The owner approved the update.
+
+Gator now pins **44.10.0** (Node.js 24.22.1 with undici 7.30.1 and Brotli 1.2.0, Chromium
+152.0.7977.169, native-module ABI 149, unchanged); the downloaded Electron reports these versions itself.
+The same files move together as for 44.9.3, and the lockfile changes Electron's own entry in place and the
+server workspace's range, and nothing else: 44.10.0 has the same dependencies as 44.9.3. The same-ABI
+move keeps the `better-sqlite3` Node-API prebuild and the two Mac addons' ABI unchanged.
+
+Two other changes in the release notes sit near Gator's startup. Helper processes now resolve
+`app.asar` paths against the app bundle (electron/electron#55183); Gator archives only the shell's
+JavaScript there and ships bbd outside it as an extra resource, unpacking only `*.node`. A
+`utilityProcess` that exits while the app quits mid-launch now emits `exit` (#55273); the shell respawns
+bbd only when no quit is in progress, and its respawn timer checks again. The package smoke test never
+starts the app, so the first deploy's check opens a link preview and the native dialogs again.
 
 ## Direct dependency review — 2026-08-30
 
@@ -549,7 +576,7 @@ These are support decisions, not vulnerability waivers. A newly affected version
 removed immediately under the zero-exception security policy above.
 
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
-  "Electron 44 upgrade" above); Gator has run 44.9.3 since 2026-10-23 (see "Electron 44.9.3" above). Electron 44 support ends on **2027-03-02**; do not release an
+  "Electron 44 upgrade" above); Gator has run 44.10.0 since 2026-10-28 (see "Electron 44.10.0" above). Electron 44 support ends on **2027-03-02**; do not release an
   unsupported Electron line.
 - **Babel 7.29.7:** Babel 7 receives security fixes only through **June 2027**. Owner: release owner.
   Migrate the complete shell compiler to Babel 8 before that deadline, accounting for its ESM-only
