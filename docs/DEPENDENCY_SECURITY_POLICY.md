@@ -469,6 +469,20 @@ JavaScript there and ships bbd outside it as an extra resource, unpacking only `
 bbd only when no quit is in progress, and its respawn timer checks again. The package smoke test never
 starts the app, so the first deploy's check opens a link preview and the native dialogs again.
 
+### fork-ts-checker-webpack-plugin removed (2026-10-28)
+
+The full-graph `npm audit` started failing after the 2.0.35 deploy with the low-severity
+[GHSA-gcqx-w48m-w2h4](https://github.com/advisories/GHSA-gcqx-w48m-w2h4): `deepmerge`'s
+`mergeObject()` allows prototype poisoning of the objects it returns, in deepmerge 4.2.0 to 4.3.1, and
+no patched release exists (the newest deepmerge is 4.3.1, from 2023). GitHub published it on 2026-09-18,
+but npm audit reported it only after 2026-10-26. The runtime gate stayed clean. deepmerge reached Gator
+only through `fork-ts-checker-webpack-plugin`, which type-checked the shell during its webpack build.
+That check was redundant: the full check already runs the server package's `tsc --noEmit`, against the
+same `tsconfig.json`, right before the build step. The owner chose removing the plugin over a
+time-bounded exception. The lockfile drops it, deepmerge and 21 other build-only packages it alone
+used, and adds nothing; the packaged app never contained any of them. A type error in the shell now
+fails the typecheck step instead of the webpack build.
+
 ## Direct dependency review — 2026-08-30
 
 This is the historical August direct-dependency decision record, not an `npm outdated` transcript. Registry

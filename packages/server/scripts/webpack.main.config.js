@@ -1,6 +1,5 @@
 const path = require("path");
 const { merge } = require("webpack-merge");
-const ForkTsCheckerWebpackPlugin = require("fork-ts-checker-webpack-plugin");
 const nodeExternals = require("webpack-node-externals");
 const baseConfig = require("./webpack.base.config");
 
@@ -51,12 +50,5 @@ module.exports = merge(baseConfig, {
                 }
             }
         ]
-    },
-    plugins: [
-        new ForkTsCheckerWebpackPlugin({
-            typescript: {
-                configFile: path.resolve(__dirname, "../tsconfig.json")
-            }
-        })
-    ]
+    }
 });
