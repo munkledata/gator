@@ -504,8 +504,15 @@ mocks as that native/service evidence.
     - Wait 5 minutes after the helper starts, so that one cookie refresh has run, then send one
       ~1 MB JPEG to the self-chat. The "Cookie reauth applied" line is info level, so bbd.log does
       not keep it by default.
-    - It passes when check8 shows that message with a file whose size is above 0 and close to the
-      uploaded size.
+    - It passes when the app shows the server's copy of the picture, not a "not downloaded"
+      placeholder, and the Caddy access log shows a GET of `/api/v1/rcs/attachment/<id>/download`
+      answered 200 with a response size above 0 and at least about the size of the full picture,
+      much larger than a preview of about 21 KB. Print sizes in kilobytes with a decimal point, such
+      as `1083.0 kB`, because a phone-number mask hides any run of 7 or more digits, so byte counts
+      of 1 MB and more do not show.
+    - The counts-only check8 on `rcs.db` still confirms that the message has a stored part (`files=`
+      with a size above 0 and `parts=1`), but the size it prints is the one Google declares in the
+      frame and may differ from the served size. The declared size is a label, not a measurement.
     - The next counts line should show `fullsize_requested` ≥ 1 and `fullsize_arrived_own` ≥ 1.
       If `fullsize_requested` rises but `fullsize_arrived_own` stays 0, the phone does not send
       the full picture for our own sends.
