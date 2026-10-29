@@ -448,6 +448,9 @@ type Bridge struct {
 	// Asks Google for the full picture of each preview-only part a frame or a fetched page shows.
 	fullSize *fullSizeRequester
 
+	// Our own participant ids, so reactions of ours reach bbd as "me" (see selfids.go).
+	self selfParticipants
+
 	// Overrides rpcTimeout when > 0. Tests set a few milliseconds so the timeout
 	// assertions run instantly instead of waiting out the real 30s cap.
 	rpcTimeoutOverride time.Duration
@@ -1805,6 +1808,7 @@ func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRe
 		convs := resp.GetConversations()
 		out = make([]NormConversation, 0, len(convs))
 		for _, c := range convs {
+			b.self.observeConversation(identity.epoch, c)
 			conversation := normalizeConversation(c)
 			conversation.ProviderEpoch = identity.epoch
 			out = append(out, conversation)
@@ -1864,9 +1868,14 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 		msgs := resp.GetMessages()
 		raw = msgs
 		out = make([]NormMessage, 0, len(msgs))
+		// Our own frames on this page may name our id before a reaction of ours does.
+		for _, m := range msgs {
+			b.self.observeMessage(identity.epoch, m)
+		}
 		// libgm returns newest-first; reverse to oldest->newest.
 		for i := len(msgs) - 1; i >= 0; i-- {
 			message := normalizeMessage(msgs[i])
+			b.self.markReactions(identity.epoch, &message)
 			message.ProviderEpoch = identity.epoch
 			out = append(out, message)
 		}
@@ -2107,6 +2116,7 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 		if conv == nil || conv.GetConversationID() == "" {
 			return fmt.Errorf("no conversation returned (status: %s)", resp.GetStatus())
 		}
+		b.self.observeConversation(identity.epoch, conv)
 		nc := normalizeConversation(conv)
 		nc.ProviderEpoch = identity.epoch
 		out = &nc
@@ -2338,7 +2348,9 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 	case *libgm.WrappedMessage:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
+		b.self.observeMessage(b.providerEpoch, evt.Message)
 		message := normalizeWrapped(evt)
+		b.self.markReactions(b.providerEpoch, &message)
 		// Retain physical-phone evidence separately from the authoritative provider epoch. Stamp
 		// both while this callback's session generation and identity are protected by the same lock,
 		// so BBD never has to race a separate /status probe against a re-pair.
@@ -2356,6 +2368,7 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 	case *gmproto.Conversation:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
+		b.self.observeConversation(b.providerEpoch, evt)
 		conversation := normalizeConversation(evt)
 		conversation.ProviderEpoch = b.providerEpoch
 		b.broadcast("conversation", conversation)
@@ -2395,6 +2408,7 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 	case *events.ClientReady:
 		out := make([]NormConversation, 0, len(evt.Conversations))
 		for _, c := range evt.Conversations {
+			b.self.observeConversation(b.providerEpoch, c)
 			conversation := normalizeConversation(c)
 			conversation.ProviderEpoch = b.providerEpoch
 			out = append(out, conversation)
