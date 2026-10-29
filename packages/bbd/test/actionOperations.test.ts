@@ -45,6 +45,7 @@ import type { IMessageLocationRequest, IMessageLocationSender } from "../src/pri
 import { buildVLocation, VLOCATION_FILE_NAME } from "../src/messaging/vlocation";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
 import { rcsChatGuid } from "../src/rcs/rcsProviderIdentity";
+import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
@@ -3380,4 +3381,131 @@ test("send-message refuses the retired attributedBody before any send work", asy
         assert.ok(elapsedMs < 200, `refusal took ${elapsedMs.toFixed(0)} ms`);
     }
     assert.equal(transport.requests.length, 0, "a refused send never reaches the message transport");
+});
+
+// --- RCS find-or-create: Google's get-or-create with no message sent ---
+
+function setupRcsFinder(options?: {
+    enabled?: boolean;
+    ready?: boolean;
+    conversation?: Partial<RcsSidecarConversation>;
+    onGetOrCreate?: () => void;
+}) {
+    let ready = options?.ready ?? true;
+    const asked: Array<{ address: string; providerEpoch?: string }> = [];
+    const cached: RcsSidecarConversation[] = [];
+    const rcsSender = {
+        captureAdmission: () => ({
+            assertReady: (liveReady: boolean) => {
+                if (!liveReady)
+                    throw new RcsSendError("sender_stopped_not_dispatched", "RCS sender stopped before dispatch");
+            }
+        }),
+        getOrCreateConversation: async (address: string, providerEpoch?: string) => {
+            asked.push({ address, providerEpoch });
+            options?.onGetOrCreate?.();
+            return {
+                conversationID: "conv-1",
+                providerEpoch: RCS_PROVIDER_EPOCH,
+                type: "RCS",
+                name: "Ada",
+                participants: ["+15557654321"],
+                isGroup: false,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 0,
+                unread: false,
+                ...options?.conversation
+            } as RcsSidecarConversation;
+        },
+        sendText: async () => assert.fail("find-or-create must never send")
+    } as unknown as Parameters<typeof buildActionOperations>[0]["rcsSender"];
+    const list = buildActionOperations({
+        sender: new MessageSender(
+            new FakeTransport(),
+            new AppleScriptFallback(new FakeRunner(), silent),
+            silent,
+            new FakeAttachmentStager()
+        ),
+        chatReader: fakeChatReader,
+        rcsSender,
+        rcsEnabled: () => options?.enabled ?? true,
+        rcsReady: () => ready,
+        rcsProviderEpoch: () => RCS_PROVIDER_EPOCH,
+        rcsCache: {
+            upsertConversation: (conversation: RcsSidecarConversation) => cached.push(conversation)
+        } as unknown as Parameters<typeof buildActionOperations>[0]["rcsCache"]
+    });
+    const op = list.find(o => o.name === "find-or-create-rcs-chat")!;
+    return {
+        asked,
+        cached,
+        setReady: (value: boolean) => {
+            ready = value;
+        },
+        call: (input: Record<string, unknown>) => executeOperation(op, { input, credential: "pw" }, ctx, auth)
+    };
+}
+
+test("find-or-create-rcs-chat returns the one-to-one chat Google found and caches it, without sending", async () => {
+    const h = setupRcsFinder();
+    const response = await h.call({ address: " +15557654321 ", providerEpoch: RCS_PROVIDER_EPOCH });
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.data, {
+        chat: {
+            guid: rcsChatGuid("conv-1", RCS_PROVIDER_EPOCH),
+            providerEpoch: RCS_PROVIDER_EPOCH,
+            chatIdentifier: "+15557654321",
+            displayName: "Ada",
+            style: 45,
+            isArchived: false,
+            groupId: null,
+            participants: [{ address: "+15557654321", country: null, uncanonicalizedId: null, service: "RCS" }]
+        }
+    });
+    assert.deepEqual(h.asked, [{ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH }]);
+    assert.equal(h.cached.length, 1);
+});
+
+test("find-or-create-rcs-chat refuses before asking Google when RCS is off, not ready, or another pairing", async () => {
+    const disabled = setupRcsFinder({ enabled: false });
+    const off = await disabled.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.equal(off.status, 503);
+    assert.equal(off.error?.type, "rcs_unavailable");
+
+    const notReady = setupRcsFinder({ ready: false });
+    const restarting = await notReady.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.equal(restarting.status, 503);
+    assert.equal(restarting.error?.type, "bridge_unavailable");
+
+    const stale = setupRcsFinder();
+    const wrongPairing = await stale.call({ address: "+15557654321", providerEpoch: STALE_RCS_PROVIDER_EPOCH });
+    assert.equal(wrongPairing.status, 503);
+    assert.equal(wrongPairing.error?.type, "bridge_unavailable");
+
+    const invalid = await stale.call({ address: "   ", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.equal(invalid.status, 400);
+
+    for (const h of [disabled, notReady, stale]) {
+        assert.equal(h.asked.length, 0);
+        assert.equal(h.cached.length, 0);
+    }
+});
+
+test("find-or-create-rcs-chat never caches a group or a result that outlived its pairing", async () => {
+    const group = setupRcsFinder({ conversation: { isGroup: true, participants: ["a", "b"] } });
+    const groupResponse = await group.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.equal(groupResponse.status, 500);
+    assert.equal(group.cached.length, 0);
+
+    const otherEpoch = setupRcsFinder({ conversation: { providerEpoch: STALE_RCS_PROVIDER_EPOCH } });
+    const epochResponse = await otherEpoch.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.equal(epochResponse.status, 500);
+    assert.equal(otherEpoch.cached.length, 0);
+
+    let dropped!: ReturnType<typeof setupRcsFinder>;
+    dropped = setupRcsFinder({ onGetOrCreate: () => dropped.setReady(false) });
+    const droppedResponse = await dropped.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.notEqual(droppedResponse.status, 200);
+    assert.equal(dropped.cached.length, 0);
 });

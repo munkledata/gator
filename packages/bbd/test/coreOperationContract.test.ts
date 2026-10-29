@@ -434,6 +434,10 @@ test("server-info advertises RCS only when it is enabled and the sidecar command
             (result.data as { supports_rcs_epoch_qualified_ids?: boolean }).supports_rcs_epoch_qualified_ids,
             true
         );
+        assert.equal(
+            (result.data as { supports_rcs_find_or_create_chat?: boolean }).supports_rcs_find_or_create_chat,
+            true
+        );
     }
     assert.equal((unavailable.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, null);
     assert.equal((available.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, providerEpoch);

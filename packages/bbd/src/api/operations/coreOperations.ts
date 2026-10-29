@@ -116,6 +116,7 @@ const ServerInfoResultSchema = z
         supports_message_state_presence: z.boolean().optional(),
         supports_rcs_send_attempt_ownership: z.boolean(),
         supports_rcs_epoch_qualified_ids: z.boolean(),
+        supports_rcs_find_or_create_chat: z.boolean(),
         rcs_provider_epoch: z.string().refine(isRcsProviderEpoch).nullable(),
         supports_fcm_device_encryption: z.boolean(),
         supports_fcm_push_encryption_v3: z.boolean(),
@@ -677,6 +678,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_repair_snapshot: true,
                         supports_rcs_send_attempt_ownership: false,
                         supports_rcs_epoch_qualified_ids: true,
+                        supports_rcs_find_or_create_chat: true,
                         rcs_provider_epoch: null,
                         supports_fcm_device_encryption: true,
                         supports_fcm_push_encryption_v3: true,
@@ -958,6 +960,8 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     })(),
                     // Every app-facing RCS identity emitted by this build is pairing-qualified.
                     supports_rcs_epoch_qualified_ids: true,
+                    // POST /rcs/chat/find-or-create exists; the route itself refuses while RCS is off.
+                    supports_rcs_find_or_create_chat: true,
                     rcs_provider_epoch: (() => {
                         try {
                             const providerEpoch = deps.rcsProviderEpoch?.();

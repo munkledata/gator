@@ -516,6 +516,8 @@ export interface ServerInfoV1 {
     supports_rcs_send_attempt_ownership?: boolean;
     /** Additive: all public RCS chat/message/media ids carry the current Google pairing epoch. */
     supports_rcs_epoch_qualified_ids?: boolean;
+    /** Additive: POST /rcs/chat/find-or-create returns one one-to-one RCS chat without sending. */
+    supports_rcs_find_or_create_chat?: boolean;
     /** Current pairing epoch; null while RCS identity is unavailable or not durably paired. */
     rcs_provider_epoch?: string | null;
     /**

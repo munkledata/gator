@@ -737,6 +737,7 @@ const IDEMPOTENCY_OPERATION_ERRORS = [
 export const ACTION_OPERATION_ERROR_CAPABILITIES = {
     "send-message": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
     "new-chat": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
+    "find-or-create-rcs-chat": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false },
     "send-attachment": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
     "send-contact": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
     "send-location": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },

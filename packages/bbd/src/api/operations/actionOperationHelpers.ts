@@ -20,6 +20,7 @@ import {
     type MessagingTextSendAdmission
 } from "../../messaging/MessagingGateway";
 import type { RcsSender } from "../../rcs/RcsSender";
+import { createRcsChatFinder } from "../../messaging/RcsChatFinder";
 import { RCS_TEMP_GUID_MAX_BYTES, type RcsSendContent } from "../../rcs/rcsAttemptCorrelation";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../../rcs/rcsMediaDispatchGate";
@@ -279,6 +280,14 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });
+    // Same live gates as the gateway's RCS new-chat, without its send (RcsChatFinder.ts).
+    const rcsChatFinder = createRcsChatFinder({
+        rcsTransport: () => deps.rcsSender,
+        rcsEnabled: () => deps.rcsEnabled?.() ?? false,
+        rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
+        rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
+        cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation)
+    });
     const setIMessageTyping = async (chatGuid: string, active: boolean): Promise<void> => {
         if (!isValidIMessageTypingGuid(chatGuid)) throw new IMessageTypingInvalidTargetError();
         const typing = deps.imessageTyping;
@@ -352,6 +361,8 @@ export function createActionHelpers(deps: ActionOperationDeps) {
     return {
         now,
         messagingGateway,
+        rcsChatFinder,
+        rcsRefusalError,
         setIMessageTyping,
         setIMessageReadState,
         requirePerformedMessagingMutation,

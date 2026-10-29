@@ -5,6 +5,8 @@
  */
 import { z } from "zod";
 import { MESSAGE_PART_INDEX_MAX, type ContactCardV1 } from "@bluebubbles/protocol";
+import { ChatSchema } from "@bluebubbles/admin-contract";
+import { mapRcsConversationToChat } from "../../rcs/rcsMapping";
 import { defineContractOperation, type Operation } from "../Operation";
 import { messageDispatchMayHaveOccurred, type MultipartPart } from "../../messaging/MessageSender";
 import { IdempotencyCacheError } from "../../messaging/IdempotencyCache";
@@ -108,7 +110,9 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
         requireAdmittedMessagingTextSend,
         requireAdmittedMessagingNewChat,
         requireAdmittedMessagingAttachment,
-        requirePerformedMessagingReaction
+        requirePerformedMessagingReaction,
+        rcsChatFinder,
+        rcsRefusalError
     } = helpers;
     return [
         defineContractOperation({
@@ -497,6 +501,60 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     requireDurableSendLedger(deps, "durable new-chat retry protection is unavailable");
                 }
                 return withIdempotency(deps, input.tempGuid, "new-chat", input, lease => admitted.dispatch(lease));
+            }
+        }),
+        defineContractOperation({
+            name: "find-or-create-rcs-chat",
+            method: "POST",
+            path: "/api/v1/rcs/chat/find-or-create",
+            auth: true,
+            input: z
+                .object({
+                    address: z.string().trim().min(1).max(320),
+                    providerEpoch: z.string().refine(isRcsProviderEpoch)
+                })
+                .strict(),
+            outputSchema: z.object({ chat: ChatSchema }).strict(),
+            errors: actionOperationErrors("find-or-create-rcs-chat"),
+            examples: [
+                {
+                    name: "found-rcs-chat",
+                    input: {
+                        address: "+15551234567",
+                        providerEpoch: "gpe1_oq4Zrrbl60VkrmcObJKGOtMbuSqgKNbjr7K1M-sdcs4"
+                    },
+                    output: {
+                        chat: {
+                            guid: RCS_EXAMPLE_CHAT_GUID,
+                            providerEpoch: "gpe1_oq4Zrrbl60VkrmcObJKGOtMbuSqgKNbjr7K1M-sdcs4",
+                            chatIdentifier: "+15551234567",
+                            displayName: null,
+                            style: 45,
+                            isArchived: false,
+                            groupId: null,
+                            participants: [
+                                {
+                                    address: "+15551234567",
+                                    country: null,
+                                    uncanonicalizedId: null,
+                                    service: "RCS"
+                                }
+                            ]
+                        }
+                    }
+                }
+            ],
+            summary: "Find, or create empty, the one-to-one RCS chat for one address without sending",
+            handler: async (_ctx, input) => {
+                // Google's get-or-create returns an existing thread unchanged; no message is sent,
+                // so the app sends through its normal outgoing path afterwards.
+                const result = await rcsChatFinder.findOrCreate(input.address, input.providerEpoch);
+                if (result.kind !== "found") throw rcsRefusalError(result.reason);
+                return {
+                    chat: mapRcsConversationToChat(result.conversation, result.providerEpoch, {
+                        withParticipants: true
+                    })
+                };
             }
         }),
         defineContractOperation({

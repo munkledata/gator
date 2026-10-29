@@ -1662,7 +1662,8 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             ["/api/v1/admin/sync/message-state/prune", "post", "prune-message-state"],
             ["/api/v1/admin/device-credentials", "get", "admin-list-device-credentials"],
             ["/api/v1/admin/device-credentials/issue", "post", "admin-issue-device-credential"],
-            ["/api/v1/admin/device-credentials/revoke", "post", "admin-revoke-device-credential"]
+            ["/api/v1/admin/device-credentials/revoke", "post", "admin-revoke-device-credential"],
+            ["/api/v1/rcs/chat/find-or-create", "post", "find-or-create-rcs-chat"]
         ] as const) {
             assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
         }
@@ -1677,8 +1678,8 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         assert.equal(manualOperationIds.size, 11, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            138,
-            "the real OperationRegistry contributes exactly 138 operations"
+            139,
+            "the real OperationRegistry contributes exactly 139 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);
