@@ -34,14 +34,37 @@ The new complete bundle is
 `git bundle verify` confirms complete `master` history. The admitted bytes were built from
 `1881a5650d091b3e1fadfb3b9bbd4f119a32b66b`; the bundled tip adds only `FP006-CONTRACT.md`, so the
 build inputs are identical. The helper keeps every reviewed command, adds the FP-006 restore commands
-listed in `FP006-CONTRACT.md`, and lets reviewed group commands accept `any;+;` addresses through a
-stricter exact-group proof. The helper validator passed 320 checks with zero failures, and all 129
+listed in `FP006-CONTRACT.md`, and lets reviewed group commands accept `any;+;` addresses through an
+exact-group proof (see the review notes below: it is not simply stricter). The helper validator passed 320 checks with zero failures, and all 129
 checked selectors resolved on macOS 27.2 with Xcode 27.1. The unsigned build has SHA-256
 `23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602` (643928 bytes); the signed
 artifact has SHA-256 `7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938`, 658480
 bytes, Mach-O UUID `E4C958F9-50E3-3DDC-BCE8-4D5268D14000`, signed exactly as the preceding
 artifact. No package, installation, or live check has run against these bytes; every FP-006
 capability stays off by default until its sender exists and one live check passes.
+
+### Review notes for this checkpoint
+
+A source review of `49514a1..1881a56` found nothing blocking. These notes correct or add to
+`FP006-CONTRACT.md`, and the corrections go into that file in the next helper round. Changing it now
+would move the bundled tip and break this pin.
+
+- **Group lookup accepts the other alias.** The exact-group proof
+  (`-fp006ExistingIMessageChatForGuid`) is not simply stricter than before. A request for
+  `iMessage;+;X` can act on a chat stored as `any;+;X`, and the reverse, as long as the stored chat
+  has a matching chat identifier, style 43, is a group chat, and has the `iMessage` account service.
+  Ambiguous matches are refused. Because SMS and RCS groups can also be stored as `any;+;`, the
+  helper relies on IMCore's service name to keep group commands off them; bbd adds its own chat.db
+  check before dispatch.
+- **A later file can fail after earlier transfers exist.** In `send-narrow-attachments`, if
+  preparing a later file fails, transfers already created for earlier files are left orphaned. The
+  helper replies `not_dispatched`, and nothing is sent.
+- **Mark-unread can report success with no effect.** `mark-narrow-group-unread` can return success
+  without changing anything when the chat was already unread. This is to be fixed in the next helper
+  round.
+- **The reply attachment is checked twice.** It is re-checked before the transfer is created, so
+  there is a small gap between the check and the use. Both happen inside the same-user trust
+  boundary.
 
 ## Preceding plain-text identity checkpoint — 2026-09-29
 
