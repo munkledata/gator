@@ -1,9 +1,10 @@
 # BlueBubbles helper source checkpoint
 
 This directory preserves the complete Git history used to build each admitted Messages helper. The
-current checkpoint is revision `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, with tree
-`1ab82c190972f040b561c319bbd27888ef6481a3`, a reviewed local
+current checkpoint is revision `7b5d0e16d784f88d3af0807e21fb5ef50234482f`, with tree
+`02fddf602c9a2433306543a433d6caef28976c4e`, a reviewed local
 continuation of the historical upstream repository that is not published on its remote. The earlier
+`49514a1c4b4b1b273c0a3eab3bb329e8ed769465`,
 `872669801fc4e4acf6b5ef4ffbd50f5c25164e68`, `a0b83cc051b91e2a9b5e749c564868f3ab2b4dd0`,
 `7da713b76339577ffbdb1971fe288375a9cae5c8`,
 `a88990a26402c87ff589705c720a9724ab3f5429`,
@@ -25,9 +26,26 @@ continuation of the historical upstream repository that is not published on its 
 checkpoints remain here as recoverable history. Their revision-named bundles remain covered by the
 repository's Git LFS policy.
 
-## Current plain-text identity checkpoint — 2026-09-29
+## Current FP-006 checkpoint — 2026-10-29
 
 The new complete bundle is
+`bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle`, SHA-256
+`6fff9ab6b0262e32ff91c67eebc20e7ee5700e9db4a1dfe2a93a1c032c6d6d04`.
+`git bundle verify` confirms complete `master` history. The admitted bytes were built from
+`1881a5650d091b3e1fadfb3b9bbd4f119a32b66b`; the bundled tip adds only `FP006-CONTRACT.md`, so the
+build inputs are identical. The helper keeps every reviewed command, adds the FP-006 restore commands
+listed in `FP006-CONTRACT.md`, and lets reviewed group commands accept `any;+;` addresses through a
+stricter exact-group proof. The helper validator passed 320 checks with zero failures, and all 129
+checked selectors resolved on macOS 27.2 with Xcode 27.1. The unsigned build has SHA-256
+`23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602` (643928 bytes); the signed
+artifact has SHA-256 `7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938`, 658480
+bytes, Mach-O UUID `E4C958F9-50E3-3DDC-BCE8-4D5268D14000`, signed exactly as the preceding
+artifact. No package, installation, or live check has run against these bytes; every FP-006
+capability stays off by default until its sender exists and one live check passes.
+
+## Preceding plain-text identity checkpoint — 2026-09-29
+
+The preceding complete bundle is
 `bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle`, SHA-256
 `170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c`.
 `git bundle verify` confirms complete `master` history. The only new native action is
@@ -176,19 +194,19 @@ disposable-message deletion check. Those are historical checks, not acceptance o
 replacement.
 
 The native binary manifest pins the bundle path and signed binary SHA-256
-`4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3`. The complete
-source bundle has SHA-256 `170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c`.
+`7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938`. The complete
+source bundle has SHA-256 `6fff9ab6b0262e32ff91c67eebc20e7ee5700e9db4a1dfe2a93a1c032c6d6d04`.
 To inspect the exact source without network access:
 
 ```sh
 git clone --branch master --single-branch \
-  bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle helper-source
+  bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle helper-source
 git -C helper-source rev-parse HEAD
 ```
 
-The final command must print `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`. The unsigned helper has
-SHA-256 `708c8be1dadf8b2742301cb2ec45593a199fa176bd8186b5ea2544aefa309a1d`; the signed
-artifact is 601520 bytes with Mach-O UUID `9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C`. The daemon supplies
+The final command must print `7b5d0e16d784f88d3af0807e21fb5ef50234482f`. The unsigned helper has
+SHA-256 `23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602`; the signed
+artifact is 658480 bytes with Mach-O UUID `E4C958F9-50E3-3DDC-BCE8-4D5268D14000`. The daemon supplies
 file descriptor 4 as exact ASCII `48-lowercase-hex-secret:canonical-decimal-launcherPID`. The helper still
 checks the Unix-socket peer PID and effective user ID, but compares that peer PID with the inherited
 launcher PID rather than calling `getppid()`, which the Messages sandbox denies on macOS 27. The
@@ -250,7 +268,7 @@ The legacy generic edit and unsend paths remain
 unadmitted and disconnected from Gator. The preceding artifact passed live local Mac/Samsung Play v79
 edit acceptance, but Unsend was rejected before dispatch. The later `c4741a5...` history repair and
 server-only correction passed narrow Unsend and cold-reopen acceptance, as recorded in the root
-post-remediation plan. The current `49514a1...` descendant retains those guards and needs its own
+post-remediation plan. The preceding `49514a1...` descendant and the current FP-006 checkpoint retain those guards; each needs its own
 matching ordinary-send/reopen/Unsend check. It also carries the independently gated
 `send-narrow-formatted-message` and `delete-narrow-whole-message` commands. They are on for the exact
 admitted helper; the preceding artifact's formatted-sync and deletion checks passed, but those passes are not

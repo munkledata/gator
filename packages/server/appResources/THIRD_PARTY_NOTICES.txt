@@ -32,8 +32,8 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
 Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
-Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle
-Signed binary SHA-256: 4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle
+Signed binary SHA-256: 7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938
 
 Application package policy includes only the reviewed macOS Messages helper built from this exact
 source revision. The FaceTime helper and all historical helper binaries are excluded.
@@ -57,6 +57,8 @@ part zero. It passed local packaged-Mac and physical-Samsung development-client 
 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. It does
 not establish Developer-ID or Play-installed release acceptance. Broad helper mutations, general helper events,
 FaceTime, and public reinjection remain disabled.
+The current FP-006 replacement adds the FP-006 restore commands and lets reviewed group commands
+accept any;+; addresses; every FP-006 capability stays off until its own live check passes.
 
 CocoaAsyncSocket 7.6.5
 ----------------------

@@ -560,6 +560,13 @@ POST-01 is the current authority for its independently gated commands and dated 
 Its new ordinary-text path requires matching phone acceptance; historical checks are not a pass
 for that new path.
 
+**Repository pin update (2026-10-29):** The repository now pins the FP-006 Messages helper built
+from `1881a5650d091b3e1fadfb3b9bbd4f119a32b66b` at its docs-only descendant
+`7b5d0e16d784f88d3af0807e21fb5ef50234482f`, signed SHA-256
+`7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938` (658480 bytes). It is not yet
+packaged, installed, or live-tested; every FP-006 capability stays off by default. The
+`49514a1...` record above remains historical.
+
 **Historical finding (before POST-01):** The earlier audit described a conditional three-helper
 provenance gate and an all-or-nothing x86 helper requirement. That description is historical and no
 longer matches current source. The remediation instead implemented complete Private API helper-runtime

@@ -2,27 +2,26 @@
 
 Gator's package rules admit one exact, source-reviewed Messages artifact:
 `private-api/macos11/BlueBubblesHelper.dylib`. It is built from BlueBubbles helper revision
-`49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, speaks the role-bound helper protocol v3, contains only
+`1881a5650d091b3e1fadfb3b9bbd4f119a32b66b`; the pinned source checkpoint is its docs-only
+descendant `7b5d0e16d784f88d3af0807e21fb5ef50234482f`, which changes only `FP006-CONTRACT.md`. It
+speaks the role-bound helper protocol v3, contains only
 `arm64e` code, and requires macOS 26 or newer. The native manifest pins its bytes, build metadata,
 `@rpath/BlueBubblesHelper.dylib` install name, helper and CocoaAsyncSocket licenses, and Apple
 Development Team ID `L7FS2LN3TW` with the hardened-runtime flag and no entitlements.
 
 Earlier admitted artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and
-existing-chat JPEG/PNG and PDF acceptance. The current artifact, SHA-256
-`4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3`, is source-reviewed,
-built, signed, and admission-reviewed at its exact 601520-byte size. Its verified unsigned build has
-SHA-256 `708c8be1dadf8b2742301cb2ec45593a199fa176bd8186b5ea2544aefa309a1d`.
-It adds the separate `send-narrow-plain-message` command for bounded unstyled text in an exact
-existing one-to-one iMessage chat. The command proves the native message shape, invokes once, and
-returns only that object's canonical UUID. It explicitly separates not-dispatched from
-outcome-unknown responses; no broad sender or AppleScript fallback is admitted. The existing
-validator passed 200 checks with zero failures; all 23 relevant native selectors resolved. Twelve
-focused existing artifact/signature/packaging admission checks passed. The local Mac package built
-at `2026-09-30T00:06:23Z` passed package and strict app-signature verification. Its installation,
-486-file/link package-copy equivalence, and authenticated fresh Messages loading also passed;
-matching Samsung send/reopen/Unsend acceptance remains open.
-The preceding `c4741a5...` helper and server-only correction passed narrow Unsend, including one cold
-phone reopen; that evidence remains bound to its preceding bytes. Helper health alone is not
+existing-chat JPEG/PNG and PDF acceptance. The current FP-006 artifact, SHA-256
+`7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938`, is source-reviewed,
+built, signed, and admission-reviewed at its exact 658480-byte size, Mach-O UUID
+`E4C958F9-50E3-3DDC-BCE8-4D5268D14000`. Its verified unsigned build has
+SHA-256 `23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602`.
+It keeps every reviewed command and adds the FP-006 restore commands described in the helper's
+`FP006-CONTRACT.md`; the reviewed group commands now also accept `any;+;` addresses through one
+stricter group proof. The helper validator passed 320 checks with zero failures, and all 129
+checked native selectors resolved on macOS 27.2. Nothing about these bytes is device-proven yet:
+every FP-006 server capability stays off by default until its sender exists and a live check in a
+throwaway group passes. The preceding `49514a1...` artifact's package, installation, and fresh
+Messages loading checks remain bound to its own bytes. Helper health alone is not
 overall server readiness.
 
 This replacement preserves independently gated edit, unsend, effects, mentions, group rename, group
@@ -118,6 +117,6 @@ Any replacement binary or source revision requires a new source, build, protocol
 entitlement, and process-boundary review. A checksum alone proves byte identity, not safe behavior.
 
 The exact reviewed source and its complete history are stored in the repository at
-`provenance/bluebubbles-helper/bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle`.
+`provenance/bluebubbles-helper/bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle`.
 Its historical upstream is `https://github.com/BlueBubblesApp/bluebubbles-helper.git`; the admitted
 revision is a local continuation and is not claimed to be published by that remote.
