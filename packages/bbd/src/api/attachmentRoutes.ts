@@ -48,7 +48,8 @@ function applyAttachmentResponseHeaders(reply: FastifyReply): void {
  * Voice messages: a CAF attachment (iPhone voice message) is served as AAC in an .m4a file, type
  * audio/mp4, because Android's players cannot open CAF, and the attachment list describes it that
  * way. So that the bytes always match that description, a conversion that cannot run is a typed
- * JSON error (503 busy, retryable; 500 unconvertible), never the CAF under the .m4a name.
+ * JSON error (503 busy or transient, retryable; 500 rejected by afconvert), never the CAF under
+ * the .m4a name.
  * `?original=true` returns the stored CAF. HEAD never starts a conversion.
  */
 export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRoutesDeps): void {
@@ -235,15 +236,20 @@ async function sendConvertedVoiceMessage(
         return reply.send();
     }
     if (isConversionFailure(result)) {
-        const busy = result.failure === "busy";
-        return reply.status(busy ? 503 : 500).send(
-            failure(busy ? 503 : 500, busy ? ResponseMessage.SERVICE_UNAVAILABLE : ResponseMessage.SERVER_ERROR, {
-                type: VOICE_MESSAGE_CONVERSION_ERROR,
-                message: busy
-                    ? "The server is converting other voice messages; try again shortly."
-                    : "This voice message could not be converted; ?original=true returns the stored CAF.",
-                retryable: busy
-            })
+        // Busy or a passing failure (timeout, sandbox, disk) is retryable; a file afconvert rejected is not.
+        const retryable = result.failure !== "unconvertible";
+        return reply.status(retryable ? 503 : 500).send(
+            failure(
+                retryable ? 503 : 500,
+                retryable ? ResponseMessage.SERVICE_UNAVAILABLE : ResponseMessage.SERVER_ERROR,
+                {
+                    type: VOICE_MESSAGE_CONVERSION_ERROR,
+                    message: retryable
+                        ? "This voice message could not be converted right now; try again shortly."
+                        : "This voice message could not be converted; ?original=true returns the stored CAF.",
+                    retryable
+                }
+            )
         );
     }
     return sendWithRange(request, reply, {

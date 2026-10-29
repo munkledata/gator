@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { Logger } from "../../core/logger";
 import {
     assertOwnerOnlyDirectory,
@@ -67,6 +68,8 @@ export interface CafAudioConverterOptions {
     /** How often the cache is pruned by age and size even when nothing new is converted. */
     pruneIntervalMs?: number;
     maxConcurrent?: number;
+    /** At most this many failure memos are kept; the oldest is dropped first. */
+    maxFailureMemos?: number;
     /** Conversions waiting for a slot beyond this many are answered "busy". */
     maxQueued?: number;
     now?: () => number;
@@ -79,9 +82,13 @@ export interface ConvertedAudio {
     mimeType: typeof CONVERTED_CAF_MIME_TYPE;
 }
 
-/** Why no converted file is available: too many conversions at once, or this file cannot be. */
+/**
+ * Why no converted file is available: too many conversions at once ("busy"), a failure that may
+ * pass (timeout, sandbox, disk, a source that changed while copied: "transient"), or afconvert
+ * rejected this file ("unconvertible", remembered for a while).
+ */
 export interface ConversionFailure {
-    failure: "busy" | "unconvertible";
+    failure: "busy" | "transient" | "unconvertible";
 }
 
 export function isConversionFailure(result: ConvertedAudio | ConversionFailure): result is ConversionFailure {
@@ -96,6 +103,7 @@ const DEFAULTS = {
     maxCacheEntries: 1_000,
     maxCacheAgeMs: 30 * 24 * 60 * 60 * 1000,
     failureMemoMs: 10 * 60 * 1000,
+    maxFailureMemos: 1_000,
     pruneIntervalMs: 60 * 60 * 1000,
     maxConcurrent: 2,
     maxQueued: 32
@@ -108,7 +116,6 @@ const CACHE_SUFFIX = ".m4a";
 const COPY_CHUNK_BYTES = 64 * 1024;
 /** A temp folder this old belongs to no running conversion (the timeout is far shorter). */
 const STALE_TEMP_MS = 10 * 60 * 1000;
-const MAX_FAILURE_MEMOS = 1_000;
 
 type Outcome = "converted" | ConversionFailure["failure"];
 
@@ -139,6 +146,7 @@ export class CafAudioConverter {
             maxCacheEntries: options.maxCacheEntries ?? DEFAULTS.maxCacheEntries,
             maxCacheAgeMs: options.maxCacheAgeMs ?? DEFAULTS.maxCacheAgeMs,
             failureMemoMs: options.failureMemoMs ?? DEFAULTS.failureMemoMs,
+            maxFailureMemos: options.maxFailureMemos ?? DEFAULTS.maxFailureMemos,
             pruneIntervalMs: options.pruneIntervalMs ?? DEFAULTS.pruneIntervalMs,
             maxConcurrent: options.maxConcurrent ?? DEFAULTS.maxConcurrent,
             maxQueued: options.maxQueued ?? DEFAULTS.maxQueued
@@ -242,7 +250,7 @@ export class CafAudioConverter {
             tempPath = fs.mkdtempSync(path.join(directory.path, TEMP_PREFIX));
             const temp = ensureOwnerOnlyDirectory(tempPath);
             const inputPath = path.join(temp.path, INPUT_FILE_NAME);
-            copyExactSnapshot(sourceFd, sourceStats, inputPath);
+            await copyExactSnapshot(sourceFd, sourceStats, inputPath);
 
             const outputPath = path.join(temp.path, OUTPUT_FILE_NAME);
             await this.#afconvert(["-f", "m4af", "-d", "aac", inputPath, outputPath], {
@@ -253,11 +261,13 @@ export class CafAudioConverter {
             });
 
             const output = openOwnerOnlyFile(temp, OUTPUT_FILE_NAME);
-            if (!output) throw Object.assign(new Error("afconvert did not create an output file"), { code: "ENOENT" });
+            if (!output) {
+                throw Object.assign(new Error("afconvert did not create an output file"), { code: REJECTED_OUTPUT });
+            }
             try {
                 if (!this.#isUsableOutput(output.fd, output.stats.size)) {
                     throw Object.assign(new Error("afconvert output is not a usable MPEG-4 audio file"), {
-                        code: "EINVAL"
+                        code: REJECTED_OUTPUT
                     });
                 }
             } finally {
@@ -270,7 +280,14 @@ export class CafAudioConverter {
             this.#prune(directory, cacheName);
             return "converted";
         } catch (error) {
-            this.#logger.debug(`audio conversion failed; result=failed; ${formatSafeErrorMetadata(error)}`);
+            // Only afconvert's own rejection of this file is remembered. A timeout, a sandbox that
+            // could not start, a full disk or a source that changed while copied may pass, so the
+            // client gets a retryable answer and the next request tries again.
+            if (!isAfconvertRejection(error)) {
+                this.#logger.debug(`audio conversion failed; result=transient; ${formatSafeErrorMetadata(error)}`);
+                return "transient";
+            }
+            this.#logger.debug(`audio conversion failed; result=rejected; ${formatSafeErrorMetadata(error)}`);
             this.#rememberFailure(cacheName);
             return "unconvertible";
         } finally {
@@ -289,7 +306,7 @@ export class CafAudioConverter {
         this.#failures.delete(cacheName);
         this.#failures.set(cacheName, this.#now() + this.#limits.failureMemoMs);
         // Maps iterate in insertion order, so the first key is the oldest memo.
-        while (this.#failures.size > MAX_FAILURE_MEMOS) {
+        while (this.#failures.size > this.#limits.maxFailureMemos) {
             const oldest = this.#failures.keys().next().value;
             if (oldest === undefined) break;
             this.#failures.delete(oldest);
@@ -380,28 +397,52 @@ function cacheFileName(guid: string, stats: fs.BigIntStats): string {
     return `${crypto.createHash("sha256").update(key).digest("hex").slice(0, 40)}${CACHE_SUFFIX}`;
 }
 
+/** Error code for an afconvert run that exited 0 but left no usable MPEG-4 file. */
+const REJECTED_OUTPUT = "EAFCONVERT_OUTPUT";
+
 /**
- * Copy exactly the descriptor's `expected.size` bytes into a new private file, and fail if the
- * source changed while it was read, so the converted bytes always match the cache key.
+ * True when afconvert itself rejected the file: it exited with a non-zero status on its own (not
+ * killed by the timeout), or it exited 0 without a usable .m4a. Everything else is transient.
  */
-function copyExactSnapshot(sourceFd: number, expected: fs.BigIntStats, targetPath: string): void {
+function isAfconvertRejection(error: unknown): boolean {
+    if (typeof error !== "object" || error === null) return false;
+    const { code, killed, signal } = error as { code?: unknown; killed?: unknown; signal?: unknown };
+    if (code === REJECTED_OUTPUT) return true;
+    return typeof code === "number" && code !== 0 && killed !== true && (signal === null || signal === undefined);
+}
+
+const readFromDescriptor = promisify(fs.read);
+const statDescriptor = promisify(fs.fstat);
+
+/**
+ * Copy exactly the descriptor's `expected.size` bytes into a new private file, off the main thread,
+ * and fail (code EIO, transient) if the source changed while it was read, so the converted bytes
+ * always match the cache key.
+ */
+async function copyExactSnapshot(sourceFd: number, expected: fs.BigIntStats, targetPath: string): Promise<void> {
     const total = Number(expected.size);
-    const target = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    const target = await fs.promises.open(targetPath, "wx", 0o600);
     try {
         const buffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
         let offset = 0;
         while (offset < total) {
-            const read = fs.readSync(sourceFd, buffer, 0, Math.min(buffer.length, total - offset), offset);
-            if (read === 0) break;
-            fs.writeSync(target, buffer, 0, read);
-            offset += read;
+            const { bytesRead } = await readFromDescriptor(
+                sourceFd,
+                buffer,
+                0,
+                Math.min(buffer.length, total - offset),
+                offset
+            );
+            if (bytesRead === 0) break;
+            await target.write(buffer, 0, bytesRead, offset);
+            offset += bytesRead;
         }
         if (offset !== total)
             throw Object.assign(new Error("voice message shrank while it was copied"), { code: "EIO" });
     } finally {
-        fs.closeSync(target);
+        await target.close();
     }
-    const after = fs.fstatSync(sourceFd, { bigint: true });
+    const after = await statDescriptor(sourceFd, { bigint: true });
     if (after.size !== expected.size || after.mtimeNs !== expected.mtimeNs) {
         throw Object.assign(new Error("voice message changed while it was copied"), { code: "EIO" });
     }
