@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HelperIMessageReactionSender } from "../src/private-api/IMessageReactionSender";
+import {
+    HelperIMessageReactionSender,
+    IMessageReactionUnavailableError
+} from "../src/private-api/IMessageReactionSender";
 import { PrivateApiTransportError, type TransportRequest } from "../src/private-api/PrivateApiTransport";
 
 test("narrow iMessage reaction adapter dispatches only one classic command", async () => {
@@ -62,4 +65,33 @@ test("narrow iMessage reaction adapter fails closed without a live connection", 
         }),
         error => error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched"
     );
+});
+
+test("narrow iMessage reaction adapter maps a disconnect during the write to a typed 503", async () => {
+    const input = {
+        chatGuid: "iMessage;-;+15551234567",
+        messageGuid: "target-guid",
+        reactionType: "love",
+        partIndex: 0
+    };
+    const dropped = new HelperIMessageReactionSender({
+        isConnected: () => true,
+        send: async () => {
+            throw new PrivateApiTransportError("not_dispatched", "helper disconnected before request dispatch");
+        }
+    });
+    await assert.rejects(dropped.sendReaction(input), error => {
+        assert.ok(error instanceof IMessageReactionUnavailableError);
+        assert.equal(error.status, 503);
+        return true;
+    });
+    // A frame that was written keeps its own outcome; it is not relabelled as "unavailable".
+    const written = new PrivateApiTransportError("outcome_unknown", "helper timed out");
+    const unknown = new HelperIMessageReactionSender({
+        isConnected: () => true,
+        send: async () => {
+            throw written;
+        }
+    });
+    await assert.rejects(unknown.sendReaction(input), error => error === written);
 });

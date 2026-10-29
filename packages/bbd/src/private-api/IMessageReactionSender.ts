@@ -80,14 +80,22 @@ export class HelperIMessageReactionSender implements IMessageReactionSender {
             throw new PrivateApiTransportError("not_dispatched", "iMessage reaction input is invalid");
         }
         if (!this.#transport.isConnected()) throw new IMessageReactionUnavailableError();
-        return this.#transport.send({
-            action: "send-narrow-reaction",
-            data: {
-                chatGuid: input.chatGuid,
-                selectedMessageGuid: input.messageGuid,
-                partIndex: 0,
-                reactionType: input.reactionType
+        try {
+            return await this.#transport.send({
+                action: "send-narrow-reaction",
+                data: {
+                    chatGuid: input.chatGuid,
+                    selectedMessageGuid: input.messageGuid,
+                    partIndex: 0,
+                    reactionType: input.reactionType
+                }
+            });
+        } catch (error) {
+            // The helper dropped between the check above and the write: nothing reached Messages.
+            if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
+                throw new IMessageReactionUnavailableError();
             }
-        });
+            throw error;
+        }
     }
 }
