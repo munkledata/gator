@@ -465,9 +465,10 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   or re-send makes a new record that its own copy takes.
 - **Which messages may link** (all must hold): bbd takes the message as ours (its "is me" flag or an
   outgoing status); bbd is storing it for the first time; the frame carries no tmpID at all (our own
-  short tmpID still uses the exact lookup, and any other tmpID was made elsewhere); its status is
-  sending, sent, delivered, read or failed (a tombstone arrives as `received`); it names the paired
-  phone and the pairing `rcs.db` is bound to; it lists at most one file; its timestamp is not 0.
+  short tmpID still uses the exact lookup, which also takes that send's record so that no other
+  message takes it, and any other tmpID was made elsewhere); its status is sending, sent, delivered,
+  read or failed (a tombstone arrives as `received`); it names the paired phone and the pairing
+  `rcs.db` is bound to; it lists at most one file; its timestamp is not 0.
 - **Which record it may take** (all must hold): the same pairing and conversation; the same
   fingerprint; still open; handed to gator-rcs at most 30 minutes ago by the server's clock; and the
   message's own time no more than 5 minutes before that hand-off, so an old identical message read

@@ -5252,6 +5252,31 @@ test("a frame carrying our own short tmpID still links through its exact lookup,
     });
 });
 
+test("a send whose copy carried our own short tmpID is taken, so a look-alike without one never takes it too", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const echoed = recordSend(store, { text: "Lunch at noon?" }, "temp-echoed");
+        store.upsertMessage(copyOf({ messageID: "m-echo", tmpID: echoed }));
+        assert.equal(linkedSend(store, "m-echo"), "temp-echoed");
+        assert.equal(sendRecordRow(dbPath, echoed)?.linkState, "linked");
+        // The same words typed on the phone, in the same chat.
+        store.upsertMessage(copyOf({ messageID: "m-look-alike" }));
+        assert.equal(linkedSend(store, "m-look-alike"), undefined);
+
+        // A record that cannot be marked leaves the copy linked through its tmpID.
+        const unmarked = recordSend(store, { text: "On my way" }, "temp-unmarked");
+        const raw = new Database(dbPath);
+        try {
+            raw.exec(`CREATE TRIGGER reject_taking_a_record BEFORE UPDATE OF link_state ON rcs_outbound_tmp_ids
+                      WHEN NEW.link_state = 'linked' BEGIN SELECT RAISE(ABORT, 'forced record update failure'); END`);
+        } finally {
+            raw.close();
+        }
+        assert.doesNotThrow(() => store.upsertMessage(copyOf({ messageID: "m-unmarked", text: "On my way", tmpID: unmarked })));
+        assert.equal(linkedSend(store, "m-unmarked"), "temp-unmarked");
+        assert.equal(sendRecordRow(dbPath, unmarked)?.linkState, "open");
+    });
+});
+
 test("a copy whose words differ only in spaces, line breaks or accent encoding links; other words do not", () => {
     withLinkingStore(store => {
         recordSend(store, { text: "Running late " }, "temp-spaces");

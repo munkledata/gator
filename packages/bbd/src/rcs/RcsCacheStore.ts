@@ -977,10 +977,16 @@ export class RcsCacheStore {
             let incomingWire = senderIsMe
                 ? this.resolveOutboundTmpId(msg.tmpID, msg.conversationID, msg.providerEpoch)
                 : undefined;
-            // Google does not return our tmpID on the frames bbd sees, so the first frame of our own
-            // message without one may be Google's copy of a recorded send. Any other tmpID was made
-            // elsewhere, and a message already stored is never linked again.
-            if (senderIsMe && existing == null && !msg.tmpID) incomingWire = this.#claimSendRecord(msg);
+            if (senderIsMe && existing == null && !msg.tmpID) {
+                // Google does not return our tmpID on the frames bbd sees, so the first frame of our
+                // own message without one may be Google's copy of a recorded send. Any other tmpID was
+                // made elsewhere, and a message already stored is never linked again.
+                incomingWire = this.#claimSendRecord(msg);
+            } else if (senderIsMe && existing == null && incomingWire !== undefined && isRcsShortTmpId(msg.tmpID)) {
+                // Should Google ever return our short tmpID, the send it names is taken as well, so a
+                // look-alike without one never takes that send too.
+                this.#markSendRecordTaken(msg.tmpID);
+            }
             const incomingCorrelation =
                 incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
             const incomingPhoneId =
@@ -1250,6 +1256,26 @@ export class RcsCacheStore {
             // the whole transaction must reach the caller.
             if (!this.#sqlite.inTransaction) throw error;
             return undefined;
+        }
+    }
+
+    /**
+     * Mark taken the record of a send whose copy carried our own short tmpID, so a look-alike without
+     * one never takes that send as well. Only an open (or pending) record changes. Runs inside the
+     * message write's transaction and is fail-soft like #claimSendRecord: SQLite undoes only this one
+     * statement, and the copy still links through its tmpID; a failure that ended the whole
+     * transaction is rethrown.
+     */
+    #markSendRecordTaken(tmpId: string): void {
+        try {
+            this.#sqlite
+                .prepare(
+                    `UPDATE rcs_outbound_tmp_ids SET link_state = 'linked'
+                     WHERE tmp_id = ? AND link_state IN ('pending', 'open')`
+                )
+                .run(tmpId);
+        } catch (error) {
+            if (!this.#sqlite.inTransaction) throw error;
         }
     }
 
