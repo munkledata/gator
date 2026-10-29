@@ -11,6 +11,7 @@ import {
     type AppleToolRun
 } from "../src/data/imessage/appleToolSandbox";
 import { ImageProcessor, type SipsRunner } from "../src/data/imessage/imageProcessing";
+import { CafAudioConverter } from "../src/data/imessage/cafAudioConversion";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import { assertGrayPicture, grayPng, writeGrayHeic } from "./fixtures/grayImages";
 
@@ -296,3 +297,106 @@ test("ImageProcessor logs one warning when the sandbox cannot start and one line
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test("only afconvert runs may look up Apple's audio component registry", () => {
+    const registryRule = '(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))';
+    const conversion = appleToolSandboxProfile("/usr/bin/afconvert", true);
+    assert.equal(conversion.includes(registryRule), true);
+    assert.equal(
+        conversion.includes("(allow default)") || conversion.includes("network") || conversion.includes("iokit"),
+        false
+    );
+    // The registry is the only mach service afconvert gets.
+    assert.equal(conversion.split("mach-lookup").length, 2);
+    for (const other of [
+        appleToolSandboxProfile("/usr/bin/sips", true),
+        appleToolSandboxProfile("/usr/bin/aa", true)
+    ]) {
+        assert.equal(other.includes("mach-lookup"), false);
+    }
+    assert.deepEqual(
+        appleToolSandboxArguments(
+            {
+                tool: "/usr/bin/afconvert",
+                args: ["-f", "m4af", "-d", "aac", "/private/tmp/in.caf", "/private/tmp/out/out.m4a"],
+                inputPath: "/private/tmp/in.caf",
+                outputDirectory: "/private/tmp/out",
+                timeoutMs: 1000,
+                maxBuffer: 1024
+            },
+            "/private/tmp/in.caf",
+            "/private/tmp/out"
+        ).slice(-7),
+        ["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", "/private/tmp/in.caf", "/private/tmp/out/out.m4a"]
+    );
+});
+
+/** A short 16-bit mono 24 kHz WAV, a stand-in for a recorded voice message. */
+function voiceWav(seconds: number): Buffer {
+    const rate = 24_000;
+    const samples = rate * seconds;
+    const wav = Buffer.alloc(44 + samples * 2);
+    wav.write("RIFF", 0, "latin1");
+    wav.writeUInt32LE(36 + samples * 2, 4);
+    wav.write("WAVEfmt ", 8, "latin1");
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(rate, 24);
+    wav.writeUInt32LE(rate * 2, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write("data", 36, "latin1");
+    wav.writeUInt32LE(samples * 2, 40);
+    for (let i = 0; i < samples; i++) {
+        wav.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), 44 + i * 2);
+    }
+    return wav;
+}
+
+const canAfconvert = canSandbox && fs.existsSync("/usr/bin/afconvert");
+
+test(
+    "CafAudioConverter's default runner converts a real Opus CAF to AAC .m4a inside the sandbox",
+    { skip: canAfconvert ? false : "needs macOS /usr/bin/afconvert and sandbox-exec" },
+    async () => {
+        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bbd-afconvert-sandbox-")));
+        try {
+            // Test setup with plain afconvert: a WAV becomes an Opus CAF, like an iPhone voice message.
+            const wav = path.join(root, "voice.wav");
+            fs.writeFileSync(wav, voiceWav(2));
+            const caf = path.join(root, "Audio Message.caf");
+            try {
+                execFileSync("/usr/bin/afconvert", ["-f", "caff", "-d", "opus", wav, caf], { stdio: "ignore" });
+            } catch {
+                execFileSync("/usr/bin/afconvert", ["-f", "caff", "-d", "aac", wav, caf], { stdio: "ignore" });
+            }
+            assert.equal(fs.readFileSync(caf).subarray(0, 4).toString("latin1"), "caff");
+
+            const converter = new CafAudioConverter(
+                createConsoleLogger("t", { level: "fatal" }),
+                path.join(root, "cache")
+            );
+            const fd = fs.openSync(caf, "r");
+            try {
+                const converted = await converter.convert("real-voice", { path: caf, fd });
+                assert.ok(converted, "the sandboxed afconvert produced a usable .m4a");
+                const head = Buffer.alloc(12);
+                fs.readSync(converted.fd, head, 0, head.length, 0);
+                fs.closeSync(converted.fd);
+                assert.equal(head.toString("latin1", 4, 12), "ftypM4A ");
+                assert.ok(converted.size > 1000);
+                const cached = fs.readdirSync(path.join(root, "cache")).filter(name => name.endsWith(".m4a"));
+                assert.equal(cached.length, 1);
+                const info = execFileSync("/usr/bin/afinfo", [path.join(root, "cache", cached[0]!)], {
+                    encoding: "utf8"
+                });
+                assert.match(info, /aac/);
+            } finally {
+                fs.closeSync(fd);
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    }
+);

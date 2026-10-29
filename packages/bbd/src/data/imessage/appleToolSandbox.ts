@@ -4,14 +4,14 @@ import { promisify } from "node:util";
 import { minimalChildProcessEnv } from "../../core/childProcessEnv";
 
 /**
- * The only place that starts Apple's `sips` and `aa` tools.
+ * The only place that starts Apple's `sips`, `aa` and `afconvert` tools.
  *
- * sips (Apple's ImageIO) and aa (AppleArchive) parse images and archives that strangers can send:
- * photo attachments and synced chat backgrounds. So every run starts inside a deny-by-default macOS
- * sandbox (`/usr/bin/sandbox-exec`) that allows only that one input file, one output folder and
- * sips' own temp files. With no network, no other files and no other programs, a bug in Apple's
- * parser cannot reach chat.db, Gator's state or the RCS session, even though Gator itself has Full
- * Disk Access.
+ * sips (Apple's ImageIO), aa (AppleArchive) and afconvert (AudioToolbox) parse images, archives and
+ * audio that strangers can send: photo attachments, synced chat backgrounds and voice messages. So
+ * every run starts inside a deny-by-default macOS sandbox (`/usr/bin/sandbox-exec`) that allows only
+ * that one input file, one output folder and sips' own temp files. With no network, no other files
+ * and no other programs, a bug in Apple's parser cannot reach chat.db, Gator's state or the RCS
+ * session, even though Gator itself has Full Disk Access.
  *
  * If the sandbox cannot start, the run fails with code ESANDBOX and callers fall back (no image
  * size, the original file served, no chat background). The tools never run unsandboxed.
@@ -19,12 +19,14 @@ import { minimalChildProcessEnv } from "../../core/childProcessEnv";
  * Checked on macOS 27 with synthetic files: sizes for PNG, JPEG, GIF, TIFF and HEIC; conversions
  * to JPEG, PNG and GIF, from HEIC too and with resize; and aa list/extract all work. Decoding HEIC
  * needs the IOSurface graphics driver, so sips conversions may open that one driver as well.
+ * afconvert finds its audio codecs through Apple's audio component registry, so afconvert runs may
+ * look up that one system service; without it every codec, AAC included, is "unknown".
  */
 
 const execFileAsync = promisify(execFile);
 
 export interface AppleToolRun {
-    tool: "/usr/bin/sips" | "/usr/bin/aa";
+    tool: "/usr/bin/sips" | "/usr/bin/aa" | "/usr/bin/afconvert";
     args: readonly string[];
     /** The one file the tool may read. */
     inputPath: string;
@@ -62,6 +64,12 @@ export function appleToolSandboxProfile(tool: AppleToolRun["tool"], hasOutput: b
         // sandboxed app open. Without it sips still exits 0 but writes an empty or all-black picture.
         lines.push('(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))');
     }
+    if (tool === "/usr/bin/afconvert") {
+        // AudioToolbox lists its codecs (the AAC encoder, the Opus decoder) through this registry,
+        // which Apple's App Sandbox lets every sandboxed app reach. Checked on macOS 27: without it
+        // afconvert reports "The format 'aac' is unknown"; with it, nothing else is needed.
+        lines.push('(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))');
+    }
     return lines.join("\n");
 }
 
@@ -80,7 +88,7 @@ export function appleToolSandboxArguments(run: AppleToolRun, realInput: string, 
     ];
 }
 
-/** Run sips or aa inside its sandbox and return what it printed. */
+/** Run sips, aa or afconvert inside its sandbox and return what it printed. */
 export async function runAppleToolInSandbox(run: AppleToolRun): Promise<string> {
     // The sandbox matches real paths only (a /tmp path given for a /private/tmp file is denied).
     const realInput = await fs.promises.realpath(run.inputPath);
