@@ -145,6 +145,11 @@ Notes:
   (`rcs.db`) accretes forward from the pairing day.
 - **Typing is start-only** (libgm has no stop-typing wire message) and **reactions are
   full-state snapshots** the server diffs — both are libgm-level constraints, not bugs.
+- **Reaction shape on the socket and webhooks:** only the six glyphs Gator sends for its classic
+  tapbacks (❤️ 👍 👎 😂 ‼️ ❓) relay as classic types ("love"/"-love", …). Any other emoji relays as
+  `associatedMessageType` "emoji"/"-emoji" plus `associatedMessageEmoji` (the glyph). Removing such
+  an emoji also sends the classic removal ("-like", "-love", …) that older servers used for it, so
+  badges relayed before the change still clear. Removals are relayed before adds.
 
 ## Corresponding Source and offline rebuild
 

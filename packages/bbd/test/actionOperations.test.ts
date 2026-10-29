@@ -111,6 +111,7 @@ class FakeRunner implements AppleScriptRunner {
 // read-back. Unknown guids return undefined (→ NotFoundError → 404).
 const fakeOneToOneGuid = "iMessage;-;+15551234567";
 const fakeGroupGuid = "iMessage;+;group-chat";
+const fakeSmsGuid = "any;-;+15550001111";
 const fakeChatReader = {
     getChatByGuid(guid: string) {
         if (guid === "c") return { ROWID: 1, guid: "c", display_name: "Group" };
@@ -118,6 +119,7 @@ const fakeChatReader = {
             return { ROWID: 2, guid, service_name: "iMessage", style: 45 };
         }
         if (guid === fakeGroupGuid) return { ROWID: 3, guid, service_name: "iMessage", style: 43 };
+        if (guid === fakeSmsGuid) return { ROWID: 4, guid, service_name: "SMS", style: 45 };
         return undefined;
     },
     getParticipants(rowIds: number[]) {
@@ -133,7 +135,10 @@ const fakeChatReader = {
         return m;
     },
     hasMessageInChat(chatGuid: string, messageGuid: string) {
-        return chatGuid === fakeOneToOneGuid && messageGuid === "reply-target";
+        return (
+            (chatGuid === fakeOneToOneGuid && messageGuid === "reply-target") ||
+            (chatGuid === fakeSmsGuid && messageGuid === "sms-target")
+        );
     }
 };
 
@@ -1313,11 +1318,34 @@ test("send-reaction proves the exact iMessage chat and target before the helper 
         // An unknown chat, a group, and a message from another chat are all refused with 400.
         for (const [chatGuid, messageGuid] of [
             ["iMessage;-;+15550009999", "reply-target"],
-            ["iMessage;-;+15551234567", "not-in-this-chat"]
+            ["iMessage;-;+15551234567", "not-in-this-chat"],
+            // An existing one-to-one chat on the SMS service, with the target in it.
+            [fakeSmsGuid, "sms-target"]
         ] as const) {
             const r = await executeOperation(by("send-reaction"), reaction(chatGuid, messageGuid), ctx, auth);
             assert.equal(r.status, 400, `${chatGuid} ${messageGuid}`);
             assert.equal(r.error?.type, "imessage_reaction_invalid_target");
+        }
+        assert.deepEqual(transport.requests, []);
+    }
+    {
+        // A chat.db read that fails can't prove the target: typed 503, nothing dispatched.
+        const { transport, by } = setup();
+        const real = fakeChatReader.getChatByGuid;
+        fakeChatReader.getChatByGuid = () => {
+            throw new Error("SQLITE_BUSY");
+        };
+        try {
+            const r = await executeOperation(
+                by("send-reaction"),
+                reaction("iMessage;-;+15551234567", "reply-target"),
+                ctx,
+                auth
+            );
+            assert.equal(r.status, 503);
+            assert.equal(r.error?.type, "imessage_reaction_unavailable");
+        } finally {
+            fakeChatReader.getChatByGuid = real;
         }
         assert.deepEqual(transport.requests, []);
     }

@@ -938,21 +938,56 @@ test("RcsListener: a non-classic RCS emoji passes through as an emoji tapback wi
     try {
         await waitFor(
             () =>
-                h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 2
+                h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 3
         );
         const reactions = h.emitted
             .filter(e => e.event === "new-message")
             .map(e => e.data as { associatedMessageType?: string; associatedMessageEmoji?: string; guid: string })
             .filter(d => d.associatedMessageType);
-        assert.equal(reactions.length, 2);
+        // add 🎉, then its removal plus the clear of the "like" an older server relayed it as.
+        assert.equal(reactions.length, 3);
         assert.equal(reactions[0]!.associatedMessageType, "emoji");
         assert.equal(reactions[0]!.associatedMessageEmoji, "🎉");
         assert.equal(reactions[1]!.associatedMessageType, "-emoji");
         assert.equal(reactions[1]!.guid, reactions[0]!.guid, "stable reaction guid across add→remove");
+        assert.equal(reactions[2]!.associatedMessageType, "-like");
+        const legacyId = Buffer.from(reactions[2]!.guid.split(".").pop()!, "base64url").toString("utf8");
+        assert.match(legacyId, /^reaction-m1-.+-like$/, "the pre-upgrade Like id is cleared");
         // The id's last segment is the base64url-encoded sidecar id: reaction-<msg>-<reactor>-emoji-<hex>.
         const encodedId = reactions[0]!.guid.split(".").pop()!;
         assert.match(Buffer.from(encodedId, "base64url").toString("utf8"), /^reaction-m1-.+-emoji-1f389$/);
         assert.deepEqual(h.notifyCalls, ["new-message"], "reactions still never push");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a switch between two shades of one emoji ends on the add", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-react-switch-"));
+    const lines = [
+        msgLine({}),
+        msgLine({ reactions: [{ emoji: "👋🏽", sender: "+15551234567" }] }),
+        msgLine({ reactions: [{ emoji: "👋🏿", sender: "+15551234567" }] })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(
+            () =>
+                h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 4
+        );
+        const reactions = h.emitted
+            .filter(e => e.event === "new-message")
+            .map(e => e.data as { associatedMessageType?: string; associatedMessageEmoji?: string; guid: string })
+            .filter(d => d.associatedMessageType);
+        const waveGuid = reactions[0]!.guid;
+        const forWave = reactions.filter(r => r.guid === waveGuid);
+        // add 👋🏽, then the switch: remove 👋🏽 (same id), then add 👋🏿 (same id) — last.
+        assert.deepEqual(
+            forWave.map(r => r.associatedMessageType),
+            ["emoji", "-emoji", "emoji"]
+        );
+        assert.equal(forWave[forWave.length - 1]!.associatedMessageEmoji, "👋🏿");
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -4133,7 +4168,10 @@ test("RcsListener: a short tmp id echo gives the app the exact attempt, also on 
     const h = runFixture(lines, dir, silent, cache => {
         cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
         const mint = (correlation: string, tmpId: string) =>
-            cache.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation }, () => tmpId);
+            cache.mintOutboundTmpId(
+                { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation },
+                () => tmpId
+            );
         assert.equal(mint(sentEnvelope, "tmp_000000000091"), "tmp_000000000091");
         assert.equal(mint(failedEnvelope, "tmp_000000000092"), "tmp_000000000092");
     });
@@ -4345,7 +4383,11 @@ test("RcsListener: a failed send with a short tmp id this server never minted is
                 error: 1
             }
         ]);
-        assert.equal(h.cache.getOutboundAttempt("out-phone-made", "test-phone"), undefined, "no attempt is kept for it");
+        assert.equal(
+            h.cache.getOutboundAttempt("out-phone-made", "test-phone"),
+            undefined,
+            "no attempt is kept for it"
+        );
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -4487,7 +4529,12 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
         [
             ownFrame({ messageID: "out-copy", text: "On my way" }),
             // The first frame stored for this send is already its failure.
-            ownFrame({ messageID: "out-copy-failed", text: "Call me", status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC" }),
+            ownFrame({
+                messageID: "out-copy-failed",
+                text: "Call me",
+                status: "failed",
+                statusRaw: "OUTGOING_FAILED_GENERIC"
+            }),
             // Typed on the phone itself, so the server recorded no such send.
             ownFrame({ messageID: "out-phone-made", text: "Typed on the phone" })
         ],
@@ -4500,7 +4547,9 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
         }
     );
     try {
-        await waitFor(() => h.sendErrors.length === 1 && h.emitted.filter(entry => entry.event === "new-message").length === 2);
+        await waitFor(
+            () => h.sendErrors.length === 1 && h.emitted.filter(entry => entry.event === "new-message").length === 2
+        );
         const created = h.emitted
             .filter(entry => entry.event === "new-message")
             .map(entry => entry.data as Record<string, unknown>);
@@ -4511,7 +4560,11 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
         assert.equal(copy?.["clientAttemptGeneration"], 4);
         const phoneMade = created.find(dto => dto["guid"] === rcsMessageGuid("out-phone-made", PROVIDER_EPOCH));
         assert.equal(phoneMade?.["isFromMe"], true);
-        assert.equal(Object.hasOwn(phoneMade ?? {}, "tempGuid"), false, "a message no recorded send fits stays its own");
+        assert.equal(
+            Object.hasOwn(phoneMade ?? {}, "tempGuid"),
+            false,
+            "a message no recorded send fits stays its own"
+        );
         assert.deepEqual(h.notifyCalls, ["new-message", "new-message"], "both new messages are pushed");
         assert.deepEqual(h.sendErrors, [
             {
@@ -4614,7 +4667,10 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
                 body: eventCalls === 1 ? fixtureStream([ready]) : pendingStream(opts?.signal)
             } as unknown as Response;
         }
-        return { ok: true, json: async () => ({ messages: page, providerEpoch: PROVIDER_EPOCH }) } as unknown as Response;
+        return {
+            ok: true,
+            json: async () => ({ messages: page, providerEpoch: PROVIDER_EPOCH })
+        } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
         ...VERIFIED_PHONE_EPOCH,
@@ -4628,11 +4684,22 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
     });
     try {
         cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-        recordAppSend(cache, "history-copy-conv", "Same words again", "temp-history-copy", "64646464-6464-4646-8646-646464646464", 1);
+        recordAppSend(
+            cache,
+            "history-copy-conv",
+            "Same words again",
+            "temp-history-copy",
+            "64646464-6464-4646-8646-646464646464",
+            1
+        );
         listener.start();
         await waitFor(() => cache.getCursor("history-copy-conv")?.backfilledComplete === true, 3_000);
         assert.equal(cache.getOutboundAttempt("history-copy", "test-phone")?.tempGuid, "temp-history-copy");
-        assert.equal(cache.getOutboundAttempt("history-older", "test-phone"), undefined, "sent an hour before the send");
+        assert.equal(
+            cache.getOutboundAttempt("history-older", "test-phone"),
+            undefined,
+            "sent an hour before the send"
+        );
     } finally {
         await listener.stop();
         cache.close();

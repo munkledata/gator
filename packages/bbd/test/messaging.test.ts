@@ -483,7 +483,11 @@ test("sendReaction requires its own narrow helper gate", async () => {
     const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
     await assert.rejects(
         () => sender.sendReaction({ chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love" }),
-        /reaction helper is unavailable/
+        // Typed and retryable: nothing was dispatched.
+        (error: unknown) =>
+            error instanceof Error &&
+            (error as { status?: unknown }).status === 503 &&
+            (error as { type?: unknown }).type === "imessage_reaction_unavailable"
     );
 });
 

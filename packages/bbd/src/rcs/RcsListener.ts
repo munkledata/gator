@@ -1318,8 +1318,9 @@ export class RcsListener implements Service {
                     `removedCount=${retainedLogCount(removed.length)}`
             );
         }
-        for (const r of added) this.#emitReaction(msg, chat, r, false);
+        // Removals first: a switch between two glyphs that share one id (👋🏽→👋🏿) must end on the add.
         for (const r of removed) this.#emitReaction(msg, chat, r, true);
+        for (const r of added) this.#emitReaction(msg, chat, r, false);
         if (added.length > 0 || removed.length > 0) {
             try {
                 this.#deps.cache.replaceReactions(msg.messageID, next);
@@ -1340,10 +1341,34 @@ export class RcsListener implements Service {
      */
     #emitReaction(msg: RcsSidecarMessage, chat: ChatV1, reaction: RcsSidecarReaction, isRemoval: boolean): void {
         if (!isRcsProviderEpoch(msg.providerEpoch)) return;
-        const isFromMe = reaction.sender === "me";
         const inbound = inboundRcsReaction(reaction.emoji, isRemoval);
+        this.#emitReactionEvent(
+            msg,
+            chat,
+            reaction,
+            inbound.idKey,
+            inbound.associatedMessageType,
+            inbound.associatedMessageEmoji
+        );
+        // Older servers relayed this emoji as a classic tapback under that tapback's id; clear it too.
+        if (isRemoval && inbound.legacyIdKey) {
+            this.#emitReactionEvent(msg, chat, reaction, inbound.legacyIdKey, `-${inbound.legacyIdKey}`);
+        }
+    }
+
+    #emitReactionEvent(
+        msg: RcsSidecarMessage,
+        chat: ChatV1,
+        reaction: RcsSidecarReaction,
+        idKey: string,
+        associatedMessageType: string,
+        associatedMessageEmoji?: string
+    ): void {
+        const providerEpoch = msg.providerEpoch;
+        if (!isRcsProviderEpoch(providerEpoch)) return;
+        const isFromMe = reaction.sender === "me";
         const senderKey = isFromMe ? "me" : reaction.sender.replace(/[^A-Za-z0-9]/g, "") || "peer";
-        const reactionId = `reaction-${msg.messageID}-${senderKey}-${inbound.idKey}`;
+        const reactionId = `reaction-${msg.messageID}-${senderKey}-${idKey}`;
         const base = mapRcsMessageToMessageV1(
             {
                 messageID: reactionId,
@@ -1357,16 +1382,16 @@ export class RcsListener implements Service {
                 statusRaw: "",
                 isOld: false,
                 attachments: [],
-                providerEpoch: msg.providerEpoch
+                providerEpoch
             },
-            msg.providerEpoch,
+            providerEpoch,
             chat
         );
         const dto: Record<string, unknown> = {
             ...base,
-            associatedMessageGuid: rcsMessageGuid(msg.messageID, msg.providerEpoch),
-            associatedMessageType: inbound.associatedMessageType,
-            ...(inbound.associatedMessageEmoji ? { associatedMessageEmoji: inbound.associatedMessageEmoji } : {}),
+            associatedMessageGuid: rcsMessageGuid(msg.messageID, providerEpoch),
+            associatedMessageType,
+            ...(associatedMessageEmoji ? { associatedMessageEmoji } : {}),
             handle: isFromMe ? null : rcsHandle(reaction.sender),
             chatGuid: chat.guid
         };
