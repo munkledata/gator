@@ -930,6 +930,23 @@ const IMESSAGE_RESTORED_SEND_ERRORS = [
     }
 ] as const satisfies readonly OperationErrorContract[];
 
+const IMESSAGE_REACTION_ERRORS = [
+    {
+        status: 400,
+        description: "The reaction target is not an exact message in an existing one-to-one iMessage chat.",
+        type: "imessage_reaction_invalid_target",
+        retryable: false,
+        exampleMessage: "The iMessage reaction target is invalid or unavailable"
+    },
+    {
+        status: 503,
+        description: "No reaction was dispatched because the dedicated helper command is disabled or disconnected.",
+        type: "imessage_reaction_unavailable",
+        retryable: true,
+        exampleMessage: "iMessage reactions are temporarily unavailable"
+    }
+] as const satisfies readonly OperationErrorContract[];
+
 const IMESSAGE_LOCATION_ERRORS = [
     {
         status: 400,
@@ -966,6 +983,17 @@ class IMessageContactTooLargeError extends Error {
     constructor() {
         super("The generated iMessage contact card is too large");
         this.name = "IMessageContactTooLargeError";
+    }
+}
+
+class IMessageReactionInvalidTargetError extends Error {
+    readonly status = 400;
+    readonly type = "imessage_reaction_invalid_target";
+    readonly retryable = false;
+
+    constructor() {
+        super("The iMessage reaction target is invalid or unavailable");
+        this.name = "IMessageReactionInvalidTargetError";
     }
 }
 
@@ -1046,10 +1074,12 @@ export {
     ATTACHMENT_DISPATCH_ERRORS,
     IMESSAGE_CONTACT_ERRORS,
     IMESSAGE_REPLY_ERRORS,
+    IMESSAGE_REACTION_ERRORS,
     IMESSAGE_LOCATION_ERRORS,
     IMESSAGE_RESTORED_SEND_ERRORS,
     IMessageContactInvalidTargetError,
     IMessageContactTooLargeError,
+    IMessageReactionInvalidTargetError,
     IMessageReplyInvalidTargetError,
     IMessageLocationInvalidTargetError,
     type IdempotentActionName

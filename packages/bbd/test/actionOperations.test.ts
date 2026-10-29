@@ -1047,7 +1047,7 @@ test("classic reaction/read and retired generic edit/unsend remain independently
         {
             input: {
                 chatGuid: "iMessage;-;+15551234567",
-                messageGuid: "m",
+                messageGuid: "reply-target",
                 reactionType: "love",
                 partIndex: 0
             },
@@ -1289,7 +1289,7 @@ test("fidelity actions fail cleanly when the helper isn't connected", async () =
         {
             input: {
                 chatGuid: "iMessage;-;+15551234567",
-                messageGuid: "m",
+                messageGuid: "reply-target",
                 reactionType: "love",
                 partIndex: 0
             },
@@ -1298,7 +1298,29 @@ test("fidelity actions fail cleanly when the helper isn't connected", async () =
         ctx,
         auth
     );
-    assertGenericInternalError(r, ["reaction helper is unavailable"]);
+    // Nothing was dispatched: a typed, retryable 503 rather than a generic 500 (review A03).
+    assert.equal(r.status, 503);
+    assert.equal(r.error?.type, "imessage_reaction_unavailable");
+});
+
+test("send-reaction proves the exact iMessage chat and target before the helper (A03)", async () => {
+    const reaction = (chatGuid: string, messageGuid: string) => ({
+        input: { chatGuid, messageGuid, reactionType: "love", partIndex: 0 },
+        credential: "pw"
+    });
+    {
+        const { transport, by } = setup();
+        // An unknown chat, a group, and a message from another chat are all refused with 400.
+        for (const [chatGuid, messageGuid] of [
+            ["iMessage;-;+15550009999", "reply-target"],
+            ["iMessage;-;+15551234567", "not-in-this-chat"]
+        ] as const) {
+            const r = await executeOperation(by("send-reaction"), reaction(chatGuid, messageGuid), ctx, auth);
+            assert.equal(r.status, 400, `${chatGuid} ${messageGuid}`);
+            assert.equal(r.error?.type, "imessage_reaction_invalid_target");
+        }
+        assert.deepEqual(transport.requests, []);
+    }
 });
 
 test("send-message falls back to AppleScript for plain text when not connected", async () => {

@@ -19,6 +19,18 @@ const ONE_TO_ONE_CHAT_GUID = /^(?:iMessage|any);-;.+$/;
 const hasControlCharacter = (value: string): boolean =>
     Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
 
+/** The dedicated reaction command is disabled or disconnected; nothing was dispatched. */
+export class IMessageReactionUnavailableError extends PrivateApiTransportError {
+    readonly status = 503;
+    readonly type = "imessage_reaction_unavailable";
+    readonly retryable = true;
+
+    constructor() {
+        super("not_dispatched", "iMessage reactions are temporarily unavailable");
+        this.name = "IMessageReactionUnavailableError";
+    }
+}
+
 export interface IMessageReactionRequest {
     chatGuid: string;
     messageGuid: string;
