@@ -421,6 +421,86 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         ]
     },
     {
+        operationId: "upload-message-attachments",
+        method: "POST",
+        path: "/api/v1/message/attachments/upload",
+        summary: "Send several files as one iMessage (FP-006)",
+        description:
+            "Answers 503 imessage_restored_send_unavailable, before reading or staging any file, unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 100 MiB per file, 200 MiB per message, txt/csv at most 1 MiB of valid UTF-8. The chat must be an existing iMessage chat in chat.db. A tempGuid replay returns the first acknowledgement without sending again. RCS is not supported here.",
+        security: "authenticated",
+        networkScope: "all-api-listeners",
+        requestBody: {
+            mediaType: "multipart/form-data",
+            schema: z
+                .object({
+                    chatGuid: IdentifierSchema.describe(
+                        "An existing iMessage chat: `iMessage;-;`, `any;-;`, `iMessage;+;` or `any;+;`."
+                    ),
+                    tempGuid: z
+                        .string()
+                        .min(1)
+                        .max(RCS_TEMP_GUID_MAX_BYTES)
+                        .describe(`Required logical send identity, limited to ${RCS_TEMP_GUID_MAX_BYTES} UTF-8 bytes.`),
+                    text: z
+                        .string()
+                        .min(1)
+                        .max(65_536)
+                        .describe(
+                            "Optional nonblank caption up to 64 KiB of UTF-8; tab and newline are the only allowed controls."
+                        )
+                        .optional(),
+                    attachment: z
+                        .string()
+                        .describe(
+                            "One file part per attachment, 1-10 parts, each with a filename; at most 100 MiB each and 200 MiB together."
+                        )
+                })
+                .strict(),
+            binaryProperties: ["attachment"],
+            example: {
+                chatGuid: "any;+;chat123",
+                tempGuid: "client-generated-id",
+                text: "Photos from the trip",
+                attachment: "(binary)"
+            }
+        },
+        responses: [
+            {
+                status: 200,
+                description: "The files were handed to Messages as one message; they stay staged for the sweeper.",
+                content: [
+                    {
+                        mediaType: "application/json",
+                        zodSchema: SendResultEnvelopeSchema,
+                        example: {
+                            status: 200,
+                            message: ResponseMessage.SUCCESS,
+                            data: { guid: "message-guid", viaPrivateApi: true }
+                        }
+                    }
+                ]
+            },
+            standardJsonError(
+                400,
+                "The multipart request, field order, filename, file type or content, file count, caption, tempGuid, or chat target is invalid; nothing was sent."
+            ),
+            ...authenticatedErrors,
+            standardJsonError(
+                409,
+                "The helper refused the send (imessage_restored_send_rejected; nothing was sent), or the idempotency key was already used for different content."
+            ),
+            standardJsonError(413, "A file exceeds 100 MiB or the files together exceed 200 MiB."),
+            standardJsonError(
+                500,
+                "The send outcome is unknown (idempotency_outcome_unknown); it is never retried automatically."
+            ),
+            standardJsonError(
+                503,
+                "The FP-006 attachment switch is off or the helper is disconnected (imessage_restored_send_unavailable), or upload capacity or staging is temporarily unavailable."
+            )
+        ]
+    },
+    {
         operationId: "set-chat-group-icon",
         method: "POST",
         path: "/api/v1/chat/:guid/icon",

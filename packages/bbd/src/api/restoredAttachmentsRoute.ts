@@ -166,7 +166,8 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
     const stagingSweepAgeMs = stagingSweepAgeMsForUploadTimeout(uploadTimeoutMs);
     const attachments = (): NonNullable<MessageSender["restored"]>["attachments"] => deps.sender.restored?.attachments;
 
-    app.post(RESTORED_ATTACHMENTS_UPLOAD_PATH, async (request, reply) => {
+    // A literal path, so the OpenAPI route inventory (test/openapi.test.ts) can see this mount.
+    app.post("/api/v1/message/attachments/upload", async (request, reply) => {
         const requestAuth = await authenticateFastifyRequest(request, deps.auth);
         if (rejectFastifyAuth(reply, requestAuth)) return reply;
         if (!request.isMultipart()) {

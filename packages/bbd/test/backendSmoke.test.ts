@@ -1666,15 +1666,15 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         ] as const) {
             assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
         }
-        assert.equal(Object.keys(openApi.paths).length, 135, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 136, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 148, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 149, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
-        assert.equal(manualOperationIds.size, 10, "the manual-route inventory remains exact");
+        assert.equal(manualOperationIds.size, 11, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
             138,
