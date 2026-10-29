@@ -141,6 +141,32 @@ function withinPixelLimits(size: { width: number; height: number }): boolean {
 
 const inFlight = new Map<string, Promise<ResolvedGroupPhotoJpeg | null>>();
 const recentFailures = new Map<string, number>();
+/** At most this many photos render at once, across all chats. */
+export const GROUP_PHOTO_MAX_CONCURRENT_RENDERS = 2;
+let activeRenders = 0;
+const renderWaiters: (() => void)[] = [];
+
+async function withRenderSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (activeRenders < GROUP_PHOTO_MAX_CONCURRENT_RENDERS) {
+        activeRenders += 1;
+    } else {
+        // A finishing render hands its slot straight to the next waiter.
+        await new Promise<void>(resolve => renderWaiters.push(resolve));
+    }
+    try {
+        return await task();
+    } finally {
+        const next = renderWaiters.shift();
+        if (next) next();
+        else activeRenders -= 1;
+    }
+}
+
+/** A render outcome: `remember` is false when the photo's file simply isn't available yet. */
+interface RenderOutcome {
+    result: ResolvedGroupPhotoJpeg | null;
+    remember: boolean;
+}
 
 /** Test seam: forget remembered failures between cases. */
 export function resetGroupPhotoFailureMemo(): void {
@@ -151,8 +177,9 @@ export function resetGroupPhotoFailureMemo(): void {
  * Resolve a group photo to a small owner-only JPEG, shrinking it on first use and caching it by
  * photo id (a changed photo gets a new id, so a new file). Returns null when the file is missing,
  * isn't a picture, is too large in bytes or pixels, or sips fails. Concurrent requests for one
- * photo share a single render, and a failed photo is not retried for
- * {@link GROUP_PHOTO_FAILURE_RETRY_MS}.
+ * photo share a single render, at most {@link GROUP_PHOTO_MAX_CONCURRENT_RENDERS} photos render at
+ * once, and a photo that failed to render is not retried for {@link GROUP_PHOTO_FAILURE_RETRY_MS}.
+ * A file that isn't there yet (a just-set photo Messages hasn't stored) is not remembered.
  */
 export function resolveGroupPhotoJpeg(
     opts: ResolveGroupPhotoOpts,
@@ -165,14 +192,14 @@ export function resolveGroupPhotoJpeg(
     const pending = inFlight.get(key);
     if (pending) return pending;
     const work = renderGroupPhotoJpeg(opts, runCommand)
-        .then(result => {
-            if (result === null) {
+        .then(({ result, remember }) => {
+            if (result === null && remember) {
                 if (recentFailures.size >= GROUP_PHOTO_FAILURE_MEMO_MAX) {
                     const oldest = recentFailures.keys().next().value;
                     if (oldest !== undefined) recentFailures.delete(oldest);
                 }
                 recentFailures.set(key, now());
-            } else {
+            } else if (result !== null) {
                 recentFailures.delete(key);
             }
             return result;
@@ -185,9 +212,9 @@ export function resolveGroupPhotoJpeg(
 async function renderGroupPhotoJpeg(
     opts: ResolveGroupPhotoOpts,
     runCommand: GroupPhotoCommandRunner
-): Promise<ResolvedGroupPhotoJpeg | null> {
+): Promise<RenderOutcome> {
     const { cacheDir, photoGuid } = opts;
-    if (!PHOTO_GUID_RE.test(photoGuid)) return null;
+    if (!PHOTO_GUID_RE.test(photoGuid)) return { result: null, remember: false };
 
     const fileName = `${photoGuid}.jpg`;
     let cacheDirectory: OwnerOnlyDirectory;
@@ -195,21 +222,35 @@ async function renderGroupPhotoJpeg(
         cacheDirectory = ensureOwnerOnlyDirectory(cacheDir);
         const cachedStats = ownerOnlyFileStats(cacheDirectory, fileName);
         if (cachedStats !== null && cachedStats.size <= BigInt(GROUP_PHOTO_MAX_JPEG_BYTES)) {
-            return { directory: cacheDirectory, fileName };
+            return { result: { directory: cacheDirectory, fileName }, remember: false };
         }
     } catch {
-        return null;
+        return { result: null, remember: false };
     }
 
     let source: Buffer | null;
     try {
         source = opts.readSource();
     } catch {
-        return null;
+        return { result: null, remember: false };
     }
-    if (source === null || source.length === 0 || source.length > GROUP_PHOTO_MAX_SOURCE_BYTES) return null;
-    if (!looksLikeGroupPhotoImage(source.subarray(0, 16))) return null;
+    // Not there (yet): a just-set photo may still be on its way into Attachments, so don't remember it.
+    if (source === null || source.length === 0) return { result: null, remember: false };
+    if (source.length > GROUP_PHOTO_MAX_SOURCE_BYTES || !looksLikeGroupPhotoImage(source.subarray(0, 16))) {
+        return { result: null, remember: true };
+    }
+    const picture = source;
+    const result = await withRenderSlot(() => shrinkGroupPhoto(cacheDirectory, fileName, picture, runCommand));
+    return { result, remember: true };
+}
 
+/** Shrink one verified picture to the cached JPEG through the sandboxed sips; null on any failure. */
+async function shrinkGroupPhoto(
+    cacheDirectory: OwnerOnlyDirectory,
+    fileName: string,
+    source: Buffer,
+    runCommand: GroupPhotoCommandRunner
+): Promise<ResolvedGroupPhotoJpeg | null> {
     let renderPath: string | undefined;
     try {
         renderPath = fs.mkdtempSync(path.join(cacheDirectory.path, ".render-"));

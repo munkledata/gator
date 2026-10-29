@@ -195,6 +195,8 @@ test("serializeChat emits groupPhotoGuid only for a group whose properties blob 
     const noPhoto = serializeChat({ guid: "g", style: 43, properties: binaryPlist(`<key>pv</key><integer>34</integer>`) });
     assert.equal("groupPhotoGuid" in noPhoto, false);
     assert.equal("groupPhotoGuid" in serializeChat({ guid: "g", style: 43, properties: Buffer.from("junk") }), false);
+    // A group-style row whose guid the icon route would never serve gets no photo id either.
+    assert.equal("groupPhotoGuid" in serializeChat({ guid: "chat123456789", style: 43, properties: blob }), false);
     // A value that isn't safe as a file name is dropped.
     const unsafe = binaryPlist(`<key>groupPhotoGuid</key><string>../../etc/passwd</string>`);
     assert.equal("groupPhotoGuid" in serializeChat({ guid: "g", style: 43, properties: unsafe }), false);

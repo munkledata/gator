@@ -9,7 +9,8 @@ import {
     GROUP_PHOTO_MAX_JPEG_BYTES,
     GROUP_PHOTO_MAX_SOURCE_BYTES,
     isExactGroupChatGuid,
-    resolveGroupPhotoJpeg
+    resolveGroupPhotoJpeg,
+    type GroupPhotoCommandRunner
 } from "../data/imessage/groupPhoto";
 import { openOwnerOnlyFileSnapshotReadStream, readFileDescriptorBufferBounded } from "../core/ownerOnlyFs";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
@@ -20,6 +21,8 @@ export interface GroupPhotoRoutesDeps {
     attachments: Pick<AttachmentStreamer, "openForRead">;
     cacheDir: string;
     auth: AuthConfig;
+    /** Test seam for the sips runs; production uses the sandboxed runner. */
+    renderCommand?: GroupPhotoCommandRunner;
 }
 
 const GROUP_PHOTO_CONTENT_SECURITY_POLICY = "default-src 'none'; sandbox";
@@ -78,11 +81,14 @@ export function mountGroupPhotoRoutes(app: FastifyInstance, deps: GroupPhotoRout
                 return reply.status(304).header("ETag", etag).header("Cache-Control", GROUP_PHOTO_CACHE_CONTROL).send();
             }
 
-            const resolved = await resolveGroupPhotoJpeg({
-                cacheDir: deps.cacheDir,
-                photoGuid,
-                readSource: () => readAttachmentBounded(deps.attachments, photoGuid)
-            });
+            const resolved = await resolveGroupPhotoJpeg(
+                {
+                    cacheDir: deps.cacheDir,
+                    photoGuid,
+                    readSource: () => readAttachmentBounded(deps.attachments, photoGuid)
+                },
+                deps.renderCommand
+            );
             if (!resolved) {
                 // A photo set from this phone may still sit in the helper's staging folder rather
                 // than under Attachments; treat it as not found until Messages stores its copy.

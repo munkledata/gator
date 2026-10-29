@@ -285,12 +285,17 @@ test("HEAD returns the headers of the cached photo with an empty body", async ()
 });
 
 test("a photo file over the source cap is refused before any byte is read", async () => {
+    resetGroupPhotoFailureMemo();
     const dir = tmpDir();
     const filePath = path.join(dir, "big.png");
-    fs.writeFileSync(filePath, PNG_HEAD);
+    // A real, small picture behind a descriptor that claims to be over the cap: without the cap the
+    // route would read it and start sips.
+    fs.writeFileSync(filePath, Buffer.concat([PNG_HEAD, Buffer.alloc(64)]));
     const fd = fs.openSync(filePath, "r");
-    let closed = false;
-    const { app } = appWithPhoto({
+    let renders = 0;
+    const app = Fastify();
+    mountGroupPhotoRoutes(app, {
+        chatReader: { getPropertiesBlob: () => PHOTO_BLOB },
         attachments: {
             openForRead: () => ({
                 path: filePath,
@@ -299,18 +304,19 @@ test("a photo file over the source cap is refused before any byte is read", asyn
                 fd,
                 size: GROUP_PHOTO_MAX_SOURCE_BYTES + 1
             })
+        },
+        cacheDir: tmpDir(),
+        auth: { password: "pw" },
+        renderCommand: async () => {
+            renders += 1;
+            return "pixelWidth: 10\npixelHeight: 10\n";
         }
     });
     try {
         const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
         assert.equal(res.statusCode, 404);
-        // The descriptor was closed by the route.
-        try {
-            fs.fstatSync(fd);
-        } catch {
-            closed = true;
-        }
-        assert.equal(closed, true);
+        assert.equal(renders, 0, "sips never ran");
+        assert.throws(() => fs.fstatSync(fd), "the route closed the descriptor");
     } finally {
         await app.close();
     }
@@ -435,17 +441,73 @@ test("a group photo symlinked out of the Attachments folder is not served", asyn
     fs.writeFileSync(outside, Buffer.concat([PNG_HEAD, Buffer.alloc(64)]));
     const link = path.join(root, "GroupPhotoImage");
     fs.symlinkSync(outside, link);
+    let renders = 0;
     const app = Fastify();
     mountGroupPhotoRoutes(app, {
         chatReader: { getPropertiesBlob: () => PHOTO_BLOB },
         attachments: realStreamer(root, link),
         cacheDir: tmpDir(),
-        auth: { password: "pw" }
+        auth: { password: "pw" },
+        // Without the streamer's containment check the outside picture would be read and rendered.
+        renderCommand: async () => {
+            renders += 1;
+            return "pixelWidth: 10\npixelHeight: 10\n";
+        }
     });
     try {
         const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
         assert.equal(res.statusCode, 404);
+        assert.equal(renders, 0, "the outside file never reached sips");
     } finally {
         await app.close();
     }
+});
+
+test("a photo file that isn't there yet is not remembered as a failure", async () => {
+    resetGroupPhotoFailureMemo();
+    const cacheDir = tmpDir();
+    let available = false;
+    const runner: GroupPhotoCommandRunner = async args => {
+        if (args[0] === "-s") {
+            fs.writeFileSync(args[args.indexOf("--out") + 1]!, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+            return "";
+        }
+        return "pixelWidth: 100\npixelHeight: 100\n";
+    };
+    const opts = {
+        cacheDir,
+        photoGuid: PHOTO_GUID,
+        readSource: () => (available ? Buffer.concat([PNG_HEAD, Buffer.alloc(8)]) : null)
+    };
+    assert.equal(await resolveGroupPhotoJpeg(opts, runner), null);
+    available = true;
+    assert.ok(await resolveGroupPhotoJpeg(opts, runner), "the photo renders as soon as its file appears");
+});
+
+test("at most two photos render at once across different groups", async () => {
+    resetGroupPhotoFailureMemo();
+    let running = 0;
+    let peak = 0;
+    const runner: GroupPhotoCommandRunner = async args => {
+        running += 1;
+        peak = Math.max(peak, running);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        running -= 1;
+        if (args[0] === "-s") fs.writeFileSync(args[args.indexOf("--out") + 1]!, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return "pixelWidth: 100\npixelHeight: 100\n";
+    };
+    const results = await Promise.all(
+        [1, 2, 3, 4, 5].map(i =>
+            resolveGroupPhotoJpeg(
+                {
+                    cacheDir: tmpDir(),
+                    photoGuid: `at_0_parallel-photo-${i}`,
+                    readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)])
+                },
+                runner
+            )
+        )
+    );
+    assert.ok(results.every(Boolean));
+    assert.equal(peak, 2);
 });
