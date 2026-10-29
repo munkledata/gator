@@ -84,18 +84,29 @@ test("diff: first sight (empty prev) treats all reactions as added; empty next r
     assert.deepEqual(diffReactions(snap, []), { added: [], removed: snap });
 });
 
-test("inboundRcsReaction keeps classic ids and passes any other emoji through with its glyph", () => {
+test("inboundRcsReaction: only the six canonical glyphs stay classic; other emoji pass through", () => {
     assert.deepEqual(inboundRcsReaction("❤️", false), { idKey: "love", associatedMessageType: "love" });
-    assert.deepEqual(inboundRcsReaction("👍🏽", true), { idKey: "like", associatedMessageType: "-like" });
-    assert.deepEqual(inboundRcsReaction("🦄", false), {
-        idKey: "emoji-1f984",
+    assert.deepEqual(inboundRcsReaction("👍", true), { idKey: "like", associatedMessageType: "-like" });
+    // A near match (😍) or a skin-toned thumb now comes back as that emoji, with the classic id older
+    // servers used kept as legacyIdKey for removals.
+    assert.deepEqual(inboundRcsReaction("😍", false), {
+        idKey: "emoji-1f60d",
         associatedMessageType: "emoji",
-        associatedMessageEmoji: "🦄"
+        associatedMessageEmoji: "😍",
+        legacyIdKey: "love"
     });
+    assert.deepEqual(inboundRcsReaction("👍🏽", true), {
+        idKey: "emoji-1f44d",
+        associatedMessageType: "-emoji",
+        associatedMessageEmoji: "👍🏽",
+        legacyIdKey: "like"
+    });
+    assert.equal(inboundRcsReaction("🦄", false).legacyIdKey, "like");
     // A skin tone or VS16 doesn't change the id, so a removal finds the same reaction.
     assert.equal(inboundRcsReaction("👋🏽", true).idKey, inboundRcsReaction("👋", false).idKey);
-    assert.equal(inboundRcsReaction("👋🏽", true).associatedMessageType, "-emoji");
-    // Empty or absurdly long glyphs keep the old fallback.
+    // Empty, oversized, or non-emoji text keeps the old nearest-classic mapping.
     assert.deepEqual(inboundRcsReaction("", false), { idKey: "like", associatedMessageType: "like" });
     assert.equal(inboundRcsReaction("🦄".repeat(20), false).associatedMessageType, "like");
+    assert.equal(inboundRcsReaction("abc", false).associatedMessageType, "like");
+    assert.equal(inboundRcsReaction("x".repeat(65) + "🦄", false).associatedMessageType, "like");
 });

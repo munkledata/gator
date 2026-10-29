@@ -12,7 +12,7 @@ import type { AppleScriptFallback } from "./appleScriptFallback";
 import { IMessageNewChatUnavailableError, type IMessageNewChatCreator } from "../private-api/IMessageNewChatCreator";
 import type { IMessageAttachmentUploader } from "../private-api/IMessageAttachmentUploader";
 import type { IMessageVoiceUploader } from "../private-api/IMessageVoiceUploader";
-import type { IMessageReactionSender } from "../private-api/IMessageReactionSender";
+import { IMessageReactionUnavailableError, type IMessageReactionSender } from "../private-api/IMessageReactionSender";
 import {
     IMessageContactOutcomeUnknownError,
     IMessageContactUnavailableError,
@@ -691,9 +691,8 @@ export class MessageSender {
             });
             return { guid: sent.guid, viaPrivateApi: true };
         }
-        if (!this.#narrowReactionSender?.isConnected()) {
-            throw new PrivateApiTransportError("not_dispatched", "iMessage reaction helper is unavailable");
-        }
+        // Off or disconnected: nothing was dispatched, reported as a typed, retryable 503.
+        if (!this.#narrowReactionSender?.isConnected()) throw new IMessageReactionUnavailableError();
         const res = await this.#narrowReactionSender.sendReaction({
             chatGuid: input.chatGuid,
             messageGuid: input.messageGuid,

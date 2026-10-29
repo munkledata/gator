@@ -95,7 +95,11 @@ const SKIN_TONE = /[\u{1F3FB}-\u{1F3FF}]/gu;
 
 /** Strip the emoji-presentation variation selector + skin-tone modifiers, so heart-with-VS and bare heart match. */
 export function normalizeEmoji(emoji: string): string {
-    return emoji.replace(VARIATION_SELECTOR_16, "").replace(SKIN_TONE, "").replace(/\u200D/g, "").trim();
+    return emoji
+        .replace(VARIATION_SELECTOR_16, "")
+        .replace(SKIN_TONE, "")
+        .replace(/\u200D/g, "")
+        .trim();
 }
 
 /** Inbound: a reacted emoji → the nearest classic tapback (never null — falls back to `like`). */
@@ -115,36 +119,64 @@ export function emojiToAssociatedType(emoji: string, isRemoval: boolean): string
 
 /** The longest reacted emoji passed through as-is (a ZWJ family sequence is ~11 code points). */
 const MAX_PASSTHROUGH_EMOJI_CODE_POINTS = 16;
+/** The longest raw glyph accepted for pass-through, in UTF-16 units. */
+const MAX_PASSTHROUGH_EMOJI_UTF16 = 64;
+/** A pass-through glyph must contain a real emoji character (or a flag's regional indicators). */
+const EMOJI_CHARACTER = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+
+/**
+ * The six glyphs Gator sends for its classic tapbacks ({@link TAPBACK_TO_EMOJI}), compared after
+ * stripping only VS16. Only these come back as classic tapbacks; any other emoji (😍, 🔥, a
+ * skin-toned 👍) passes through, so a reaction picked as an emoji returns as that emoji.
+ */
+const CANONICAL_CLASSIC_GLYPHS: Readonly<Record<string, ClassicTapback>> = Object.fromEntries(
+    Object.entries(TAPBACK_TO_EMOJI).map(([tapback, glyph]) => [glyph.replace(VARIATION_SELECTOR_16, ""), tapback])
+) as Record<string, ClassicTapback>;
 
 /** One inbound RCS reaction as the app's associated-message fields. */
 export interface InboundRcsReaction {
     /** Stable per glyph: the classic name ("love"), or `emoji-<hex code points>` for any other emoji. */
     idKey: string;
-    /** "love"/"-love" for a classic match; "emoji"/"-emoji" for any other emoji. */
+    /** "love"/"-love" for a classic glyph; "emoji"/"-emoji" for any other emoji. */
     associatedMessageType: string;
     /** The glyph, present only for an "emoji"/"-emoji" reaction. */
     associatedMessageEmoji?: string;
+    /**
+     * For a passed-through emoji: the classic tapback older servers relayed it as (its nearest
+     * match, or Like). A REMOVAL must also clear that older id, or a badge relayed before this
+     * change could never be removed.
+     */
+    legacyIdKey?: ClassicTapback;
 }
 
 /**
- * Inbound: a reacted emoji → the app's reaction fields. An emoji in {@link EMOJI_TO_TAPBACK} keeps
- * its classic tapback and id (so badges from earlier relays still clear); any other emoji now
- * passes through as an "emoji" tapback carrying its glyph, which the app renders like an iMessage
- * emoji tapback, instead of becoming a Like. An empty or oversized glyph keeps the old fallback.
+ * Inbound: a reacted emoji → the app's reaction fields. One of the six canonical classic glyphs
+ * keeps its classic tapback and id. Any other real emoji passes through as an "emoji" tapback with
+ * its glyph, which the app renders like an iMessage emoji tapback; its id carries the code points
+ * (VS16 and skin tone stripped, so a removal matches its add). A glyph that is empty, oversized, or
+ * not an emoji keeps the old nearest-classic mapping.
  */
 export function inboundRcsReaction(emoji: string, isRemoval: boolean): InboundRcsReaction {
-    const normalized = normalizeEmoji(emoji);
-    const classic = EMOJI_TO_TAPBACK[normalized];
+    const trimmed = emoji.trim();
+    const canonical = CANONICAL_CLASSIC_GLYPHS[trimmed.replace(VARIATION_SELECTOR_16, "")];
+    const normalized = normalizeEmoji(trimmed);
     const codePoints = [...normalized];
-    if (classic || codePoints.length === 0 || codePoints.length > MAX_PASSTHROUGH_EMOJI_CODE_POINTS) {
-        const base = classic ?? UNKNOWN_EMOJI_FALLBACK;
+    const passThrough =
+        canonical === undefined &&
+        trimmed.length <= MAX_PASSTHROUGH_EMOJI_UTF16 &&
+        codePoints.length > 0 &&
+        codePoints.length <= MAX_PASSTHROUGH_EMOJI_CODE_POINTS &&
+        EMOJI_CHARACTER.test(trimmed);
+    if (!passThrough) {
+        const base = canonical ?? emojiToTapback(trimmed);
         return { idKey: base, associatedMessageType: isRemoval ? `-${base}` : base };
     }
     const hex = codePoints.map(cp => cp.codePointAt(0)!.toString(16)).join("-");
     return {
         idKey: `emoji-${hex}`,
         associatedMessageType: isRemoval ? "-emoji" : "emoji",
-        associatedMessageEmoji: emoji.trim()
+        associatedMessageEmoji: trimmed,
+        legacyIdKey: emojiToTapback(trimmed)
     };
 }
 
@@ -191,10 +223,7 @@ function reactionKey(r: RcsSidecarReaction): string {
  * (person changes ❤️→👍) surfaces as one remove + one add — exactly what the app's
  * collapse-by-(target, sender, baseType) reducer expects.
  */
-export function diffReactions(
-    prev: readonly RcsSidecarReaction[],
-    next: readonly RcsSidecarReaction[]
-): ReactionDiff {
+export function diffReactions(prev: readonly RcsSidecarReaction[], next: readonly RcsSidecarReaction[]): ReactionDiff {
     const prevKeys = new Set(prev.map(reactionKey));
     const nextKeys = new Set(next.map(reactionKey));
     const added = next.filter(r => !prevKeys.has(reactionKey(r)));
