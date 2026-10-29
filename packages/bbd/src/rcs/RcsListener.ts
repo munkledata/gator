@@ -1333,9 +1333,10 @@ export class RcsListener implements Service {
      * Emit ONE reaction as a `new-message` carrying the iMessage associated-message fields. The
      * synthetic guid is STABLE per (target, reactor, tapback) — so an add then a later removal
      * reuse the SAME guid and the app's upsert flips `associatedMessageType` from "love" → "-love"
-     * (its collapse-by-(target,sender,baseType) reducer then drops the badge). Self-detection is
-     * best-effort: the sidecar carries a raw participant id for the reactor, so isFromMe is true only
-     * when it resolves to "me" — reactions I make on OTHER Google surfaces relay as from the peer.
+     * (its collapse-by-(target,sender,baseType) reducer then drops the badge). The sidecar names a
+     * reactor "me" when its participant id is one of the paired phone's own (gator-rcs selfids.go),
+     * so reactions made from Gator or any other Google surface relay as ours; every other reactor
+     * stays a raw participant id.
      */
     #emitReaction(msg: RcsSidecarMessage, chat: ChatV1, reaction: RcsSidecarReaction, isRemoval: boolean): void {
         if (!isRcsProviderEpoch(msg.providerEpoch)) return;

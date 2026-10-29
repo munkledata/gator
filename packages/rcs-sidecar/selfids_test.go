@@ -3,12 +3,12 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
-	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
@@ -19,9 +19,17 @@ func heartFrom(ids ...string) *gmproto.ReactionEntry {
 	}
 }
 
-func liveReactionSenders(t *testing.T, b *Bridge, eventCh <-chan []byte, generation uint64, m *gmproto.Message) []string {
+func reactionSenders(reactions []NormReaction) []string {
+	senders := make([]string, 0, len(reactions))
+	for _, r := range reactions {
+		senders = append(senders, r.Sender)
+	}
+	return senders
+}
+
+func liveReactionSenders(t *testing.T, b *Bridge, eventCh <-chan []byte, m *gmproto.Message) []string {
 	t.Helper()
-	b.handleEvent(generation, &libgm.WrappedMessage{Message: m})
+	b.handleEvent(3, &libgm.WrappedMessage{Message: m})
 	select {
 	case line := <-eventCh:
 		var event struct {
@@ -30,90 +38,146 @@ func liveReactionSenders(t *testing.T, b *Bridge, eventCh <-chan []byte, generat
 		if err := json.Unmarshal(line, &event); err != nil {
 			t.Fatalf("decode message event: %v", err)
 		}
-		senders := make([]string, 0, len(event.Reactions))
-		for _, r := range event.Reactions {
-			senders = append(senders, r.Sender)
-		}
-		return senders
+		return reactionSenders(event.Reactions)
 	case <-time.After(time.Second):
 		t.Fatal("message event was not broadcast")
 		return nil
 	}
 }
 
-// TestOwnReactorsReachBbdAsMe pins the exact self signal: a reactor whose participant id is the
-// IsMe participant, the default outgoing id, or the sender id of one of our own frames is "me",
-// and nobody else is. bbd's sender === "me" check depends on it.
-func TestOwnReactorsReachBbdAsMe(t *testing.T) {
+func pairedTestBridge(epoch string) *Bridge {
 	b := NewBridge(zerolog.Nop(), "")
 	b.mu.Lock()
 	b.sessionGeneration = 3
-	b.providerEpoch = "gpe1_current"
+	b.providerEpoch = epoch
+	b.self.reset(epoch)
 	b.mu.Unlock()
+	return b
+}
+
+// TestLiveFramesTeachOwnReactors pins the exact self signal on the live event path: the primary id
+// "1" always, then the SIM ids from Settings, the IsMe participant and default outgoing id of a
+// conversation event, and the sender id of our own frames. A peer's frame teaches nothing, and a
+// re-pair starts again from "1" alone.
+func TestLiveFramesTeachOwnReactors(t *testing.T) {
+	b := pairedTestBridge("gpe1_current")
 	subID, eventCh := b.Subscribe()
 	defer b.Unsubscribe(subID)
-
-	target := &gmproto.Message{MessageID: "m1", ConversationID: "c1", Reactions: []*gmproto.ReactionEntry{heartFrom("1", "2", "3")}}
-
-	// Nothing learned yet: every reactor stays a raw id.
-	if got := liveReactionSenders(t, b, eventCh, 3, target); len(got) != 3 || got[0] != "1" || got[1] != "2" || got[2] != "3" {
-		t.Fatalf("unlearned reactors changed: %v", got)
+	target := &gmproto.Message{
+		MessageID: "m1", ConversationID: "c1",
+		Reactions: []*gmproto.ReactionEntry{heartFrom("1", "2", "3", "4", "5", "6")},
+	}
+	expect := func(step string, want ...string) {
+		t.Helper()
+		if got := liveReactionSenders(t, b, eventCh, target); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: reactors = %v, want %v", step, got, want)
+		}
 	}
 
-	// The conversation names us twice (IsMe participant, default outgoing id); the peer is not us.
-	b.handleEvent(3, &events.ClientReady{Conversations: []*gmproto.Conversation{{
-		ConversationID:    "c1",
-		DefaultOutgoingID: "1",
+	expect("start", "me", "2", "3", "4", "5", "6")
+
+	b.handleEvent(3, &gmproto.Settings{SIMCards: []*gmproto.SIMCard{{SIMParticipant: &gmproto.SIMParticipant{ID: "3"}}}})
+	expect("settings SIM", "me", "2", "me", "4", "5", "6")
+
+	b.handleEvent(3, &gmproto.Conversation{
+		ConversationID: "c1",
 		Participants: []*gmproto.Participant{
-			{ID: &gmproto.SmallInfo{ParticipantID: "1"}, IsMe: true},
+			{ID: &gmproto.SmallInfo{ParticipantID: "4"}, IsMe: true},
 			{ID: &gmproto.SmallInfo{ParticipantID: "2"}},
 		},
-	}}})
+	})
 	<-eventCh
-	if got := liveReactionSenders(t, b, eventCh, 3, target); got[0] != "me" || got[1] != "2" || got[2] != "3" {
-		t.Fatalf("conversation self id not applied: %v", got)
-	}
+	expect("conversation IsMe", "me", "2", "me", "me", "5", "6")
 
-	// One of our own frames names another self id (e.g. a second line).
+	b.handleEvent(3, &gmproto.Conversation{ConversationID: "c2", DefaultOutgoingID: "5"})
+	<-eventCh
+	expect("default outgoing id", "me", "2", "me", "me", "me", "6")
+
+	// A peer's frame teaches nothing; one of ours with an outgoing status (IsMe unset) teaches.
 	b.handleEvent(3, &libgm.WrappedMessage{Message: &gmproto.Message{
-		MessageID: "m2", ConversationID: "c1", ParticipantID: "3", SenderParticipant: &gmproto.Participant{IsMe: true},
+		MessageID: "m2", ConversationID: "c1", ParticipantID: "2", SenderParticipant: &gmproto.Participant{},
 	}})
 	<-eventCh
-	if got := liveReactionSenders(t, b, eventCh, 3, target); got[0] != "me" || got[1] != "2" || got[2] != "me" {
-		t.Fatalf("own frame self id not applied: %v", got)
-	}
-
-	// A peer's frame never teaches its sender id.
 	b.handleEvent(3, &libgm.WrappedMessage{Message: &gmproto.Message{
-		MessageID: "m3", ConversationID: "c1", ParticipantID: "2", SenderParticipant: &gmproto.Participant{},
+		MessageID: "m3", ConversationID: "c1", ParticipantID: "6",
+		MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
 	}})
 	<-eventCh
-	if got := liveReactionSenders(t, b, eventCh, 3, target); got[1] != "2" {
-		t.Fatalf("a peer frame taught its sender id: %v", got)
-	}
+	expect("own frame", "me", "2", "me", "me", "me", "me")
 
-	// A new pairing starts with an empty set.
 	b.mu.Lock()
 	b.providerEpoch = "gpe1_next"
+	b.self.reset(b.providerEpoch)
 	b.mu.Unlock()
-	if got := liveReactionSenders(t, b, eventCh, 3, target); got[0] != "1" || got[1] != "2" || got[2] != "3" {
-		t.Fatalf("self ids crossed a re-pair: %v", got)
+	expect("re-pair", "me", "2", "3", "4", "5", "6")
+}
+
+// TestListedConversationsAndFetchedPagesTeachOwnReactors covers the request paths: a listed
+// conversation's IsMe id, and an own frame on the same fetched page, both mark that page's
+// reactors.
+func TestListedConversationsAndFetchedPagesTeachOwnReactors(t *testing.T) {
+	b := pairedTestBridge("gpe1_current")
+	b.listConvsFn = func(int, gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+		return &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{
+			ConversationID: "c1",
+			Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{ParticipantID: "7"}, IsMe: true}},
+		}}}, nil
+	}
+	b.fetchMsgsFn = func(string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+		// Newest first, as libgm returns it: our frame naming id 9 comes before the reacted message.
+		return &gmproto.ListMessagesResponse{Messages: []*gmproto.Message{
+			{MessageID: "m2", ConversationID: "c1", ParticipantID: "9", SenderParticipant: &gmproto.Participant{IsMe: true}},
+			{MessageID: "m1", ConversationID: "c1", Reactions: []*gmproto.ReactionEntry{heartFrom("7", "8", "9")}},
+		}}, nil
+	}
+	if _, err := b.ListConversations(10, gmproto.ListConversationsRequest_INBOX); err != nil {
+		t.Fatalf("list conversations: %v", err)
+	}
+	messages, _, _, _, err := b.FetchMessages("c1", 10, "", 0)
+	if err != nil {
+		t.Fatalf("fetch messages: %v", err)
+	}
+	if len(messages) != 2 || messages[0].MessageID != "m1" {
+		t.Fatalf("unexpected page: %+v", messages)
+	}
+	if got, want := reactionSenders(messages[0].Reactions), []string{"me", "8", "me"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("fetched reactors = %v, want %v", got, want)
+	}
+}
+
+// TestPrimarySelfIDSetsMessageDirection keeps message direction and reactor labels on one rule.
+func TestPrimarySelfIDSetsMessageDirection(t *testing.T) {
+	m := &gmproto.Message{MessageID: "m1", ConversationID: "c1", ParticipantID: "1", SenderParticipant: &gmproto.Participant{}}
+	got := normalizeMessage(m)
+	if got.Sender != "me" || !got.SenderIsMe || !messageIsOwn(m) {
+		t.Fatalf("primary self id not treated as ours: sender=%q senderIsMe=%v own=%v", got.Sender, got.SenderIsMe, messageIsOwn(m))
+	}
+	peer := &gmproto.Message{MessageID: "m2", ConversationID: "c1", ParticipantID: "2", SenderParticipant: &gmproto.Participant{FormattedNumber: "peer"}}
+	if got := normalizeMessage(peer); got.Sender != "peer" || got.SenderIsMe {
+		t.Fatalf("peer frame treated as ours: %+v", got)
 	}
 }
 
 func TestSelfParticipantsIgnoreEmptyIDsAndOtherEpochs(t *testing.T) {
 	var s selfParticipants
+	s.add("e1", "9")
+	if s.has("e1", "9") {
+		t.Fatal("an id was recorded before the bridge set an epoch")
+	}
+	s.reset("e1")
 	s.add("e1", "")
-	s.add("", "1")
-	if s.has("e1", "") || s.has("", "1") {
-		t.Fatal("empty epoch or id was recorded")
+	s.add("", "9")
+	s.add("e1", "9")
+	if !s.has("e1", "9") || s.has("e1", "") {
+		t.Fatal("empty id recorded or current id lost")
 	}
-	s.add("e1", "1")
-	if !s.has("e1", "1") || s.has("e2", "1") {
-		t.Fatal("self id not scoped to its epoch")
+	// A late page from an older pairing neither adds to nor wipes the current set.
+	s.add("e0", "8")
+	if s.has("e1", "8") || s.has("e0", "8") || !s.has("e1", "9") {
+		t.Fatal("an old-epoch id changed the current set")
 	}
-	s.add("e2", "9")
-	if s.has("e1", "1") || !s.has("e2", "9") {
-		t.Fatal("a new epoch kept the old set")
+	s.reset("e2")
+	if s.has("e2", "9") || !s.has("e2", "1") {
+		t.Fatal("reset kept old ids or lost the primary self id")
 	}
 }
