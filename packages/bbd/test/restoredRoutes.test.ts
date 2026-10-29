@@ -275,6 +275,41 @@ test("FP-006 tapback and part-reply input refusals are 400s, and tapbacks prove 
     assert.deepEqual(notInChat.transport.requests, [], "a target outside the chat is never sent");
 });
 
+test("only what the classic command can't do takes the FP-006 path; a plain one-to-one tapback stays classic", async () => {
+    const off: IMessageRestoredFeatureGate = { acceptsAnyGroupPrefix: () => false, isEnabled: () => false };
+    const love = (chatGuid: string) => ({ chatGuid, messageGuid: TARGET, reactionType: "love", partIndex: 0 });
+    const party = { chatGuid: DIRECT, messageGuid: TARGET, reactionType: "emoji", reactionEmoji: "🎉", partIndex: 0 };
+
+    // Switches on: a one-to-one emoji tapback is FP-006 and answers with the restored error.
+    const onForeign = fixture(allOn, false);
+    const restored = await onForeign.run("send-reaction", party);
+    assert.equal(restored.status, 400);
+    assert.equal(restored.error?.type, "imessage_restored_send_invalid_target");
+    // Switches on: a classic one-to-one tapback on part zero is still the classic path and error.
+    const stillClassic = await onForeign.run("send-reaction", love(DIRECT));
+    assert.equal(stillClassic.status, 400);
+    assert.equal(stillClassic.error?.type, "imessage_reaction_invalid_target");
+    assert.deepEqual(onForeign.transport.requests, []);
+
+    // Switches off: neither an emoji nor a group tapback reaches either command.
+    const offAny = fixture(off);
+    for (const input of [party, love(GROUP)]) {
+        const refused = await offAny.run("send-reaction", input);
+        assert.equal(refused.status, 400);
+        assert.equal(refused.error?.type, "validation");
+    }
+    assert.deepEqual(offAny.transport.requests, []);
+
+    // Switches off, target proven: the classic command sends it.
+    const offOk = fixture(off);
+    const sent = await offOk.run("send-reaction", love(DIRECT));
+    assert.equal(sent.status, 200);
+    assert.deepEqual(
+        offOk.transport.requests.map(request => request.action),
+        ["send-narrow-reaction"]
+    );
+});
+
 test("an FP-006 tapback whose outcome is unknown answers 409 imessage_restored_send_outcome_unknown, not retryable", async () => {
     const transport = new FakeTransport(() => ({
         error: "send outcome unknown",
