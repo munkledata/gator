@@ -5113,3 +5113,106 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: sends that could not be recorded for linking get at most one warning an hour, counts only", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unrecorded-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const MINUTE_MS = 60_000;
+    let clock = 0;
+    let push!: (line: string) => void;
+    // One stream fed a line at a time, which ends like any other when the listener stops.
+    const fedStream = (signal?: AbortSignal): ReadableStream<Uint8Array> =>
+        new ReadableStream<Uint8Array>({
+            start(controller) {
+                push = line => controller.enqueue(encoder.encode(line + "\n"));
+                signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+            }
+        });
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        const body = eventCalls === 1 ? fedStream(opts?.signal) : pendingStream(opts?.signal);
+        return { ok: true, body } as unknown as Response;
+    }) as unknown as typeof fetch;
+    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    // A send whose short tmp id cannot be kept, so it is not recorded either.
+    const unrecordedSend = () =>
+        cache.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "conv1",
+                correlation: createRcsAttemptCorrelation("temp-unrecorded", "66666666-6666-4666-8666-666666666667", 1)
+                    .wireTmpId,
+                content: { text: "PRIVATE_RCS_MESSAGE_TEXT" }
+            },
+            () => "not-a-tmp-id"
+        );
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        now: () => clock
+    });
+    // One stream line at `minutes` past the start; returns the warnings written so far.
+    let lineNumber = 0;
+    const lineAt = async (minutes: number): Promise<string[]> => {
+        clock = minutes * MINUTE_MS;
+        lineNumber += 1;
+        const messageID = `in-${lineNumber}`;
+        push(msgLine({ messageID, phoneID: "test-phone" }));
+        await waitFor(() => cache.getMessage(messageID) !== undefined);
+        return capture.entries.filter(entry => entry.message.startsWith("rcs: ")).map(entry => entry.message);
+    };
+    try {
+        listener.start();
+        unrecordedSend();
+        unrecordedSend();
+        assert.deepEqual(await lineAt(30), [], "not before the hour is up");
+        const first = "rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app";
+        assert.deepEqual(await lineAt(60), [first]);
+
+        unrecordedSend();
+        // A record that cannot be opened counts too.
+        const raw = new Database(path.join(dir, "rcs.db"));
+        try {
+            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
+        } finally {
+            raw.close();
+        }
+        cache.openOutboundSendRecord("tmp_000000000001");
+        assert.deepEqual(await lineAt(90), [first], "at most one an hour");
+        const second = "rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app";
+        assert.deepEqual(await lineAt(121), [first, second]);
+        assert.deepEqual(await lineAt(190), [first, second], "an hour with none says nothing");
+
+        // A clock set back starts the hour again and keeps what was counted.
+        unrecordedSend();
+        assert.deepEqual(await lineAt(100), [first, second]);
+        assert.deepEqual(await lineAt(159), [first, second]);
+        assert.deepEqual(await lineAt(160), [
+            first,
+            second,
+            "rcs: 1 RCS send could not be recorded for linking in the last hour; it may show twice in the app"
+        ]);
+
+        const warnings = capture.entries.filter(entry => entry.message.startsWith("rcs: "));
+        for (const entry of warnings) {
+            assert.equal(entry.level, "warn", "written where production keeps it");
+            assert.deepEqual(entry.args, []);
+        }
+        const logged = warnings.map(entry => entry.message).join("\n");
+        for (const secret of [...RCS_PRIVATE_LOG_CANARIES, "temp-unrecorded", "test-phone", "conv1", "tmp_"]) {
+            assert.equal(logged.includes(secret), false, `the warning never carries ${secret}`);
+        }
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

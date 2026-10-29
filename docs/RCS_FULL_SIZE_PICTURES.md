@@ -106,11 +106,14 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
       default);
     - a backfill page;
     - Google's replay of older messages after a reconnect.
-- **Large pictures the owner sends will show twice in the app, as small ones already do.** Sends
-  still don't link to the server's copy in any chat tested. Today the server's copy of a large own
-  picture has no file and draws nothing. With this change it carries the full picture. Pictures from
-  other people don't double. The owner accepted this: a stored picture is worth more than a single
-  bubble until linking is fixed.
+- **Pictures the owner sends no longer show twice, from the release after 2.0.37.** Until then sends
+  did not link to the server's copy, so every picture sent from the app showed twice, and the owner
+  accepted that: a stored picture was worth more than a single bubble. Google never returns our
+  tmpID (Gator 2.0.36's diagnostic, 2026-10-28), so bbd now links each send to Google's copy by chat,
+  words, file kind and time ("How a send links to its copy" in `docs/RCS_RUNBOOK.md`). A picture sent
+  from the app then shows once, and its full picture fills in the same bubble when it arrives. A
+  picture whose type Google changes on the way (for example GIF to video), or whose copy arrives
+  more than 30 minutes after the send, still shows twice. Pictures from other people never doubled.
 - Inline `MediaData` parts stay unsupported. The counter shows whether they occur at all.
 - The counter confirms the cause only for parts that carry a `ThumbnailMediaID`. If the lost pictures
   turn out to be "not ready" parts with neither id, nothing is requested. That needs a different fix,

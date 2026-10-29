@@ -254,12 +254,16 @@ the ops-relevant summary of what the server half now does.
   returns `409 idempotency_key_reused`.
 - Each admitted RCS send receives one server-owned UUID attempt identity. BBD combines that identity
   with the logical `tempGuid` in an attempt envelope. The sidecar's `tmpID` is a short Google-shaped
-  id (`tmp_` and 12 random digits), which Google is expected to echo like its own (the own-frame
-  diagnostic below counts whether it does); `rcs.db` keeps the envelope it stands for in
-  `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves the echoed id
-  from outbound frames. If that table cannot be written, the send carries the envelope itself, as
-  before, and the hourly own-frame line below counts such sends as `fallbacks` (the RCS cache's
-  health detail counts them too, but no screen or log shows a health detail).
+  id (`tmp_` and 12 random digits); `rcs.db` keeps the envelope it stands for in
+  `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves an echoed id
+  from outbound frames. Google does not echo it: on 2026-10-28 the own-frame diagnostic below
+  (Gator 2.0.36) found no tmpID on any of our own frames, live or swept, so that lookup never fires.
+  From the release after 2.0.37, each row also records what its send carried, and bbd links Google's
+  copy to the send by content (see "How a send links to its copy" below). If that table cannot be
+  written, the send carries the envelope itself, as before, and is not recorded for linking: the
+  hourly own-frame line below counts such sends as `fallbacks`, and so does the hourly
+  unrecorded-send warning (the RCS cache's health detail counts them too, but no screen or log
+  shows a health detail).
   A later frame naming the exact attempt of the same send replaces its bare stored temp id, never a
   different send's correlation. A live frame then tells the app with a push, and a reconcile sweep
   tells an app that is connected at the time; a history backfill only stores it, and the app sees it
@@ -303,8 +307,9 @@ the ops-relevant summary of what the server half now does.
       one reaches the app; sweeps skip such frames. Nothing has been seen to trigger this.
   - `rcs.db` commits with SQLite's NORMAL durability, which survives a crash of Gator but can lose
     the last commits on a power cut or kernel panic. A send made just before one can lose its short
-    id row after the message went to Google; its echo then resolves to nothing (the old duplicate
-    bubble), and a later failure of it is not matched to its bubble.
+    id row, which is also its record for linking, after the message went to Google; its copy then
+    links to nothing (the old duplicate bubble), and a later failure of it is not matched to its
+    bubble.
   - Rollback: Gator 2.0.30 and older read an echoed short id as a plain temp id. RCS sends made in
     the minutes before a rollback can therefore show twice, and one that later fails can keep
     showing as sent; check those chats on the phone. After rolling forward to a build with the lookup
@@ -440,14 +445,73 @@ correlated message frame is still unprovable because the sidecar has no durable 
 acknowledgement containing the real message id. Correlation follows the cache's 90-day/50,000-message
 retention bounds, so an exceptionally late status after its row is pruned falls back to a non-exact
 socket/webhook event rather than risking cross-attempt FCM deduplication. Short `tmpID` rows follow
-the same age and count bounds and are cleared on unpair or a new pairing. A paired phone must also
-prove that Google echoes the short `tmpID` for text and media, and that the matching FCM error reaches
-the app: each live frame of our own that the cache stores logs
-`tmpIdShape=none|short-resolved|short-minted-unmatched|short-foreign|envelope|other` (never the id),
-so a phone session can count how often the echo of our own sends comes back. That is an info line,
-which production does not keep; production gets the hourly warning described under "Own-frame
-diagnostic" below. Do not treat host
-mocks as that native/service evidence.
+the same age and count bounds and are cleared on unpair or a new pairing. Production showed that
+Google does not echo the short `tmpID` (see above), so a send links to its copy by content instead
+(see "How a send links to its copy" below); a paired phone must prove that the link, and the matching
+FCM error, reach the app. Each live frame of our own that the cache stores still logs
+`tmpIdShape=none|short-resolved|short-minted-unmatched|short-foreign|envelope|other` (never the id).
+That is an info line, which production does not keep; production gets the hourly warning described
+under "Own-frame diagnostic" below. Do not treat host mocks as that native/service evidence.
+
+### How a send links to its copy (from the release after 2.0.37)
+
+Google answers a send with a status only, never a message id, and it does not echo our tmpID. Its
+copy of our message reaches bbd as a message of its own, so without a link the app showed every RCS
+message sent from it twice. bbd now links the copy to the send by what was sent:
+
+- **The record.** Each send's row in `rcs_outbound_tmp_ids` also keeps a SHA-256 fingerprint of its
+  tidied text (Unicode NFC, every run of white space made one space, none at either end; never the
+  text itself), the file's broad kind (image, video, audio or other; none for a text), a state and
+  the server time of the hand-off to gator-rcs. A text's record opens when it is handed over. A
+  file's opens only when its bytes are handed over, so a file refused as busy never opens. Any
+  failure of the send call, an unknown result such as a 504 included, closes the record: the app
+  already shows that send as failed, so a late copy of it stays a message of its own, and the retry
+  or re-send makes a new record that its own copy takes.
+- **Which messages may link** (all must hold): bbd takes the message as ours (its "is me" flag or an
+  outgoing status); bbd is storing it for the first time; the frame carries no tmpID at all (our own
+  short tmpID still uses the exact lookup, and any other tmpID was made elsewhere); its status is
+  sending, sent, delivered, read or failed (a tombstone arrives as `received`); it names the paired
+  phone and the pairing `rcs.db` is bound to; it lists at most one file; its timestamp is not 0.
+- **Which record it may take** (all must hold): the same pairing and conversation; the same
+  fingerprint; still open; handed to gator-rcs at most 30 minutes ago by the server's clock; and the
+  message's own time no more than 5 minutes before that hand-off, so an old identical message read
+  from history never takes a new send. A text's record takes only a message without a file. A file's
+  takes a message without a file yet (Google sends a large picture's file later) or with one file of
+  the same broad kind; sizes are never compared, because Google re-encodes pictures. When several
+  fit, the one handed over first wins, and each record is taken once.
+- The claim is saved in the same database transaction as the message, so both are kept or neither
+  is. It is fail-soft: if it fails, the message is stored unlinked, as before. Live frames, Google's
+  replays, history backfill and sweeps all store messages the same way, so all of them link. A live
+  copy reaches the app with `tempGuid`, `attemptGuid` and `clientAttemptGeneration`, and the app
+  swaps its sending bubble for it; a sweep tells an app that is connected at the time; a backfilled
+  copy reaches the app with the chat's next load or the message's next update. A first frame that is
+  already a failure reaches the app as `message-send-error` under the app's temp id.
+- **What it cannot tell apart.** A text typed in Google Messages on the paired phone also arrives as
+  our own message without a tmpID. With the same words, in the same chat, within 30 minutes of an
+  app send whose copy has not arrived yet, it can take that send's record. The bubble count stays
+  right and both bubbles hold the same words; only which server id each bubble gets can swap. The
+  same can happen when Google returns the copies of two same-word sends out of order, or when a
+  picture's caption equals a separate text sent at about the same time. The worst case is two
+  caption-less pictures in one chat within minutes: a bubble can then keep showing its own local
+  picture while holding the other picture's server id, until the app downloads it again.
+- **What still shows twice:** a copy whose words or file type Google changed on the way (for example
+  GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
+  hand-off, a phone or Mac clock off by more than 5 minutes, a copy dated 0, and a send whose record
+  could not be written. Duplicates already in the app from before this release stay; nothing
+  re-links old messages.
+- bbd.log gets at most one warning an hour, counts only, when sends could not be recorded for
+  linking (no short tmpID could be kept, or the record could not be opened or closed):
+  `rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app`
+  (for one send: `rcs: 1 RCS send could not be recorded ...; it may show twice in the app`). It is
+  checked with each line of the RCS event stream (gator-rcs sends a heartbeat every 20 seconds), so
+  after a gap in the stream the count covers the whole gap. If it keeps coming, check free disk
+  space, then quit and reopen Gator.
+- **Checking it:** in the owner's counts-only check10, the `linked=` column shows `yes` for sends
+  from the app and `no` for a text sent from Google Messages on the phone.
+- **Rollback:** an older Gator ignores the four new columns and simply stops linking. Links already
+  saved stay, and older builds read them the same way. Gator 2.0.31 and later insert into that table
+  by column name, so they keep working on the upgraded file, and the rows they write have no state,
+  so this build never links them by content after rolling forward.
 
 ### Large pictures: full-size requests (from the release after 2.0.34)
 
@@ -469,8 +533,10 @@ mocks as that native/service evidence.
   app gets it as an update with a silent push, and a sweep reports it to the app.
 - Upstream asks only for incoming and phone-sent pictures. Whether the phone answers for a picture
   sent from Gator is proven only by the device check below.
-- Large pictures the owner sends show twice in the app, as small ones already do, until sends link
-  to the server's copy. The owner accepted this.
+- From the release after 2.0.37, a picture sent from the app links to the server's copy (see "How a
+  send links to its copy" above), so it shows once, and its full picture fills in the same bubble
+  when it arrives. Before that, large pictures the owner sent showed twice, as small ones did, which
+  the owner accepted.
 - Pictures that are already lost come back only if their message is re-read, it is from the last 30
   days, and the phone still has the full image. After a deploy these re-reads can queue up to 20
   requests an hour. The re-reads are:
@@ -627,7 +693,8 @@ messages sent from the phone itself:
 - Sends (`minted` above 0) whose own frames stay `none`, with no `short-resolved` or
   `short-minted-unmatched` in `notOurs` or `heldOurs`, and `fromMeShort=0` in `refused`: Google does
   not return our id on any frame bbd sees, so linking needs another key, such as the text and time
-  of the send.
+  of the send. Gator 2.0.36 showed this case on 2026-10-28; from the release after 2.0.37 bbd links
+  by content (see "How a send links to its copy" above), and `linked` counts those links too.
 - `short-foreign` or `other` alone in `notOurs`: ids made elsewhere, such as on other people's
   phones; nothing to fix.
 - `short-foreign` or `other` in `heldOurs`: one of our own messages carried an id this server did
@@ -641,8 +708,9 @@ their call sites (`recordStoredOwnFrame` and `recordStoredNotOursFrame` among th
 `RcsListener.ts`, `RcsReconciler.ts` and `composeRcsControlRuntime.ts`,
 `RcsCacheStore.shortTmpIdsMinted` with its `#shortTmpIdsMinted` field and the increment in
 `mintOutboundTmpId`, the `RcsCacheStore.shortTmpIdFallbacks` getter (keep its `#shortTmpIdFallbacks`
-field, which the cache's health detail uses), and this section. No line shows the fallback count
-after that, so first check that `fallbacks` stayed 0, or give that count a warning of its own. Reword
+field, which the cache's health detail and `unrecordedSends` use), and this section. From the release
+after 2.0.37 the hourly unrecorded-send warning (see "How a send links to its copy") counts those
+sends, so the count stays visible after the removal. Reword
 the text that names the diagnostic: the short tmp id paragraph above, the "Limits of the direction
 rule" note under Send reliability, the comment on `mintRcsShortTmpId` in `rcsAttemptCorrelation.ts`,
 the comment on the `#shortTmpIdFallbacks` field, the comment on the `senderIsMe` promotion in

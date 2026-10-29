@@ -127,6 +127,8 @@ const RCS_BACKFILL_PAGE_MAX_BYTES = 16 * 1024 * 1024;
 const RCS_RETAINED_LOG_COUNT_MAX = 10_000;
 /** Upper bound for timeout metadata retained in logs. */
 const RCS_RETAINED_LOG_TIMEOUT_MS_MAX = 60_000;
+/** How often the warning about sends that could not be recorded for linking may be written. */
+const RCS_UNRECORDED_SEND_WINDOW_MS = 60 * 60_000;
 const INVALID_BACKFILL_PAGE_MESSAGE = "messages page response was invalid";
 const INVALID_BACKFILL_REACTIONS_MESSAGE = "backfill message reactions were invalid";
 type BackfillAttemptResult = "success" | "failed" | "stale";
@@ -370,6 +372,8 @@ export interface RcsListenerDeps {
      * warning so production logs show why sends are or are not linked to their server copies.
      */
     ownFrameDiagnostics?: RcsOwnFrameDiagnostics;
+    /** Server clock for the hourly unrecorded-send warning; defaults to Date.now. */
+    now?: () => number;
     /** Injectable for tests; defaults to the global `fetch`. */
     fetchImpl?: typeof fetch;
     /** Reconnect backoff (ms) between stream drops. Default 5s; injectable for tests. */
@@ -486,9 +490,16 @@ export class RcsListener implements Service {
      */
     readonly #attemptByMessageKey = new Map<string, RcsAttemptCorrelation>();
     static readonly #MAX_ATTEMPTS_TRACKED = 2000;
+    readonly #now: () => number;
+    /** When the hour of the unrecorded-send warning began, and the cache's count at that time. */
+    #unrecordedWindowStart: number;
+    #unrecordedAtWindowStart: number;
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
+        this.#now = deps.now ?? Date.now;
+        this.#unrecordedWindowStart = this.#now();
+        this.#unrecordedAtWindowStart = this.#unrecordedSendCount();
         this.#fetch = deps.fetchImpl ?? globalThis.fetch;
         this.#reconnectMs = deps.reconnectDelayMs ?? 5000;
         this.#backfillPerConv = deps.backfillPerConversation ?? BACKFILL_MSGS_PER_CONV;
@@ -913,6 +924,7 @@ export class RcsListener implements Service {
     /** Parse + dispatch one NDJSON line by its `kind`. */
     #handleLine(line: string, generation: number): void {
         if (!this.#canIngest(generation)) return;
+        this.#reportUnrecordedSends();
         this.#reportOwnFrameDiagnostics();
         let evt: Record<string, unknown> | null;
         try {
@@ -1265,6 +1277,46 @@ export class RcsListener implements Service {
             senderIsMe: evt["senderIsMe"] === true || (typeof statusRaw === "string" && isOutgoingStatusRaw(statusRaw)),
             tmpID: evt["tmpID"]
         });
+    }
+
+    /** The cache's count of sends that could not be recorded for linking; 0 if it cannot be read. */
+    #unrecordedSendCount(): number {
+        try {
+            const count = this.#deps.cache.unrecordedSends;
+            return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /**
+     * At most once an hour, warn (counts only) that RCS sends could not be recorded for linking
+     * Google's copy, so those messages may show twice in the app. Production keeps only warnings and
+     * errors. Checked with each stream line, so after a gap in the stream the count covers the gap.
+     */
+    #reportUnrecordedSends(): void {
+        try {
+            const now = this.#now();
+            if (now < this.#unrecordedWindowStart) {
+                // The clock was set back: start the hour again and keep what it counted so far.
+                this.#unrecordedWindowStart = now;
+                return;
+            }
+            if (now - this.#unrecordedWindowStart < RCS_UNRECORDED_SEND_WINDOW_MS) return;
+            const count = this.#unrecordedSendCount();
+            const unrecorded = retainedLogCount(count - this.#unrecordedAtWindowStart);
+            this.#unrecordedWindowStart = now;
+            this.#unrecordedAtWindowStart = count;
+            if (unrecorded === 0) return;
+            this.#deps.logger.warn(
+                unrecorded === 1
+                    ? "rcs: 1 RCS send could not be recorded for linking in the last hour; it may show twice in the app"
+                    : `rcs: ${unrecorded} RCS sends could not be recorded for linking in the last hour; ` +
+                          "they may show twice in the app"
+            );
+        } catch {
+            // The warning never costs the stream line it was checked on.
+        }
     }
 
     /** Write the hourly own-frame summary when one is due. Counts only, never ids or text. */
