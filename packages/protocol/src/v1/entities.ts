@@ -124,6 +124,12 @@ interface MessageV1Fields {
     isDelivered: boolean;
     isRead: boolean;
     isSent: boolean;
+    /**
+     * Additive: chat.db's `error` code for a message that failed (for example an iMessage that
+     * could not be delivered). Presence-driven: emitted only when non-zero, so an ordinary message
+     * stays byte-identical to before. Old servers omit it; absent means no reported failure.
+     */
+    error?: number;
     /** Apple delivered-tier flags: message delivered without a recipient notification. */
     wasDeliveredQuietly: boolean;
     /** Apple delivered-tier flags: recipient was notified of delivery. */
