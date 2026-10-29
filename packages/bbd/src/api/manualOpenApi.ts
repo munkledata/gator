@@ -221,6 +221,14 @@ const attachmentGuidParameter = (): ManualParameterContract => ({
     example: "at_0_12345678-1234-1234-1234-123456789abc"
 });
 
+const originalParameter = (): ManualParameterContract => ({
+    name: "original",
+    in: "query",
+    required: false,
+    schema: z.enum(["true", "1"]),
+    example: "true"
+});
+
 const downloadGrantParameter = (): ManualParameterContract => ({
     name: "downloadGrant",
     in: "query",
@@ -258,7 +266,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         path: "/api/v1/attachment/:guid/download",
         summary: "Stream iMessage attachment bytes",
         description:
-            "Streams the original attachment, an optional image transform, or one byte range. This is a binary route, not a v1 JSON operation.",
+            "Streams the original attachment, an optional image transform, or one byte range. This is a binary route, not a v1 JSON operation. An iPhone voice message (Core Audio Format, .caf) is converted and streamed as AAC audio/mp4 named .m4a, matching how the attachment list describes it; if it cannot be converted the route returns a JSON error with error.type voice_message_conversion_failed (503 when busy and retryable, 500 otherwise) instead of the CAF. original=true streams the stored file unconverted.",
         security: "download-grant",
         networkScope: "all-api-listeners",
         parameters: [
@@ -266,6 +274,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             { name: "width", in: "query", required: false, schema: z.string(), example: "1024" },
             { name: "format", in: "query", required: false, schema: z.enum(["jpeg", "png", "gif"]), example: "jpeg" },
             { name: "quality", in: "query", required: false, schema: z.string(), example: "85" },
+            originalParameter(),
             { name: "Range", in: "header", required: false, schema: z.string(), example: "bytes=0-1023" }
         ],
         responses: [
@@ -284,7 +293,15 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
                 }
             },
             ...concealedReadErrors,
-            { status: 416, description: "The requested byte range is outside the file." }
+            { status: 416, description: "The requested byte range is outside the file." },
+            standardJsonError(
+                500,
+                "A voice message could not be converted to .m4a (error.type voice_message_conversion_failed)."
+            ),
+            standardJsonError(
+                503,
+                "Voice message conversion is busy; retry (error.type voice_message_conversion_failed)."
+            )
         ]
     },
     {
@@ -292,10 +309,11 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         method: "GET",
         path: "/api/v1/attachment/:guid/metadata",
         summary: "Read attachment metadata",
-        description: "Returns a v1 JSON envelope with byte size and image dimensions when available.",
+        description:
+            "Returns a v1 JSON envelope with byte size and image dimensions when available. A voice message (.caf) is described as the audio/mp4 .m4a the download serves, with size null until it has been converted; original=true describes the stored file.",
         security: "download-grant",
         networkScope: "all-api-listeners",
-        parameters: [attachmentGuidParameter()],
+        parameters: [attachmentGuidParameter(), originalParameter()],
         responses: [
             {
                 status: 200,
