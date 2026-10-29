@@ -112,7 +112,11 @@ test("serializeAttachment emits Genmoji keys only when populated (macOS 15.1+, p
     assert.equal("emojiImageShortDescription" in serializeAttachment({}), false);
 
     // Empty-string / wrong-type values are treated as absent (falsy str()) → key omitted.
-    const blank = serializeAttachment({ guid: "att-2", emoji_image_content_identifier: "", emoji_image_short_description: 42 });
+    const blank = serializeAttachment({
+        guid: "att-2",
+        emoji_image_content_identifier: "",
+        emoji_image_short_description: 42
+    });
     assert.equal("emojiImageContentIdentifier" in blank, false);
     assert.equal("emojiImageShortDescription" in blank, false);
 
@@ -192,14 +196,21 @@ test("serializeChat emits groupPhotoGuid only for a group whose properties blob 
 
     // A one-to-one chat with the same key, a group without it, and a junk blob all omit the key.
     assert.equal("groupPhotoGuid" in serializeChat({ guid: "any;-;+15551234567", style: 45, properties: blob }), false);
-    const noPhoto = serializeChat({ guid: "g", style: 43, properties: binaryPlist(`<key>pv</key><integer>34</integer>`) });
+    const noPhoto = serializeChat({
+        guid: "any;+;chat1",
+        style: 43,
+        properties: binaryPlist(`<key>pv</key><integer>34</integer>`)
+    });
     assert.equal("groupPhotoGuid" in noPhoto, false);
-    assert.equal("groupPhotoGuid" in serializeChat({ guid: "g", style: 43, properties: Buffer.from("junk") }), false);
+    assert.equal(
+        "groupPhotoGuid" in serializeChat({ guid: "any;+;chat1", style: 43, properties: Buffer.from("junk") }),
+        false
+    );
     // A group-style row whose guid the icon route would never serve gets no photo id either.
     assert.equal("groupPhotoGuid" in serializeChat({ guid: "chat123456789", style: 43, properties: blob }), false);
     // A value that isn't safe as a file name is dropped.
     const unsafe = binaryPlist(`<key>groupPhotoGuid</key><string>../../etc/passwd</string>`);
-    assert.equal("groupPhotoGuid" in serializeChat({ guid: "g", style: 43, properties: unsafe }), false);
+    assert.equal("groupPhotoGuid" in serializeChat({ guid: "any;+;chat1", style: 43, properties: unsafe }), false);
 });
 
 test("serializeChat emits lastReadMessageTimestamp only when the column is present (read-state)", () => {

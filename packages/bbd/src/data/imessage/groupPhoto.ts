@@ -235,6 +235,7 @@ async function renderGroupPhotoJpeg(
         return { result: null, remember: false };
     }
     // Not there (yet): a just-set photo may still be on its way into Attachments, so don't remember it.
+    // (A refused open, e.g. an over-cap file, also lands here: each request repeats only that cheap open.)
     if (source === null || source.length === 0) return { result: null, remember: false };
     if (source.length > GROUP_PHOTO_MAX_SOURCE_BYTES || !looksLikeGroupPhotoImage(source.subarray(0, 16))) {
         return { result: null, remember: true };
