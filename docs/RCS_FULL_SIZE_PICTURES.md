@@ -114,7 +114,9 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
   from the app then shows once. When its full picture arrives, the server stores it under the same
   message, and the app keeps showing its own copy of the picture. A picture whose type Google changes
   on the way (for example GIF to video), or whose copy arrives more than 30 minutes after the send,
-  still shows twice. Pictures from other people never doubled.
+  still shows twice, and so can a large picture sent with a separate text that has the same words as
+  its caption ("A text and a picture with the same words" in `docs/RCS_RUNBOOK.md`). Pictures from
+  other people never doubled.
 - Inline `MediaData` parts stay unsupported. The counter shows whether they occur at all.
 - The counter confirms the cause only for parts that carry a `ThumbnailMediaID`. If the lost pictures
   turn out to be "not ready" parts with neither id, nothing is requested. That needs a different fix,

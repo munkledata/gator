@@ -482,8 +482,10 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   message's own time no more than 5 minutes before that hand-off, so an old identical message read
   from history never takes a new send. A text's record takes only a message without a file. A file's
   takes a message without a file yet (Google sends a large picture's file later) or with one file of
-  the same broad kind; sizes are never compared, because Google re-encodes pictures. When several
-  fit, the one handed over first wins, and each record is taken once.
+  the same broad kind; sizes are never compared, because Google re-encodes pictures. A message
+  without a file that both a text's record and a file's record fit takes neither (see "A text and a
+  picture with the same words" below). Otherwise, when several fit, the one handed over first wins,
+  and each record is taken once.
 - The claim is saved in the same database transaction as the message, so both are kept or neither
   is. It is fail-soft: if it fails, the message is stored unlinked, as before. Live frames, Google's
   replays, history backfill and sweeps all store messages the same way, so all of them link. A live
@@ -511,11 +513,15 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
       the record of the app's retry with the same words. That happens when bbd first stores it (for
       example from a replay or a sweep) after the retry was handed over, and it is dated no more than
       5 minutes before that hand-off. The retry's own copy then shows as a message of its own.
-    - A picture's record opens when it is handed to gator-rcs, before gator-rcs uploads the file to
-      Google, so a separate text with the same words as the caption, sent while the picture is still
-      uploading, can take the picture's record. A small picture's copy lists its file, so it cannot
-      take the text's record in return: the picture then shows twice and the text's bubble never
-      links. A large picture's copy has no file yet, so the two bubbles swap contents.
+- **A text and a picture with the same words.** A picture's record opens when it is handed to
+  gator-rcs, before gator-rcs uploads the file to Google, and a large picture's first copy comes
+  without its file. So a copy without a file that has the same words as both an open text's record
+  and an open file's record could be either one's copy, and bbd links it to neither. For example, a
+  text sent while a picture with the same caption is still uploading shows twice. A small picture's
+  copy lists its file, so it still takes the picture's record. A large picture's copy that arrives
+  while that text's record is still open (up to 30 minutes after the text) is left unlinked too, so
+  that picture shows twice as well. Neither ever shows in the other's bubble. A picture without a
+  caption is not affected: the app never sends a text without words.
 - **What a wrong link does.** Usually the bubble count stays right and the bubbles hold the same
   words; only which server id each one gets swaps. But a bubble's delivery status comes with its
   server id: if the message that took the record fails (a failed text typed on the phone, or the
@@ -527,11 +533,12 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
 - **What still shows twice:** a copy whose words or file type Google changed on the way (for example
   GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
   hand-off, a copy from a phone whose clock is more than 5 minutes behind the Mac's, a copy dated 0,
-  and a send whose record could not be written. A phone clock that runs fast (or a Mac clock that
-  runs slow) still links, but stretches the 5-minute history guard by the same amount: a message with
-  the same words typed on the phone up to 5 minutes plus that difference before the send, and stored
-  for the first time after it (by a sweep or a replay), can then take the send's record. Duplicates
-  already in the app from before this release stay; nothing re-links old messages.
+  the text and large picture of "A text and a picture with the same words" above, and a send whose
+  record could not be written. A phone clock that runs fast (or a Mac clock that runs slow) still
+  links, but stretches the 5-minute history guard by the same amount: a message with the same words
+  typed on the phone up to 5 minutes plus that difference before the send, and stored for the first
+  time after it (by a sweep or a replay), can then take the send's record. Duplicates already in the
+  app from before this release stay; nothing re-links old messages.
 - bbd.log gets at most one warning an hour, counts only, when sends could not be recorded for
   linking (no short tmpID could be kept, or the record could not be opened or closed):
   `rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app`

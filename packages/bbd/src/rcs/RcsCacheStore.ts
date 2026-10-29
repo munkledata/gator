@@ -1192,8 +1192,11 @@ export class RcsCacheStore {
      * minutes ago by the server's clock and at most 5 minutes after the frame's own time, so an old
      * identical message read from history never takes a new send. A text's record fits only a frame
      * without a file; a file's fits a frame without one yet (a large picture's file comes later) or
-     * with one of the same broad kind. Sizes never count. Of several, the one handed over first wins,
-     * because Google returns copies in the order it got the sends.
+     * with one of the same broad kind. Sizes never count. A frame without a file may be a text's
+     * copy or a picture's, so when both a text's and a file's record fit it, it takes neither and
+     * stays a message of its own: it shows twice, as before linking, but never in another send's
+     * bubble. Of several of one kind, the one handed over first wins, because Google returns copies
+     * in the order it got the sends.
      *
      * Runs inside the message write's transaction, in a savepoint of its own, so the claim is kept
      * only with the message. Fail-soft like resolveOutboundTmpId: when the claim fails the frame is
@@ -1225,24 +1228,30 @@ export class RcsCacheStore {
                     .get();
                 const boundPhone = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").pluck().get();
                 if (boundEpoch !== providerEpoch || boundPhone !== phoneId) return undefined;
-                const record = this.#sqlite
+                const records = this.#sqlite
                     .prepare(
-                        `SELECT tmp_id AS tmpId, correlation FROM rcs_outbound_tmp_ids
+                        `SELECT tmp_id AS tmpId, correlation, media_kind AS mediaKind FROM rcs_outbound_tmp_ids
                          WHERE provider_epoch = @epoch AND conv_id = @conv AND content_key = @key
                            AND link_state = 'open' AND typeof(handed_at_ms) = 'integer'
                            AND handed_at_ms >= @handedFrom AND handed_at_ms <= @handedUntil
                            AND (@kind IS NULL OR media_kind = @kind)
-                         ORDER BY handed_at_ms, rowid
-                         LIMIT 1`
+                         ORDER BY handed_at_ms, rowid`
                     )
-                    .get({
+                    .all({
                         epoch: providerEpoch,
                         conv: msg.conversationID,
                         key: rcsContentKey(msg.text),
                         handedFrom,
                         handedUntil,
                         kind: attachments[0] ? rcsMediaKind(attachments[0].mimeType) : null
-                    }) as { tmpId: unknown; correlation: unknown } | undefined;
+                    }) as Array<{ tmpId: unknown; correlation: unknown; mediaKind: unknown }>;
+                // Only a frame without a file can fit both a text's record and a file's. It may be the
+                // text's copy or a picture's whose file comes later, and nothing tells which, so it
+                // takes neither: a wrong pick would put it in the other send's bubble.
+                const fitsText = records.some(candidate => candidate.mediaKind === "");
+                const fitsFile = records.some(candidate => candidate.mediaKind !== "");
+                if (fitsText && fitsFile) return undefined;
+                const record = records[0];
                 if (typeof record?.correlation !== "string") return undefined;
                 const claimed = this.#sqlite
                     .prepare(

@@ -5472,18 +5472,66 @@ test("copies take sends in the order they were handed over, each send once", () 
         assert.equal(linkedSend(store, "m-3"), undefined, "a third copy finds no send left");
     });
     withLinkingStore((store, clock) => {
-        // A picture minted first but handed over after a text with the same words.
-        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-picture");
+        // Two pictures with the same caption: the one minted first is handed over second. Their
+        // copies list no file yet, so either could take either record.
+        const mintedFirst = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-minted-first");
+        const mintedSecond = recordSend(store, { text: "Look", mimeType: "image/png" }, "temp-minted-second");
         clock.now = HANDED_AT + 1_000;
-        recordSend(store, { text: "Look" }, "temp-text");
+        store.openOutboundSendRecord(mintedSecond);
         clock.now = HANDED_AT + 2_000;
-        store.openOutboundSendRecord(picture);
-        store.upsertMessage(copyOf({ messageID: "m-text", text: "Look", timestampMs: HANDED_AT + 3_000 }));
-        store.upsertMessage(copyOf({ messageID: "m-picture", text: "Look", timestampMs: HANDED_AT + 4_000 }));
-        assert.equal(linkedSend(store, "m-text"), "temp-text", "handed over first, so its copy came first");
-        assert.equal(linkedSend(store, "m-picture"), "temp-picture");
+        store.openOutboundSendRecord(mintedFirst);
+        store.upsertMessage(copyOf({ messageID: "m-1", text: "Look", timestampMs: HANDED_AT + 3_000 }));
+        store.upsertMessage(copyOf({ messageID: "m-2", text: "Look", timestampMs: HANDED_AT + 4_000 }));
+        assert.equal(linkedSend(store, "m-1"), "temp-minted-second", "handed over first, so its copy came first");
+        assert.equal(linkedSend(store, "m-2"), "temp-minted-first");
     });
 });
+
+test("a copy without a file takes neither a text's nor a picture's record when both have its words", () => {
+    for (const { pictureCopy, pictureTakes } of [
+        // A small picture's copy lists its file, so it can only be the picture's.
+        { pictureCopy: { attachments: [pic("A")] }, pictureTakes: "temp-picture" },
+        // A large picture's first copy lists no file yet, so it could be either send's.
+        { pictureCopy: {}, pictureTakes: undefined }
+    ]) {
+        withLinkingStore((store, clock, dbPath) => {
+            // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
+            const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+            clock.now = HANDED_AT + 5_000;
+            store.openOutboundSendRecord(picture);
+            clock.now = HANDED_AT + 10_000;
+            const text = recordSend(store, { text: "On my way" }, "temp-text");
+            // The text's copy arrives first, before the picture has finished uploading.
+            store.upsertMessage(copyOf({ messageID: "m-text", text: "On my way", timestampMs: HANDED_AT + 11_000 }));
+            assert.equal(linkedSend(store, "m-text"), undefined, "it shows twice, never in the picture's bubble");
+            store.upsertMessage(
+                copyOf({ messageID: "m-picture", text: "On my way", timestampMs: HANDED_AT + 20_000, ...pictureCopy })
+            );
+            assert.equal(linkedSend(store, "m-picture"), pictureTakes);
+            assert.equal(sendRecordRow(dbPath, text)?.linkState, "open", "nothing took the text's record");
+        });
+    }
+});
+
+// Each chat holds an open text, an open captioned picture and an open picture without a caption,
+// each with other words, and the copy has the words of exactly one of them.
+for (const { name, words, takes } of [
+    { name: "a text's record", words: "On my way", takes: "temp-text" },
+    { name: "a picture's record", words: "Look at this", takes: "temp-captioned" },
+    // No text has the empty words, so a picture without a caption never meets a text's record.
+    { name: "a caption-less picture's record", words: "", takes: "temp-captionless" }
+]) {
+    test(`a copy without a file still links when only ${name} has its words`, () => {
+        withLinkingStore(store => {
+            recordSend(store, { text: "On my way" }, "temp-text");
+            const captioned = recordSend(store, { text: "Look at this", mimeType: "image/jpeg" }, "temp-captioned");
+            store.openOutboundSendRecord(captioned);
+            store.openOutboundSendRecord(recordSend(store, { text: "", mimeType: "image/png" }, "temp-captionless"));
+            store.upsertMessage(copyOf({ text: words }));
+            assert.equal(linkedSend(store), takes);
+        });
+    });
+}
 
 test("a failed send's late copy takes the record of the app's retry with the same words, if stored after the retry was handed over", () => {
     withLinkingStore((store, clock) => {
@@ -5558,7 +5606,7 @@ test("a failure after the claim rolls the claim back with the message, and a cla
         const originalPrepare = nativePrototype.prepare;
         const failClaim = (endTransaction: boolean) =>
             function (this: Database.Database, source: string) {
-                if (source.includes("SELECT tmp_id AS tmpId, correlation FROM rcs_outbound_tmp_ids")) {
+                if (source.includes("media_kind AS mediaKind FROM rcs_outbound_tmp_ids")) {
                     // Like a disk or memory error after which SQLite has rolled the transaction back.
                     if (endTransaction && this.inTransaction) this.exec("ROLLBACK");
                     throw new Error("injected claim failure");
