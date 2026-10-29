@@ -111,9 +111,10 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
   accepted that: a stored picture was worth more than a single bubble. Google never returns our
   tmpID (Gator 2.0.36's diagnostic, 2026-10-28), so bbd now links each send to Google's copy by chat,
   words, file kind and time ("How a send links to its copy" in `docs/RCS_RUNBOOK.md`). A picture sent
-  from the app then shows once, and its full picture fills in the same bubble when it arrives. A
-  picture whose type Google changes on the way (for example GIF to video), or whose copy arrives
-  more than 30 minutes after the send, still shows twice. Pictures from other people never doubled.
+  from the app then shows once. When its full picture arrives, the server stores it under the same
+  message, and the app keeps showing its own copy of the picture. A picture whose type Google changes
+  on the way (for example GIF to video), or whose copy arrives more than 30 minutes after the send,
+  still shows twice. Pictures from other people never doubled.
 - Inline `MediaData` parts stay unsupported. The counter shows whether they occur at all.
 - The counter confirms the cause only for parts that carry a `ThumbnailMediaID`. If the lost pictures
   turn out to be "not ready" parts with neither id, nothing is requested. That needs a different fix,
@@ -154,16 +155,21 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
       after a start reconnects, and a request in flight then times out. The "Cookie reauth applied"
       line is info level, so bbd.log does not keep it by default.
     - Send one ~1 MB JPEG through + → Files to the self-chat.
-    - It passes when the app shows the server's copy of the picture, not a "not downloaded"
-      placeholder, and the Caddy access log shows a GET of `/api/v1/rcs/attachment/<id>/download`
-      answered 200 with a response size above 0 and at least about the size of the full picture,
-      much larger than a preview of about 21 KB. Print sizes in kilobytes with a decimal point, such
-      as `1083.0 kB`, because a phone-number mask hides any run of 7 or more digits, so byte counts
-      of 1 MB and more do not show.
-    - The counts-only check8 on `rcs.db` still confirms that the message has a stored part (`files=`
-      with a size above 0 and `parts=1`), but the size it prints is the one Google declares in the
-      frame and may differ from the served size. The declared size is a label, not a measurement.
-    - The next counts line should show `fullsize_requested` ≥ 1 and `fullsize_arrived_own` ≥ 1.
+    - It passes when the counts-only check8 on `rcs.db` confirms that the message has a stored part
+      (`files=` with a size above 0 and `parts=1`) and the next counts line shows
+      `fullsize_requested` ≥ 1 and `fullsize_arrived_own` ≥ 1. The size check8 prints is the one
+      Google declares in the frame and may differ from the served size; the declared size is a
+      label, not a measurement.
+    - What the app shows depends on the release. Up to 2.0.37 the picture showed twice, and the
+      server's copy had to show the picture, not a "not downloaded" placeholder, while the Caddy
+      access log showed a GET of `/api/v1/rcs/attachment/<id>/download` answered 200 with a response
+      size above 0 and at least about the size of the full picture, much larger than a preview of
+      about 21 KB. Print sizes in kilobytes with a decimal point, such as `1083.0 kB`, because a
+      phone-number mask hides any run of 7 or more digits, so byte counts of 1 MB and more do not
+      show. From the release after 2.0.37 the picture links to its send and shows as one bubble that
+      reaches Delivered; the app keeps showing its own copy and does not download it, so no such GET
+      appears. To see the download then, send a picture from Google Messages on the paired phone
+      instead, as the device check in `docs/RCS_RUNBOOK.md` describes.
 
 ## Release
 

@@ -5485,6 +5485,35 @@ test("copies take sends in the order they were handed over, each send once", () 
     });
 });
 
+test("a failed send's late copy takes the record of the app's retry with the same words, if stored after the retry was handed over", () => {
+    withLinkingStore((store, clock) => {
+        const attempt = (attemptGuid: string, generation: number): string => {
+            const tmpId = store.mintOutboundTmpId({
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "conv1",
+                correlation: createRcsAttemptCorrelation("temp-app", attemptGuid, generation).wireTmpId,
+                content: { text: "Running late" }
+            });
+            assert.ok(isRcsShortTmpId(tmpId));
+            return tmpId;
+        };
+        // Attempt 1 fails with an unknown result (a 504), although Google got it.
+        store.closeOutboundSendRecord(attempt("44444444-4444-4444-8444-444444444441", 1));
+        // A minute later the app retries, and attempt 2 is handed over.
+        clock.now = HANDED_AT + MINUTE_MS;
+        attempt("44444444-4444-4444-8444-444444444442", 2);
+        // Attempt 1's copy, dated just after its own hand-off, is stored only now (a replay or a sweep).
+        store.upsertMessage(copyOf({ messageID: "m-first", text: "Running late", timestampMs: HANDED_AT + 1_000 }));
+        store.upsertMessage(
+            copyOf({ messageID: "m-retry", text: "Running late", timestampMs: HANDED_AT + MINUTE_MS + 1_000 })
+        );
+        // Nothing ties a copy to one attempt, so the late copy takes the retry's open record, and the
+        // retry's own copy stays a message of its own ("What it cannot tell apart" in RCS_RUNBOOK.md).
+        assert.equal(store.getOutboundAttempt("m-first", "phone-A")?.clientAttemptGeneration, 2);
+        assert.equal(store.getOutboundAttempt("m-retry", "phone-A"), undefined);
+    });
+});
+
 test("a record a copy took is never closed or taken again", () => {
     withLinkingStore((store, _clock, dbPath) => {
         const tmpId = recordSend(store, { text: "Lunch at noon?" }, "temp-once");

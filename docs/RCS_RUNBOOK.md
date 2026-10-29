@@ -183,10 +183,15 @@ event/message shape, update `normalize.go` and the bbd `RcsListener`/`rcsMapping
 in lockstep. The sidecar is isolated — a broken bump never takes down iMessage; just pin
 back to the last-good version.
 
-When gator-rcs next changes, also reword the comment on `report()` in
-`packages/rcs-sidecar/fullsize.go`: it still mentions bbd's hourly own-frame summary, which the
-release after 2.0.37 removed. It was left as it was then so that the helper binary stayed
-byte-identical.
+When gator-rcs next changes, also reword two comments that the release after 2.0.37 left as they
+were, so that the helper binary stayed byte-identical:
+
+- the comment on `report()` in `packages/rcs-sidecar/fullsize.go` still mentions bbd's hourly
+  own-frame summary, which that release removed;
+- the comment on `TmpID` in `packages/rcs-sidecar/normalize.go` still says libgm echoes our tmpID
+  back on our own message frames, so that bbd can match a failure to the app's bubble. Google does
+  not do that; bbd links a send to its copy by content instead (see "How a send links to its copy"
+  below).
 
 ## Architecture quick map
 
@@ -461,8 +466,11 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   the server time of the hand-off to gator-rcs. A text's record opens when it is handed over. A
   file's opens only when its bytes are handed over, so a file refused as busy never opens. Any
   failure of the send call, an unknown result such as a 504 included, closes the record: the app
-  already shows that send as failed, so a late copy of it stays a message of its own, and the retry
-  or re-send makes a new record that its own copy takes.
+  already shows that send as failed, so a late copy of it never takes that record, and the retry or
+  re-send makes a new record of its own. The late copy can still take the retry's record when they
+  have the same words (see "What it cannot tell apart" below). Only a running bbd closes records: if
+  bbd crashes, is force-quit or loses power during a send, that send's record stays open, so its
+  copy can still link for up to 30 minutes, even if the app saw the request fail.
 - **Which messages may link** (all must hold): bbd takes the message as ours (its "is me" flag or an
   outgoing status); bbd is storing it for the first time; the frame carries no tmpID at all (our own
   short tmpID still uses the exact lookup, which also takes that send's record so that no other
@@ -493,19 +501,37 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   (`attachment rcs background send failed`). A refused connection proves the file never left, so
   that failure is still reported. A text needs none of this: its failure is the answer to the app's
   own request, which the app ignores once a copy has replaced its bubble.
-- **What it cannot tell apart.** A text typed in Google Messages on the paired phone also arrives as
-  our own message without a tmpID. With the same words, in the same chat, within 30 minutes of an
-  app send whose copy has not arrived yet, it can take that send's record. The bubble count stays
-  right and both bubbles hold the same words; only which server id each bubble gets can swap. The
-  same can happen when Google returns the copies of two same-word sends out of order, or when a
-  picture's caption equals a separate text sent at about the same time. The worst case is two
-  caption-less pictures in one chat within minutes: a bubble can then keep showing its own local
-  picture while holding the other picture's server id, until the app downloads it again.
+- **What it cannot tell apart.** Nothing ties a copy to one particular send, so another message with
+  the same words can take a send's record before that send's own copy arrives:
+    - A text typed in Google Messages on the paired phone also arrives as our own message without a
+      tmpID. With the same words, in the same chat, within 30 minutes of an app send whose copy has
+      not arrived yet, it can take that send's record.
+    - Google can return the copies of two same-word sends out of order.
+    - A late copy of a send that failed (for example with a 504, although Google got it) can take
+      the record of the app's retry with the same words. That happens when bbd first stores it (for
+      example from a replay or a sweep) after the retry was handed over, and it is dated no more than
+      5 minutes before that hand-off. The retry's own copy then shows as a message of its own.
+    - A picture's record opens when it is handed to gator-rcs, before gator-rcs uploads the file to
+      Google, so a separate text with the same words as the caption, sent while the picture is still
+      uploading, can take the picture's record. A small picture's copy lists its file, so it cannot
+      take the text's record in return: the picture then shows twice and the text's bubble never
+      links. A large picture's copy has no file yet, so the two bubbles swap contents.
+- **What a wrong link does.** Usually the bubble count stays right and the bubbles hold the same
+  words; only which server id each one gets swaps. But a bubble's delivery status comes with its
+  server id: if the message that took the record fails (a failed text typed on the phone, or the
+  failed send's late copy above), the app marks its sending or sent bubble failed, while the app's
+  message that did go out shows separately as delivered. Sending it again then gives the recipient
+  the words twice. For pictures the worst case is two caption-less pictures in one chat within
+  minutes: a bubble can then keep showing its own local picture while holding the other picture's
+  server id, until the app downloads it again.
 - **What still shows twice:** a copy whose words or file type Google changed on the way (for example
   GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
-  hand-off, a phone or Mac clock off by more than 5 minutes, a copy dated 0, and a send whose record
-  could not be written. Duplicates already in the app from before this release stay; nothing
-  re-links old messages.
+  hand-off, a copy from a phone whose clock is more than 5 minutes behind the Mac's, a copy dated 0,
+  and a send whose record could not be written. A phone clock that runs fast (or a Mac clock that
+  runs slow) still links, but stretches the 5-minute history guard by the same amount: a message with
+  the same words typed on the phone up to 5 minutes plus that difference before the send, and stored
+  for the first time after it (by a sweep or a replay), can then take the send's record. Duplicates
+  already in the app from before this release stay; nothing re-links old messages.
 - bbd.log gets at most one warning an hour, counts only, when sends could not be recorded for
   linking (no short tmpID could be kept, or the record could not be opened or closed):
   `rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app`
@@ -541,9 +567,10 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
 - Upstream asks only for incoming and phone-sent pictures. Whether the phone answers for a picture
   sent from Gator is proven only by the device check below.
 - From the release after 2.0.37, a picture sent from the app links to the server's copy (see "How a
-  send links to its copy" above), so it shows once, and its full picture fills in the same bubble
-  when it arrives. Before that, large pictures the owner sent showed twice, as small ones did, which
-  the owner accepted.
+  send links to its copy" above), so it shows once. When its full picture arrives, the server stores
+  it under the same message, and the app keeps showing its own copy of the picture, so it does not
+  download it. Before that, large pictures the owner sent showed twice, as small ones did, which the
+  owner accepted.
 - Pictures that are already lost come back only if their message is re-read, it is from the last 30
   days, and the phone still has the full image. After a deploy these re-reads can queue up to 20
   requests an hour. The re-reads are:
@@ -573,22 +600,30 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
     - `fullsize_limited` counts parts over the hourly cap or with a full queue; they are asked again
       when seen later.
     - `fullsize_too_old` counts swept or replayed parts from messages older than 30 days.
-- Device check after a deploy:
-    - Wait 5 minutes after the helper starts, so that one cookie refresh has run, then send one
-      ~1 MB JPEG to the self-chat. The "Cookie reauth applied" line is info level, so bbd.log does
-      not keep it by default.
-    - It passes when the app shows the server's copy of the picture, not a "not downloaded"
-      placeholder, and the Caddy access log shows a GET of `/api/v1/rcs/attachment/<id>/download`
-      answered 200 with a response size above 0 and at least about the size of the full picture,
-      much larger than a preview of about 21 KB. Print sizes in kilobytes with a decimal point, such
-      as `1083.0 kB`, because a phone-number mask hides any run of 7 or more digits, so byte counts
-      of 1 MB and more do not show.
-    - The counts-only check8 on `rcs.db` still confirms that the message has a stored part (`files=`
-      with a size above 0 and `parts=1`), but the size it prints is the one Google declares in the
-      frame and may differ from the served size. The declared size is a label, not a measurement.
-    - The next counts line should show `fullsize_requested` ≥ 1 and `fullsize_arrived_own` ≥ 1.
-      If `fullsize_requested` rises but `fullsize_arrived_own` stays 0, the phone does not send
-      the full picture for our own sends.
+- Device check after a deploy (from the release after 2.0.37, when a picture sent from the app links
+  to its copy):
+    - Wait 5 minutes after the helper starts, so that one cookie refresh has run. The "Cookie
+      reauth applied" line is info level, so bbd.log does not keep it by default.
+    - From the Gator app, send one ~1 MB JPEG to the self-chat. It passes when it shows as one
+      bubble that reaches Delivered and the counts-only check8 on `rcs.db` confirms that its message
+      has a stored part (`files=` with a size above 0 and `parts=1`). The size check8 prints is the
+      one Google declares in the frame and may differ from the served size; the declared size is a
+      label, not a measurement. No download of this picture is expected: the app keeps showing its
+      own copy, so the Caddy access log shows no GET of its attachment.
+    - To check the download route as well, send one ~1 MB JPEG from Google Messages on the paired
+      phone, with a caption that matches no send from the app in that chat in the last 30 minutes
+      (a picture without a caption can take the record of a caption-less picture the app sent). The
+      app has no copy of it, so it downloads it: the Caddy access log shows a GET of
+      `/api/v1/rcs/attachment/<id>/download` answered 200 with a response size above 0 and at least
+      about the size of the full picture, much larger than a preview of about 21 KB. The app
+      downloads by itself only when automatic downloads are on, the picture is at most 5 MiB and the
+      Wi-Fi-only setting allows it; otherwise tap the picture. Print sizes in kilobytes with a
+      decimal point, such as `1083.0 kB`, because a phone-number mask hides any run of 7 or more
+      digits, so byte counts of 1 MB and more do not show.
+    - The next counts line should show `fullsize_requested` ≥ 1 and `fullsize_arrived_own` ≥ 1
+      (each large own picture whose full version arrived in that hour counts once). If
+      `fullsize_requested` rises but `fullsize_arrived_own` stays 0, the phone does not send the full
+      picture for our own sends.
     - If large pictures still arrive without a file while `parts_preview=0`, the preview
       explanation is wrong for them. Look at `parts_not_ready` and `parts_inline`; either one needs
       a different fix.
