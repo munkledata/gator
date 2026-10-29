@@ -5792,3 +5792,63 @@ test("retention and unpair forget send records whatever their state", () => {
         { now: () => clock.now, retentionMs: 60 * MINUTE_MS }
     );
 });
+
+test("RcsCacheStore learns our reactor id only from one unambiguous answer to a reaction it sent", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-self-reactor-"));
+    let now = 1_000_000;
+    const store = new RcsCacheStore(path.join(dir, "rcs.db"), { now: () => now });
+    const sent = (messageId: string, action: "add" | "remove" = "add") =>
+        store.noteSentReaction({ providerEpoch: PROVIDER_EPOCH, conversationId: "c1", messageId, emoji: "👍", action });
+    const none = { added: [], removed: [] };
+    try {
+        assert.equal(store.isSelfReactor(PROVIDER_EPOCH, "c1", "me"), true, '"me" is always us');
+
+        // Two participants adding the sent emoji at once teach nothing, and use up the send.
+        sent("m1");
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m1", {
+            added: [
+                { emoji: "👍", sender: "5" },
+                { emoji: "👍", sender: "7" }
+            ],
+            removed: []
+        });
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m1", { added: [{ emoji: "👍", sender: "7" }], removed: [] });
+        assert.equal(store.isSelfReactor(PROVIDER_EPOCH, "c1", "5"), false);
+        assert.equal(store.isSelfReactor(PROVIDER_EPOCH, "c1", "7"), false);
+
+        // Another message, another emoji, another pairing, or a wrong direction is no answer; the
+        // send waits for the right one.
+        sent("m2");
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m3", { added: [{ emoji: "👍", sender: "7" }], removed: [] });
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m2", { added: [{ emoji: "❤️", sender: "7" }], removed: [] });
+        store.learnSelfReactor(`gpe1_${"B".repeat(43)}`, "c1", "m2", {
+            added: [{ emoji: "👍", sender: "7" }],
+            removed: []
+        });
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m2", { added: [], removed: [{ emoji: "👍", sender: "7" }] });
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m2", none);
+        assert.equal(store.isSelfReactor(PROVIDER_EPOCH, "c1", "7"), false);
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m2", { added: [{ emoji: "👍🏽", sender: "5" }], removed: [] });
+        assert.equal(store.isSelfReactor(PROVIDER_EPOCH, "c1", "5"), true, "a skin tone still matches");
+
+        // A send older than the window answers nothing.
+        sent("m4", "remove");
+        now += 2 * 60_000 + 1;
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m4", { added: [], removed: [{ emoji: "👍", sender: "9" }] });
+        assert.equal(store.isSelfReactor(PROVIDER_EPOCH, "c1", "9"), false);
+
+        // A later lesson replaces an earlier one, and lessons survive a restart.
+        sent("m5", "remove");
+        store.learnSelfReactor(PROVIDER_EPOCH, "c1", "m5", { added: [], removed: [{ emoji: "👍", sender: "9" }] });
+        store.close();
+        const reopened = new RcsCacheStore(path.join(dir, "rcs.db"), { now: () => now });
+        try {
+            assert.equal(reopened.isSelfReactor(PROVIDER_EPOCH, "c1", "9"), true);
+            assert.equal(reopened.isSelfReactor(PROVIDER_EPOCH, "c1", "5"), false);
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

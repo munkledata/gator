@@ -927,6 +927,65 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
     }
 });
 
+test("RcsListener: a reaction bbd sent teaches it our participant id, so ours relay as from me", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-react-self-"));
+    // gator-rcs names every reactor by raw participant id, never "me".
+    const lines = [
+        msgLine({}),
+        msgLine({ reactions: [{ emoji: "❤️", sender: "5" }] }), // ours: the send noted below
+        msgLine({
+            reactions: [
+                { emoji: "❤️", sender: "5" },
+                { emoji: "👍", sender: "7" }
+            ]
+        }), // the peer's
+        msgLine({ reactions: [{ emoji: "👍", sender: "7" }] }) // ours removed (no send noted)
+    ];
+    const h = runFixture(lines, dir, silent, cache =>
+        // Noted bare; Google echoes the emoji-presentation form.
+        cache.noteSentReaction({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            messageId: "m1",
+            emoji: "\u2764",
+            action: "add"
+        })
+    );
+    try {
+        await waitFor(
+            () =>
+                h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 3
+        );
+        const reactions = h.emitted
+            .map(
+                e =>
+                    e.data as {
+                        associatedMessageType?: string;
+                        guid: string;
+                        isFromMe: boolean;
+                        handle?: { address: string } | null;
+                    }
+            )
+            .filter(d => d.associatedMessageType);
+        assert.deepEqual(
+            reactions.map(r => [r.associatedMessageType, r.isFromMe, r.handle?.address ?? null]),
+            [
+                ["love", true, null],
+                ["like", false, "7"],
+                ["-love", true, null]
+            ]
+        );
+        assert.equal(reactions[2]!.guid, reactions[0]!.guid, "our add and removal share one guid");
+        assert.equal(h.cache.isSelfReactor(PROVIDER_EPOCH, "conv1", "5"), true);
+        assert.equal(h.cache.isSelfReactor(PROVIDER_EPOCH, "conv1", "7"), false);
+        assert.equal(h.cache.isSelfReactor(PROVIDER_EPOCH, "conv2", "5"), false, "learned per conversation");
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener classifies reaction snapshots before live message side effects", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-reaction-classification-"));
     const capture = makeRcsLogCapture();

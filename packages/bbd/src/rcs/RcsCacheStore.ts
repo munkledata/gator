@@ -25,6 +25,7 @@ import type {
 } from "./rcsTypes";
 import { classifyRcsSidecarMessageCore, RCS_MESSAGE_STATUSES } from "./rcsMessageClassification";
 import { statusRank } from "./rcsGap";
+import { normalizeEmoji } from "./rcsReactions";
 import {
     exactRcsAttemptCorrelation,
     isRcsShortTmpId,
@@ -329,6 +330,22 @@ function refinesStoredCorrelation(stored: string, incoming: string): boolean {
 
 /** Tries before minting gives up; a 12-digit collision is already vanishingly rare. */
 const OUTBOUND_TMP_ID_MINT_TRIES = 3;
+
+/** How long a reaction bbd sent may wait for the snapshot that shows it. */
+const SENT_REACTION_WINDOW_MS = 2 * 60_000;
+/** At most this many sent reactions wait at once; the oldest is dropped first. */
+const SENT_REACTION_LIMIT = 32;
+
+/** One reaction bbd handed to gator-rcs, as {@link RcsCacheStore.noteSentReaction} records it. */
+interface SentReaction {
+    providerEpoch: string;
+    conversationId: string;
+    messageId: string;
+    emoji: string;
+    action: "add" | "remove";
+    atMs: number;
+}
+
 /** How long after its hand-off to gator-rcs a send's record may still take Google's copy. */
 const SEND_RECORD_LINK_WINDOW_MS = 30 * 60_000;
 /**
@@ -695,6 +712,11 @@ export class RcsCacheStore {
      * read by unrecordedSends (the hourly send-linking line) and the health detail.
      */
     #shortTmpIdFallbacks = 0;
+    /**
+     * Reactions bbd handed to gator-rcs in the last {@link SENT_REACTION_WINDOW_MS}, waiting for the
+     * snapshot that shows them (see noteSentReaction). Process-local: a restart forgets them.
+     */
+    #sentReactions: SentReaction[] = [];
     /** RCS sends since start whose record could not be opened or closed (see openOutboundSendRecord). */
     #sendRecordFailures = 0;
     /** Our own messages since start that linked to their send when first stored (see linkedCopies). */
@@ -1554,10 +1576,10 @@ export class RcsCacheStore {
     }
 
     /**
-     * Retention for the tables an older Gator does not have (attachment parts, short tmp ids), each
-     * in its own savepoint: a table that cannot be used (missing, or without these columns) undoes only
-     * its own statements, so messages, keys, reactions and conversations are still pruned. A failure
-     * that ends the whole transaction is rethrown.
+     * Retention for the tables an older Gator does not have (attachment parts, own reactor ids, short
+     * tmp ids), each in its own savepoint: a table that cannot be used (missing, or without these
+     * columns) undoes only its own statements, so messages, keys, reactions and conversations are
+     * still pruned. A failure that ends the whole transaction is rethrown.
      */
     #pruneTablesOlderBuildsLack(now: number, cutoff: number): { removed: number; skipped: number } {
         const steps: Array<() => number> = [
@@ -1571,6 +1593,15 @@ export class RcsCacheStore {
                 this.#sqlite
                     .prepare(
                         "DELETE FROM rcs_attachment_parts WHERE provider_epoch IS NOT (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')"
+                    )
+                    .run().changes,
+            // Own reactor ids of conversations that are gone, or of another pairing.
+            () =>
+                this.#sqlite
+                    .prepare(
+                        `DELETE FROM rcs_self_reactors
+                         WHERE provider_epoch IS NOT (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')
+                            OR NOT EXISTS (SELECT 1 FROM rcs_conversations WHERE id = rcs_self_reactors.conv_id)`
                     )
                     .run().changes,
             // Short tmp ids follow the message rules: a future time is pulled back to now, then ids
@@ -1871,13 +1902,13 @@ export class RcsCacheStore {
             // only mean something within one pairing. The file swap below would drop them too, but
             // if that swap fails, this emptied file stays in use.
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
-            // Short tmp ids and attachment parts belong to the old pairing too. This build creates
-            // both tables at startup and in every replacement file, so a delete fails only on a
-            // damaged or tampered file. Each runs in a savepoint of its own, so such a table is
-            // skipped and counted instead of stopping the unpair, and the file swap below replaces
-            // both. A failure that ends the whole transaction is rethrown.
+            // Short tmp ids, attachment parts and own reactor ids belong to the old pairing too. This
+            // build creates those tables at startup and in every replacement file, so a delete fails
+            // only on a damaged or tampered file. Each runs in a savepoint of its own, so such a table
+            // is skipped and counted instead of stopping the unpair, and the file swap below replaces
+            // them. A failure that ends the whole transaction is rethrown.
             let optionalTablesSkipped = 0;
-            for (const table of ["rcs_outbound_tmp_ids", "rcs_attachment_parts"] as const) {
+            for (const table of ["rcs_outbound_tmp_ids", "rcs_attachment_parts", "rcs_self_reactors"] as const) {
                 try {
                     this.#sqlite.transaction(() => this.#sqlite.prepare(`DELETE FROM ${table}`).run())();
                 } catch (error) {
@@ -2206,6 +2237,73 @@ export class RcsCacheStore {
                     .run();
             }
         })();
+    }
+
+    // ---- own reactor id ----
+    //
+    // gator-rcs names every reactor by its raw participant id, never "me" (normalize.go reactionsOf),
+    // so a reaction of ours would relay as the peer's and the app would show it twice: its own copy
+    // and the "peer's". Our id in a conversation is learned from a reaction bbd sent there: when the
+    // next snapshot of that message adds (or drops) that emoji for exactly one participant, that
+    // participant is us. Two or more candidates teach nothing. A later lesson replaces an earlier one.
+
+    /** Record a reaction just handed to gator-rcs, before the call, so a fast snapshot still finds it. */
+    noteSentReaction(input: Omit<SentReaction, "atMs">): void {
+        const now = this.#now();
+        this.#sentReactions = this.#sentReactions.filter(r => now - r.atMs <= SENT_REACTION_WINDOW_MS);
+        this.#sentReactions.push({ ...input, emoji: normalizeEmoji(input.emoji), atMs: now });
+        if (this.#sentReactions.length > SENT_REACTION_LIMIT) this.#sentReactions.shift();
+    }
+
+    /**
+     * Learn our participant id from one message's reaction diff, using (and using up) the sent
+     * reactions it answers. Call before the diff's reactions are emitted, so the first one is right.
+     */
+    learnSelfReactor(
+        providerEpoch: string,
+        conversationId: string,
+        messageId: string,
+        diff: { added: readonly RcsSidecarReaction[]; removed: readonly RcsSidecarReaction[] }
+    ): void {
+        const now = this.#now();
+        for (const sent of [...this.#sentReactions]) {
+            if (
+                now - sent.atMs > SENT_REACTION_WINDOW_MS ||
+                sent.providerEpoch !== providerEpoch ||
+                sent.conversationId !== conversationId ||
+                sent.messageId !== messageId
+            ) {
+                continue;
+            }
+            const changed = sent.action === "add" ? diff.added : diff.removed;
+            const candidates = new Set(
+                changed.filter(r => normalizeEmoji(r.emoji) === sent.emoji).map(r => r.sender)
+            );
+            if (candidates.size === 0) continue;
+            this.#sentReactions = this.#sentReactions.filter(r => r !== sent);
+            const [participantId] = candidates;
+            if (candidates.size !== 1 || participantId === undefined || participantId === "me") continue;
+            this.#sqlite
+                .prepare(
+                    `INSERT INTO rcs_self_reactors (provider_epoch, conv_id, participant_id, learned_at_ms)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT (provider_epoch, conv_id)
+                     DO UPDATE SET participant_id = excluded.participant_id, learned_at_ms = excluded.learned_at_ms`
+                )
+                .run(providerEpoch, conversationId, participantId, now);
+        }
+    }
+
+    /** True when this reactor is the paired phone itself: "me", or our learned id in the conversation. */
+    isSelfReactor(providerEpoch: string, conversationId: string, sender: string): boolean {
+        if (sender === "me") return true;
+        const row = this.#sqlite
+            .prepare(
+                `SELECT participant_id AS participantId FROM rcs_self_reactors
+                 WHERE provider_epoch = ? AND conv_id = ?`
+            )
+            .get(providerEpoch, conversationId) as { participantId: unknown } | undefined;
+        return typeof row?.participantId === "string" && row.participantId === sender;
     }
 
     // ---- cursor ----

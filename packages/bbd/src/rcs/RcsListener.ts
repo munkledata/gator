@@ -1318,6 +1318,16 @@ export class RcsListener implements Service {
                     `removedCount=${retainedLogCount(removed.length)}`
             );
         }
+        if ((added.length || removed.length) && isRcsProviderEpoch(msg.providerEpoch)) {
+            try {
+                this.#deps.cache.learnSelfReactor(msg.providerEpoch, msg.conversationID, msg.messageID, {
+                    added,
+                    removed
+                });
+            } catch (e) {
+                this.#deps.logger.error(`rcs-listener: own reactor learn failed; ${formatSafeErrorMetadata(e)}`);
+            }
+        }
         for (const r of added) this.#emitReaction(msg, chat, r, false);
         for (const r of removed) this.#emitReaction(msg, chat, r, true);
         if (added.length > 0 || removed.length > 0) {
@@ -1335,11 +1345,12 @@ export class RcsListener implements Service {
      * reuse the SAME guid and the app's upsert flips `associatedMessageType` from "love" → "-love"
      * (its collapse-by-(target,sender,baseType) reducer then drops the badge). Self-detection is
      * best-effort: the sidecar carries a raw participant id for the reactor, so isFromMe is true only
-     * when it resolves to "me" — reactions I make on OTHER Google surfaces relay as from the peer.
+     * once bbd has learned our id in this conversation from a reaction it sent (until then, ours relay
+     * as the peer's).
      */
     #emitReaction(msg: RcsSidecarMessage, chat: ChatV1, reaction: RcsSidecarReaction, isRemoval: boolean): void {
         if (!isRcsProviderEpoch(msg.providerEpoch)) return;
-        const isFromMe = reaction.sender === "me";
+        const isFromMe = this.#isSelfReactor(msg, reaction.sender);
         const baseType = emojiToTapback(reaction.emoji);
         const senderKey = isFromMe ? "me" : reaction.sender.replace(/[^A-Za-z0-9]/g, "") || "peer";
         const reactionId = `reaction-${msg.messageID}-${senderKey}-${baseType}`;
@@ -1369,6 +1380,17 @@ export class RcsListener implements Service {
             chatGuid: chat.guid
         };
         this.#fanoutMessage("new-message", dto, { push: false });
+    }
+
+    /** Whether a reactor is us (see RcsCacheStore.isSelfReactor); a failed read counts as the peer. */
+    #isSelfReactor(msg: RcsSidecarMessage, sender: string): boolean {
+        if (sender === "me" || !isRcsProviderEpoch(msg.providerEpoch)) return sender === "me";
+        try {
+            return this.#deps.cache.isSelfReactor(msg.providerEpoch, msg.conversationID, sender);
+        } catch (e) {
+            this.#deps.logger.error(`rcs-listener: own reactor read failed; ${formatSafeErrorMetadata(e)}`);
+            return sender === "me";
+        }
     }
 
     /** Relay a sidecar `typing` line as the SAME `typing-indicator` event iMessage emits. */

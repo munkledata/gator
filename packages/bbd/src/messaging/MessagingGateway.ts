@@ -183,6 +183,17 @@ export interface MessagingGatewayDependencies {
      * when Google's copy had already taken the record, which then stays linked.
      */
     closeRcsSendRecord?: (tmpId: string) => boolean;
+    /**
+     * Record an RCS reaction about to be handed to gator-rcs, so the snapshot that shows it can teach
+     * bbd our own participant id (RcsCacheStore.noteSentReaction). Failures are ignored.
+     */
+    noteRcsSentReaction?: (input: {
+        providerEpoch: string;
+        conversationId: string;
+        messageId: string;
+        emoji: string;
+        action: "add" | "remove";
+    }) => void;
     /** Report a detached RCS media failure using the caller's temporary message identity. */
     onRcsSendError?: (
         tempGuid: string,
@@ -973,6 +984,17 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             const resolved = resolveOutboundReaction(input.reactionType, input.reactionEmoji);
             if (!resolved) return { kind: "unsupported", action: "send-reaction" };
             assertRcsDispatchReady(admission);
+            try {
+                deps.noteRcsSentReaction?.({
+                    providerEpoch: admission.providerEpoch,
+                    conversationId,
+                    messageId: messageIdentity.sourceId,
+                    emoji: resolved.emoji,
+                    action: resolved.action
+                });
+            } catch {
+                // Only the own-reactor lesson is lost; the reaction itself still sends.
+            }
             await admission.transport.sendReaction(
                 conversationId,
                 messageIdentity.sourceId,

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { createConsoleLogger } from "../src/core/logger";
 import { createMessagingGateway } from "../src/messaging/MessagingGateway";
 import { RcsSender, RcsSendError, type RcsSidecarSource } from "../src/rcs/RcsSender";
-import { rcsChatGuid } from "../src/rcs/rcsMapping";
+import { rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsMapping";
 import { parseRcsAttemptCorrelation, type RcsSendContent } from "../src/rcs/rcsAttemptCorrelation";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
@@ -479,6 +479,57 @@ function shortIdGateway(tmpIds: string[], mint: (input: { conversationId: string
     });
     return { gateway, minted };
 }
+
+test("an RCS reaction is noted for the own-reactor lesson before it reaches gator-rcs", async () => {
+    const order: string[] = [];
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
+        logger,
+        fetchImpl: (async (url: string | URL | Request) => {
+            order.push(`fetch ${new URL(String(url)).pathname}`);
+            return new Response(JSON.stringify({ ok: true, success: true }), {
+                status: 200,
+                headers: { "content-type": "application/json" }
+            });
+        }) as typeof fetch
+    });
+    let note: (input: unknown) => void = input => order.push(`note ${JSON.stringify(input)}`);
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage transport");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH,
+        mediaDispatchGate: { acquire: () => () => undefined },
+        noteRcsSentReaction: input => note(input)
+    });
+    const react = (reactionType: string) =>
+        gateway.sendReaction({
+            chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+            messageGuid: rcsMessageGuid("message-a", PROVIDER_EPOCH),
+            reactionType
+        });
+
+    assert.equal((await react("-like")).kind, "performed");
+    assert.deepEqual(order, [
+        `note ${JSON.stringify({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conversation-a",
+            messageId: "message-a",
+            emoji: "👍",
+            action: "remove"
+        })}`,
+        "fetch /send-reaction"
+    ]);
+
+    note = () => {
+        throw new Error("cache unavailable");
+    };
+    assert.equal((await react("love")).kind, "performed", "a failing note never blocks the reaction");
+    assert.equal(order.at(-1), "fetch /send-reaction");
+});
 
 test("an RCS text send carries the cache's short tmp id, or its envelope when none is minted", async () => {
     const tmpIds: string[] = [];

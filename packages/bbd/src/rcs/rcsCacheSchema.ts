@@ -227,6 +227,18 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
                  provider_epoch TEXT    NOT NULL,
                  first_seen     INTEGER NOT NULL,
                  PRIMARY KEY (message_id, media_id)
+             );
+             -- Which raw participant id is the paired phone's own in each conversation. gator-rcs
+             -- names every reactor by participant id, never "me", so bbd learns ours from a reaction
+             -- it sent (RcsCacheStore.learnSelfReactor). Reads name the pairing of the frame being
+             -- relayed, and retention drops other pairings' rows. An older Gator ignores this
+             -- table; its unpair or re-pair file swap drops it, and this build recreates it empty.
+             CREATE TABLE IF NOT EXISTS rcs_self_reactors (
+                 provider_epoch TEXT    NOT NULL,
+                 conv_id        TEXT    NOT NULL,
+                 participant_id TEXT    NOT NULL,
+                 learned_at_ms  INTEGER NOT NULL,
+                 PRIMARY KEY (provider_epoch, conv_id)
              );`
     );
     ensureExactRcsIndexes(sqlite);

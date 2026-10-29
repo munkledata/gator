@@ -77,7 +77,8 @@ export interface ChatBackReader {
  * The narrow cache slice RCS sends need: `new-chat` persists a freshly created conversation, and
  * every send may mint a short Google-shaped tmpID with a record of what it carries
  * (RcsCacheStore.mintOutboundTmpId), which a file send opens at its hand-off and any failed send
- * closes. All three are required, so a cache wrapper without them does not compile.
+ * closes. It also notes each reaction sent, to learn our own reactor id. All are required, so a
+ * cache wrapper without them does not compile.
  */
 export interface RcsChatCache {
     upsertConversation(conv: RcsSidecarConversation): void;
@@ -90,6 +91,14 @@ export interface RcsChatCache {
     openOutboundSendRecord(tmpId: string): void;
     /** True when Google's copy had already taken the record. */
     closeOutboundSendRecord(tmpId: string): boolean;
+    /** Record a reaction about to be sent, to learn our own reactor id from its snapshot. */
+    noteSentReaction(input: {
+        providerEpoch: string;
+        conversationId: string;
+        messageId: string;
+        emoji: string;
+        action: "add" | "remove";
+    }): void;
 }
 
 export interface ActionOperationDeps {
@@ -265,6 +274,7 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         mintRcsShortTmpId: input => deps.rcsCache?.mintOutboundTmpId(input),
         openRcsSendRecord: tmpId => deps.rcsCache?.openOutboundSendRecord(tmpId),
         closeRcsSendRecord: tmpId => deps.rcsCache?.closeOutboundSendRecord(tmpId) ?? false,
+        noteRcsSentReaction: input => deps.rcsCache?.noteSentReaction(input),
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });
