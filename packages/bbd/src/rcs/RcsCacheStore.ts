@@ -30,7 +30,10 @@ import {
     isRcsShortTmpId,
     mintRcsShortTmpId,
     parseRcsAttemptCorrelation,
-    type RcsAttemptCorrelation
+    rcsContentKey,
+    rcsMediaKind,
+    type RcsAttemptCorrelation,
+    type RcsSendContent
 } from "./rcsAttemptCorrelation";
 import { openOwnerOnlySqlite, type OwnerOnlySqliteHandle } from "../data/config-db/ownerOnlySqlite";
 import { fsyncOwnerOnlyDirectory, removeOwnerOnlyFile, renameOwnerOnlyFile } from "../core/ownerOnlyFs";
@@ -326,6 +329,24 @@ function refinesStoredCorrelation(stored: string, incoming: string): boolean {
 
 /** Tries before minting gives up; a 12-digit collision is already vanishingly rare. */
 const OUTBOUND_TMP_ID_MINT_TRIES = 3;
+
+/**
+ * The send-link columns of a new rcs_outbound_tmp_ids row (see RcsCacheStore.mintOutboundTmpId): a
+ * text's record opens when it is minted, a file's stays pending until its hand-off, and a row
+ * without content has none, like the rows Gator 2.0.36 writes.
+ */
+function sendRecordColumns(content: RcsSendContent | undefined, mintedAtMs: number) {
+    if (content === undefined) return { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null };
+    if (content.mimeType === undefined) {
+        return { contentKey: rcsContentKey(content.text), mediaKind: "", linkState: "open", handedAtMs: mintedAtMs };
+    }
+    return {
+        contentKey: rcsContentKey(content.text),
+        mediaKind: rcsMediaKind(content.mimeType),
+        linkState: "pending",
+        handedAtMs: null
+    };
+}
 
 function stringOrUndefined(value: unknown): string | undefined {
     if (typeof value !== "string") return undefined;
@@ -659,6 +680,8 @@ export class RcsCacheStore {
      * read by the own-frame diagnostic's `fallbacks=` and the health detail.
      */
     #shortTmpIdFallbacks = 0;
+    /** RCS sends since start whose record could not be opened or closed (see openOutboundSendRecord). */
+    #sendRecordFailures = 0;
 
     constructor(dbPath: string, options: RcsCacheStoreOptions = {}) {
         this.#now = options.now ?? Date.now;
@@ -1146,9 +1169,16 @@ export class RcsCacheStore {
      * for, bound to this pairing and conversation. Returns undefined (send the envelope itself)
      * when the cache is not bound to `providerEpoch`, the input is not an attempt envelope (one that
      * names an attempt id), or the write fails.
+     *
+     * The row is also the send's record for linking Google's copy of the message, which never
+     * carries our tmpID: a fingerprint of `content`'s text and, for a file, its broad kind. A text is
+     * minted immediately before it is handed to gator-rcs, so its record opens at once. A file is
+     * minted before its bytes are read, so its record stays pending until openOutboundSendRecord.
+     * Without `content` the row is written as Gator 2.0.36 wrote it: no state, never linked by
+     * content.
      */
     mintOutboundTmpId(
-        input: { providerEpoch: string; conversationId: string; correlation: string },
+        input: { providerEpoch: string; conversationId: string; correlation: string; content?: RcsSendContent },
         mint: () => string = mintRcsShortTmpId
     ): string | undefined {
         if (
@@ -1167,10 +1197,12 @@ export class RcsCacheStore {
                 if (boundEpoch !== input.providerEpoch) return undefined;
                 const insert = this.#sqlite.prepare(
                     `INSERT OR IGNORE INTO rcs_outbound_tmp_ids
-                         (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
-                     VALUES (?, ?, ?, ?, ?)`
+                         (tmp_id, provider_epoch, conv_id, correlation, created_at_ms,
+                          content_key, media_kind, link_state, handed_at_ms)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
                 );
                 const createdAt = this.#retentionNow();
+                const record = sendRecordColumns(input.content, createdAt);
                 for (let attempt = 0; attempt < OUTBOUND_TMP_ID_MINT_TRIES; attempt++) {
                     const tmpId = mint();
                     if (!isRcsShortTmpId(tmpId)) {
@@ -1182,7 +1214,11 @@ export class RcsCacheStore {
                         input.providerEpoch,
                         input.conversationId,
                         input.correlation,
-                        createdAt
+                        createdAt,
+                        record.contentKey,
+                        record.mediaKind,
+                        record.linkState,
+                        record.handedAtMs
                     ).changes;
                     if (added === 1) return tmpId;
                 }
@@ -1195,6 +1231,52 @@ export class RcsCacheStore {
             this.#shortTmpIdFallbacks += 1;
             return undefined;
         }
+    }
+
+    /**
+     * Open a file send's record when the file is handed to gator-rcs, so Google's copy may link to it
+     * from then on. Only a pending record opens, once. Fail-soft: a failure is counted (see
+     * unrecordedSends) and never fails the send.
+     */
+    openOutboundSendRecord(tmpId: string): void {
+        if (!isRcsShortTmpId(tmpId)) return;
+        try {
+            this.#sqlite
+                .prepare(
+                    `UPDATE rcs_outbound_tmp_ids SET link_state = 'open', handed_at_ms = ?
+                     WHERE tmp_id = ? AND link_state = 'pending'`
+                )
+                .run(this.#retentionNow(), tmpId);
+        } catch {
+            this.#sendRecordFailures += 1;
+        }
+    }
+
+    /**
+     * Close the record of a send whose call to gator-rcs failed in any way, an unknown result such
+     * as a 504 included, so no later copy links to a send the app shows as failed. A record a copy
+     * already took stays linked. Fail-soft, like openOutboundSendRecord.
+     */
+    closeOutboundSendRecord(tmpId: string): void {
+        if (!isRcsShortTmpId(tmpId)) return;
+        try {
+            this.#sqlite
+                .prepare(
+                    `UPDATE rcs_outbound_tmp_ids SET link_state = 'closed'
+                     WHERE tmp_id = ? AND link_state IN ('pending', 'open')`
+                )
+                .run(tmpId);
+        } catch {
+            this.#sendRecordFailures += 1;
+        }
+    }
+
+    /**
+     * RCS sends since start that could not be recorded for linking Google's copy: those whose short
+     * tmp id could not be kept, and those whose record could not be opened or closed.
+     */
+    get unrecordedSends(): number {
+        return this.#shortTmpIdFallbacks + this.#sendRecordFailures;
     }
 
     /** RCS sends since start that got a short tmp id (for the own-frame diagnostic's `minted=`). */

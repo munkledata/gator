@@ -1,11 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
     createRcsAttemptCorrelation,
     exactRcsAttemptCorrelation,
     isRcsShortTmpId,
     mintRcsShortTmpId,
     parseRcsAttemptCorrelation,
+    rcsContentKey,
+    rcsMediaKind,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX
 } from "../src/rcs/rcsAttemptCorrelation";
 
@@ -110,3 +113,40 @@ test("a short tmp id is never read as a legacy temp id; the cache resolves it", 
     });
 });
 
+
+test("a send's words are fingerprinted after tidying, so the same words written differently match", () => {
+    const key = rcsContentKey("See you at the cafe at noon");
+    assert.equal(key, createHash("sha256").update("See you at the cafe at noon", "utf8").digest("hex"));
+    for (const same of [
+        "  See you at the cafe at noon  ",
+        "See you at the cafe at noon\n",
+        "See you\r\nat the cafe\tat  noon",
+        "See you\nat the cafe\nat noon"
+    ]) {
+        assert.equal(rcsContentKey(same), key, JSON.stringify(same));
+    }
+    // One composed accent and the same accent written as a letter plus a combining mark.
+    assert.equal(rcsContentKey("caf\u00e9"), rcsContentKey("cafe\u0301"));
+    for (const different of ["See you at the cafe at one", "see you at the cafe at noon", "Seeyou at the cafe at noon"]) {
+        assert.notEqual(rcsContentKey(different), key, different);
+    }
+    assert.equal(rcsContentKey(" \r\n "), rcsContentKey(""), "white space alone is no text");
+    assert.match(key, /^[0-9a-f]{64}$/, "a fingerprint only, never the words");
+});
+
+test("a file's kind is only its broad type, whatever the exact type", () => {
+    for (const [mimeType, kind] of [
+        ["image/jpeg", "image"],
+        ["IMAGE/HEIC", "image"],
+        ["image/gif", "image"],
+        ["video/mp4", "video"],
+        ["video/quicktime", "video"],
+        ["audio/mp4", "audio"],
+        ["application/pdf", "other"],
+        ["text/vcard", "other"],
+        ["application/octet-stream", "other"],
+        ["", "other"]
+    ] as const) {
+        assert.equal(rcsMediaKind(mimeType), kind, mimeType);
+    }
+});

@@ -7,7 +7,12 @@ import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { RcsCacheStore, reportSkippedClearTables, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
-import { createRcsAttemptCorrelation, isRcsShortTmpId } from "../src/rcs/rcsAttemptCorrelation";
+import {
+    createRcsAttemptCorrelation,
+    isRcsShortTmpId,
+    rcsContentKey,
+    type RcsSendContent
+} from "../src/rcs/rcsAttemptCorrelation";
 import {
     rcsAttachmentsTable,
     rcsConversationsTable,
@@ -3555,6 +3560,18 @@ test("replaceReactions refuses a message id that isRcsSourceId refuses and delet
 // ---- short tmp ids (Google's own `tmp_` shape) minted for this server's sends ----
 
 const SHORT_ATTEMPT = "33333333-3333-4333-8333-333333333333";
+/** rcs_outbound_tmp_ids as [name, type, pk]: Gator 2.0.31's five columns, then the four send-link ones. */
+const SHORT_TMP_ID_COLUMNS = [
+    ["tmp_id", "TEXT", 1],
+    ["provider_epoch", "TEXT", 0],
+    ["conv_id", "TEXT", 0],
+    ["correlation", "TEXT", 0],
+    ["created_at_ms", "INTEGER", 0],
+    ["content_key", "TEXT", 0],
+    ["media_kind", "TEXT", 0],
+    ["link_state", "TEXT", 0],
+    ["handed_at_ms", "INTEGER", 0]
+];
 
 function withBoundStore(
     fn: (store: RcsCacheStore, dbPath: string) => void,
@@ -3913,13 +3930,7 @@ test("rcs.db gets the short tmp id table and its index, in a new file and in an 
                     (raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string; type: string; pk: number }>).map(
                         column => [column.name, column.type, column.pk]
                     ),
-                    [
-                        ["tmp_id", "TEXT", 1],
-                        ["provider_epoch", "TEXT", 0],
-                        ["conv_id", "TEXT", 0],
-                        ["correlation", "TEXT", 0],
-                        ["created_at_ms", "INTEGER", 0]
-                    ],
+                    SHORT_TMP_ID_COLUMNS,
                     path.basename(dbPath)
                 );
                 assert.equal(
@@ -4942,5 +4953,237 @@ test("a later frame without IsMe still has its short tmp id looked up and its ph
         assert.equal(result.changed, true, "learning the attempt is a change the app hears about");
         assert.equal(store.getOutboundAttempt("own2", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
         assert.equal(store.getMessage("own2")?.senderIsMe, true);
+    });
+});
+
+// ---- send records: what each send carried, for linking Google's copy of the message ----
+
+/** The send-link columns of one rcs_outbound_tmp_ids row, read straight from the file. */
+function sendRecordRow(dbPath: string, tmpId: string | undefined): Record<string, unknown> | undefined {
+    const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+        return raw
+            .prepare(
+                `SELECT content_key AS contentKey, media_kind AS mediaKind, link_state AS linkState,
+                        handed_at_ms AS handedAtMs
+                 FROM rcs_outbound_tmp_ids WHERE tmp_id = ?`
+            )
+            .get(tmpId) as Record<string, unknown> | undefined;
+    } finally {
+        raw.close();
+    }
+}
+
+/** Mint a short tmp id in conv1 of the bound pairing, recording `content` when given. */
+function mintSend(store: RcsCacheStore, content?: RcsSendContent, tempGuid = "temp-record"): string {
+    const tmpId = store.mintOutboundTmpId({
+        providerEpoch: PROVIDER_EPOCH,
+        conversationId: "conv1",
+        correlation: createRcsAttemptCorrelation(tempGuid, SHORT_ATTEMPT, 1).wireTmpId,
+        ...(content === undefined ? {} : { content })
+    });
+    assert.ok(isRcsShortTmpId(tmpId));
+    return tmpId;
+}
+
+test("an rcs.db an older Gator wrote gets the send-link columns once, keeps its rows, and stays usable by that Gator", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-send-link-schema-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const correlation = createRcsAttemptCorrelation("temp-older-build", SHORT_ATTEMPT, 1).wireTmpId;
+    const columnsOnDisk = (): unknown => {
+        const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+        try {
+            return (
+                raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string; type: string; pk: number }>
+            ).map(column => [column.name, column.type, column.pk]);
+        } finally {
+            raw.close();
+        }
+    };
+    try {
+        // The table as Gator 2.0.31 to 2.0.37 create it, holding a row one of them wrote.
+        const legacy = new Database(dbPath);
+        legacy.exec(
+            `CREATE TABLE rcs_outbound_tmp_ids (
+                 tmp_id         TEXT PRIMARY KEY,
+                 provider_epoch TEXT    NOT NULL,
+                 conv_id        TEXT    NOT NULL,
+                 correlation    TEXT    NOT NULL,
+                 created_at_ms  INTEGER NOT NULL
+             );
+             CREATE INDEX idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);`
+        );
+        legacy
+            .prepare(
+                `INSERT INTO rcs_outbound_tmp_ids (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
+                 VALUES ('tmp_000000000036', ?, 'conv1', ?, 36)`
+            )
+            .run(PROVIDER_EPOCH, correlation);
+        legacy.close();
+
+        new RcsCacheStore(dbPath).close();
+        assert.deepEqual(columnsOnDisk(), SHORT_TMP_ID_COLUMNS);
+        const store = new RcsCacheStore(dbPath);
+        try {
+            assert.deepEqual(columnsOnDisk(), SHORT_TMP_ID_COLUMNS, "reopening adds nothing");
+            assert.deepEqual(
+                sendRecordRow(dbPath, "tmp_000000000036"),
+                { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null },
+                "the older build's row has no state"
+            );
+            // Opening and closing never give it one.
+            store.openOutboundSendRecord("tmp_000000000036");
+            store.closeOutboundSendRecord("tmp_000000000036");
+            assert.equal(sendRecordRow(dbPath, "tmp_000000000036")?.linkState, null);
+            assert.equal(store.unrecordedSends, 0);
+        } finally {
+            store.close();
+        }
+        const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+        try {
+            assert.deepEqual(
+                raw
+                    .prepare("SELECT tmp_id, provider_epoch, conv_id, correlation, created_at_ms FROM rcs_outbound_tmp_ids")
+                    .all(),
+                [
+                    {
+                        tmp_id: "tmp_000000000036",
+                        provider_epoch: PROVIDER_EPOCH,
+                        conv_id: "conv1",
+                        correlation,
+                        created_at_ms: 36
+                    }
+                ]
+            );
+        } finally {
+            raw.close();
+        }
+        assertOlderBuildsCanOpen(dbPath);
+        // An older Gator inserts by column name, so it still writes its rows after a rollback.
+        assertRollbackTargetsCanUseTheirTables(dbPath);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a send's record keeps a fingerprint of its words, never the words; a text opens when minted, a file at its hand-off", () => {
+    let now = 50_000;
+    withBoundStore(
+        (store, dbPath) => {
+            const text = mintSend(store, { text: "  Lunch at noon?\r\n" });
+            const picture = mintSend(store, { text: "PRIVATE caption", mimeType: "image/heic" });
+            const bare = mintSend(store);
+            assert.deepEqual(sendRecordRow(dbPath, text), {
+                contentKey: rcsContentKey("Lunch at noon?"),
+                mediaKind: "",
+                linkState: "open",
+                handedAtMs: 50_000
+            });
+            assert.deepEqual(sendRecordRow(dbPath, picture), {
+                contentKey: rcsContentKey("PRIVATE caption"),
+                mediaKind: "image",
+                linkState: "pending",
+                handedAtMs: null
+            });
+            assert.deepEqual(
+                sendRecordRow(dbPath, bare),
+                { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null },
+                "without content, a row as Gator 2.0.36 wrote it"
+            );
+            const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                const stored = JSON.stringify(raw.prepare("SELECT * FROM rcs_outbound_tmp_ids").all());
+                for (const words of ["Lunch", "noon", "PRIVATE", "caption"]) {
+                    assert.equal(stored.includes(words), false, `the table never holds "${words}"`);
+                }
+            } finally {
+                raw.close();
+            }
+
+            now = 51_000;
+            store.openOutboundSendRecord(picture);
+            assert.deepEqual(sendRecordRow(dbPath, picture), {
+                contentKey: rcsContentKey("PRIVATE caption"),
+                mediaKind: "image",
+                linkState: "open",
+                handedAtMs: 51_000
+            });
+            now = 52_000;
+            store.openOutboundSendRecord(picture);
+            store.openOutboundSendRecord(text);
+            store.openOutboundSendRecord(bare);
+            assert.equal(sendRecordRow(dbPath, picture)?.handedAtMs, 51_000, "a record opens once");
+            assert.equal(sendRecordRow(dbPath, text)?.handedAtMs, 50_000, "a text is never opened again");
+            assert.equal(sendRecordRow(dbPath, bare)?.linkState, null);
+        },
+        { now: () => now }
+    );
+});
+
+test("closing a failed send's record is final, and never changes a record a copy took", () => {
+    withBoundStore((store, dbPath) => {
+        const text = mintSend(store, { text: "a" });
+        const refused = mintSend(store, { text: "", mimeType: "video/mp4" });
+        const handedOver = mintSend(store, { text: "", mimeType: "image/png" });
+        const taken = mintSend(store, { text: "b" });
+        store.openOutboundSendRecord(handedOver);
+        const handedAt = sendRecordRow(dbPath, handedOver)?.handedAtMs;
+        // A copy took this one (the message write does that; see the linking tests below).
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare("UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ?").run(taken);
+        } finally {
+            raw.close();
+        }
+
+        for (const tmpId of [text, refused, handedOver, taken]) store.closeOutboundSendRecord(tmpId);
+        assert.equal(sendRecordRow(dbPath, text)?.linkState, "closed");
+        assert.equal(sendRecordRow(dbPath, refused)?.linkState, "closed", "a file that failed before its hand-off");
+        assert.equal(sendRecordRow(dbPath, handedOver)?.linkState, "closed");
+        assert.equal(sendRecordRow(dbPath, handedOver)?.handedAtMs, handedAt);
+        assert.equal(sendRecordRow(dbPath, taken)?.linkState, "linked", "a record a copy took stays linked");
+
+        store.openOutboundSendRecord(refused);
+        assert.equal(sendRecordRow(dbPath, refused)?.linkState, "closed", "a closed record never opens");
+        assert.equal(store.unrecordedSends, 0);
+    });
+});
+
+test("a send whose record cannot be kept, opened or closed is counted as unrecorded, and never fails", () => {
+    withBoundStore((store, dbPath) => {
+        assert.equal(store.unrecordedSends, 0);
+        const picture = mintSend(store, { text: "", mimeType: "image/png" });
+        // A send whose short tmp id could not be kept is not recorded either.
+        assert.equal(
+            store.mintOutboundTmpId(
+                {
+                    providerEpoch: PROVIDER_EPOCH,
+                    conversationId: "conv1",
+                    correlation: createRcsAttemptCorrelation("temp-unkept", SHORT_ATTEMPT, 1).wireTmpId,
+                    content: { text: "hi" }
+                },
+                () => "not-a-tmp-id"
+            ),
+            undefined
+        );
+        assert.equal(store.unrecordedSends, 1);
+        const raw = new Database(dbPath);
+        try {
+            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
+        } finally {
+            raw.close();
+        }
+        assert.doesNotThrow(() => store.openOutboundSendRecord(picture));
+        assert.doesNotThrow(() => store.closeOutboundSendRecord(picture));
+        assert.equal(store.unrecordedSends, 3);
+        // Ids that are not short tmp ids are never looked at, so never counted.
+        store.openOutboundSendRecord("not-a-tmp-id");
+        store.closeOutboundSendRecord("");
+        assert.equal(store.unrecordedSends, 3);
+        assert.equal(
+            store.health().detail,
+            "RCS cache database is open; 1 RCS send used the long tmp id because no short one could be kept",
+            "the health detail still counts only the sends that used the long tmp id"
+        );
     });
 });

@@ -4,7 +4,7 @@ import { createConsoleLogger } from "../src/core/logger";
 import { createMessagingGateway } from "../src/messaging/MessagingGateway";
 import { RcsSender, RcsSendError, type RcsSidecarSource } from "../src/rcs/RcsSender";
 import { rcsChatGuid } from "../src/rcs/rcsMapping";
-import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import { parseRcsAttemptCorrelation, type RcsSendContent } from "../src/rcs/rcsAttemptCorrelation";
 
 const logger = createConsoleLogger("messaging-gateway-test", { level: "fatal" });
 const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
@@ -544,3 +544,230 @@ test("an RCS picture send carries the cache's short tmp id", async () => {
     assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-picture");
 });
 
+
+// ---- send records: what each send carries, for linking Google's copy of the message ----
+
+/**
+ * A gateway whose cache logs each mint, open and close in one list with the sidecar requests, so a
+ * test can see which comes first. `reply` answers each request (by path) with an HTTP status.
+ */
+function recordingGateway(
+    reply: (path: string) => number = () => 200,
+    extra: Partial<Parameters<typeof createMessagingGateway>[0]> = {}
+) {
+    const events: string[] = [];
+    const minted: Array<{ conversationId: string; content: RcsSendContent }> = [];
+    let next = 0;
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(String(url)).pathname;
+        const body = JSON.parse(String(init?.body)) as { tmpID?: string };
+        events.push(body.tmpID === undefined ? path : `${path} ${body.tmpID}`);
+        const status = reply(path);
+        if (path === "/conversations") {
+            return new Response(
+                JSON.stringify({
+                    conversationID: "conv-new",
+                    type: "RCS",
+                    name: "",
+                    participants: ["+15555550100"],
+                    isGroup: false,
+                    lastMessageSnippet: "",
+                    lastMessageTimestampMs: 0,
+                    unread: false,
+                    providerEpoch: PROVIDER_EPOCH
+                }),
+                { status }
+            );
+        }
+        return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }), { status });
+    }) as typeof fetch;
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
+        logger,
+        fetchImpl
+    });
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage transport");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH,
+        mediaDispatchGate: { acquire: () => () => undefined },
+        mintRcsShortTmpId: input => {
+            next += 1;
+            const tmpId = `tmp_${String(next).padStart(12, "0")}`;
+            minted.push({ conversationId: input.conversationId, content: input.content });
+            events.push(`mint ${tmpId}`);
+            return tmpId;
+        },
+        openRcsSendRecord: tmpId => events.push(`open ${tmpId}`),
+        closeRcsSendRecord: tmpId => events.push(`close ${tmpId}`),
+        ...extra
+    });
+    return { gateway, events, minted };
+}
+
+const T1 = "tmp_000000000001";
+const T2 = "tmp_000000000002";
+
+test("an RCS text send records its words, open from the mint just before its hand-off, and a failed send closes it", async () => {
+    let status = 200;
+    const { gateway, events, minted } = recordingGateway(() => status);
+    const send = async (): Promise<void> => {
+        const admission = gateway.admitTextSend({
+            chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+            text: "Lunch at noon?",
+            tempGuid: "temp-text",
+            clientAttemptGeneration: 1
+        });
+        assert.equal(admission.kind, "ready");
+        if (admission.kind === "ready") await admission.dispatch();
+    };
+
+    await send();
+    assert.deepEqual(events, [`mint ${T1}`, `/send ${T1}`], "a text's record opens when it is minted");
+    assert.deepEqual(minted[0], { conversationId: "conversation-a", content: { text: "Lunch at noon?" } });
+
+    status = 500;
+    await assert.rejects(send());
+    assert.deepEqual(events.slice(2), [`mint ${T2}`, `/send ${T2}`, `close ${T2}`]);
+});
+
+test("the first text of a new RCS chat records its words, and a failed send closes its record", async () => {
+    let sendStatus = 200;
+    let lookupStatus = 200;
+    const { gateway, events, minted } = recordingGateway(path => (path === "/send" ? sendStatus : lookupStatus));
+    const create = async (): Promise<void> => {
+        const admission = gateway.admitNewChat({
+            addresses: ["+15555550100"],
+            message: "hello there",
+            service: "RCS",
+            providerEpoch: PROVIDER_EPOCH,
+            tempGuid: "temp-new-chat",
+            clientAttemptGeneration: 1
+        });
+        assert.equal(admission.kind, "ready");
+        if (admission.kind === "ready") await admission.dispatch();
+    };
+
+    await create();
+    assert.deepEqual(events, ["/conversations", `mint ${T1}`, `/send ${T1}`]);
+    assert.deepEqual(minted[0], { conversationId: "conv-new", content: { text: "hello there" } });
+
+    sendStatus = 500;
+    await assert.rejects(create());
+    assert.deepEqual(events.slice(3), ["/conversations", `mint ${T2}`, `/send ${T2}`, `close ${T2}`]);
+
+    lookupStatus = 500;
+    await assert.rejects(create());
+    assert.deepEqual(events.slice(7), ["/conversations"], "no conversation, no send, nothing recorded");
+});
+
+test("a JSON RCS file send records its caption and kind, opens only at its hand-off, and a failed send closes it", async () => {
+    let status = 200;
+    let busy = false;
+    const { gateway, events, minted } = recordingGateway(() => status, {
+        mediaDispatchGate: {
+            acquire: () => {
+                if (busy) throw new Error("rcs_dispatch_busy");
+                return () => undefined;
+            }
+        }
+    });
+    const send = async (): Promise<void> => {
+        const admission = gateway.admitAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
+        assert.equal(admission.kind, "ready");
+        if (admission.kind === "ready") {
+            // The JSON route names the caption `subject`.
+            await admission.dispatch({ name: "photo.jpg", dataBase64: "QQ==", subject: "caption" });
+        }
+    };
+
+    await send();
+    assert.deepEqual(events, [`mint ${T1}`, `open ${T1}`, `/send-media ${T1}`]);
+    assert.deepEqual(minted[0], {
+        conversationId: "conversation-a",
+        content: { text: "caption", mimeType: "image/jpeg" }
+    });
+
+    busy = true;
+    await assert.rejects(send(), /rcs_dispatch_busy/);
+    assert.deepEqual(events.slice(3), [`mint ${T2}`, `close ${T2}`], "refused as busy, so it never opened");
+
+    busy = false;
+    status = 500;
+    await assert.rejects(send());
+    assert.deepEqual(events.slice(5), [
+        "mint tmp_000000000003",
+        "open tmp_000000000003",
+        "/send-media tmp_000000000003",
+        "close tmp_000000000003"
+    ]);
+});
+
+test("a streamed RCS upload records its text and declared type, and opens only once its file has been read", async () => {
+    const { gateway, events, minted } = recordingGateway();
+    let releaseFile!: (data: string) => void;
+    const fileRead = new Promise<string>(resolve => {
+        releaseFile = resolve;
+    });
+    const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
+    assert.equal(admission.kind === "ready" ? admission.transport : "", "rcs");
+    if (admission.kind !== "ready" || admission.transport !== "rcs") return;
+
+    const attempt = admission.dispatch({
+        name: "clip.mov",
+        mimeType: "video/quicktime",
+        encodedBytes: 4,
+        loadDataBase64: () => fileRead
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(events, [`mint ${T1}`], "minted before the file is read, but not open yet");
+    releaseFile("QQ==");
+    await attempt.outcome;
+    await attempt.preparation;
+    assert.deepEqual(events, [`mint ${T1}`, `open ${T1}`, `/send-media ${T1}`]);
+    assert.deepEqual(minted[0], { conversationId: "conversation-a", content: { text: "", mimeType: "video/quicktime" } });
+});
+
+test("a file sent in the background closes its record when the hand-off fails, before the app hears of it", async () => {
+    const reported: string[] = [];
+    const { gateway, events } = recordingGateway(() => 500, {
+        onRcsSendError: tempGuid => {
+            events.push(`send-error ${tempGuid}`);
+            reported.push(tempGuid);
+        }
+    });
+    const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
+    if (admission.kind !== "ready" || admission.transport !== "rcs") throw new Error("expected an RCS admission");
+    const settlementOwner = {
+        attemptGuid: "88888888-8888-4888-8888-888888888888",
+        retainRejection: () => undefined,
+        retainSuccessFor: () => undefined,
+        deferSettlement: () => ({
+            confirmSuccess: () => undefined,
+            provenNotDispatched: () => undefined,
+            retainOutcomeUnknown: () => undefined
+        })
+    };
+    const attempt = admission.dispatch(
+        {
+            name: "photo.png",
+            mimeType: "image/png",
+            encodedBytes: 4,
+            text: "see this",
+            tempGuid: "temp-background",
+            clientAttemptGeneration: 2,
+            loadDataBase64: async () => "QQ=="
+        },
+        settlementOwner
+    );
+    // The app is answered once the file is handed over; the send itself fails afterwards.
+    assert.equal((await attempt.outcome).guid, "temp-background");
+    for (let turn = 0; turn < 50 && reported.length === 0; turn++) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.deepEqual(events, [`mint ${T1}`, `open ${T1}`, `/send-media ${T1}`, `close ${T1}`, "send-error temp-background"]);
+});

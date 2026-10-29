@@ -113,7 +113,8 @@ export function enableWalMode(sqlite: Database.Database): void {
  * 1. CREATE TABLE IF NOT EXISTS for every table (and the short tmp id table's own index).
  * 2. ensureExactRcsIndexes creates each missing index and rebuilds one whose definition is wrong.
  * 3. Older files get the cached_at_ms columns (existing rows are stamped with the time
- *    retentionNow returns) and the two outbound-correlation columns.
+ *    retentionNow returns), the two outbound-correlation columns and the four send-link columns
+ *    of rcs_outbound_tmp_ids.
  * 4. seedForwardState keeps the two rows older builds read ('generation', replaced when missing or
  *    unusable, and 'seq', added when missing) and seeds the watermarks once, behind the 'seeded'
  *    marker.
@@ -190,13 +191,25 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
              -- unpair: an older Gator ignores this table and its index and never deletes or prunes
              -- these rows in place, though its successful unpair or re-pair file swap drops the whole
              -- table, which this build then recreates empty. Gator 2.0.31 and later create this index
-             -- at startup and write these five columns, so keep them for rollback.
+             -- at startup and write the first five columns, so keep them for rollback.
+             -- Google does not echo the short tmp id, so each row also records what its send carried,
+             -- for linking Google's copy of the message to the send (RcsCacheStore.mintOutboundTmpId):
+             -- content_key, a SHA-256 fingerprint of the tidied text (never the text itself);
+             -- media_kind, '' for a text or the file's broad kind; link_state ('pending' until a file
+             -- is handed to gator-rcs, 'open' from the hand-off, 'linked' once a copy took it, 'closed'
+             -- when the send failed); and handed_at_ms, the server time of the hand-off. Older builds
+             -- insert by column name and never write these four, so their rows have no state and never
+             -- link by content. addSendLinkColumns adds them to a file that lacks them.
              CREATE TABLE IF NOT EXISTS rcs_outbound_tmp_ids (
                  tmp_id         TEXT PRIMARY KEY,
                  provider_epoch TEXT    NOT NULL,
                  conv_id        TEXT    NOT NULL,
                  correlation    TEXT    NOT NULL,
-                 created_at_ms  INTEGER NOT NULL
+                 created_at_ms  INTEGER NOT NULL,
+                 content_key    TEXT,
+                 media_kind     TEXT,
+                 link_state     TEXT,
+                 handed_at_ms   INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);
              -- Which part of a message (Google's ActionMessageID) each stored media id belonged to,
@@ -221,6 +234,7 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
     ensureRetentionColumn(sqlite, "rcs_conversations", migratedAt);
     ensureRetentionColumn(sqlite, "rcs_messages", migratedAt);
     ensureOutboundCorrelationColumns(sqlite);
+    addSendLinkColumns(sqlite);
     seedForwardState(sqlite);
     resetLegacyUnfinishedWalks(sqlite);
 }
@@ -398,6 +412,20 @@ function ensureOutboundCorrelationColumns(sqlite: Database.Database): void {
     }
     if (!names.has("outbound_correlation_phone_id")) {
         sqlite.exec("ALTER TABLE rcs_messages ADD COLUMN outbound_correlation_phone_id TEXT");
+    }
+}
+
+/** The four columns rcs_outbound_tmp_ids keeps for linking a send to its copy (see its CREATE TABLE). */
+function addSendLinkColumns(sqlite: Database.Database): void {
+    const columns = sqlite.pragma("table_info(rcs_outbound_tmp_ids)") as { name: string }[];
+    const names = new Set(columns.map(column => column.name));
+    for (const [name, type] of [
+        ["content_key", "TEXT"],
+        ["media_kind", "TEXT"],
+        ["link_state", "TEXT"],
+        ["handed_at_ms", "INTEGER"]
+    ] as const) {
+        if (!names.has(name)) sqlite.exec(`ALTER TABLE rcs_outbound_tmp_ids ADD COLUMN ${name} ${type}`);
     }
 }
 

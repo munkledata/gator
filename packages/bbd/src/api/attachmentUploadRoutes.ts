@@ -443,8 +443,15 @@ export interface AttachmentUploadDeps {
         attemptGuid?: string,
         clientAttemptGeneration?: number
     ) => void;
-    /** Short Google-shaped tmpIDs for RCS uploads (RcsCacheStore.mintOutboundTmpId). */
+    /**
+     * Short Google-shaped tmpIDs for RCS uploads, with a record of what each carries
+     * (RcsCacheStore.mintOutboundTmpId).
+     */
     mintRcsShortTmpId?: MessagingGatewayDependencies["mintRcsShortTmpId"];
+    /** Opens an upload's record when the file is handed to gator-rcs (RcsCacheStore.openOutboundSendRecord). */
+    openRcsSendRecord?: MessagingGatewayDependencies["openRcsSendRecord"];
+    /** Closes an upload's record when its send fails (RcsCacheStore.closeOutboundSendRecord). */
+    closeRcsSendRecord?: MessagingGatewayDependencies["closeRcsSendRecord"];
     /**
      * Dedup cache keyed by the client `tempGuid` (share the action ops' instance). The app's
      * outgoing-queue retries an upload under the SAME tempGuid — if the first attempt actually
@@ -500,6 +507,8 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         mediaDispatchGate: rcsMediaDispatchGate,
         mintRcsShortTmpId: deps.mintRcsShortTmpId,
+        openRcsSendRecord: deps.openRcsSendRecord,
+        closeRcsSendRecord: deps.closeRcsSendRecord,
         onRcsSendError: deps.onRcsSendError
     });
     const configuredTimeout = deps.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;

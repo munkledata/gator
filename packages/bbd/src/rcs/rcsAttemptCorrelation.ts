@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import {
     RCS_ATTEMPT_GUID_MAX_CHARS,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX,
@@ -133,6 +133,40 @@ export function isRcsShortTmpId(value: unknown): value is `tmp_${string}` {
  */
 export function mintRcsShortTmpId(): string {
     return `tmp_${randomInt(0, RCS_SHORT_TMP_ID_SPACE).toString().padStart(12, "0")}`;
+}
+
+/** The broad kind of file an RCS send carries. */
+export type RcsMediaKind = "image" | "video" | "audio" | "other";
+
+/**
+ * What one RCS send hands to gator-rcs: its text (a file's caption, possibly empty) and, for a file,
+ * its MIME type. The RCS cache keeps only a fingerprint of the text and the file's broad kind.
+ */
+export interface RcsSendContent {
+    text: string;
+    mimeType?: string;
+}
+
+/**
+ * The fingerprint the RCS cache keeps of a send's text, so Google's copy of the message can be
+ * matched to the send without keeping the text: SHA-256 (hex) of the text in Unicode NFC form, with
+ * every run of white space (spaces, tabs, line breaks) made one space and none left at either end.
+ */
+export function rcsContentKey(text: string): string {
+    const tidied = text.normalize("NFC").replace(/\s+/g, " ").trim();
+    return createHash("sha256").update(tidied, "utf8").digest("hex");
+}
+
+/**
+ * The broad kind of a file by its MIME type. Google re-encodes pictures, so a send and its copy are
+ * compared only by this kind, never by exact type or size.
+ */
+export function rcsMediaKind(mimeType: string): RcsMediaKind {
+    const type = mimeType.trim().toLowerCase();
+    if (type.startsWith("image/")) return "image";
+    if (type.startsWith("video/")) return "video";
+    if (type.startsWith("audio/")) return "audio";
+    return "other";
 }
 
 /**

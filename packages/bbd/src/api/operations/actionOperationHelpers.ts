@@ -19,7 +19,7 @@ import {
     type MessagingTextSendAdmission
 } from "../../messaging/MessagingGateway";
 import type { RcsSender } from "../../rcs/RcsSender";
-import { RCS_TEMP_GUID_MAX_BYTES } from "../../rcs/rcsAttemptCorrelation";
+import { RCS_TEMP_GUID_MAX_BYTES, type RcsSendContent } from "../../rcs/rcsAttemptCorrelation";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../../rcs/rcsMediaDispatchGate";
 import { RcsUnavailableError } from "./rcsOperations";
@@ -75,8 +75,9 @@ export interface ChatBackReader {
 
 /**
  * The narrow cache slice RCS sends need: `new-chat` persists a freshly created conversation, and
- * every send may mint a short Google-shaped tmpID (RcsCacheStore.mintOutboundTmpId). The mint is
- * required, so a cache wrapper without it does not compile.
+ * every send may mint a short Google-shaped tmpID with a record of what it carries
+ * (RcsCacheStore.mintOutboundTmpId), which a file send opens at its hand-off and any failed send
+ * closes. All three are required, so a cache wrapper without them does not compile.
  */
 export interface RcsChatCache {
     upsertConversation(conv: RcsSidecarConversation): void;
@@ -84,7 +85,10 @@ export interface RcsChatCache {
         providerEpoch: string;
         conversationId: string;
         correlation: string;
+        content: RcsSendContent;
     }): string | undefined;
+    openOutboundSendRecord(tmpId: string): void;
+    closeOutboundSendRecord(tmpId: string): void;
 }
 
 export interface ActionOperationDeps {
@@ -258,6 +262,8 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation),
         mintRcsShortTmpId: input => deps.rcsCache?.mintOutboundTmpId(input),
+        openRcsSendRecord: tmpId => deps.rcsCache?.openOutboundSendRecord(tmpId),
+        closeRcsSendRecord: tmpId => deps.rcsCache?.closeOutboundSendRecord(tmpId),
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });

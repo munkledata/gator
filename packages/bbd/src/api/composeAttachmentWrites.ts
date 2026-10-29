@@ -37,9 +37,9 @@ export type AttachmentWriteRouteOptions = Pick<
     | "idempotency"
     | "auth"
 > &
-    // Required here, unlike in the route's own options: without it picture sends would quietly use
-    // the long tmp id again, and every test would still pass.
-    Required<Pick<AttachmentUploadDeps, "mintRcsShortTmpId">> &
+    // Required here, unlike in the route's own options: without them picture sends would quietly use
+    // the long tmp id again, or never link to Google's copy, and every test would still pass.
+    Required<Pick<AttachmentUploadDeps, "mintRcsShortTmpId" | "openRcsSendRecord" | "closeRcsSendRecord">> &
     Pick<GroupIconRoutesDeps, "groupPhoto" | "chatReader">;
 
 export interface AttachmentWriteComposition {

@@ -486,6 +486,8 @@ interface BuildOpts {
     rcs?: { fetchImpl: typeof fetch; mediaPreparationTimeoutMs?: number };
     onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
     mintRcsShortTmpId?: AttachmentUploadDeps["mintRcsShortTmpId"];
+    openRcsSendRecord?: AttachmentUploadDeps["openRcsSendRecord"];
+    closeRcsSendRecord?: AttachmentUploadDeps["closeRcsSendRecord"];
     idempotency?: IdempotencyCache<SendResult>;
     rcsActive?: () => boolean;
     rcsReady?: () => boolean;
@@ -564,6 +566,8 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
         mintRcsShortTmpId: opts.mintRcsShortTmpId,
+        openRcsSendRecord: opts.openRcsSendRecord,
+        closeRcsSendRecord: opts.closeRcsSendRecord,
         idempotency: opts.idempotency ?? (narrowIMessageFixture ? new IdempotencyCache<SendResult>() : undefined),
         auth,
         logger: opts.routeLogger ?? logger,
@@ -4277,6 +4281,8 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
     app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
     attachmentWrites.mountRoutes(app, {
         mintRcsShortTmpId: () => undefined,
+        openRcsSendRecord: () => undefined,
+        closeRcsSendRecord: () => undefined,
         // Never used: every request here is an RCS upload.
         sender: {} as unknown as MessageSender,
         rcsSender: new RcsSender({
@@ -5537,3 +5543,62 @@ test("an RCS upload reaches the sidecar with the cache's short tmp id", async ()
     }
 });
 
+
+test("an RCS upload records its caption and type, opens its record at the hand-off, and closes it when the send fails", async () => {
+    const stagingDir = tmpDir();
+    const events: string[] = [];
+    const minted: Array<Parameters<NonNullable<AttachmentUploadDeps["mintRcsShortTmpId"]>>[0]> = [];
+    let status = 200;
+    let next = 0;
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { tmpID: string };
+        events.push(`sidecar ${body.tmpID}`);
+        return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }), {
+            status,
+            headers: { "content-type": "application/json" }
+        });
+    }) as typeof fetch;
+    const app = await buildApp({
+        rcs: { fetchImpl },
+        stagingDir,
+        idempotency: new IdempotencyCache<SendResult>(),
+        mintRcsShortTmpId: input => {
+            minted.push(input);
+            next += 1;
+            const tmpId = `tmp_00000000003${next}`;
+            events.push(`mint ${tmpId}`);
+            return tmpId;
+        },
+        openRcsSendRecord: tmpId => events.push(`open ${tmpId}`),
+        closeRcsSendRecord: tmpId => events.push(`close ${tmpId}`)
+    });
+    const upload = (tempGuid: string) =>
+        app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(
+                { chatGuid: RCS_UPLOAD_CHAT_GUID, tempGuid, clientAttemptGeneration: "1", text: "see this" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
+        });
+    try {
+        assert.equal((await upload("tmp-record-sent")).statusCode, 200);
+        await waitUntil("the sidecar request", () => events.length === 3);
+        assert.deepEqual(events, ["mint tmp_000000000031", "open tmp_000000000031", "sidecar tmp_000000000031"]);
+        assert.deepEqual(minted[0]?.content, { text: "see this", mimeType: "image/jpeg" });
+
+        status = 500;
+        await upload("tmp-record-failed");
+        await waitUntil("the failed send's close", () => events.length === 7);
+        assert.deepEqual(events.slice(3), [
+            "mint tmp_000000000032",
+            "open tmp_000000000032",
+            "sidecar tmp_000000000032",
+            "close tmp_000000000032"
+        ]);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});

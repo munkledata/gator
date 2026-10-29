@@ -632,6 +632,8 @@ async function composeAndStartBackend(
                 rcsProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
                 onRcsSendError: emitRcsSendError,
                 mintRcsShortTmpId: input => rcsCache.mintOutboundTmpId(input),
+                openRcsSendRecord: tmpId => rcsCache.openOutboundSendRecord(tmpId),
+                closeRcsSendRecord: tmpId => rcsCache.closeOutboundSendRecord(tmpId),
                 // Share the send ops' dedup cache: the app retries uploads under the same tempGuid,
                 // and an ack-lost retry must replay the first dispatch, not re-send the picture.
                 idempotency: sendIdempotency
