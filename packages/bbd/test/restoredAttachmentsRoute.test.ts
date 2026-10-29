@@ -283,7 +283,9 @@ test("a helper refusal is not-sent and removes staging; an unknown outcome keeps
             headers,
             payload: body({ chatGuid: DIRECT, tempGuid: "u" }, [{ name: "a.png", data: PNG }])
         });
-        assert.notEqual(retry.statusCode, 200);
+        assert.equal(retry.statusCode, 500, retry.body);
+        assert.equal(retry.json().error.type, "idempotency_outcome_unknown");
+        assert.equal(retry.json().error.retryable, false);
         assert.equal(unknown.transport.requests.length, 1, "the same key is never sent again");
     } finally {
         await unknown.app.close();
@@ -324,10 +326,19 @@ test("while switched off the upload takes no upload slot and runs no staging swe
 });
 
 test("the chat is proven when the first file starts, before any bytes are staged", async () => {
+    // Count staging reservations: each file reserves one right after its folder is created, so a
+    // refused chat must reserve none. (The later recheck and the cleanup would hide a late check.)
+    const uploadGate = new UploadConcurrencyGate();
+    let reservations = 0;
+    const reserve = uploadGate.reserveStaging.bind(uploadGate);
+    uploadGate.reserveStaging = async (directory, declared) => {
+        reservations += 1;
+        return await reserve(directory, declared);
+    };
     const { app, transport, stagingDir } = await build(
         gate("supports_imessage_attachments_v2", "supports_imessage_group_attachment_upload"),
         undefined,
-        { service: guid => (guid === "any;+;sms-group" ? "SMS" : "iMessage") }
+        { uploadGate, service: guid => (guid === "any;+;sms-group" ? "SMS" : "iMessage") }
     );
     try {
         for (const chatGuid of ["any;+;sms-group", "RCS;-;conversation", "SMS;-;+15551234567"]) {
@@ -340,8 +351,18 @@ test("the chat is proven when the first file starts, before any bytes are staged
             assert.equal(response.statusCode, 400, chatGuid);
             assert.equal(response.json().error.type, "imessage_restored_send_invalid_target", chatGuid);
         }
+        assert.equal(reservations, 0, "no file was staged for a refused chat, not even briefly");
+        assert.equal(transport.requests.length, 0, "the helper received nothing for a refused chat");
         assert.deepEqual(stagedFolders(stagingDir), [], "nothing was staged for a refused chat");
-        assert.equal(transport.requests.length, 0);
+        // Control: an accepted chat does reserve staging, so the counter really observes staging.
+        const accepted = await app.inject({
+            method: "POST",
+            url: RESTORED_ATTACHMENTS_UPLOAD_PATH,
+            headers,
+            payload: body({ chatGuid: DIRECT, tempGuid: "chat-accepted" }, [{ name: "a.png", data: PNG }])
+        });
+        assert.equal(accepted.statusCode, 200, accepted.body);
+        assert.equal(reservations, 1);
     } finally {
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
