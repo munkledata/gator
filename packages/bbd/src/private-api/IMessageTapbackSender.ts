@@ -1,6 +1,10 @@
-import { PrivateApiTransportError, type PrivateApiTransport } from "./PrivateApiTransport";
+import type { PrivateApiTransport } from "./PrivateApiTransport";
 import {
     dispatchRestoredCommand,
+    IMessageRestoredSendInvalidTargetError,
+    IMessageRestoredSendOutcomeUnknownError,
+    IMessageRestoredSendRejectedError,
+    IMessageRestoredSendUnavailableError,
     isBoundedHelperString,
     isValidRestoredPartIndex,
     restoredChatKind,
@@ -102,10 +106,10 @@ export class HelperIMessageTapbackSender implements IMessageTapbackSender {
                     ? "chatGuid,emoji,messageGuid,partIndex,reactionType"
                     : "chatGuid,messageGuid,partIndex,reactionType");
         if (!validShape || !isValidRestoredPartIndex(input.partIndex) || !isValidTapbackInput(input)) {
-            throw new PrivateApiTransportError("not_dispatched", "iMessage tapback input is invalid");
+            throw new IMessageRestoredSendInvalidTargetError();
         }
         if (!this.canSend(input) || !this.#transport.isConnected()) {
-            throw new PrivateApiTransportError("not_dispatched", "iMessage tapback helper is unavailable");
+            throw new IMessageRestoredSendUnavailableError();
         }
         const reply = await dispatchRestoredCommand(
             this.#transport,
@@ -124,10 +128,10 @@ export class HelperIMessageTapbackSender implements IMessageTapbackSender {
             { forbiddenIdentifier: input.messageGuid }
         );
         if (reply.kind === "sent") return { guid: reply.identifier, chatGuid: reply.chatGuid };
-        if (reply.kind === "refused" || reply.kind === "unavailable") {
-            throw new PrivateApiTransportError("not_dispatched", "iMessage tapback was not sent");
-        }
-        // The helper may already have sent it: never retried, never shown as a proven non-send.
-        throw new PrivateApiTransportError("outcome_unknown", "iMessage tapback outcome is unknown");
+        // Typed answers the reaction route declares: 503 not sent (retryable), 409 refused (not sent),
+        // and 409 outcome unknown, which may already have been sent and must never be retried.
+        if (reply.kind === "unavailable") throw new IMessageRestoredSendUnavailableError();
+        if (reply.kind === "refused") throw new IMessageRestoredSendRejectedError();
+        throw new IMessageRestoredSendOutcomeUnknownError();
     }
 }

@@ -347,3 +347,24 @@ test("the chat is proven when the first file starts, before any bytes are staged
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
+
+test("while switched off a request with no file part also answers 503 before any form field is read", async () => {
+    const { app, transport, stagingDir } = await build(DISABLED_IMESSAGE_RESTORED_FEATURES);
+    try {
+        for (const payload of [body({ chatGuid: DIRECT, tempGuid: "nofile" }, []), body({}, [])]) {
+            const response = await app.inject({
+                method: "POST",
+                url: RESTORED_ATTACHMENTS_UPLOAD_PATH,
+                headers,
+                payload
+            });
+            assert.equal(response.statusCode, 503);
+            assert.equal(response.json().error.type, "imessage_restored_send_unavailable");
+        }
+        assert.equal(transport.requests.length, 0);
+        assert.deepEqual(stagedFolders(stagingDir), []);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});

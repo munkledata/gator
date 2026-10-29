@@ -318,10 +318,7 @@ test("tapback sender: switch off never dispatches; group, emoji and part tapback
     const offSender = new HelperIMessageTapbackSender(off.transport, DISABLED_IMESSAGE_RESTORED_FEATURES);
     const input = { chatGuid: GROUP, messageGuid: TARGET, partIndex: 0, reactionType: "love" };
     assert.equal(offSender.canSend(input), false);
-    await assert.rejects(
-        offSender.sendTapback(input),
-        error => error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched"
-    );
+    await assert.rejects(offSender.sendTapback(input), IMessageRestoredSendUnavailableError);
     assert.equal(off.requests.length, 0);
 
     assert.deepEqual(tapbackFeaturesFor({ chatGuid: DIRECT, reactionType: "love", partIndex: 0 }), []);
@@ -367,18 +364,12 @@ test("tapback sender: switch off never dispatches; group, emoji and part tapback
         { ...input, partIndex: 64 },
         { ...input, chatGuid: "SMS;+;chat1" }
     ]) {
-        await assert.rejects(
-            sender.sendTapback(invalid),
-            error => error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched"
-        );
+        await assert.rejects(sender.sendTapback(invalid), IMessageRestoredSendInvalidTargetError);
     }
     assert.equal(on.requests.length, 2, "invalid inputs never reach the helper");
 
     const refusedSender = new HelperIMessageTapbackSender(fakeTransport(refused).transport, allOn());
-    await assert.rejects(
-        refusedSender.sendTapback(input),
-        error => error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched"
-    );
+    await assert.rejects(refusedSender.sendTapback(input), IMessageRestoredSendRejectedError);
     let calls = 0;
     const unknownSender = new HelperIMessageTapbackSender(
         fakeTransport(async () => {
@@ -387,19 +378,13 @@ test("tapback sender: switch off never dispatches; group, emoji and part tapback
         }).transport,
         allOn()
     );
-    await assert.rejects(
-        unknownSender.sendTapback(input),
-        error => error instanceof PrivateApiTransportError && error.dispatchState === "outcome_unknown"
-    );
+    await assert.rejects(unknownSender.sendTapback(input), IMessageRestoredSendOutcomeUnknownError);
     assert.equal(calls, 1, "outcome_unknown is never retried");
     const echoTarget = new HelperIMessageTapbackSender(
         fakeTransport({ identifier: TARGET, extra: { chatGuid: GROUP } }).transport,
         allOn()
     );
-    await assert.rejects(
-        echoTarget.sendTapback(input),
-        error => error instanceof PrivateApiTransportError && error.dispatchState === "outcome_unknown"
-    );
+    await assert.rejects(echoTarget.sendTapback(input), IMessageRestoredSendOutcomeUnknownError);
 });
 
 test("part reply sender: group and part replies need their switches; refusals are not-sent, unknowns are not retried", async () => {

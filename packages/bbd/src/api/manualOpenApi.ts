@@ -426,7 +426,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         path: "/api/v1/message/attachments/upload",
         summary: "Send several files as one iMessage (FP-006)",
         description:
-            "Answers 503 imessage_restored_send_unavailable, before reading or staging any file, unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 100 MiB per file, 200 MiB per message, txt/csv at most 1 MiB of valid UTF-8. The chat is checked when the first file starts, before any bytes are staged: a target that is not an iMessage chat address (RCS or SMS, for example) or is not an existing iMessage chat in chat.db is a 400, and a group without its switch is a 503; it is checked again before dispatch. Retrying the same tempGuid with the same files replays a recorded acknowledgement without sending again; after an unknown outcome the retry answers 500 idempotency_outcome_unknown and is not sent.",
+            "Answers 503 imessage_restored_send_unavailable before reading any form field (no upload slot, staging or sweep) unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 100 MiB per file, 200 MiB per message, txt/csv at most 1 MiB of valid UTF-8. The chat is checked when the first file starts, before any bytes are staged: a target that is not an iMessage chat address (RCS or SMS, for example) or is not an existing iMessage chat in chat.db is a 400 imessage_restored_send_invalid_target; a group without its switch, a disconnected helper or an unreadable chat.db is a 503 imessage_restored_send_unavailable; it is checked again before dispatch. Every send goes through the durable retry ledger: retrying the same tempGuid with the same files replays a recorded acknowledgement without sending again. When the helper's outcome is unknown, the first attempt and every retry with that tempGuid answer 500 idempotency_outcome_unknown; the message may already have been sent, so it must never be retried.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         requestBody: {
@@ -487,16 +487,16 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             ...authenticatedErrors,
             standardJsonError(
                 409,
-                "The helper refused the send (imessage_restored_send_rejected; nothing was sent), or the idempotency key was already used for different content."
+                "imessage_restored_send_rejected: the helper refused the send and nothing was sent; or the tempGuid was already used for different content. (An unknown outcome is answered by the retry ledger as 500 idempotency_outcome_unknown, never as a 409.)"
             ),
             standardJsonError(413, "A file exceeds 100 MiB or the files together exceed 200 MiB."),
             standardJsonError(
                 500,
-                "The send outcome is unknown (idempotency_outcome_unknown); it is never retried automatically."
+                "idempotency_outcome_unknown: the helper's outcome is unknown, on the first attempt and on every retry with the same tempGuid. The message may already have been sent; never retry it."
             ),
             standardJsonError(
                 503,
-                "imessage_restored_send_unavailable: the attachment switch is off (refused before any staging or upload slot), a group's switch is off, or the helper is disconnected; or upload capacity or staging is temporarily unavailable."
+                "imessage_restored_send_unavailable: the attachment switch is off (refused before reading any form field, so even a request without files gets this 503), a group's switch is off, the helper is disconnected, or chat.db cannot be read; or upload capacity or staging is temporarily unavailable. Nothing was sent."
             )
         ]
     },

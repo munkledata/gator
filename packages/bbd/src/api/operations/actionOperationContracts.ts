@@ -914,7 +914,8 @@ const IMESSAGE_RESTORED_SEND_ERRORS = [
     },
     {
         status: 409,
-        description: "The restored iMessage command may have been sent; it is never retried automatically.",
+        description:
+            "The restored iMessage command (for example an FP-006 tapback) was handed to the helper but its outcome is unknown; the message may already have been sent, so it must never be retried. Sends that go through the retry ledger report this as idempotency_outcome_unknown instead.",
         type: "imessage_restored_send_outcome_unknown",
         retryable: false,
         exampleMessage: "The iMessage send outcome is unknown; this request was not sent again"

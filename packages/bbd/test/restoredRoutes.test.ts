@@ -274,3 +274,42 @@ test("FP-006 tapback and part-reply input refusals are 400s, and tapbacks prove 
     assert.equal(foreign.error?.type, "imessage_restored_send_invalid_target");
     assert.deepEqual(notInChat.transport.requests, [], "a target outside the chat is never sent");
 });
+
+test("an FP-006 tapback whose outcome is unknown answers 409 imessage_restored_send_outcome_unknown, not retryable", async () => {
+    const transport = new FakeTransport(() => ({
+        error: "send outcome unknown",
+        extra: { dispatchState: "outcome_unknown" }
+    }));
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback({ run: async () => "" } as never, silent),
+        silent,
+        undefined,
+        undefined,
+        undefined,
+        new HelperIMessageReactionSender(transport),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { gate: allOn, tapback: new HelperIMessageTapbackSender(transport, allOn) }
+    );
+    const operation = buildActionOperations({
+        sender,
+        chatReader: {
+            getChatByGuid: (guid: string) => ({ ROWID: 1, guid, service_name: "iMessage", style: 43 }),
+            getParticipants: () => new Map<number, Record<string, unknown>[]>(),
+            hasMessageInChat: () => true
+        }
+    } as Parameters<typeof buildActionOperations>[0]).find(candidate => candidate.name === "send-reaction")!;
+    const answer = await executeOperation(
+        operation,
+        { input: { chatGuid: GROUP, messageGuid: TARGET, reactionType: "love", partIndex: 0 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(answer.status, 409);
+    assert.equal(answer.error?.type, "imessage_restored_send_outcome_unknown");
+    assert.equal(answer.error?.retryable, false);
+    assert.equal(transport.requests.length, 1, "sent at most once");
+});
