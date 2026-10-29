@@ -2,7 +2,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -93,14 +95,18 @@ func TestLiveFramesTeachOwnReactors(t *testing.T) {
 	<-eventCh
 	expect("default outgoing id", "me", "2", "me", "me", "me", "6")
 
-	// A peer's frame teaches nothing; one of ours with an outgoing status (IsMe unset) teaches.
+	// A peer's frame teaches nothing, nor does an outgoing status without IsMe; an IsMe frame does.
 	b.handleEvent(3, &libgm.WrappedMessage{Message: &gmproto.Message{
 		MessageID: "m2", ConversationID: "c1", ParticipantID: "2", SenderParticipant: &gmproto.Participant{},
 	}})
 	<-eventCh
 	b.handleEvent(3, &libgm.WrappedMessage{Message: &gmproto.Message{
-		MessageID: "m3", ConversationID: "c1", ParticipantID: "6",
+		MessageID: "m3", ConversationID: "c1", ParticipantID: "2",
 		MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+	}})
+	<-eventCh
+	b.handleEvent(3, &libgm.WrappedMessage{Message: &gmproto.Message{
+		MessageID: "m4", ConversationID: "c1", ParticipantID: "6", SenderParticipant: &gmproto.Participant{IsMe: true},
 	}})
 	<-eventCh
 	expect("own frame", "me", "2", "me", "me", "me", "me")
@@ -145,17 +151,72 @@ func TestListedConversationsAndFetchedPagesTeachOwnReactors(t *testing.T) {
 	}
 }
 
-// TestPrimarySelfIDSetsMessageDirection keeps message direction and reactor labels on one rule.
-func TestPrimarySelfIDSetsMessageDirection(t *testing.T) {
-	m := &gmproto.Message{MessageID: "m1", ConversationID: "c1", ParticipantID: "1", SenderParticipant: &gmproto.Participant{}}
-	got := normalizeMessage(m)
-	if got.Sender != "me" || !got.SenderIsMe || !messageIsOwn(m) {
-		t.Fatalf("primary self id not treated as ours: sender=%q senderIsMe=%v own=%v", got.Sender, got.SenderIsMe, messageIsOwn(m))
+// TestPrimarySelfIDNeverSetsMessageDirection: "1" labels reactors only. A peer's incoming,
+// failed or tombstone frame tagged "1" stays the peer's, so it can never claim a send record or
+// become a send error; only IsMe makes a message ours.
+func TestPrimarySelfIDNeverSetsMessageDirection(t *testing.T) {
+	for _, status := range []gmproto.MessageStatusType{
+		gmproto.MessageStatusType_INCOMING_DISPLAYED,
+		gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT,
+		gmproto.MessageStatusType_MESSAGE_DELETED,
+	} {
+		m := &gmproto.Message{
+			MessageID: "m1", ConversationID: "c1", ParticipantID: "1",
+			SenderParticipant: &gmproto.Participant{FormattedNumber: "peer"},
+			MessageStatus:     &gmproto.MessageStatus{Status: status},
+			Reactions:         []*gmproto.ReactionEntry{heartFrom("1")},
+		}
+		got := normalizeMessage(m)
+		if got.Sender != "peer" || got.SenderIsMe {
+			t.Fatalf("%s frame tagged 1 became ours: sender=%q senderIsMe=%v", status, got.Sender, got.SenderIsMe)
+		}
+		b := pairedTestBridge("gpe1_current")
+		b.self.markReactions("gpe1_current", &got)
+		if senders := reactionSenders(got.Reactions); !reflect.DeepEqual(senders, []string{"me"}) {
+			t.Fatalf("reactor 1 not labelled me: %v", senders)
+		}
 	}
-	peer := &gmproto.Message{MessageID: "m2", ConversationID: "c1", ParticipantID: "2", SenderParticipant: &gmproto.Participant{FormattedNumber: "peer"}}
-	if got := normalizeMessage(peer); got.Sender != "peer" || got.SenderIsMe {
-		t.Fatalf("peer frame treated as ours: %+v", got)
-	}
+}
+
+// TestRealResetSitesClearOwnReactors drives the bridge's own epoch changes: a re-pair and an
+// unpair each drop the learned ids.
+func TestRealResetSitesClearOwnReactors(t *testing.T) {
+	t.Run("unpair", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), filepath.Join(privateBridgeTestDir(t), "missing-session.json"))
+		b.mu.Lock()
+		b.providerEpoch = "gpe1_current"
+		b.self.reset("gpe1_current")
+		b.mu.Unlock()
+		b.self.add("gpe1_current", "7")
+		if err := b.Unpair(); err != nil {
+			t.Fatalf("unpair: %v", err)
+		}
+		if b.self.has("gpe1_current", "7") || b.self.has("", "7") {
+			t.Fatal("unpair kept a learned self id")
+		}
+	})
+	t.Run("re-pair", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		b.mu.Lock()
+		b.providerEpoch = "gpe1_current"
+		b.self.reset("gpe1_current")
+		b.mu.Unlock()
+		b.self.add("gpe1_current", "7")
+		b.pairFn = func(ctx context.Context, _ *libgm.Client, _ func(string)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if err := b.StartPairing(map[string]string{"SID": "not-logged"}); err != nil {
+			t.Fatalf("start pairing: %v", err)
+		}
+		if b.self.has("gpe1_current", "7") || b.self.has("", "7") {
+			t.Fatal("re-pair kept a learned self id")
+		}
+		b.sessionMu.Lock()
+		done := b.cancelPairingLocked()
+		b.joinPairingLocked(done)
+		b.sessionMu.Unlock()
+	})
 }
 
 func TestSelfParticipantsIgnoreEmptyIDsAndOtherEpochs(t *testing.T) {
@@ -179,5 +240,17 @@ func TestSelfParticipantsIgnoreEmptyIDsAndOtherEpochs(t *testing.T) {
 	s.reset("e2")
 	if s.has("e2", "9") || !s.has("e2", "1") {
 		t.Fatal("reset kept old ids or lost the primary self id")
+	}
+	// Ids seen while pairing (epoch "") belong to that pairing once it completes; a completed
+	// pairing never inherits another pairing's ids.
+	s.reset("")
+	s.add("", "4")
+	s.adopt("e3")
+	if !s.has("e3", "4") {
+		t.Fatal("pairing-time id was not adopted")
+	}
+	s.adopt("e4")
+	if s.has("e4", "4") {
+		t.Fatal("a completed pairing inherited another pairing's ids")
 	}
 }

@@ -1098,7 +1098,7 @@ func (b *Bridge) runPairing(
 	b.lastError = ""
 	b.phoneID = phoneIDFromSession(sess)
 	b.providerEpoch = providerEpochFromSession(sess)
-	b.self.reset(b.providerEpoch)
+	b.self.adopt(b.providerEpoch)
 	b.mu.Unlock()
 
 	b.log.Info().Msg("Pairing complete — session saved")
