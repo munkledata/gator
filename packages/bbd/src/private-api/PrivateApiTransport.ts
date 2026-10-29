@@ -9,6 +9,7 @@ import { encodeFrame, FrameDecoder } from "./framing";
 import { parseHelperEvent } from "./eventValidation";
 import type { PrivateApiArtifactOwnership } from "./PrivateApiArtifactOwnership";
 import { TransactionCapacityError, TransactionManager } from "./transactionManager";
+import { checkHelperRequestGroupTarget, type IMessageGroupTargetReader } from "./IMessageGroupTargetGuard";
 
 export interface TransportRequest {
     action: string;
@@ -45,6 +46,18 @@ export class PrivateApiTransportError extends Error {
     ) {
         super(message, { cause });
         this.name = "PrivateApiTransportError";
+    }
+}
+
+/**
+ * M1: a group command whose target chat.db does not prove to be exactly one iMessage group (style 43,
+ * service iMessage). Nothing was written to the helper. Each group sender turns this into its own
+ * typed 400 "invalid target" answer; any caller that does not still sees a not-dispatched failure.
+ */
+export class PrivateApiGroupTargetRefusedError extends PrivateApiTransportError {
+    constructor() {
+        super("not_dispatched", PRIVATE_API_GROUP_TARGET_REFUSED_MESSAGE);
+        this.name = "PrivateApiGroupTargetRefusedError";
     }
 }
 
@@ -85,6 +98,11 @@ export interface FramedUdsTransportOptions {
     lifecycleDeadlineMs?: number;
     /** Test seam only; production always uses HELPER_ACTIONS_BY_ROLE for its role. */
     isActionAllowed?: (action: string) => boolean;
+    /**
+     * Read-only chat.db access for the M1 group-target guard (IMessageGroupTargetGuard.ts). Without
+     * it, every group command is refused as not dispatched.
+     */
+    groupTargetReader?: IMessageGroupTargetReader;
 }
 
 /**
@@ -151,6 +169,11 @@ const PRIVATE_API_INVALID_REQUEST_MESSAGE =
 /** Fixed text; it never names the refused action. */
 const PRIVATE_API_ACTION_NOT_ALLOWED_MESSAGE =
     "the private API request was not dispatched because this helper does not accept that action";
+/** Fixed text; it never names the chat. */
+const PRIVATE_API_GROUP_TARGET_REFUSED_MESSAGE =
+    "the private API request was not dispatched because its target is not exactly one iMessage group";
+const PRIVATE_API_GROUP_TARGET_UNAVAILABLE_MESSAGE =
+    "the private API request was not dispatched because its group target could not be checked";
 const PRIVATE_API_START_CANCELLED_MESSAGE =
     "private-api transport startup was cancelled because the transport is stopping";
 const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE = "private-api event handler shutdown did not complete";
@@ -278,6 +301,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
     readonly #secret: string;
     readonly #expectedProcess: HelperHandshake["process"];
     readonly #isActionAllowed: (action: string) => boolean;
+    readonly #groupTargetReader: IMessageGroupTargetReader | undefined;
     readonly #artifactOwnership: PrivateApiArtifactOwnership;
     readonly #logger: Logger;
     readonly #txn: TransactionManager<TransportResponse>;
@@ -302,6 +326,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
         this.#expectedProcess = opts.expectedProcess;
         this.#isActionAllowed =
             opts.isActionAllowed ?? (action => HELPER_ACTIONS_BY_ROLE[this.#expectedProcess].has(action));
+        this.#groupTargetReader = opts.groupTargetReader;
         this.#artifactOwnership = opts.artifactOwnership;
         this.#logger = opts.logger.child({ component: "FramedUdsTransport" });
         this.#eventDrainTimeoutMs = opts.eventDrainTimeoutMs ?? PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS;
@@ -770,6 +795,14 @@ export class FramedUdsTransport implements PrivateApiTransport {
         if (!this.#isActionAllowed(request.action)) {
             return Promise.reject(
                 new PrivateApiTransportError("not_dispatched", PRIVATE_API_ACTION_NOT_ALLOWED_MESSAGE)
+            );
+        }
+        // M1: a group command goes out only for a chat.db-proved iMessage group, whoever sends it.
+        const groupTarget = checkHelperRequestGroupTarget(this.#groupTargetReader, request);
+        if (groupTarget === "refused") return Promise.reject(new PrivateApiGroupTargetRefusedError());
+        if (groupTarget === "unavailable") {
+            return Promise.reject(
+                new PrivateApiTransportError("not_dispatched", PRIVATE_API_GROUP_TARGET_UNAVAILABLE_MESSAGE)
             );
         }
         const connection = this.#activeClient;

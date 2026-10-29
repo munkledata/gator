@@ -1,5 +1,10 @@
 import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
-import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportResponse
+} from "./PrivateApiTransport";
 import {
     IMESSAGE_GROUP_PARTICIPANT_MAX_ROSTER_SIZE,
     isValidIMessageGroupParticipantAddress,
@@ -284,6 +289,10 @@ export class HelperIMessageGroupParticipantRemover implements IMessageGroupParti
                 error instanceof IMessageGroupParticipantRemoveOutcomeUnknownError
             ) {
                 throw error;
+            }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) {
+                throw new IMessageGroupParticipantRemoveInvalidTargetError();
             }
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageGroupParticipantRemoveUnavailableError();

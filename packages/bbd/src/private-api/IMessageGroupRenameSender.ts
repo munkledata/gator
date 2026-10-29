@@ -1,4 +1,8 @@
-import { PrivateApiTransportError, type PrivateApiTransport } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport
+} from "./PrivateApiTransport";
 import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_GROUP_NAME_MAX_UTF8_BYTES = 256;
@@ -138,6 +142,8 @@ export class HelperIMessageGroupRenameSender implements IMessageGroupRenameSende
             ) {
                 throw error;
             }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) throw new IMessageGroupRenameInvalidTargetError();
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageGroupRenameUnavailableError();
             }

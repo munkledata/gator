@@ -1,4 +1,8 @@
-import { PrivateApiTransportError, type PrivateApiTransport } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport
+} from "./PrivateApiTransport";
 import {
     IMessageUnsendInvalidTargetError,
     IMessageUnsendOutcomeUnknownError,
@@ -61,6 +65,8 @@ export class HelperIMessageGroupUnsendSender implements IMessageGroupUnsendSende
             if (error instanceof IMessageUnsendRejectedError || error instanceof IMessageUnsendOutcomeUnknownError) {
                 throw error;
             }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) throw new IMessageUnsendInvalidTargetError();
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageUnsendUnavailableError();
             }

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { PrivateApiTransport } from "./PrivateApiTransport";
+import { PrivateApiGroupTargetRefusedError, type PrivateApiTransport } from "./PrivateApiTransport";
 import {
     IMESSAGE_CONTACT_MAX_BYTES,
     IMessageContactOutcomeUnknownError,
@@ -65,6 +65,8 @@ export class HelperIMessageGroupContactSender implements IMessageGroupContactSen
             input.chatGuid
         );
         if (reply.kind === "sent") return { guid: reply.identifier };
+        // M1: nothing was sent; the contact route answers its own 400 invalid-target error for this.
+        if (reply.kind === "invalid_target") throw new PrivateApiGroupTargetRefusedError();
         if (reply.kind === "refused" || reply.kind === "unavailable") throw new IMessageContactUnavailableError();
         throw new IMessageContactOutcomeUnknownError();
     }

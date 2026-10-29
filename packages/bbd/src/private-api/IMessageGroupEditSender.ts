@@ -1,4 +1,8 @@
-import { PrivateApiTransportError, type PrivateApiTransport } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport
+} from "./PrivateApiTransport";
 import {
     IMESSAGE_EDIT_TEXT_MAX_UTF8_BYTES,
     IMessageEditInvalidTargetError,
@@ -77,6 +81,8 @@ export class HelperIMessageGroupEditSender implements IMessageGroupEditSender {
             if (error instanceof IMessageEditRejectedError || error instanceof IMessageEditOutcomeUnknownError) {
                 throw error;
             }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) throw new IMessageEditInvalidTargetError();
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageEditUnavailableError();
             }

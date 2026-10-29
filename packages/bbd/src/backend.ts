@@ -364,6 +364,8 @@ async function composeAndStartBackend(
             // FP-006 owner switch, read live. It does nothing unless the admitted helper is a listed
             // FP-006 build (none is listed until the owner signs and pins it).
             imessageRestoredFeaturesEnabled: () => Boolean(configService.get().imessageRestoredFeaturesEnabled),
+            // M1: every group command must name a chat.db-proved iMessage group (read-only lookups).
+            imessageGroupTargetReader: chatReader,
             attachmentStagingDirectory: attachmentStagingDir,
             attachmentStager: attachmentWrites.stager,
             appleScriptRunner: options.appleScriptRunner,

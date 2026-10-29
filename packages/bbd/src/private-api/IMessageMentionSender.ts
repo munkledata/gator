@@ -1,4 +1,9 @@
-import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportResponse
+} from "./PrivateApiTransport";
 import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_MENTION_TEXT_MAX_UTF8_BYTES = 64 * 1024;
@@ -268,6 +273,8 @@ export class HelperIMessageMentionSender implements IMessageMentionSender {
             if (error instanceof IMessageMentionRejectedError || error instanceof IMessageMentionOutcomeUnknownError) {
                 throw error;
             }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) throw new IMessageMentionInvalidTargetError();
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageMentionUnavailableError();
             }

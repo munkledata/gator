@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
-import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportResponse
+} from "./PrivateApiTransport";
 import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_GROUP_PARTICIPANT_ADD_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -295,6 +300,10 @@ export class HelperIMessageGroupParticipantAdder implements IMessageGroupPartici
                 error instanceof IMessageGroupParticipantAddOutcomeUnknownError
             ) {
                 throw error;
+            }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) {
+                throw new IMessageGroupParticipantAddInvalidTargetError();
             }
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageGroupParticipantAddUnavailableError();

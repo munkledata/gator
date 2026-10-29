@@ -128,6 +128,8 @@ export class HelperIMessageTapbackSender implements IMessageTapbackSender {
             { forbiddenIdentifier: input.messageGuid }
         );
         if (reply.kind === "sent") return { guid: reply.identifier, chatGuid: reply.chatGuid };
+        // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+        if (reply.kind === "invalid_target") throw new IMessageRestoredSendInvalidTargetError();
         // Typed answers the reaction route declares: 503 not sent (retryable), 409 refused (not sent),
         // and 409 outcome unknown, which may already have been sent and must never be retried.
         if (reply.kind === "unavailable") throw new IMessageRestoredSendUnavailableError();

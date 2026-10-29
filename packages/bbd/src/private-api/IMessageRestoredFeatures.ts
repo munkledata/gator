@@ -1,6 +1,11 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportResponse
+} from "./PrivateApiTransport";
 
 /**
  * FP-006: narrow helper commands that restore group, emoji, part, subject and richer attachment
@@ -214,9 +219,13 @@ export function classifyRestoredReply(
     return { kind: "sent", identifier, chatGuid };
 }
 
+/** What one FP-006 dispatch answers; see {@link dispatchRestoredCommand}. */
+export type RestoredDispatchResult = RestoredReply | { kind: "unavailable" } | { kind: "invalid_target" };
+
 /**
  * Send one fixed FP-006 frame exactly once. A transport failure that proves nothing was written is
- * "refused"; any other throw is "unknown". Never retries.
+ * "unavailable", or "invalid_target" when the M1 group guard refused the chat (see
+ * IMessageGroupTargetGuard.ts); any other throw is "unknown". Never retries.
  */
 export async function dispatchRestoredCommand(
     transport: Pick<PrivateApiTransport, "send">,
@@ -224,11 +233,12 @@ export async function dispatchRestoredCommand(
     timeoutMs: number,
     requestedChatGuid: string,
     options: { forbiddenIdentifier?: string; identifierMustBeChat?: boolean } = {}
-): Promise<RestoredReply | { kind: "unavailable" }> {
+): Promise<RestoredDispatchResult> {
     let response: TransportResponse;
     try {
         response = await transport.send(request, timeoutMs);
     } catch (error) {
+        if (error instanceof PrivateApiGroupTargetRefusedError) return { kind: "invalid_target" };
         if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
             return { kind: "unavailable" };
         }
@@ -375,8 +385,9 @@ export class IMessageRestoredSendOutcomeUnknownError extends Error {
     }
 }
 
-export function restoredReplyToResult(reply: RestoredReply | { kind: "unavailable" }): { guid: string } {
+export function restoredReplyToResult(reply: RestoredDispatchResult): { guid: string } {
     if (reply.kind === "sent") return { guid: reply.identifier };
+    if (reply.kind === "invalid_target") throw new IMessageRestoredSendInvalidTargetError();
     if (reply.kind === "unavailable") throw new IMessageRestoredSendUnavailableError();
     if (reply.kind === "refused") throw new IMessageRestoredSendRejectedError();
     throw new IMessageRestoredSendOutcomeUnknownError();

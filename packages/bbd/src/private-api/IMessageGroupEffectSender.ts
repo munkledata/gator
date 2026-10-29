@@ -56,6 +56,8 @@ export class HelperIMessageGroupEffectSender implements IMessageGroupEffectSende
             input.chatGuid
         );
         if (reply.kind === "sent") return { guid: reply.identifier };
+        // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+        if (reply.kind === "invalid_target") throw new IMessageEffectInvalidTargetError();
         if (reply.kind === "unavailable") throw new IMessageEffectUnavailableError();
         if (reply.kind === "refused") throw new IMessageEffectRejectedError();
         throw new IMessageEffectOutcomeUnknownError();

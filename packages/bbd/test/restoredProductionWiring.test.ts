@@ -111,6 +111,13 @@ async function production(options: { listDigest: boolean; ownerEnabled: () => bo
         }
     };
     const { logger, warnings } = collectWarnings();
+    // A synthetic chat.db with exactly one iMessage group, GROUP. The route checks and the M1 group
+    // guard on the Messages socket both read it.
+    const chatReader = {
+        getChatByGuid: (guid: string) =>
+            guid === GROUP ? { ROWID: 1, guid, service_name: "iMessage", style: 43 } : undefined,
+        getParticipants: () => new Map<number, Record<string, unknown>[]>()
+    };
     const runtime = composePrivateApiRuntime({
         messagesContainer: path.join(root, "Messages"),
         faceTimeContainer: path.join(root, "FaceTime"),
@@ -121,6 +128,7 @@ async function production(options: { listDigest: boolean; ownerEnabled: () => bo
         verifiedMessagesHelper: { path: helperPath, sha256 },
         helperProcessRunner: runner,
         imessageRestoredFeaturesEnabled: options.ownerEnabled,
+        imessageGroupTargetReader: chatReader,
         // Omitted means the production list, which is empty until the owner pins a build.
         ...(options.listDigest ? { fp006HelperSha256s: new Set([sha256]) } : {}),
         logger
@@ -132,10 +140,6 @@ async function production(options: { listDigest: boolean; ownerEnabled: () => bo
     const idempotency = new IdempotencyCache<SendResult>({
         persistence: new SqliteIdempotencyStore<SendResult>(path.join(root, "ledger.sqlite"))
     });
-    const chatReader = {
-        getChatByGuid: (guid: string) => ({ ROWID: 1, guid, service_name: "iMessage", style: 43 }),
-        getParticipants: () => new Map<number, Record<string, unknown>[]>()
-    };
     // The same runtime members composeBackendOperationRuntime hands to the operation surface.
     const operations = buildActionOperations({
         sender: runtime.sender,

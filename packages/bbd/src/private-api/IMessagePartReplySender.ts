@@ -1,4 +1,8 @@
-import { PrivateApiTransportError, type PrivateApiTransport } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport
+} from "./PrivateApiTransport";
 import { IMessageReplyUnavailableError } from "./IMessageReplySender";
 import {
     dispatchRestoredCommand,
@@ -76,6 +80,8 @@ export class HelperIMessagePartReplySender implements IMessagePartReplySender {
             { forbiddenIdentifier: input.messageGuid }
         );
         if (reply.kind === "sent") return { guid: reply.identifier, chatGuid: reply.chatGuid };
+        // M1: nothing was sent; the reply route answers its own 400 invalid-target error for this.
+        if (reply.kind === "invalid_target") throw new PrivateApiGroupTargetRefusedError();
         if (reply.kind === "refused" || reply.kind === "unavailable") throw new IMessageReplyUnavailableError();
         throw new PrivateApiTransportError("outcome_unknown", "iMessage reply outcome is unknown");
     }

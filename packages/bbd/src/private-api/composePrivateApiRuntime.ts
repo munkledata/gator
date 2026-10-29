@@ -71,6 +71,7 @@ import { HelperIMessageGroupContactSender } from "./IMessageGroupContactSender";
 import { HelperIMessageGroupLocationSender } from "./IMessageGroupLocationSender";
 import { HelperIMessageAttachmentsSender } from "./IMessageAttachmentsSender";
 import { HelperIMessageSubjectSender } from "./IMessageSubjectSender";
+import type { IMessageGroupTargetReader } from "./IMessageGroupTargetGuard";
 
 export interface VerifiedMessagesHelper {
     /** Exact absolute path admitted by Electron's immutable native-manifest generation. */
@@ -128,6 +129,11 @@ export interface PrivateApiRuntimeCompositionOptions {
     imessageRestoredFeaturesEnabled?: () => boolean;
     /** Test seam only; production uses FP006_MESSAGES_HELPER_SHA256S. */
     fp006HelperSha256s?: ReadonlySet<string>;
+    /**
+     * Read-only chat.db access for the M1 group-target guard on the Messages socket. Omitted means
+     * every group command is refused before dispatch (see IMessageGroupTargetGuard.ts).
+     */
+    imessageGroupTargetReader?: IMessageGroupTargetReader;
     appleScriptRunner?: AppleScriptRunner;
     logger: Logger;
 }
@@ -502,6 +508,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
             socketPath: messagesSocketPath,
             handshakeFilePath: messagesHandshakePath
         }),
+        groupTargetReader: options.imessageGroupTargetReader,
         logger: options.logger
     });
     const messagesTransport = new DisabledPrivateApiTransport();

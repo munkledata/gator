@@ -22,6 +22,7 @@ import {
     restoredChatKind
 } from "../../private-api/IMessageRestoredFeatures";
 import { isValidTapbackInput } from "../../private-api/IMessageTapbackSender";
+import { PrivateApiGroupTargetRefusedError } from "../../private-api/PrivateApiTransport";
 import {
     IMESSAGE_CONTACT_MAX_BYTES,
     IMESSAGE_CONTACT_REPLAY_TTL_MS,
@@ -327,6 +328,10 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                                 text: input.text!
                             });
                         } catch (error) {
+                            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+                            if (error instanceof PrivateApiGroupTargetRefusedError) {
+                                throw new IMessageReplyInvalidTargetError();
+                            }
                             if (messageDispatchMayHaveOccurred(error)) lease?.retainRejection();
                             throw error;
                         }
@@ -732,6 +737,10 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                             data: vCard
                         });
                     } catch (error) {
+                        // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+                        if (error instanceof PrivateApiGroupTargetRefusedError) {
+                            throw new IMessageContactInvalidTargetError();
+                        }
                         if (messageDispatchMayHaveOccurred(error)) lease?.retainRejection();
                         throw error;
                     }
@@ -818,6 +827,10 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                             data
                         });
                     } catch (error) {
+                        // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+                        if (error instanceof PrivateApiGroupTargetRefusedError) {
+                            throw new IMessageLocationInvalidTargetError();
+                        }
                         if (messageDispatchMayHaveOccurred(error)) lease?.retainRejection();
                         throw error;
                     }

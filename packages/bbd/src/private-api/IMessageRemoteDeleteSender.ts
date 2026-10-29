@@ -1,4 +1,9 @@
-import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportResponse
+} from "./PrivateApiTransport";
 import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 const ONE_TO_ONE_CHAT_GUID = /^(?:iMessage|any);-;.+$/s;
@@ -172,6 +177,8 @@ export class HelperIMessageRemoteDeleteSender implements IMessageRemoteDeleteSen
             ) {
                 throw error;
             }
+            // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+            if (error instanceof PrivateApiGroupTargetRefusedError) throw new IMessageRemoteDeleteInvalidTargetError();
             if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
                 throw new IMessageRemoteDeleteUnavailableError();
             }

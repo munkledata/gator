@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseCanonicalVLocation, VLOCATION_FILE_NAME } from "../messaging/vlocation";
-import type { PrivateApiTransport } from "./PrivateApiTransport";
+import { PrivateApiGroupTargetRefusedError, type PrivateApiTransport } from "./PrivateApiTransport";
 import {
     IMESSAGE_LOCATION_MAX_BYTES,
     IMessageLocationOutcomeUnknownError,
@@ -72,6 +72,8 @@ export class HelperIMessageGroupLocationSender implements IMessageGroupLocationS
             input.chatGuid
         );
         if (reply.kind === "sent") return { guid: reply.identifier };
+        // M1: nothing was sent; the location route answers its own 400 invalid-target error for this.
+        if (reply.kind === "invalid_target") throw new PrivateApiGroupTargetRefusedError();
         if (reply.kind === "refused" || reply.kind === "unavailable") throw new IMessageLocationUnavailableError();
         throw new IMessageLocationOutcomeUnknownError();
     }

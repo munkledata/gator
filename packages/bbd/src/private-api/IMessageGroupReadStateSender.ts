@@ -47,6 +47,8 @@ export class HelperIMessageGroupReadStateSender implements IMessageGroupReadStat
             { identifierMustBeChat: true }
         );
         if (reply.kind === "sent") return;
+        // M1: chat.db did not prove one iMessage group for this target; nothing was sent.
+        if (reply.kind === "invalid_target") throw new IMessageReadStateInvalidTargetError();
         if (reply.kind === "unavailable") throw new IMessageReadStateUnavailableError();
         if (reply.kind === "refused") throw new IMessageReadStateRejectedError();
         throw new IMessageReadStateOutcomeUnknownError();
