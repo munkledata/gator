@@ -131,7 +131,8 @@ const ServerInfoResultSchema = z
         supports_send_contact: z.boolean(),
         supports_icloud_account: z.boolean(),
         rcs: z.boolean(),
-        supports_error_log_upload: z.boolean()
+        supports_error_log_upload: z.boolean(),
+        supports_apple_screening: z.boolean()
     })
     .strict();
 const CanonicalFcmPushUuidV4Schema = z.string().refine(isCanonicalFcmPushUuidV4, {
@@ -694,7 +695,8 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_send_contact: false,
                         supports_icloud_account: false,
                         rcs: false,
-                        supports_error_log_upload: false
+                        supports_error_log_upload: false,
+                        supports_apple_screening: false
                     }
                 }
             ],
@@ -1032,7 +1034,10 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     rcs: cfg.rcsEnabled && (deps.rcsAvailable?.() ?? false),
                     // Live capability: the app uploads client error reports only when the operator
                     // has turned ingestion on.
-                    supports_error_log_upload: cfg.errorLogIngestionEnabled
+                    supports_error_log_upload: cfg.errorLogIngestionEnabled,
+                    // Live capability: chats carry `isFiltered` and messages `isSpam` only while the
+                    // operator has turned `exposeAppleScreening` on.
+                    supports_apple_screening: cfg.exposeAppleScreening === true
                 } satisfies ServerInfoV1;
                 return info;
             }

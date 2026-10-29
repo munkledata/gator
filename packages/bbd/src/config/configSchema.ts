@@ -195,6 +195,8 @@ const ProductIndependentAliasSchemas = {
 /** Legacy dashboard logging aliases; canonical runtime settings remain authoritative. */
 const PersistLogsAliasSchema = z.boolean();
 const ErrorLogIngestionEnabledAliasSchema = z.boolean();
+/** Legacy dashboard alias for the Apple screening exposure switch. */
+const ExposeAppleScreeningAliasSchema = z.boolean();
 
 /** Version of the JSON configuration payload stored in the `config` row. */
 export const CURRENT_CONFIG_SCHEMA_VERSION = 1 as const;
@@ -489,6 +491,12 @@ const ConfigSchemaCore = z
         // the app only uploads once the operator turns it on. Applied live (no restart).
         errorLogIngestionEnabled: z.boolean().default(false),
         error_log_ingestion_enabled: ErrorLogIngestionEnabledAliasSchema.optional(),
+        // Send Apple's Messages screening flags to clients: `isFiltered` on chats (chat.is_filtered)
+        // and `isSpam` on messages (message.is_spam). Off by default; while off the fields are
+        // omitted entirely and server info advertises `supports_apple_screening: false`. Applied
+        // live (no restart).
+        exposeAppleScreening: z.boolean().default(false),
+        expose_apple_screening: ExposeAppleScreeningAliasSchema.optional(),
         notifications: NotificationsConfigSchema
     })
     // Persisted-load migration removes arbitrary historical leaves into storage-private quarantine
@@ -1006,6 +1014,7 @@ const PersistedLeafRepairSchemas: Readonly<Record<string, z.ZodTypeAny>> = {
     facetime_calling: FaceTimeCallingSchema,
     persist_logs: PersistLogsAliasSchema,
     error_log_ingestion_enabled: ErrorLogIngestionEnabledAliasSchema,
+    expose_apple_screening: ExposeAppleScreeningAliasSchema,
     auto_caffeinate: AutoCaffeinateAliasSchema,
     message_backup_interval: MessageBackupIntervalSchema,
     message_backup_retain_snapshots: MessageBackupRetainSnapshotsSchema,

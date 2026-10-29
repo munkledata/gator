@@ -13,6 +13,8 @@ import { introspectSchema } from "./schema";
 export interface ChatDatabaseCompositionOptions {
     readonly databasePath: string;
     readonly logger: Logger;
+    /** Live read of the `exposeAppleScreening` setting; omitted means always off. */
+    readonly exposeAppleScreening?: () => boolean;
 }
 
 export interface ChatDatabaseComposition {
@@ -31,13 +33,14 @@ export interface ChatDatabaseComposition {
 }
 
 /** Read the schema once and build every reader that shares this one database handle. */
-function buildReaders(database: Database.Database) {
+function buildReaders(database: Database.Database, exposeAppleScreening: (() => boolean) | undefined) {
     const schema = introspectSchema(database);
+    const screening = { exposeAppleScreening };
     return {
-        chatReader: new ChatReader(database, schema),
+        chatReader: new ChatReader(database, schema, screening),
         handleReader: new HandleReader(database, schema.handle),
         attachmentReader: new AttachmentReader(database, schema.attachment),
-        messageReader: new MessageReader(database, schema.message),
+        messageReader: new MessageReader(database, schema.message, screening),
         // Capability-gated on the macOS Recently Deleted schema. The same reader later seeds the
         // cursor's deletion mark so historical deletions do not replay on first use.
         deletedMessageReader: new DeletedMessageReader(database)
@@ -69,7 +72,7 @@ export function composeChatDatabase(
         }
         let readers: ReturnType<typeof buildReaders>;
         try {
-            readers = buildReaders(database);
+            readers = buildReaders(database, options.exposeAppleScreening);
         } catch (error) {
             // The empty fallback database should always work; if it does not, startup stops.
             if (unavailable) throw error;
@@ -79,7 +82,7 @@ export function composeChatDatabase(
             database.close();
             database = new Database(":memory:");
             unavailable = true;
-            readers = buildReaders(database);
+            readers = buildReaders(database, options.exposeAppleScreening);
             options.logger.warn(
                 "backend: read path degraded; source=chat-database; outcome=unreadable"
             );

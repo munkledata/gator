@@ -329,7 +329,8 @@ test("healthy start-minimized dual-key patches retain generic request-order prec
 test("healthy logging dual-key patches retain generic request-order precedence", () => {
     const specs = [
         { canonical: "persistLogs", alias: "persist_logs" },
-        { canonical: "errorLogIngestionEnabled", alias: "error_log_ingestion_enabled" }
+        { canonical: "errorLogIngestionEnabled", alias: "error_log_ingestion_enabled" },
+        { canonical: "exposeAppleScreening", alias: "expose_apple_screening" }
     ] as const;
 
     for (const spec of specs) {
@@ -1643,7 +1644,8 @@ test("toLegacyConfigResponse keeps the explicit socket-port alias winner in eith
 test("toLegacyConfigResponse keeps logging alias winners independent of property order", () => {
     const specs = [
         { canonical: "persistLogs", alias: "persist_logs" },
-        { canonical: "errorLogIngestionEnabled", alias: "error_log_ingestion_enabled" }
+        { canonical: "errorLogIngestionEnabled", alias: "error_log_ingestion_enabled" },
+        { canonical: "exposeAppleScreening", alias: "expose_apple_screening" }
     ] as const;
 
     for (const spec of specs) {

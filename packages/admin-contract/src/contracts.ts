@@ -304,6 +304,7 @@ export const SanitizedConfigResultSchema = z
         messageBackupRetainSnapshots: PositiveConfigIntegerSchema,
         persistLogs: z.boolean(),
         errorLogIngestionEnabled: z.boolean(),
+        exposeAppleScreening: z.boolean(),
 
         proxyService: z.string().nullable().optional(),
         startMinimized: z.boolean().optional(),
@@ -351,6 +352,7 @@ export const SanitizedConfigResultSchema = z
         message_backup_retain_snapshots: PositiveConfigIntegerSchema.optional(),
         persist_logs: z.boolean().optional(),
         error_log_ingestion_enabled: z.boolean().optional(),
+        expose_apple_screening: z.boolean().optional(),
 
         proxy_service: z.string().nullable().optional(),
         start_minimized: z.boolean().optional(),

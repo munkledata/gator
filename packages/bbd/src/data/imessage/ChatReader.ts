@@ -3,7 +3,12 @@ import { appleDateToUnixMs, isPendingScheduled } from "./appleConstants";
 import { attributedBodyText } from "./attributedBody";
 import { parseMessageSummaryMetadata } from "./messageSummaryInfo";
 import { hasMessageAttachmentIdentity, hasRecoverableMessageIdentity, type ColumnSet } from "./schema";
-import { WANTED_MESSAGE_COLUMNS } from "./MessageReader";
+import {
+    APPLE_SCREENING_MESSAGE_COLUMNS,
+    appleScreeningEnabled,
+    WANTED_MESSAGE_COLUMNS,
+    type AppleScreeningGate
+} from "./MessageReader";
 import { WANTED_HANDLE_COLUMNS } from "./HandleReader";
 
 /** Chat columns we'd like; projected to what the macOS version actually has. */
@@ -26,6 +31,14 @@ export const WANTED_CHAT_COLUMNS: readonly string[] = [
     // under `backgroundChannelGUID` — serializeChat extracts just that GUID from it.
     "properties"
 ];
+
+/**
+ * Apple's Messages screening column on `chat` (1 = Messages moved the chat out of its main list).
+ * Kept out of {@link WANTED_CHAT_COLUMNS}: added only while `exposeAppleScreening` is on, so
+ * serializeChat (which emits `isFiltered` only when the row carries the key) stays byte-identical
+ * while it is off.
+ */
+export const APPLE_SCREENING_CHAT_COLUMNS: readonly string[] = ["is_filtered"];
 
 export interface GetChatsParams {
     limit?: number;
@@ -62,8 +75,15 @@ export class ChatReader {
     readonly #handleCols: string[];
     readonly #hasRecoverableMessageJoin: boolean;
     readonly #hasMessageAttachmentJoin: boolean;
+    readonly #chatScreeningCols: string[];
+    readonly #messageScreeningCols: string[];
+    readonly #exposeAppleScreening: AppleScreeningGate | undefined;
 
-    constructor(db: DatabaseType.Database, schema: { chat: ColumnSet; message: ColumnSet; handle?: ColumnSet }) {
+    constructor(
+        db: DatabaseType.Database,
+        schema: { chat: ColumnSet; message: ColumnSet; handle?: ColumnSet },
+        options: { exposeAppleScreening?: AppleScreeningGate } = {}
+    ) {
         this.#db = db;
         this.#chat = schema.chat;
         this.#message = schema.message;
@@ -73,6 +93,25 @@ export class ChatReader {
         this.#handleCols = this.#handle ? this.#handle.project(WANTED_HANDLE_COLUMNS) : [];
         this.#hasRecoverableMessageJoin = hasRecoverableMessageIdentity(db);
         this.#hasMessageAttachmentJoin = hasMessageAttachmentIdentity(db);
+        this.#chatScreeningCols = this.#chat.project(APPLE_SCREENING_CHAT_COLUMNS);
+        this.#messageScreeningCols = this.#message.project(APPLE_SCREENING_MESSAGE_COLUMNS);
+        this.#exposeAppleScreening = options.exposeAppleScreening;
+    }
+
+    /** The chat SELECT list, plus the screening column while `exposeAppleScreening` is on. */
+    #chatSelect(): string {
+        const columns = appleScreeningEnabled(this.#exposeAppleScreening)
+            ? [...this.#chatCols, ...this.#chatScreeningCols]
+            : this.#chatCols;
+        return columns.map(c => `chat.${c}`).join(", ");
+    }
+
+    /** The message SELECT list, plus the screening column while `exposeAppleScreening` is on. */
+    #messageSelect(): string {
+        const columns = appleScreeningEnabled(this.#exposeAppleScreening)
+            ? [...this.#messageCols, ...this.#messageScreeningCols]
+            : this.#messageCols;
+        return columns.map(c => `message.${c}`).join(", ");
     }
 
     #visibleMessagePredicate(alias: "message" | "m2"): string {
@@ -100,7 +139,7 @@ export class ChatReader {
     getChats(params: GetChatsParams = {}): Record<string, unknown>[] {
         // No chat columns => the chat table isn't present (degraded/empty DB) — return [].
         if (this.#chatCols.length === 0) return [];
-        const cols = this.#chatCols.map(c => `chat.${c}`).join(", ");
+        const cols = this.#chatSelect();
         const sql = `SELECT ${cols} FROM chat ORDER BY chat.ROWID DESC LIMIT @limit OFFSET @offset`;
         return this.#db.prepare(sql).all({ limit: params.limit ?? 1000, offset: params.offset ?? 0 }) as Record<
             string,
@@ -116,7 +155,7 @@ export class ChatReader {
      */
     getChatByGuid(guid: string): Record<string, unknown> | undefined {
         if (this.#chatCols.length === 0) return undefined;
-        const cols = this.#chatCols.map(c => `chat.${c}`).join(", ");
+        const cols = this.#chatSelect();
         const sql = `SELECT ${cols} FROM chat WHERE chat.guid = @guid LIMIT 1`;
         return this.#db.prepare(sql).get({ guid }) as Record<string, unknown> | undefined;
     }
@@ -387,7 +426,7 @@ export class ChatReader {
 
     getChatMessages(params: GetChatMessagesParams): Record<string, unknown>[] {
         if (this.#messageCols.length === 0) return [];
-        const cols = this.#messageCols.map(c => `message.${c}`).join(", ");
+        const cols = this.#messageSelect();
         const sql =
             `SELECT ${cols} FROM message ` +
             `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
@@ -441,7 +480,7 @@ export class ChatReader {
         const out = new Map<number, Record<string, unknown>>();
         if (chatRowIds.length === 0 || this.#messageCols.length === 0) return out;
         const placeholders = chatRowIds.map(() => "?").join(",");
-        const cols = this.#messageCols.map(c => `message.${c}`).join(", ");
+        const cols = this.#messageSelect();
         // Per-chat max date is computed ONCE via a grouped CTE, then joined back — NOT a
         // correlated subquery. The previous `message.date = (SELECT MAX(date) … WHERE
         // cmj2.chat_id = cmj.chat_id)` re-evaluated the whole-chat max for EVERY candidate row,
@@ -489,7 +528,7 @@ export class ChatReader {
         const out = new Map<number, Record<string, unknown>[]>();
         if (messageRowIds.length === 0 || this.#chatCols.length === 0) return out;
         const placeholders = messageRowIds.map(() => "?").join(",");
-        const cols = this.#chatCols.map(c => `chat.${c}`).join(", ");
+        const cols = this.#chatSelect();
         const sql =
             `SELECT cmj.message_id AS __mrowid, ${cols} FROM chat ` +
             `JOIN chat_message_join cmj ON cmj.chat_id = chat.ROWID ` +

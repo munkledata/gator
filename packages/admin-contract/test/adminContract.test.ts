@@ -1694,6 +1694,7 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         message_backup_retain_snapshots: 7,
         persist_logs: true,
         error_log_ingestion_enabled: true,
+        expose_apple_screening: true,
         tutorial_is_done: true,
         proxy_service: "Dynamic DNS",
         start_minimized: true,
@@ -1708,7 +1709,7 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         }
     } satisfies ConfigPatch;
 
-    assert.equal(Object.keys(dashboardPatch).length, 49);
+    assert.equal(Object.keys(dashboardPatch).length, 50);
     assert.equal(dashboardPatch.config_schema_version, 1);
     assert.equal(dashboardPatch.setup_state, "complete");
 });

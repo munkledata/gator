@@ -12,6 +12,26 @@ import {
 } from "./appleConstants";
 
 /**
+ * Apple's Messages screening column on `message`. Kept out of {@link WANTED_MESSAGE_COLUMNS}:
+ * readers add it only while the operator's `exposeAppleScreening` setting is on, so the
+ * serializer (which emits `isSpam` only when the row carries the key) stays byte-identical
+ * while it is off.
+ */
+export const APPLE_SCREENING_MESSAGE_COLUMNS: readonly string[] = ["is_spam"];
+
+/** Live read of the `exposeAppleScreening` setting; readers default to "off" without one. */
+export type AppleScreeningGate = () => boolean;
+
+/** Read the gate, failing closed (off) if it throws. */
+export function appleScreeningEnabled(gate: AppleScreeningGate | undefined): boolean {
+    try {
+        return gate?.() === true;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * The full set of message columns we'd like. {@link ColumnSet.project} trims it to
  * what the current macOS version actually has, so the SELECT never references a
  * missing column (the legacy entity mapping would throw on a dropped column).
@@ -117,11 +137,19 @@ export class MessageReader {
     readonly #searchesAttributedBody: boolean;
     readonly #filtersSummaryRetractions: boolean;
     readonly #hasRecoverableMessageJoin: boolean;
+    readonly #screeningColumns: string[];
+    readonly #exposeAppleScreening: AppleScreeningGate | undefined;
 
-    constructor(db: DatabaseType.Database, message: ColumnSet) {
+    constructor(
+        db: DatabaseType.Database,
+        message: ColumnSet,
+        options: { exposeAppleScreening?: AppleScreeningGate } = {}
+    ) {
         this.#db = db;
         this.#message = message;
         this.#columns = message.project(WANTED_MESSAGE_COLUMNS);
+        this.#screeningColumns = message.project(APPLE_SCREENING_MESSAGE_COLUMNS);
+        this.#exposeAppleScreening = options.exposeAppleScreening;
 
         // The phone can display a remote-only hit only when it has a stable message GUID, a
         // portable date ordering, and at least one routable chat GUID. Probe every table/column the
@@ -212,7 +240,10 @@ export class MessageReader {
     }
 
     #select(): string {
-        return this.#columns.map(c => `message.${c}`).join(", ");
+        const columns = appleScreeningEnabled(this.#exposeAppleScreening)
+            ? [...this.#columns, ...this.#screeningColumns]
+            : this.#columns;
+        return columns.map(c => `message.${c}`).join(", ");
     }
 
     /** Keep rows in Apple's Recently Deleted store out of every ordinary message surface. */

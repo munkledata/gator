@@ -43,6 +43,10 @@ export function serializeChat(row: Record<string, unknown>, extra?: ChatExtra): 
     if ("last_read_message_timestamp" in row) {
         out.lastReadMessageTimestamp = appleDateToUnixMs(numOrNull(row["last_read_message_timestamp"]));
     }
+    // Apple's unknown-sender screening flag. Presence-driven on the ROW KEY: readers project
+    // `is_filtered` only while the operator's `exposeAppleScreening` setting is on, so the key is
+    // omitted entirely while it is off.
+    if ("is_filtered" in row) out.isFiltered = bool(row["is_filtered"]);
     // Presence (the property existing on `extra`), not value, drives the wire fields:
     // an absent property means the hydration wasn't requested (key omitted); a present
     // one means it was, so it always emits — even when empty (`[]` / `null`).

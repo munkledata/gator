@@ -22,6 +22,8 @@ export interface BackendReadModelOptions {
     privateTemporaryDirectory: string;
     logger: Logger;
     registerEagerResource: (resource: BackendCompositionResource) => void;
+    /** Live read of the `exposeAppleScreening` setting; omitted means always off. */
+    exposeAppleScreening?: () => boolean;
 }
 
 export interface BackendReadModelComposition {
@@ -44,7 +46,8 @@ export function composeBackendReadModel(
 ): BackendReadModelComposition {
     const chatDatabase = composeChatDatabase({
         databasePath: options.databasePath,
-        logger: options.logger
+        logger: options.logger,
+        exposeAppleScreening: options.exposeAppleScreening
     });
     const {
         database,

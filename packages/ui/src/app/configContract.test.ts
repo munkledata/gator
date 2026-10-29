@@ -67,6 +67,7 @@ const canonicalConfigFields = [
     ["messageBackupRetainSnapshots", "message_backup_retain_snapshots", 7],
     ["persistLogs", "persist_logs", true],
     ["errorLogIngestionEnabled", "error_log_ingestion_enabled", true],
+    ["exposeAppleScreening", "expose_apple_screening", true],
     ["tutorialIsDone", "tutorial_is_done", true],
     ["proxyService", "proxy_service", "lan-url"],
     ["startMinimized", "start_minimized", true],
