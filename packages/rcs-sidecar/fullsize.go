@@ -66,10 +66,11 @@ func classifyMediaPart(mc *gmproto.MediaContent) mediaPartKind {
 	}
 }
 
-// messageIsOwn decides direction as bbd does: IsMe, or an outgoing status (codes 1 to 99), which
-// Google uses for our own messages even when it leaves IsMe unset.
+// messageIsOwn decides direction as bbd does: messageFromMe (IsMe or the primary self id), or an
+// outgoing status (codes 1 to 99), which Google uses for our own messages even when it leaves IsMe
+// unset.
 func messageIsOwn(m *gmproto.Message) bool {
-	if m.GetSenderParticipant().GetIsMe() {
+	if messageFromMe(m) {
 		return true
 	}
 	status := int32(m.GetMessageStatus().GetStatus())

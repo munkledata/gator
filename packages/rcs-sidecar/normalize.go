@@ -220,7 +220,7 @@ func normalizeMessage(m *gmproto.Message) NormMessage {
 		MessageID:      m.GetMessageID(),
 		ConversationID: m.GetConversationID(),
 		Sender:         senderOf(m),
-		SenderIsMe:     m.GetSenderParticipant().GetIsMe(),
+		SenderIsMe:     messageFromMe(m),
 		Text:           messageText(m),
 		TimestampMs:    microToMillis(m.GetTimestamp()),
 		Type:           msgTypeLabel(m.GetType()),
@@ -304,10 +304,10 @@ func messageText(m *gmproto.Message) string {
 }
 
 func senderOf(m *gmproto.Message) string {
+	if messageFromMe(m) {
+		return "me"
+	}
 	if p := m.GetSenderParticipant(); p != nil {
-		if p.GetIsMe() {
-			return "me"
-		}
 		if n := p.GetFullName(); n != "" {
 			return n
 		}

@@ -736,6 +736,7 @@ func (b *Bridge) Start() error {
 	b.lastError = ""
 	b.phoneID = phoneIDFromSession(sess)
 	b.providerEpoch = providerEpochFromSession(sess)
+	b.self.reset(b.providerEpoch)
 	b.browserActive = false
 	b.phoneResponding = true
 	b.lastPhoneResponse = time.Time{}
@@ -952,6 +953,7 @@ func (b *Bridge) StartPairingContext(ctx context.Context, cookies map[string]str
 	b.lastError = ""
 	b.phoneID = ""
 	b.providerEpoch = ""
+	b.self.reset("")
 	b.browserActive = false
 	b.phoneResponding = false
 	b.lastPhoneResponse = time.Time{}
@@ -1096,6 +1098,7 @@ func (b *Bridge) runPairing(
 	b.lastError = ""
 	b.phoneID = phoneIDFromSession(sess)
 	b.providerEpoch = providerEpochFromSession(sess)
+	b.self.reset(b.providerEpoch)
 	b.mu.Unlock()
 
 	b.log.Info().Msg("Pairing complete — session saved")
@@ -1148,6 +1151,7 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.emoji = ""
 	b.phoneID = ""
 	b.providerEpoch = ""
+	b.self.reset("")
 	b.lastError = ""
 	b.browserActive = false
 	b.phoneResponding = false
@@ -2372,6 +2376,9 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 		conversation := normalizeConversation(evt)
 		conversation.ProviderEpoch = b.providerEpoch
 		b.broadcast("conversation", conversation)
+	case *gmproto.Settings:
+		// Not relayed; only the SIMs' own participant ids are kept (see selfids.go).
+		b.self.observeSettings(b.providerEpoch, evt)
 	case *gmproto.TypingData:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
@@ -2407,8 +2414,9 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 		b.log.Info().Msg("Pair successful")
 	case *events.ClientReady:
 		out := make([]NormConversation, 0, len(evt.Conversations))
+		// libgm v0.2605.0 defines ClientReady but never sends it, so self ids come from Settings,
+		// conversation events, list and fetch results instead.
 		for _, c := range evt.Conversations {
-			b.self.observeConversation(b.providerEpoch, c)
 			conversation := normalizeConversation(c)
 			conversation.ProviderEpoch = b.providerEpoch
 			out = append(out, conversation)
