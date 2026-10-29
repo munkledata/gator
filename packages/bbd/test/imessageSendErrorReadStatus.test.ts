@@ -312,7 +312,7 @@ test("an unread tapback or group event does not hold back the read event", async
     );
 });
 
-test("the fanout delivers chat-read-status-changed to the socket, webhook and push sinks", async () => {
+test("the fanout delivers chat-read-status-changed to the socket and webhooks, not push (for now)", async () => {
     const bus = new EventBus<DomainEvents>();
     const emitted: [string, unknown][] = [];
     const webhooks: [string, unknown][] = [];
@@ -332,7 +332,7 @@ test("the fanout delivers chat-read-status-changed to the socket, webhook and pu
     const expected: [string, unknown][] = [["chat-read-status-changed", payload]];
     assert.deepEqual(emitted, expected);
     assert.deepEqual(webhooks, expected);
-    assert.deepEqual(pushes, expected);
+    assert.deepEqual(pushes, [], "released apps would mark the whole chat read from a delayed push");
 });
 
 test("a V3 read push is normal priority, lives 2 minutes and names no message", async () => {
