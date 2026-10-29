@@ -437,7 +437,7 @@ test("RcsSender admits only semantically valid sidecar success bodies", async ()
             upsertConversation: conversation => cached.push(conversation),
             mintOutboundTmpId: () => undefined,
             openOutboundSendRecord: () => undefined,
-            closeOutboundSendRecord: () => undefined
+            closeOutboundSendRecord: () => false
         }
     });
     const result = await executeOperation(
@@ -691,7 +691,7 @@ test("send-message on an RCS guid sends the cache's short tmp id when it mints o
                 return "tmp_000000000041";
             },
             openOutboundSendRecord: () => undefined,
-            closeOutboundSendRecord: () => undefined
+            closeOutboundSendRecord: () => false
         }
     });
     try {
@@ -1074,7 +1074,7 @@ test("attempt-aware RCS new-chat refuses absent and volatile retry ledgers befor
                     upsertConversation: conversation => cached.push(conversation),
                     mintOutboundTmpId: () => undefined,
                     openOutboundSendRecord: () => undefined,
-                    closeOutboundSendRecord: () => undefined
+                    closeOutboundSendRecord: () => false
                 },
                 ...(idempotency ? { idempotency } : {})
             });
@@ -1135,7 +1135,7 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
         upsertConversation: c => cached.push(c),
         mintOutboundTmpId: () => undefined,
         openOutboundSendRecord: () => undefined,
-        closeOutboundSendRecord: () => undefined
+        closeOutboundSendRecord: () => false
     };
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-direct-"));
     const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
@@ -1207,7 +1207,7 @@ test("new-chat's first message carries the cache's short tmp id", async () => {
             return "tmp_000000000051";
         },
         openOutboundSendRecord: () => undefined,
-        closeOutboundSendRecord: () => undefined
+        closeOutboundSendRecord: () => false
     };
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-short-"));
     const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
@@ -1250,7 +1250,7 @@ test("new-chat rejects missing or stale provider epochs before any effect", asyn
             upsertConversation: conversation => cached.push(conversation),
             mintOutboundTmpId: () => undefined,
             openOutboundSendRecord: () => undefined,
-            closeOutboundSendRecord: () => undefined
+            closeOutboundSendRecord: () => false
         },
         idempotency
     });

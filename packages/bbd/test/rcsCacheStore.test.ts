@@ -5100,7 +5100,13 @@ test("closing a failed send's record is final, and never changes a record a copy
             raw.close();
         }
 
-        for (const tmpId of [text, refused, handedOver, taken]) store.closeOutboundSendRecord(tmpId);
+        assert.deepEqual(
+            [text, refused, handedOver, taken].map(tmpId => store.closeOutboundSendRecord(tmpId)),
+            [false, false, false, true],
+            "only closing the record a copy took says a copy took it"
+        );
+        assert.equal(store.closeOutboundSendRecord(taken), true, "and it says so every time");
+        assert.equal(store.closeOutboundSendRecord("tmp_000000000999"), false, "an unknown record");
         assert.equal(sendRecordRow(dbPath, text)?.linkState, "closed");
         assert.equal(sendRecordRow(dbPath, refused)?.linkState, "closed", "a file that failed before its hand-off");
         assert.equal(sendRecordRow(dbPath, handedOver)?.linkState, "closed");
@@ -5138,7 +5144,7 @@ test("a send whose record cannot be kept, opened or closed is counted as unrecor
             raw.close();
         }
         assert.doesNotThrow(() => store.openOutboundSendRecord(picture));
-        assert.doesNotThrow(() => store.closeOutboundSendRecord(picture));
+        assert.equal(store.closeOutboundSendRecord(picture), false, "a close that fails never says a copy took it");
         assert.equal(store.unrecordedSends, 3);
         // Ids that are not short tmp ids are never looked at, so never counted.
         store.openOutboundSendRecord("not-a-tmp-id");

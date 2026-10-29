@@ -1342,19 +1342,27 @@ export class RcsCacheStore {
     /**
      * Close the record of a send whose call to gator-rcs failed in any way, an unknown result such
      * as a 504 included, so no later copy links to a send the app shows as failed. A record a copy
-     * already took stays linked. Fail-soft, like openOutboundSendRecord.
+     * already took stays linked, and then this returns true. Fail-soft, like openOutboundSendRecord:
+     * a failure returns false.
      */
-    closeOutboundSendRecord(tmpId: string): void {
-        if (!isRcsShortTmpId(tmpId)) return;
+    closeOutboundSendRecord(tmpId: string): boolean {
+        if (!isRcsShortTmpId(tmpId)) return false;
         try {
+            const state = this.#sqlite
+                .prepare("SELECT link_state FROM rcs_outbound_tmp_ids WHERE tmp_id = ?")
+                .pluck()
+                .get(tmpId);
+            if (state === "linked") return true;
             this.#sqlite
                 .prepare(
                     `UPDATE rcs_outbound_tmp_ids SET link_state = 'closed'
                      WHERE tmp_id = ? AND link_state IN ('pending', 'open')`
                 )
                 .run(tmpId);
+            return false;
         } catch {
             this.#sendRecordFailures += 1;
+            return false;
         }
     }
 

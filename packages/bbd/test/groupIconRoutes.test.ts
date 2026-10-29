@@ -1600,7 +1600,7 @@ test("the composed stager, attachment route and group-photo route share one uplo
     attachmentWrites.mountRoutes(app, {
         mintRcsShortTmpId: () => undefined,
         openRcsSendRecord: () => undefined,
-        closeRcsSendRecord: () => undefined,
+        closeRcsSendRecord: () => false,
         // Never used: the attachment route answers before reading the body while the only slot is taken.
         sender: {} as unknown as MessageSender,
         rcsSender: null,

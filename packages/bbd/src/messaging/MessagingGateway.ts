@@ -178,8 +178,11 @@ export interface MessagingGatewayDependencies {
     }) => string | undefined;
     /** Open a file send's record when the file is handed to gator-rcs (a text's opens when minted). */
     openRcsSendRecord?: (tmpId: string) => void;
-    /** Close a send's record when its send call fails in any way, so no later copy links to it. */
-    closeRcsSendRecord?: (tmpId: string) => void;
+    /**
+     * Close a send's record when its send call fails in any way, so no later copy links to it. True
+     * when Google's copy had already taken the record, which then stays linked.
+     */
+    closeRcsSendRecord?: (tmpId: string) => boolean;
     /** Report a detached RCS media failure using the caller's temporary message identity. */
     onRcsSendError?: (
         tempGuid: string,
@@ -401,12 +404,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             // See above.
         }
     };
-    const closeSendRecord = (tmpId: string | undefined): void => {
-        if (tmpId === undefined) return;
+    /** Whether Google's copy had already taken the record; false when it had not, or on a failure. */
+    const closeSendRecord = (tmpId: string | undefined): boolean => {
+        if (tmpId === undefined) return false;
         try {
-            deps.closeRcsSendRecord?.(tmpId);
+            return deps.closeRcsSendRecord?.(tmpId) === true;
         } catch {
             // See above.
+            return false;
         }
     };
     const admitRcs = (): RcsAdmission => {
@@ -528,8 +533,12 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             }
         });
         // Any failure of the send closes its record, an unknown outcome included: the app shows that
-        // send as failed, so a late copy of it must stay a message of its own.
-        void attempt.outcome.catch(() => closeSendRecord(shortTmpId));
+        // send as failed, so a late copy of it must stay a message of its own. Registered before the
+        // background report below, so by Promise FIFO ordering the record is closed before it runs.
+        let copyTookRecord = false;
+        void attempt.outcome.catch(() => {
+            copyTookRecord = closeSendRecord(shortTmpId);
+        });
         // The logical outcome may be force-settled during shutdown. Capacity follows the raw
         // preparation/fetch/body Promise instead and therefore cannot be released prematurely.
         void attempt.physical.then(releaseAfterPhysicalCompletion, releaseAfterPhysicalCompletion);
@@ -573,18 +582,25 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 completionFailed = true;
                                 completionError = settlementError;
                             }
-                            try {
-                                detached.onSendError(
-                                    detached.tempGuid,
-                                    chatGuid,
-                                    rcsSendErrorCode(error),
-                                    retryable,
-                                    detached.attemptGuid,
-                                    detached.clientAttemptGeneration
-                                );
-                            } catch (reportingError) {
-                                if (!completionFailed) completionError = reportingError;
-                                completionFailed = true;
+                            // Google's copy of this file already took its record, so the file reached
+                            // Google and the app already shows it as sent: reporting an unknown outcome
+                            // would mark that message failed for good. A failure Google reports later
+                            // still reaches the app as a failed frame. A refusal proves the file never
+                            // left, so a copy that took its record was another message: the app is told.
+                            if (retryable || !copyTookRecord) {
+                                try {
+                                    detached.onSendError(
+                                        detached.tempGuid,
+                                        chatGuid,
+                                        rcsSendErrorCode(error),
+                                        retryable,
+                                        detached.attemptGuid,
+                                        detached.clientAttemptGeneration
+                                    );
+                                } catch (reportingError) {
+                                    if (!completionFailed) completionError = reportingError;
+                                    completionFailed = true;
+                                }
                             }
                             if (completionFailed) throw completionError;
                         }

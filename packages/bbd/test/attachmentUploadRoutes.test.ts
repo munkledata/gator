@@ -4282,7 +4282,7 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
     attachmentWrites.mountRoutes(app, {
         mintRcsShortTmpId: () => undefined,
         openRcsSendRecord: () => undefined,
-        closeRcsSendRecord: () => undefined,
+        closeRcsSendRecord: () => false,
         // Never used: every request here is an RCS upload.
         sender: {} as unknown as MessageSender,
         rcsSender: new RcsSender({
@@ -5570,7 +5570,10 @@ test("an RCS upload records its caption and type, opens its record at the hand-o
             return tmpId;
         },
         openRcsSendRecord: tmpId => events.push(`open ${tmpId}`),
-        closeRcsSendRecord: tmpId => events.push(`close ${tmpId}`)
+        closeRcsSendRecord: tmpId => {
+            events.push(`close ${tmpId}`);
+            return false;
+        }
     });
     const upload = (tempGuid: string) =>
         app.inject({

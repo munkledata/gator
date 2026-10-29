@@ -482,6 +482,16 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   swaps its sending bubble for it; a sweep tells an app that is connected at the time; a backfilled
   copy reaches the app with the chat's next load or the message's next update. A first frame that is
   already a failure reaches the app as `message-send-error` under the app's temp id.
+- **A copy that arrives before its file send fails.** The app is answered as soon as a file (a
+  picture, another file or a contact card) is handed to gator-rcs, and the send finishes in the
+  background, so Google's copy can take the file's record while gator-rcs is still sending it. If
+  that send then fails with an unknown result (a 502, a 504, a timeout or a lost answer), bbd does not
+  tell the app it failed: the copy shows the file reached Google, and the app already shows it as
+  sent. Telling it would mark a delivered message failed for good. A failure Google reports later
+  still reaches the app, and an upload's failure is still logged
+  (`attachment rcs background send failed`). A refused connection proves the file never left, so
+  that failure is still reported. A text needs none of this: its failure is the answer to the app's
+  own request, which the app ignores once a copy has replaced its bubble.
 - **What it cannot tell apart.** A text typed in Google Messages on the paired phone also arrives as
   our own message without a tmpID. With the same words, in the same chat, within 30 minutes of an
   app send whose copy has not arrived yet, it can take that send's record. The bubble count stays

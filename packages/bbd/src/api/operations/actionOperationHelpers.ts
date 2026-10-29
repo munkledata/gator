@@ -88,7 +88,8 @@ export interface RcsChatCache {
         content: RcsSendContent;
     }): string | undefined;
     openOutboundSendRecord(tmpId: string): void;
-    closeOutboundSendRecord(tmpId: string): void;
+    /** True when Google's copy had already taken the record. */
+    closeOutboundSendRecord(tmpId: string): boolean;
 }
 
 export interface ActionOperationDeps {
@@ -263,7 +264,7 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation),
         mintRcsShortTmpId: input => deps.rcsCache?.mintOutboundTmpId(input),
         openRcsSendRecord: tmpId => deps.rcsCache?.openOutboundSendRecord(tmpId),
-        closeRcsSendRecord: tmpId => deps.rcsCache?.closeOutboundSendRecord(tmpId),
+        closeRcsSendRecord: tmpId => deps.rcsCache?.closeOutboundSendRecord(tmpId) ?? false,
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });

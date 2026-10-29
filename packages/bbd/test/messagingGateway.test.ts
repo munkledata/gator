@@ -608,7 +608,10 @@ function recordingGateway(
             return tmpId;
         },
         openRcsSendRecord: tmpId => events.push(`open ${tmpId}`),
-        closeRcsSendRecord: tmpId => events.push(`close ${tmpId}`),
+        closeRcsSendRecord: tmpId => {
+            events.push(`close ${tmpId}`);
+            return false;
+        },
         ...extra
     });
     return { gateway, events, minted };
@@ -737,6 +740,18 @@ test("a streamed RCS upload records its text and declared type, and opens only o
     assert.deepEqual(minted[0], { conversationId: "conversation-a", content: { text: "", mimeType: "video/quicktime" } });
 });
 
+/** An idempotency owner that lets a file send answer the app at its hand-off and finish in the background. */
+const backgroundOwner = () => ({
+    attemptGuid: "88888888-8888-4888-8888-888888888888",
+    retainRejection: () => undefined,
+    retainSuccessFor: () => undefined,
+    deferSettlement: () => ({
+        confirmSuccess: () => undefined,
+        provenNotDispatched: () => undefined,
+        retainOutcomeUnknown: () => undefined
+    })
+});
+
 test("a file sent in the background closes its record when the hand-off fails, before the app hears of it", async () => {
     const reported: string[] = [];
     const { gateway, events } = recordingGateway(() => 500, {
@@ -747,16 +762,7 @@ test("a file sent in the background closes its record when the hand-off fails, b
     });
     const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
     if (admission.kind !== "ready" || admission.transport !== "rcs") throw new Error("expected an RCS admission");
-    const settlementOwner = {
-        attemptGuid: "88888888-8888-4888-8888-888888888888",
-        retainRejection: () => undefined,
-        retainSuccessFor: () => undefined,
-        deferSettlement: () => ({
-            confirmSuccess: () => undefined,
-            provenNotDispatched: () => undefined,
-            retainOutcomeUnknown: () => undefined
-        })
-    };
+    const settlementOwner = backgroundOwner();
     const attempt = admission.dispatch(
         {
             name: "photo.png",
@@ -802,7 +808,8 @@ const copyFrame = (messageID: string, text: string): RcsSidecarMessage => ({
  */
 function withCachedGateway(
     reply: (path: string, store: RcsCacheStore) => number | Promise<number>,
-    fn: (gateway: ReturnType<typeof createMessagingGateway>, store: RcsCacheStore) => Promise<void>
+    fn: (gateway: ReturnType<typeof createMessagingGateway>, store: RcsCacheStore) => Promise<void>,
+    extra: Partial<Parameters<typeof createMessagingGateway>[0]> = {}
 ): Promise<void> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-gateway-records-"));
     const store = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -827,7 +834,8 @@ function withCachedGateway(
         mediaDispatchGate: { acquire: () => () => undefined },
         mintRcsShortTmpId: input => store.mintOutboundTmpId(input),
         openRcsSendRecord: tmpId => store.openOutboundSendRecord(tmpId),
-        closeRcsSendRecord: tmpId => store.closeOutboundSendRecord(tmpId)
+        closeRcsSendRecord: tmpId => store.closeOutboundSendRecord(tmpId),
+        ...extra
     });
     return fn(gateway, store).finally(() => {
         store.close();
@@ -916,4 +924,52 @@ test("a copy never takes a file that has not been handed to gator-rcs yet", asyn
             assert.equal(store.getOutboundAttempt("m-after", "phone-A")?.tempGuid, "temp-photo");
         }
     );
+});
+
+test("a file whose copy took its record before its background send failed is reported failed only if it never left", async () => {
+    for (const { failure, reported } of [
+        // A 504, a timeout or a lost answer: Google's copy shows the file got there, and the app
+        // already shows it as sent.
+        { failure: "unknown", reported: [] },
+        // A refused connection proves the file never left, so the copy was another message.
+        { failure: "refused", reported: ["temp-photo"] }
+    ]) {
+        const errors: string[] = [];
+        const diagnosed: boolean[] = [];
+        await withCachedGateway(
+            (_path, store) => {
+                // Google's copy (its file not listed yet) is stored while gator-rcs is still answering.
+                store.upsertMessage(copyFrame("m-photo", "see this"));
+                if (failure === "refused") {
+                    throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+                }
+                return 504;
+            },
+            async (gateway, store) => {
+                const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
+                if (admission.kind !== "ready" || admission.transport !== "rcs") throw new Error("expected an RCS admission");
+                const attempt = admission.dispatch(
+                    {
+                        name: "photo.jpg",
+                        mimeType: "image/jpeg",
+                        encodedBytes: 4,
+                        text: "see this",
+                        tempGuid: "temp-photo",
+                        clientAttemptGeneration: 1,
+                        loadDataBase64: async () => "QQ==",
+                        onBackgroundSendError: (_error, retryable) => diagnosed.push(retryable)
+                    },
+                    backgroundOwner()
+                );
+                assert.equal((await attempt.outcome).guid, "temp-photo", "the app is answered at the hand-off");
+                for (let turn = 0; turn < 50 && diagnosed.length === 0; turn++) {
+                    await new Promise<void>(resolve => setImmediate(resolve));
+                }
+                assert.deepEqual(diagnosed, [failure === "refused"], "the send failed in the background");
+                assert.equal(store.getOutboundAttempt("m-photo", "phone-A")?.tempGuid, "temp-photo");
+                assert.deepEqual(errors, reported, failure);
+            },
+            { onRcsSendError: tempGuid => errors.push(tempGuid) }
+        );
+    }
 });
