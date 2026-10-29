@@ -9,6 +9,7 @@ import { defineContractOperation, type Operation } from "../Operation";
 import { isRcsChatGuid } from "../../rcs/rcsMapping";
 import { isRcsMessageTargetGuid } from "../../rcs/rcsProviderIdentity";
 import { isExactIMessageChat } from "../../data/imessage/exactIMessageChat";
+import { restoredChatKind } from "../../private-api/IMessageRestoredFeatures";
 import {
     IMESSAGE_EDIT_TEXT_MAX_UTF8_BYTES,
     IMessageEditInvalidTargetError,
@@ -74,18 +75,28 @@ export function buildMessageChangeOperations(deps: ActionOperationDeps, helpers:
                 if (isRcsChatGuid(input.chatGuid) || isRcsMessageTargetGuid(input.guid)) {
                     throw new UnsupportedRcsActionError("edit-message");
                 }
-                const edit = deps.imessageEdit;
+                // FP-006: a group edit uses its own command, only while its switch is on.
+                const groupEdit =
+                    restoredChatKind(input.chatGuid) === "group" &&
+                    deps.sender.restored?.groupEdit?.isConnected() === true;
+                const edit = groupEdit ? deps.sender.restored?.groupEdit : deps.imessageEdit;
                 if (!edit?.isConnected()) throw new IMessageEditUnavailableError();
 
                 let chat: Record<string, unknown> | undefined;
                 let eligible: boolean;
                 try {
                     chat = deps.chatReader.getChatByGuid(input.chatGuid);
-                    eligible = deps.chatReader.isMessageEligibleForEdit?.(input.chatGuid, input.guid, now()) === true;
+                    eligible =
+                        deps.chatReader.isMessageEligibleForEdit?.(
+                            input.chatGuid,
+                            input.guid,
+                            now(),
+                            groupEdit ? "group" : "direct"
+                        ) === true;
                 } catch {
                     throw new IMessageEditUnavailableError();
                 }
-                if (!isExactIMessageChat(chat, input.chatGuid, "direct") || !eligible) {
+                if (!isExactIMessageChat(chat, input.chatGuid, groupEdit ? "group" : "direct") || !eligible) {
                     throw new IMessageEditInvalidTargetError();
                 }
 
@@ -118,18 +129,27 @@ export function buildMessageChangeOperations(deps: ActionOperationDeps, helpers:
                 if (isRcsChatGuid(input.chatGuid) || isRcsMessageTargetGuid(input.guid)) {
                     throw new UnsupportedRcsActionError("unsend-message");
                 }
-                const unsend = deps.imessageUnsend;
+                const groupUnsend =
+                    restoredChatKind(input.chatGuid) === "group" &&
+                    deps.sender.restored?.groupUnsend?.isConnected() === true;
+                const unsend = groupUnsend ? deps.sender.restored?.groupUnsend : deps.imessageUnsend;
                 if (!unsend?.isConnected()) throw new IMessageUnsendUnavailableError();
 
                 let chat: Record<string, unknown> | undefined;
                 let eligible: boolean;
                 try {
                     chat = deps.chatReader.getChatByGuid(input.chatGuid);
-                    eligible = deps.chatReader.isMessageEligibleForUnsend?.(input.chatGuid, input.guid, now()) === true;
+                    eligible =
+                        deps.chatReader.isMessageEligibleForUnsend?.(
+                            input.chatGuid,
+                            input.guid,
+                            now(),
+                            groupUnsend ? "group" : "direct"
+                        ) === true;
                 } catch {
                     throw new IMessageUnsendUnavailableError();
                 }
-                if (!isExactIMessageChat(chat, input.chatGuid, "direct") || !eligible) {
+                if (!isExactIMessageChat(chat, input.chatGuid, groupUnsend ? "group" : "direct") || !eligible) {
                     throw new IMessageUnsendInvalidTargetError();
                 }
 
@@ -161,7 +181,10 @@ export function buildMessageChangeOperations(deps: ActionOperationDeps, helpers:
                 "Delete one whole message from Mac Messages history; this is not unsend and may sync through Messages in iCloud",
             handler: async (_ctx, input) => {
                 if (
-                    !isValidIMessageRemoteDeleteChatGuid(input.chatGuid) ||
+                    !isValidIMessageRemoteDeleteChatGuid(
+                        input.chatGuid,
+                        deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
+                    ) ||
                     !isValidIMessageRemoteDeleteMessageGuid(input.guid) ||
                     isRcsChatGuid(input.chatGuid) ||
                     isRcsMessageTargetGuid(input.guid)

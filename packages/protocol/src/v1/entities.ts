@@ -474,6 +474,28 @@ export interface ServerInfoV1 {
     supports_imessage_location?: boolean;
     /** Separately gated scheduled one-file sends through the narrow iMessage attachment command. */
     supports_imessage_scheduled_attachment?: boolean;
+    /**
+     * FP-006 (additive, default false): restored iMessage features behind the new Messages helper
+     * build and an owner setting. Group tapbacks; emoji tapbacks; tapbacks on part > 0; group
+     * replies; replies to part > 0; group edit; group unsend; group effects; group read state; group
+     * contact cards; group location cards; the multi-file upload route
+     * (`POST /api/v1/message/attachments/upload`, more types, 100 MiB per file, 200 MiB total);
+     * multi-file uploads to groups; and a subject line on `/api/v1/message/text`.
+     */
+    supports_imessage_group_reactions?: boolean;
+    supports_imessage_emoji_reactions?: boolean;
+    supports_imessage_part_reactions?: boolean;
+    supports_imessage_group_replies?: boolean;
+    supports_imessage_part_replies?: boolean;
+    supports_imessage_group_edit?: boolean;
+    supports_imessage_group_unsend?: boolean;
+    supports_imessage_group_effects?: boolean;
+    supports_imessage_group_read_state?: boolean;
+    supports_imessage_group_contact?: boolean;
+    supports_imessage_group_location?: boolean;
+    supports_imessage_attachments_v2?: boolean;
+    supports_imessage_group_attachment_upload?: boolean;
+    supports_imessage_subject?: boolean;
     /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
     supports_message_part_topology?: boolean;
     /**

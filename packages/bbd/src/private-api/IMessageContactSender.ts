@@ -42,7 +42,7 @@ export interface IMessageContactSender {
     sendContact(input: IMessageContactRequest): Promise<TransportResponse>;
 }
 
-function isCanonicalGeneratedVCard(bytes: Buffer): boolean {
+export function isCanonicalGeneratedVCard(bytes: Buffer): boolean {
     const text = bytes.toString("utf8");
     if (!Buffer.from(text, "utf8").equals(bytes) || text.includes("\0")) return false;
     if (

@@ -1,6 +1,7 @@
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
-const IMESSAGE_CHAT_GUID = /^(?:(?:iMessage|any);-;|iMessage;\+;).+$/s;
+const ONE_TO_ONE_CHAT_GUID = /^(?:iMessage|any);-;.+$/s;
 const INVALID_TARGET_MESSAGE = "The iMessage remote-delete target is invalid or unavailable";
 const UNAVAILABLE_MESSAGE = "iMessage remote deletion is temporarily unavailable";
 const REJECTED_MESSAGE = "The iMessage remote-delete command was rejected";
@@ -20,8 +21,11 @@ function isBoundedIdentifier(value: unknown): value is string {
     );
 }
 
-export function isValidIMessageRemoteDeleteChatGuid(value: unknown): value is string {
-    return isBoundedIdentifier(value) && IMESSAGE_CHAT_GUID.test(value);
+export function isValidIMessageRemoteDeleteChatGuid(value: unknown, acceptAnyGroupPrefix = false): value is string {
+    return (
+        isBoundedIdentifier(value) &&
+        (ONE_TO_ONE_CHAT_GUID.test(value) || matchesReviewedGroupGuidPrefix(value, acceptAnyGroupPrefix))
+    );
 }
 
 export function isValidIMessageRemoteDeleteMessageGuid(value: unknown): value is string {
@@ -112,10 +116,17 @@ export interface IMessageRemoteDeleteSender {
 export class HelperIMessageRemoteDeleteSender implements IMessageRemoteDeleteSender {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -126,7 +137,7 @@ export class HelperIMessageRemoteDeleteSender implements IMessageRemoteDeleteSen
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "chatGuid,messageGuid" ||
-            !isValidIMessageRemoteDeleteChatGuid(input.chatGuid) ||
+            !isValidIMessageRemoteDeleteChatGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidIMessageRemoteDeleteMessageGuid(input.messageGuid)
         ) {
             throw new IMessageRemoteDeleteInvalidTargetError();

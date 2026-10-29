@@ -69,9 +69,10 @@ export class IMessageGroupParticipantRemoveOutcomeUnknownError extends Error {
 /** Prove the complete deterministic pre-removal roster for one exact existing iMessage group. */
 export function proveExistingIMessageGroupParticipantRemovalRoster(
     reader: IMessageGroupParticipantTargetReader,
-    chatGuid: string
+    chatGuid: string,
+    acceptAnyGroupPrefix = false
 ): string[] {
-    if (!isValidIMessageGroupParticipantGuid(chatGuid)) {
+    if (!isValidIMessageGroupParticipantGuid(chatGuid, acceptAnyGroupPrefix)) {
         throw new IMessageGroupParticipantRemoveInvalidTargetError();
     }
 
@@ -226,10 +227,17 @@ export interface IMessageGroupParticipantRemover {
 export class HelperIMessageGroupParticipantRemover implements IMessageGroupParticipantRemover {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -240,7 +248,7 @@ export class HelperIMessageGroupParticipantRemover implements IMessageGroupParti
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "address,chatGuid,expectedParticipants" ||
-            !isValidIMessageGroupParticipantGuid(input.chatGuid) ||
+            !isValidIMessageGroupParticipantGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidIMessageGroupParticipantAddress(input.address) ||
             !isValidExpectedRoster(input.expectedParticipants, input.address)
         ) {

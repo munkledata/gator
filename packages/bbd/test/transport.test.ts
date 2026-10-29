@@ -931,7 +931,19 @@ test("the helper allowlist matches the narrow senders", async () => {
             "remove-narrow-group-photo",
             "add-narrow-group-participant",
             "remove-narrow-group-participant",
-            "leave-narrow-group"
+            "leave-narrow-group",
+            // FP-006, each sent only while its server switch is on.
+            "send-narrow-tapback",
+            "send-narrow-part-reply",
+            "edit-narrow-group-message",
+            "unsend-narrow-group-message",
+            "send-narrow-group-effect",
+            "mark-narrow-group-read",
+            "mark-narrow-group-unread",
+            "send-narrow-group-contact",
+            "send-narrow-group-location",
+            "send-narrow-attachments",
+            "send-narrow-subject-message"
         ])
     );
     assert.deepEqual(

@@ -55,6 +55,7 @@ const canonicalConfigFields = [
     ["rcsEnabled", "rcs_enabled", true],
     ["rcsPingMinutes", "rcs_ping_minutes", 15],
     ["rcsReconcileEnabled", "rcs_reconcile_enabled", true],
+    ["imessageRestoredFeaturesEnabled", "imessage_restored_features_enabled", true],
     ["rcsDiscoveryMinutes", "rcs_discovery_minutes", 30],
     ["openFindmyOnStartup", "open_findmy_on_startup", true],
     ["messageBackupEnabled", "message_backup_enabled", true],

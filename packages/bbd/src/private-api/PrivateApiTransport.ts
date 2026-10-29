@@ -120,7 +120,20 @@ export const HELPER_ACTIONS_BY_ROLE: Readonly<Record<HelperHandshake["process"],
         "remove-narrow-group-photo",
         "add-narrow-group-participant",
         "remove-narrow-group-participant",
-        "leave-narrow-group"
+        "leave-narrow-group",
+        // FP-006. Each is sent only by its own sender, and only while that feature's server switch is
+        // on (a listed FP-006 helper build plus the owner setting); see IMessageRestoredFeatures.ts.
+        "send-narrow-tapback",
+        "send-narrow-part-reply",
+        "edit-narrow-group-message",
+        "unsend-narrow-group-message",
+        "send-narrow-group-effect",
+        "mark-narrow-group-read",
+        "mark-narrow-group-unread",
+        "send-narrow-group-contact",
+        "send-narrow-group-location",
+        "send-narrow-attachments",
+        "send-narrow-subject-message"
     ]),
     facetime: new Set([
         "create-narrow-facetime-link",

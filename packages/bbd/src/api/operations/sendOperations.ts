@@ -16,6 +16,11 @@ import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
 import { isExactIMessageChat, readChatRowOrThrow } from "../../data/imessage/exactIMessageChat";
 import { IMessageNewChatInputSchema } from "../../private-api/IMessageNewChatCreator";
 import {
+    IMessageRestoredSendInvalidTargetError,
+    IMessageRestoredSendUnavailableError,
+    restoredChatKind
+} from "../../private-api/IMessageRestoredFeatures";
+import {
     IMESSAGE_CONTACT_MAX_BYTES,
     IMESSAGE_CONTACT_REPLAY_TTL_MS,
     IMessageContactUnavailableError
@@ -47,6 +52,7 @@ import {
     IMESSAGE_CONTACT_ERRORS,
     IMESSAGE_REPLY_ERRORS,
     IMESSAGE_LOCATION_ERRORS,
+    IMESSAGE_RESTORED_SEND_ERRORS,
     IMessageContactInvalidTargetError,
     IMessageContactTooLargeError,
     IMessageReplyInvalidTargetError,
@@ -174,7 +180,9 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                             message: "selectedMessageGuid must be a bounded exact message GUID"
                         });
                     }
-                    if (input.partIndex !== 0) {
+                    // FP-006: part-N (and group) replies only while their switches are on.
+                    const restoredReply = deps.sender.restored?.partReply?.canSend(input) === true;
+                    if (input.partIndex !== 0 && !restoredReply) {
                         context.addIssue({
                             code: z.ZodIssueCode.custom,
                             path: ["partIndex"],
@@ -224,7 +232,7 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     }
                 }),
             outputSchema: RcsAttemptAwareSendResultSchema,
-            errors: actionOperationErrors("send-message", IMESSAGE_REPLY_ERRORS),
+            errors: actionOperationErrors("send-message", [...IMESSAGE_REPLY_ERRORS, ...IMESSAGE_RESTORED_SEND_ERRORS]),
             examples: [
                 {
                     name: "sent-text",
@@ -270,7 +278,12 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     }
                     if (!deps.idempotency) throw new IMessageReplyUnavailableError();
                     return withIdempotency(deps, input.tempGuid, "send-message", input, async lease => {
-                        if (!deps.sender.canSendNarrowReply()) throw new IMessageReplyUnavailableError();
+                        // FP-006: a group or part-N reply needs its own switches and an exact group or
+                        // one-to-one chat in chat.db; the reviewed reply stays one-to-one part zero.
+                        const restoredReply = deps.sender.restored?.partReply?.canSend(input) === true;
+                        if (!restoredReply && !deps.sender.canSendNarrowReply()) {
+                            throw new IMessageReplyUnavailableError();
+                        }
                         let row: Record<string, unknown> | undefined;
                         let targetBelongsToChat: boolean;
                         try {
@@ -280,14 +293,16 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                         } catch {
                             throw new IMessageReplyUnavailableError();
                         }
+                        const replyChatKind = restoredReply ? restoredChatKind(input.chatGuid) : "direct";
                         if (
-                            !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid) ||
+                            replyChatKind === undefined ||
+                            (!restoredReply && !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid)) ||
                             Array.from(input.chatGuid).some(
                                 character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127
                             ) ||
                             Buffer.byteLength(input.chatGuid, "utf8") > 1024 ||
                             Buffer.from(input.chatGuid, "utf8").toString("utf8") !== input.chatGuid ||
-                            !isExactIMessageChat(row, input.chatGuid, "direct") ||
+                            !isExactIMessageChat(row, input.chatGuid, replyChatKind) ||
                             !targetBelongsToChat
                         ) {
                             throw new IMessageReplyInvalidTargetError();
@@ -297,9 +312,55 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                             return await deps.sender.sendNarrowReply({
                                 chatGuid: input.chatGuid,
                                 messageGuid: input.selectedMessageGuid!,
-                                partIndex: 0,
+                                partIndex: input.partIndex ?? 0,
                                 text: input.text!
                             });
+                        } catch (error) {
+                            if (messageDispatchMayHaveOccurred(error)) lease?.retainRejection();
+                            throw error;
+                        }
+                    });
+                }
+                // FP-006: subject line plus text, one-to-one or group, only while its switch is on.
+                // With the switch off this falls through to the unchanged path below.
+                const subjectSender = deps.sender.restored?.subject;
+                if (input.subject !== undefined && !isRcsChatGuid(input.chatGuid) && subjectSender?.isConnected()) {
+                    const subjectChatKind = restoredChatKind(input.chatGuid);
+                    if (
+                        subjectChatKind === undefined ||
+                        input.text === undefined ||
+                        input.effectId !== undefined ||
+                        input.ddScan !== undefined ||
+                        input.method !== undefined ||
+                        input.mentions !== undefined ||
+                        input.clientAttemptGeneration !== undefined
+                    ) {
+                        throw new IMessageRestoredSendInvalidTargetError();
+                    }
+                    if (!input.tempGuid) {
+                        throw new IdempotencyCacheError(
+                            "idempotency_key_invalid",
+                            "iMessage subject messages require a non-empty tempGuid"
+                        );
+                    }
+                    requireDurableSendLedger(deps, "durable iMessage subject retry protection is unavailable");
+                    return withIdempotency(deps, input.tempGuid, "send-message", input, async lease => {
+                        const row = readChatRowOrThrow(
+                            deps.chatReader,
+                            input.chatGuid,
+                            () => new IMessageRestoredSendUnavailableError()
+                        );
+                        if (!isExactIMessageChat(row, input.chatGuid, subjectChatKind)) {
+                            throw new IMessageRestoredSendInvalidTargetError();
+                        }
+                        try {
+                            lease?.retainSuccessFor(IMESSAGE_REPLY_REPLAY_TTL_MS);
+                            const sent = await subjectSender.sendSubjectMessage({
+                                chatGuid: input.chatGuid,
+                                subject: input.subject!,
+                                message: input.text!
+                            });
+                            return { guid: sent.guid, viaPrivateApi: true as const };
                         } catch (error) {
                             if (messageDispatchMayHaveOccurred(error)) lease?.retainRejection();
                             throw error;
@@ -625,7 +686,11 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     );
                 }
                 if (vCard.length > IMESSAGE_CONTACT_MAX_BYTES) throw new IMessageContactTooLargeError();
-                if (!deps.idempotency || !deps.sender.canSendNarrowContact()) {
+                // FP-006: a group card only while its switch is on and chat.db proves an iMessage group.
+                const groupContact =
+                    restoredChatKind(input.chatGuid) === "group" &&
+                    deps.sender.restored?.groupContact?.isConnected() === true;
+                if (!deps.idempotency || !(groupContact || deps.sender.canSendNarrowContact())) {
                     throw new IMessageContactUnavailableError();
                 }
                 const row = readChatRowOrThrow(
@@ -633,7 +698,10 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     input.chatGuid,
                     () => new IMessageContactUnavailableError()
                 );
-                if (
+                if (groupContact) {
+                    if (!isExactIMessageChat(row, input.chatGuid, "group"))
+                        throw new IMessageContactInvalidTargetError();
+                } else if (
                     !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid) ||
                     input.chatGuid.includes("\0") ||
                     input.chatGuid.includes("\r") ||
@@ -702,14 +770,24 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     );
                 }
                 return withIdempotency(deps, input.tempGuid, "send-location", input, async lease => {
-                    if (!deps.sender.canSendNarrowLocation()) throw new IMessageLocationUnavailableError();
+                    // FP-006: a group card only while its switch is on and chat.db proves an iMessage group.
+                    const groupLocation =
+                        restoredChatKind(input.chatGuid) === "group" &&
+                        deps.sender.restored?.groupLocation?.isConnected() === true;
+                    if (!groupLocation && !deps.sender.canSendNarrowLocation()) {
+                        throw new IMessageLocationUnavailableError();
+                    }
 
                     const row = readChatRowOrThrow(
                         deps.chatReader,
                         input.chatGuid,
                         () => new IMessageLocationUnavailableError()
                     );
-                    if (
+                    if (groupLocation) {
+                        if (!isExactIMessageChat(row, input.chatGuid, "group")) {
+                            throw new IMessageLocationInvalidTargetError();
+                        }
+                    } else if (
                         !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid) ||
                         input.chatGuid.includes("\0") ||
                         input.chatGuid.includes("\r") ||
@@ -763,6 +841,9 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                 .refine(
                     v =>
                         isRcsChatGuid(v.chatGuid) ||
+                        // FP-006: group, emoji and part-N tapbacks, only while every switch the request
+                        // needs is on (a listed helper build plus the owner setting).
+                        deps.sender.restored?.tapback?.canSend(v) === true ||
                         (/^(?:iMessage|any);-;.+$/.test(v.chatGuid) &&
                             !Array.from(v.chatGuid).some(
                                 character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127

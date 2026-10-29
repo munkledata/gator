@@ -138,6 +138,7 @@ export const CONFIG_READ_FIELDS = Object.freeze({
     rcsEnabled: readWrite("rcs_enabled", isConfigBoolean),
     rcsPingMinutes: readWrite("rcs_ping_minutes", isRcsPingMinutes),
     rcsReconcileEnabled: readWrite("rcs_reconcile_enabled", isConfigBoolean),
+    imessageRestoredFeaturesEnabled: readWrite("imessage_restored_features_enabled", isConfigBoolean),
     rcsDiscoveryMinutes: readWrite("rcs_discovery_minutes", isPositiveConfigInteger),
     openFindmyOnStartup: readWrite("open_findmy_on_startup", isConfigBoolean),
     messageBackupEnabled: readWrite("message_backup_enabled", isConfigBoolean),

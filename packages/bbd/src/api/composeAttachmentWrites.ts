@@ -8,6 +8,7 @@ import {
 } from "../rcs/rcsMediaDispatchGate";
 import { mountAttachmentUploadRoute, type AttachmentUploadDeps } from "./attachmentUploadRoutes";
 import { mountGroupIconRoute, type GroupIconRoutesDeps } from "./groupIconRoutes";
+import { mountRestoredAttachmentsRoute } from "./restoredAttachmentsRoute";
 import {
     SecureBufferedAttachmentStager,
     stagingSweepAgeMsForUploadTimeout,
@@ -40,7 +41,7 @@ export type AttachmentWriteRouteOptions = Pick<
     // Required here, unlike in the route's own options: without them picture sends would quietly use
     // the long tmp id again, or never link to Google's copy, and every test would still pass.
     Required<Pick<AttachmentUploadDeps, "mintRcsShortTmpId" | "openRcsSendRecord" | "closeRcsSendRecord">> &
-    Pick<GroupIconRoutesDeps, "groupPhoto" | "chatReader">;
+    Pick<GroupIconRoutesDeps, "groupPhoto" | "chatReader" | "acceptsAnyGroupPrefix">;
 
 export interface AttachmentWriteComposition {
     stager: SecureBufferedAttachmentStager;
@@ -105,9 +106,23 @@ export function composeAttachmentWrites(options: AttachmentWriteCompositionOptio
                 uploadTimeoutMs: options.uploadTimeoutMs,
                 imessageStagingDir: options.stagingDirectory
             });
+            // FP-006 multi-file route; answers 503 unless its switch is on.
+            mountRestoredAttachmentsRoute(app, {
+                sender: routeOptions.sender,
+                chatReader: routeOptions.chatReader,
+                idempotency: routeOptions.idempotency,
+                auth: routeOptions.auth,
+                logger: options.logger,
+                uploadGate,
+                uploadTimeoutMs: options.uploadTimeoutMs,
+                imessageStagingDir: options.stagingDirectory
+            });
             mountGroupIconRoute(app, {
                 groupPhoto: routeOptions.groupPhoto,
                 chatReader: routeOptions.chatReader,
+                ...(routeOptions.acceptsAnyGroupPrefix
+                    ? { acceptsAnyGroupPrefix: routeOptions.acceptsAnyGroupPrefix }
+                    : {}),
                 idempotency: routeOptions.idempotency,
                 auth: routeOptions.auth,
                 logger: options.logger,

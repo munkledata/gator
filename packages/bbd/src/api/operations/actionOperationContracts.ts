@@ -894,6 +894,38 @@ const IMESSAGE_REPLY_ERRORS = [
     }
 ] as const satisfies readonly OperationErrorContract[];
 
+/** FP-006 subject and multi-file sends (private-api/IMessageRestoredFeatures.ts error classes). */
+const IMESSAGE_RESTORED_SEND_ERRORS = [
+    {
+        status: 400,
+        description: "The target or input is outside the restored iMessage command's contract; nothing was sent.",
+        type: "imessage_restored_send_invalid_target",
+        retryable: false,
+        exampleMessage: "The iMessage target or input is invalid"
+    },
+    {
+        status: 409,
+        description: "The helper refused the restored iMessage command before sending; nothing was sent.",
+        type: "imessage_restored_send_rejected",
+        retryable: false,
+        exampleMessage: "The iMessage send was refused; nothing was sent"
+    },
+    {
+        status: 409,
+        description: "The restored iMessage command may have been sent; it is never retried automatically.",
+        type: "imessage_restored_send_outcome_unknown",
+        retryable: false,
+        exampleMessage: "The iMessage send outcome is unknown; this request was not sent again"
+    },
+    {
+        status: 503,
+        description: "The restored iMessage command is switched off or the helper is disconnected; nothing was sent.",
+        type: "imessage_restored_send_unavailable",
+        retryable: true,
+        exampleMessage: "This iMessage feature is unavailable"
+    }
+] as const satisfies readonly OperationErrorContract[];
+
 const IMESSAGE_LOCATION_ERRORS = [
     {
         status: 400,
@@ -1011,6 +1043,7 @@ export {
     IMESSAGE_CONTACT_ERRORS,
     IMESSAGE_REPLY_ERRORS,
     IMESSAGE_LOCATION_ERRORS,
+    IMESSAGE_RESTORED_SEND_ERRORS,
     IMessageContactInvalidTargetError,
     IMessageContactTooLargeError,
     IMessageReplyInvalidTargetError,

@@ -1,18 +1,18 @@
 import { PrivateApiTransportError, type PrivateApiTransport } from "./PrivateApiTransport";
+import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_GROUP_NAME_MAX_UTF8_BYTES = 256;
 export const IMESSAGE_GROUP_RENAME_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
-const GROUP_CHAT_GUID = /^iMessage;\+;.+$/s;
 const HELPER_OUTCOME_UNKNOWN_ERROR = "group rename dispatch outcome unknown";
 
 const hasControlCharacter = (value: string): boolean => /\p{Cc}/u.test(value);
 const isRoundTripUtf8 = (value: string): boolean => Buffer.from(value, "utf8").toString("utf8") === value;
 
-function isValidGroupGuid(value: unknown): value is string {
+function isValidGroupGuid(value: unknown, acceptAnyGroupPrefix = false): value is string {
     return (
         typeof value === "string" &&
-        GROUP_CHAT_GUID.test(value) &&
+        matchesReviewedGroupGuidPrefix(value, acceptAnyGroupPrefix) &&
         !hasControlCharacter(value) &&
         Buffer.byteLength(value, "utf8") <= 1024 &&
         isRoundTripUtf8(value)
@@ -87,10 +87,17 @@ export interface IMessageGroupRenameSender {
 export class HelperIMessageGroupRenameSender implements IMessageGroupRenameSender {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -101,7 +108,7 @@ export class HelperIMessageGroupRenameSender implements IMessageGroupRenameSende
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "chatGuid,displayName" ||
-            !isValidGroupGuid(input.chatGuid) ||
+            !isValidGroupGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidGroupName(input.displayName)
         ) {
             throw new IMessageGroupRenameInvalidTargetError();

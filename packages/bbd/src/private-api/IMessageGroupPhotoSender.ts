@@ -1,20 +1,20 @@
 import path from "node:path";
 import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
-const GROUP_CHAT_GUID = /^iMessage;\+;.+$/s;
 const HELPER_OUTCOME_UNKNOWN_ERROR = "group photo dispatch outcome unknown";
 const HELPER_REJECTION_CODE = "INVALID_HELPER_REQUEST";
 
 const hasControlCharacter = (value: string): boolean => /\p{Cc}/u.test(value);
 const isRoundTripUtf8 = (value: string): boolean => Buffer.from(value, "utf8").toString("utf8") === value;
 
-export function isValidIMessageGroupPhotoGuid(value: unknown): value is string {
+export function isValidIMessageGroupPhotoGuid(value: unknown, acceptAnyGroupPrefix = false): value is string {
     return (
         typeof value === "string" &&
-        GROUP_CHAT_GUID.test(value) &&
+        matchesReviewedGroupGuidPrefix(value, acceptAnyGroupPrefix) &&
         !hasControlCharacter(value) &&
         Buffer.byteLength(value, "utf8") <= 1024 &&
         isRoundTripUtf8(value)
@@ -27,8 +27,13 @@ export interface IMessageGroupPhotoTargetReader {
 }
 
 /** Reprove one exact Messages group and its unambiguous iMessage participant roster. */
-export function assertExistingIMessageGroupPhotoTarget(reader: IMessageGroupPhotoTargetReader, chatGuid: string): void {
-    if (!isValidIMessageGroupPhotoGuid(chatGuid)) throw new IMessageGroupPhotoInvalidTargetError();
+export function assertExistingIMessageGroupPhotoTarget(
+    reader: IMessageGroupPhotoTargetReader,
+    chatGuid: string,
+    acceptAnyGroupPrefix = false
+): void {
+    if (!isValidIMessageGroupPhotoGuid(chatGuid, acceptAnyGroupPrefix))
+        throw new IMessageGroupPhotoInvalidTargetError();
 
     const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupPhotoUnavailableError());
     if (!isExactIMessageChat(chat, chatGuid, "group")) {
@@ -192,10 +197,17 @@ export interface IMessageGroupPhotoSender {
 export class HelperIMessageGroupPhotoSender implements IMessageGroupPhotoSender {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -206,7 +218,7 @@ export class HelperIMessageGroupPhotoSender implements IMessageGroupPhotoSender 
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "chatGuid,filePath" ||
-            !isValidIMessageGroupPhotoGuid(input.chatGuid) ||
+            !isValidIMessageGroupPhotoGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidStagedPhotoPath(input.filePath)
         ) {
             throw new IMessageGroupPhotoInvalidTargetError();
@@ -218,7 +230,7 @@ export class HelperIMessageGroupPhotoSender implements IMessageGroupPhotoSender 
         if (
             input == null ||
             Object.keys(input).join(",") !== "chatGuid" ||
-            !isValidIMessageGroupPhotoGuid(input.chatGuid)
+            !isValidIMessageGroupPhotoGuid(input.chatGuid, this.#acceptsAnyGroupPrefix())
         ) {
             throw new IMessageGroupPhotoInvalidTargetError();
         }

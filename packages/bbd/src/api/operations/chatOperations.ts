@@ -5,6 +5,7 @@
  * between mark-chat-read and the group changes.
  */
 import { z } from "zod";
+import { matchesReviewedGroupGuidPrefix } from "../../private-api/IMessageRestoredFeatures";
 import { defineContractOperation, type Operation } from "../Operation";
 import { IdempotencyCacheError, IdempotencyOutcomeUnknownError } from "../../messaging/IdempotencyCache";
 import { isRcsChatGuid } from "../../rcs/rcsMapping";
@@ -202,7 +203,11 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
                 }
                 await withIdempotency(deps, input.tempGuid, "rename-imessage-group", input, async lease => {
                     if (
-                        !/^iMessage;\+;.+$/s.test(input.guid) ||
+                        // `any;+;` only while the running helper accepts it (an FP-006 build).
+                        !matchesReviewedGroupGuidPrefix(
+                            input.guid,
+                            deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
+                        ) ||
                         /\p{Cc}/u.test(input.guid) ||
                         Buffer.byteLength(input.guid, "utf8") > 1024 ||
                         Buffer.from(input.guid, "utf8").toString("utf8") !== input.guid
@@ -288,7 +293,8 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
 
                             const expectedParticipants = proveExistingIMessageGroupParticipantRoster(
                                 deps.chatReader,
-                                input.guid
+                                input.guid,
+                                deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
                             );
                             let vettedAliases: string[];
                             try {
@@ -375,7 +381,8 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
 
                             const expectedParticipants = proveExistingIMessageGroupParticipantRemovalRoster(
                                 deps.chatReader,
-                                input.guid
+                                input.guid,
+                                deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
                             );
                             let vettedAliases: string[];
                             try {
@@ -449,7 +456,11 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
                     await withIdempotency(deps, input.tempGuid, "leave-chat", input, async lease => {
                         const leaver = deps.imessageGroupLeave;
                         if (!leaver?.isConnected()) throw new IMessageGroupLeaveUnavailableError();
-                        const expectedParticipants = proveExistingIMessageGroupLeaveRoster(deps.chatReader, input.guid);
+                        const expectedParticipants = proveExistingIMessageGroupLeaveRoster(
+                            deps.chatReader,
+                            input.guid,
+                            deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
+                        );
 
                         try {
                             lease?.retainSuccessFor(IMESSAGE_GROUP_LEAVE_REPLAY_TTL_MS);
@@ -502,7 +513,11 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
                 requireDurableSendLedger(deps, "durable iMessage group-photo retry protection is unavailable");
                 try {
                     await withIdempotency(deps, input.tempGuid, "remove-group-icon", input, async lease => {
-                        assertExistingIMessageGroupPhotoTarget(deps.chatReader, input.guid);
+                        assertExistingIMessageGroupPhotoTarget(
+                            deps.chatReader,
+                            input.guid,
+                            deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
+                        );
                         const groupPhoto = deps.imessageGroupPhoto;
                         if (!groupPhoto?.isConnected()) throw new IMessageGroupPhotoUnavailableError();
                         try {

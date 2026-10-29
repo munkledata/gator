@@ -109,6 +109,7 @@ export const SANITIZED_CONFIG_FIXTURE = canonicalFixture(SanitizedConfigResultSc
     rcsEnabled: false,
     rcsPingMinutes: 20,
     rcsReconcileEnabled: false,
+    imessageRestoredFeaturesEnabled: false,
     rcsDiscoveryMinutes: 5,
     openFindmyOnStartup: false,
     messageBackupEnabled: false,

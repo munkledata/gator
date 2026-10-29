@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { isExactIMessageChat, readChatRowOrThrow } from "../data/imessage/exactIMessageChat";
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_GROUP_PARTICIPANT_ADD_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 export const IMESSAGE_GROUP_PARTICIPANT_MAX_ROSTER_SIZE = 64;
 
-const GROUP_CHAT_GUID = /^iMessage;\+;.+$/s;
 const E164AddressSchema = z.string().regex(/^\+[1-9][0-9]{1,14}$/);
 const EmailAddressSchema = z.string().max(254).email();
 export const IMessageGroupParticipantAddressSchema = z.union([E164AddressSchema, EmailAddressSchema]);
@@ -14,10 +14,10 @@ const HELPER_REJECTION_CODE = "INVALID_HELPER_REQUEST";
 const hasControlCharacter = (value: string): boolean => /\p{Cc}/u.test(value);
 const isRoundTripUtf8 = (value: string): boolean => Buffer.from(value, "utf8").toString("utf8") === value;
 
-export function isValidIMessageGroupParticipantGuid(value: unknown): value is string {
+export function isValidIMessageGroupParticipantGuid(value: unknown, acceptAnyGroupPrefix = false): value is string {
     return (
         typeof value === "string" &&
-        GROUP_CHAT_GUID.test(value) &&
+        matchesReviewedGroupGuidPrefix(value, acceptAnyGroupPrefix) &&
         !hasControlCharacter(value) &&
         Buffer.byteLength(value, "utf8") <= 1024 &&
         isRoundTripUtf8(value)
@@ -88,9 +88,11 @@ export class IMessageGroupParticipantAddOutcomeUnknownError extends Error {
 /** Prove and return the complete deterministic roster for one exact existing iMessage group. */
 export function proveExistingIMessageGroupParticipantRoster(
     reader: IMessageGroupParticipantTargetReader,
-    chatGuid: string
+    chatGuid: string,
+    acceptAnyGroupPrefix = false
 ): string[] {
-    if (!isValidIMessageGroupParticipantGuid(chatGuid)) throw new IMessageGroupParticipantAddInvalidTargetError();
+    if (!isValidIMessageGroupParticipantGuid(chatGuid, acceptAnyGroupPrefix))
+        throw new IMessageGroupParticipantAddInvalidTargetError();
 
     const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupParticipantAddUnavailableError());
     if (!isExactIMessageChat(chat, chatGuid, "group")) {
@@ -233,10 +235,17 @@ export interface IMessageGroupParticipantAdder {
 export class HelperIMessageGroupParticipantAdder implements IMessageGroupParticipantAdder {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -247,7 +256,7 @@ export class HelperIMessageGroupParticipantAdder implements IMessageGroupPartici
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "address,chatGuid,expectedParticipants" ||
-            !isValidIMessageGroupParticipantGuid(input.chatGuid) ||
+            !isValidIMessageGroupParticipantGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidIMessageGroupParticipantAddress(input.address) ||
             !isValidExpectedRoster(input.expectedParticipants) ||
             input.expectedParticipants.some(

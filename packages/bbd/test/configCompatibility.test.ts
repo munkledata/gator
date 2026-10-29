@@ -27,7 +27,7 @@ test("the explicit key-family inventory exactly covers the finite config patch s
         family.alias === null ? [family.canonical] : [family.canonical, family.alias]
     );
 
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 50, "48 paired families plus two singletons");
+    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 51, "49 paired families plus two singletons");
     assert.equal(physicalKeys.length, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(new Set(physicalKeys).size, physicalKeys.length, "each physical key belongs to one family");
     assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
@@ -125,7 +125,7 @@ test("every ordinary explicit family preserves order, tombstones, and projection
         }
     }
 
-    assert.equal(ordinaryFamilies, 45, "48 paired families minus the three separately tested bespoke families");
+    assert.equal(ordinaryFamilies, 46, "49 paired families minus the three separately tested bespoke families");
 });
 
 test("password and notifications are exact singleton families in both directions", () => {

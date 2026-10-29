@@ -55,6 +55,22 @@ import {
 } from "./FaceTimeCallController";
 import { HelperFaceTimeCallStarter, type FaceTimeCallStarter } from "./FaceTimeCallStarter";
 import { HelperFaceTimeLinkCreator, type FaceTimeLinkCreator } from "./FaceTimeLinkCreator";
+import {
+    createIMessageRestoredFeatureGate,
+    type IMessageRestoredFeature,
+    type IMessageRestoredFeatureGate
+} from "./IMessageRestoredFeatures";
+import type { IMessageRestoredSenders } from "./IMessageRestoredSenders";
+import { HelperIMessageTapbackSender } from "./IMessageTapbackSender";
+import { HelperIMessagePartReplySender } from "./IMessagePartReplySender";
+import { HelperIMessageGroupEditSender } from "./IMessageGroupEditSender";
+import { HelperIMessageGroupUnsendSender } from "./IMessageGroupUnsendSender";
+import { HelperIMessageGroupEffectSender } from "./IMessageGroupEffectSender";
+import { HelperIMessageGroupReadStateSender } from "./IMessageGroupReadStateSender";
+import { HelperIMessageGroupContactSender } from "./IMessageGroupContactSender";
+import { HelperIMessageGroupLocationSender } from "./IMessageGroupLocationSender";
+import { HelperIMessageAttachmentsSender } from "./IMessageAttachmentsSender";
+import { HelperIMessageSubjectSender } from "./IMessageSubjectSender";
 
 export interface VerifiedMessagesHelper {
     /** Exact absolute path admitted by Electron's immutable native-manifest generation. */
@@ -105,6 +121,13 @@ export interface PrivateApiRuntimeCompositionOptions {
     enableFaceTimeCallAnswer?: boolean;
     /** Default-off source gate for leaving one exact FaceTime call. */
     enableFaceTimeCallLeave?: boolean;
+    /**
+     * FP-006 owner setting (`imessageRestoredFeaturesEnabled`, default false), read on every check.
+     * Omitted means off. It has no effect unless the admitted helper is a listed FP-006 build.
+     */
+    imessageRestoredFeaturesEnabled?: () => boolean;
+    /** Test seam only; production uses FP006_MESSAGES_HELPER_SHA256S. */
+    fp006HelperSha256s?: ReadonlySet<string>;
     appleScriptRunner?: AppleScriptRunner;
     logger: Logger;
 }
@@ -128,6 +151,10 @@ export interface PrivateApiRuntimeComposition {
     imessageGroupParticipantAdder: IMessageGroupParticipantAdder;
     imessageGroupParticipantRemover: IMessageGroupParticipantRemover;
     imessageGroupLeaver: IMessageGroupLeaver;
+    /** FP-006 senders and their gate; every feature is off unless the gate says otherwise. */
+    imessageRestored: IMessageRestoredSenders;
+    imessageRestoredFeatures: IMessageRestoredFeatureGate;
+    supportsIMessageRestoredFeature(feature: IMessageRestoredFeature): boolean;
     faceTimeLinkCreator: FaceTimeLinkCreator;
     faceTimeCallStarter: FaceTimeCallStarter;
     faceTimeCallAnswerer: FaceTimeCallAnswerer;
@@ -567,28 +594,60 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const faceTimeCallStarter = new HelperFaceTimeCallStarter(faceTimeNarrowTransport, faceTimeCallStartEnabled);
     const faceTimeCallAnswerer = new HelperFaceTimeCallAnswerer(faceTimeNarrowTransport, faceTimeCallAnswerEnabled);
     const faceTimeCallLeaver = new HelperFaceTimeCallLeaver(faceTimeNarrowTransport, faceTimeCallLeaveEnabled);
+    // FP-006: off unless the admitted helper is a listed FP-006 build AND the owner enabled it. The
+    // pinned helper's digest is not listed, so with it every new switch stays false and the reviewed
+    // group senders keep refusing `any;+;`.
+    const imessageRestoredFeatures = createIMessageRestoredFeatureGate({
+        helperSha256: artifactAvailable ? verifiedMessagesCandidate?.sha256 : undefined,
+        ownerEnabled: () => options.imessageRestoredFeaturesEnabled?.() === true,
+        helperConnected: () => availabilityTransport.isConnected(),
+        ...(options.fp006HelperSha256s ? { admittedSha256s: options.fp006HelperSha256s } : {})
+    });
+    const acceptsAnyGroupPrefix = (): boolean => imessageRestoredFeatures.acceptsAnyGroupPrefix();
     const imessageAvailability = new HelperIMessageAvailabilityReader(availabilityTransport);
     const imessageAccountStatus = new HelperIMessageAccountStatusReader(availabilityTransport, artifactAvailable);
     const imessageAliasChanger = new HelperIMessageAliasChanger(availabilityTransport, artifactAvailable);
     const imessageReadStateSender = new HelperIMessageReadStateSender(availabilityTransport, artifactAvailable);
     const imessageEditSender = new HelperIMessageEditSender(availabilityTransport, artifactAvailable);
     const imessageUnsendSender = new HelperIMessageUnsendSender(availabilityTransport, artifactAvailable);
-    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(availabilityTransport, artifactAvailable);
+    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(
+        availabilityTransport,
+        artifactAvailable,
+        acceptsAnyGroupPrefix
+    );
     const imessageEffectSender = new HelperIMessageEffectSender(availabilityTransport, artifactAvailable);
-    const imessageMentionSender = new HelperIMessageMentionSender(availabilityTransport, artifactAvailable);
+    const imessageMentionSender = new HelperIMessageMentionSender(
+        availabilityTransport,
+        artifactAvailable,
+        acceptsAnyGroupPrefix
+    );
     const imessageFormattedSender = new HelperIMessageFormattedSender(availabilityTransport, artifactAvailable);
     const imessageTextSender = new HelperIMessageTextSender(availabilityTransport, artifactAvailable);
-    const imessageGroupRenameSender = new HelperIMessageGroupRenameSender(availabilityTransport, artifactAvailable);
-    const imessageGroupPhotoSender = new HelperIMessageGroupPhotoSender(availabilityTransport, artifactAvailable);
+    const imessageGroupRenameSender = new HelperIMessageGroupRenameSender(
+        availabilityTransport,
+        artifactAvailable,
+        acceptsAnyGroupPrefix
+    );
+    const imessageGroupPhotoSender = new HelperIMessageGroupPhotoSender(
+        availabilityTransport,
+        artifactAvailable,
+        acceptsAnyGroupPrefix
+    );
     const imessageGroupParticipantAdder = new HelperIMessageGroupParticipantAdder(
         availabilityTransport,
-        artifactAvailable
+        artifactAvailable,
+        acceptsAnyGroupPrefix
     );
     const imessageGroupParticipantRemover = new HelperIMessageGroupParticipantRemover(
         availabilityTransport,
-        artifactAvailable
+        artifactAvailable,
+        acceptsAnyGroupPrefix
     );
-    const imessageGroupLeaver = new HelperIMessageGroupLeaver(availabilityTransport, artifactAvailable);
+    const imessageGroupLeaver = new HelperIMessageGroupLeaver(
+        availabilityTransport,
+        artifactAvailable,
+        acceptsAnyGroupPrefix
+    );
     const imessageTypingSender = new HelperIMessageTypingSender(availabilityTransport, artifactAvailable);
     const imessageTypingEvents = new IMessageTypingEventSource(availabilityTransport, artifactAvailable);
     const newChatCreator = artifactAvailable ? new HelperIMessageNewChatCreator(availabilityTransport) : undefined;
@@ -620,6 +679,51 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         fileSendsEnabled && stagingDirectory
             ? new HelperIMessageLocationSender(availabilityTransport, stagingDirectory)
             : undefined;
+    const imessageRestored: IMessageRestoredSenders = {
+        gate: imessageRestoredFeatures,
+        ...(artifactAvailable
+            ? {
+                  tapback: new HelperIMessageTapbackSender(availabilityTransport, imessageRestoredFeatures),
+                  partReply: new HelperIMessagePartReplySender(availabilityTransport, imessageRestoredFeatures),
+                  groupEdit: new HelperIMessageGroupEditSender(availabilityTransport, imessageRestoredFeatures),
+                  groupUnsend: new HelperIMessageGroupUnsendSender(availabilityTransport, imessageRestoredFeatures),
+                  groupEffect: new HelperIMessageGroupEffectSender(availabilityTransport, imessageRestoredFeatures),
+                  groupReadState: new HelperIMessageGroupReadStateSender(
+                      availabilityTransport,
+                      imessageRestoredFeatures
+                  ),
+                  subject: new HelperIMessageSubjectSender(availabilityTransport, imessageRestoredFeatures)
+              }
+            : {}),
+        ...(fileSendsEnabled && stagingDirectory
+            ? {
+                  groupContact: new HelperIMessageGroupContactSender(
+                      availabilityTransport,
+                      stagingDirectory,
+                      imessageRestoredFeatures
+                  ),
+                  groupLocation: new HelperIMessageGroupLocationSender(
+                      availabilityTransport,
+                      stagingDirectory,
+                      imessageRestoredFeatures
+                  ),
+                  attachments: new HelperIMessageAttachmentsSender(
+                      availabilityTransport,
+                      stagingDirectory,
+                      imessageRestoredFeatures
+                  )
+              }
+            : {})
+    };
+    // Group cards and attachments also need the exact staging folder.
+    const supportsIMessageRestoredFeature = (feature: IMessageRestoredFeature): boolean => {
+        const needsFiles =
+            feature === "supports_imessage_group_contact" ||
+            feature === "supports_imessage_group_location" ||
+            feature === "supports_imessage_attachments_v2" ||
+            feature === "supports_imessage_group_attachment_upload";
+        return imessageRestoredFeatures.isEnabled(feature) && (!needsFiles || fileSendsEnabled);
+    };
     // A narrow command is live only while the verified helper is connected; a file send also needs
     // the exact staging folder.
     const helperLive = (): boolean => artifactAvailable && availabilityTransport.isConnected();
@@ -660,7 +764,8 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         narrowVoiceUploader,
         narrowContactSender,
         narrowReplySender,
-        narrowLocationSender
+        narrowLocationSender,
+        imessageRestored
     );
 
     return {
@@ -682,6 +787,9 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         imessageGroupParticipantAdder,
         imessageGroupParticipantRemover,
         imessageGroupLeaver,
+        imessageRestored,
+        imessageRestoredFeatures,
+        supportsIMessageRestoredFeature,
         faceTimeLinkCreator,
         faceTimeCallStarter,
         faceTimeCallAnswerer,

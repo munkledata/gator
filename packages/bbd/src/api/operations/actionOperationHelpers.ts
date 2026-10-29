@@ -6,6 +6,7 @@
  * of the feature files use.
  */
 import { BridgeUnavailableError } from "../execute";
+import { restoredChatKind } from "../../private-api/IMessageRestoredFeatures";
 import type { MessageSender, SendResult } from "../../messaging/MessageSender";
 import { IdempotencyCacheError, type IdempotencyCache, type IdempotencyLease } from "../../messaging/IdempotencyCache";
 import { idempotencyFingerprint } from "../../messaging/idempotencyFingerprint";
@@ -68,9 +69,19 @@ export interface ChatBackReader {
     /** Optional for compatibility compositions; narrow replies fail closed when this proof is absent. */
     hasMessageInChat?(chatGuid: string, messageGuid: string): boolean;
     /** Optional for compatibility compositions; narrow edits fail closed when this proof is absent. */
-    isMessageEligibleForEdit?(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean;
+    isMessageEligibleForEdit?(
+        chatGuid: string,
+        messageGuid: string,
+        nowUnixMs: number,
+        chatKind?: "direct" | "group"
+    ): boolean;
     /** Optional for compatibility compositions; narrow unsends fail closed when this proof is absent. */
-    isMessageEligibleForUnsend?(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean;
+    isMessageEligibleForUnsend?(
+        chatGuid: string,
+        messageGuid: string,
+        nowUnixMs: number,
+        chatKind?: "direct" | "group"
+    ): boolean;
 }
 
 /**
@@ -279,6 +290,16 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         await typing.setTyping(chatGuid, active);
     };
     const setIMessageReadState = async (chatGuid: string, read: boolean): Promise<void> => {
+        const groupReadState = deps.sender.restored?.groupReadState;
+        if (restoredChatKind(chatGuid) === "group" && groupReadState?.isConnected() === true) {
+            // FP-006: a group read state uses its own command, only while its switch is on, and
+            // only for a chat.db-proven iMessage group. With the switch off the reviewed path
+            // below refuses a group exactly as before.
+            const chat = readChatRowOrThrow(deps.chatReader, chatGuid, () => new IMessageReadStateUnavailableError());
+            if (!isExactIMessageChat(chat, chatGuid, "group")) throw new IMessageReadStateInvalidTargetError();
+            await groupReadState.setReadState(chatGuid, read);
+            return;
+        }
         if (!isValidIMessageReadStateGuid(chatGuid)) throw new IMessageReadStateInvalidTargetError();
         const readState = deps.imessageReadState;
         if (!readState?.isConnected()) throw new IMessageReadStateUnavailableError();

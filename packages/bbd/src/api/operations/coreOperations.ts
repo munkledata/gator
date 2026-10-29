@@ -44,6 +44,7 @@ import { isMinSonoma14_4 } from "../../findmy/macosVersion";
 import { buildAdminCapabilityMatrix } from "../capabilityMatrix";
 import { LEGACY_QUERY_AUTH_REMOVAL_DATE } from "../authCompatibility";
 import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
+import { IMESSAGE_RESTORED_FEATURES, type IMessageRestoredFeature } from "../../private-api/IMessageRestoredFeatures";
 
 /** Permissive "no meaningful input" schema. */
 const NoInput = z.object({}).passthrough();
@@ -92,6 +93,20 @@ const ServerInfoResultSchema = z
         supports_imessage_remote_delete: z.boolean(),
         supports_imessage_location: z.boolean(),
         supports_imessage_scheduled_attachment: z.boolean(),
+        supports_imessage_group_reactions: z.boolean().optional(),
+        supports_imessage_emoji_reactions: z.boolean().optional(),
+        supports_imessage_part_reactions: z.boolean().optional(),
+        supports_imessage_group_replies: z.boolean().optional(),
+        supports_imessage_part_replies: z.boolean().optional(),
+        supports_imessage_group_edit: z.boolean().optional(),
+        supports_imessage_group_unsend: z.boolean().optional(),
+        supports_imessage_group_effects: z.boolean().optional(),
+        supports_imessage_group_read_state: z.boolean().optional(),
+        supports_imessage_group_contact: z.boolean().optional(),
+        supports_imessage_group_location: z.boolean().optional(),
+        supports_imessage_attachments_v2: z.boolean().optional(),
+        supports_imessage_group_attachment_upload: z.boolean().optional(),
+        supports_imessage_subject: z.boolean().optional(),
         supports_message_part_topology: z.boolean(),
         supports_repair_snapshot: z.boolean(),
         supports_message_state_sync: z.boolean().optional(),
@@ -520,6 +535,8 @@ export interface CoreOperationDeps {
     supportsIMessageGroupParticipantRemove?: () => boolean;
     /** True only for leaving one exact existing iMessage group through the narrow helper command. */
     supportsIMessageGroupLeave?: () => boolean;
+    /** FP-006: true only for a listed helper build, the owner setting on, and a connected helper. */
+    supportsIMessageRestoredFeature?: (feature: IMessageRestoredFeature) => boolean;
     /** True only for the separately gated plain FaceTime-link command. */
     supportsFaceTimeLinkCreation?: () => boolean;
     /** True only for the separately gated one-target FaceTime call-start command. */
@@ -980,6 +997,17 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_message_search: deps.supportsMessageSearch ?? false,
                     // RCS contact cards remain gated by `rcs`; this live flag grants only the
                     // dedicated generated-vCard command for an existing one-to-one iMessage chat.
+                    // FP-006 switches: each false unless the running helper is a listed FP-006
+                    // build AND the owner turned on imessageRestoredFeaturesEnabled.
+                    ...Object.fromEntries(
+                        IMESSAGE_RESTORED_FEATURES.map(feature => {
+                            try {
+                                return [feature, deps.supportsIMessageRestoredFeature?.(feature) === true];
+                            } catch {
+                                return [feature, false];
+                            }
+                        })
+                    ),
                     supports_send_contact: (() => {
                         try {
                             return deps.supportsIMessageContact?.() === true;

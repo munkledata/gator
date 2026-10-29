@@ -163,6 +163,8 @@ const CloudflareDdnsIntervalSecondsSchema = z
 
 /** RCS recovered-history admission shared by canonical runtime config and its legacy dashboard alias. */
 const RcsReconcileEnabledSchema = z.boolean();
+/** FP-006 owner switch for the restored iMessage helper features; see IMessageRestoredFeatures.ts. */
+const IMessageRestoredFeaturesEnabledSchema = z.boolean();
 
 /** FCM payload-encryption gate shared by canonical runtime config and its legacy dashboard alias. */
 const EncryptComsSchema = z.boolean();
@@ -434,6 +436,12 @@ const ConfigSchemaCore = z
         // anything else, which is the entire rollback plan for that phase.
         rcsReconcileEnabled: RcsReconcileEnabledSchema.default(false),
         rcs_reconcile_enabled: RcsReconcileEnabledSchema.optional(),
+        // FP-006: the owner's switch for the restored iMessage features (group tapbacks, replies,
+        // edits, effects, read state, cards, multi-file attachments, subjects). DEFAULT FALSE. Each
+        // feature is advertised only when this is on AND the running helper is a listed FP-006
+        // build (private-api/IMessageRestoredFeatures.ts). Read on every server-info and request.
+        imessageRestoredFeaturesEnabled: IMessageRestoredFeaturesEnabledSchema.default(false),
+        imessage_restored_features_enabled: IMessageRestoredFeaturesEnabledSchema.optional(),
         // Minutes between conversation-list discoveries. The sweep itself runs every 60s off
         // stored state; this only bounds how often we re-ask the phone for the conversation list.
         rcsDiscoveryMinutes: RcsDiscoveryMinutesSchema.default(5),
@@ -982,6 +990,7 @@ const PersistedLeafRepairSchemas: Readonly<Record<string, z.ZodTypeAny>> = {
     server_address: ServerAddressSchema,
     rcs_discovery_minutes: RcsDiscoveryMinutesSchema,
     rcs_reconcile_enabled: RcsReconcileEnabledSchema,
+    imessage_restored_features_enabled: IMessageRestoredFeaturesEnabledSchema,
     message_backup_destination_type: MessageBackupDestinationTypeSchema,
     message_backup_folder_path: MessageBackupFolderPathSchema,
     message_backup_enabled: MessageBackupEnabledSchema,

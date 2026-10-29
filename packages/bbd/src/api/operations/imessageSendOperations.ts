@@ -4,6 +4,7 @@
  * iMessage helper command.
  */
 import { z } from "zod";
+import { restoredChatKind } from "../../private-api/IMessageRestoredFeatures";
 import { defineContractOperation, type Operation } from "../Operation";
 import { IdempotencyCacheError } from "../../messaging/IdempotencyCache";
 import { isExactIMessageChat, readChatRowOrThrow } from "../../data/imessage/exactIMessageChat";
@@ -108,8 +109,12 @@ export function buildIMessageSendOperations(deps: ActionOperationDeps): Operatio
                     );
                 }
                 return withIdempotency(deps, input.tempGuid, "send-imessage-effect", input, async lease => {
+                    // FP-006: a group effect uses its own command, only while its switch is on.
+                    const groupEffect =
+                        restoredChatKind(input.chatGuid) === "group" &&
+                        deps.sender.restored?.groupEffect?.isConnected() === true;
                     if (
-                        !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid) ||
+                        (!groupEffect && !/^(?:iMessage|any);-;.+$/s.test(input.chatGuid)) ||
                         /\p{Cc}/u.test(input.chatGuid) ||
                         Buffer.byteLength(input.chatGuid, "utf8") > 1024 ||
                         Buffer.from(input.chatGuid, "utf8").toString("utf8") !== input.chatGuid
@@ -122,11 +127,11 @@ export function buildIMessageSendOperations(deps: ActionOperationDeps): Operatio
                         input.chatGuid,
                         () => new IMessageEffectUnavailableError()
                     );
-                    if (!isExactIMessageChat(chat, input.chatGuid, "direct")) {
+                    if (!isExactIMessageChat(chat, input.chatGuid, groupEffect ? "group" : "direct")) {
                         throw new IMessageEffectInvalidTargetError();
                     }
 
-                    const effects = deps.imessageEffect;
+                    const effects = groupEffect ? deps.sender.restored?.groupEffect : deps.imessageEffect;
                     if (!effects?.isConnected()) throw new IMessageEffectUnavailableError();
                     try {
                         lease?.retainSuccessFor(IMESSAGE_EFFECT_REPLAY_TTL_MS);
@@ -190,7 +195,12 @@ export function buildIMessageSendOperations(deps: ActionOperationDeps): Operatio
                 validateSendAttemptInput(input.tempGuid, undefined);
                 requireDurableSendLedger(deps, "durable iMessage mention retry protection is unavailable");
                 return withIdempotency(deps, input.tempGuid, "send-imessage-mention", input, async lease => {
-                    if (!isValidIMessageMentionChatGuid(input.chatGuid)) {
+                    if (
+                        !isValidIMessageMentionChatGuid(
+                            input.chatGuid,
+                            deps.sender.restored?.gate.acceptsAnyGroupPrefix() === true
+                        )
+                    ) {
                         throw new IMessageMentionInvalidTargetError();
                     }
 

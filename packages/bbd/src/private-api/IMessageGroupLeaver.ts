@@ -69,9 +69,11 @@ export class IMessageGroupLeaveOutcomeUnknownError extends Error {
 /** Prove the complete deterministic roster for one exact existing leave-eligible group target. */
 export function proveExistingIMessageGroupLeaveRoster(
     reader: IMessageGroupParticipantTargetReader,
-    chatGuid: string
+    chatGuid: string,
+    acceptAnyGroupPrefix = false
 ): string[] {
-    if (!isValidIMessageGroupParticipantGuid(chatGuid)) throw new IMessageGroupLeaveInvalidTargetError();
+    if (!isValidIMessageGroupParticipantGuid(chatGuid, acceptAnyGroupPrefix))
+        throw new IMessageGroupLeaveInvalidTargetError();
 
     const chat = readChatRowOrThrow(reader, chatGuid, () => new IMessageGroupLeaveUnavailableError());
     if (!isExactIMessageChat(chat, chatGuid, "group")) {
@@ -194,10 +196,17 @@ export interface IMessageGroupLeaver {
 export class HelperIMessageGroupLeaver implements IMessageGroupLeaver {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -208,7 +217,7 @@ export class HelperIMessageGroupLeaver implements IMessageGroupLeaver {
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "chatGuid,expectedParticipants" ||
-            !isValidIMessageGroupParticipantGuid(input.chatGuid) ||
+            !isValidIMessageGroupParticipantGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidExpectedRoster(input.expectedParticipants)
         ) {
             throw new IMessageGroupLeaveInvalidTargetError();

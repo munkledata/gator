@@ -24,6 +24,8 @@ import {
     IMessageLocationUnavailableError,
     type IMessageLocationSender
 } from "../private-api/IMessageLocationSender";
+import type { IMessageRestoredSenders } from "../private-api/IMessageRestoredSenders";
+import { IMessageRestoredSendOutcomeUnknownError, restoredChatKind } from "../private-api/IMessageRestoredFeatures";
 
 /** A non-Private-API send command ran, but its acknowledgement did not prove the outcome. */
 export class MessageDispatchError extends Error {
@@ -39,6 +41,7 @@ export function messageDispatchMayHaveOccurred(error: unknown): boolean {
         error instanceof MessageDispatchError ||
         error instanceof IMessageContactOutcomeUnknownError ||
         error instanceof IMessageLocationOutcomeUnknownError ||
+        error instanceof IMessageRestoredSendOutcomeUnknownError ||
         privateApiDispatchMayHaveOccurred(error)
     );
 }
@@ -206,6 +209,7 @@ export class MessageSender {
     readonly #narrowContactSender?: IMessageContactSender;
     readonly #narrowReplySender?: IMessageReplySender;
     readonly #narrowLocationSender?: IMessageLocationSender;
+    readonly #restored?: IMessageRestoredSenders;
 
     constructor(
         transport: PrivateApiTransport,
@@ -218,7 +222,8 @@ export class MessageSender {
         narrowVoiceUploader?: IMessageVoiceUploader,
         narrowContactSender?: IMessageContactSender,
         narrowReplySender?: IMessageReplySender,
-        narrowLocationSender?: IMessageLocationSender
+        narrowLocationSender?: IMessageLocationSender,
+        restored?: IMessageRestoredSenders
     ) {
         this.#transport = transport;
         this.#fallback = fallback;
@@ -231,6 +236,12 @@ export class MessageSender {
         this.#narrowContactSender = narrowContactSender;
         this.#narrowReplySender = narrowReplySender;
         this.#narrowLocationSender = narrowLocationSender;
+        this.#restored = restored;
+    }
+
+    /** FP-006 senders and gate, for routes that admit group/part/emoji/subject/multi-file sends. */
+    get restored(): IMessageRestoredSenders | undefined {
+        return this.#restored;
     }
 
     async sendText(input: SendTextInput): Promise<SendResult> {
@@ -482,6 +493,11 @@ export class MessageSender {
     }
 
     async sendNarrowContactFile(input: { chatGuid: string; filePath: string }): Promise<SendResult> {
+        const groupContact = this.#restored?.groupContact;
+        if (restoredChatKind(input.chatGuid) === "group" && groupContact?.isConnected() === true) {
+            // FP-006 group card: its sender owns the exact reply and dispatch-state handling.
+            return { ...(await groupContact.sendContact(input)), viaPrivateApi: true };
+        }
         if (!this.#narrowContactSender?.isConnected()) {
             throw new IMessageContactUnavailableError();
         }
@@ -562,6 +578,10 @@ export class MessageSender {
     }
 
     async sendNarrowLocationFile(input: { chatGuid: string; filePath: string }): Promise<SendResult> {
+        const groupLocation = this.#restored?.groupLocation;
+        if (restoredChatKind(input.chatGuid) === "group" && groupLocation?.isConnected() === true) {
+            return { ...(await groupLocation.sendLocation(input)), viaPrivateApi: true };
+        }
         if (!this.#narrowLocationSender?.isConnected()) {
             throw new IMessageLocationUnavailableError();
         }
@@ -603,6 +623,13 @@ export class MessageSender {
         partIndex: number;
         text: string;
     }): Promise<SendResult> {
+        const partReply = this.#restored?.partReply;
+        // FP-006: a group or part-N reply goes to its own command only while its switches are on;
+        // otherwise the reviewed one-to-one sender refuses it unchanged.
+        if (partReply?.canSend(input) === true) {
+            const sent = await partReply.sendPartReply(input);
+            return { guid: sent.guid, viaPrivateApi: true };
+        }
         if (!this.#narrowReplySender?.isConnected()) throw new IMessageReplyUnavailableError();
         let res;
         try {
@@ -651,6 +678,19 @@ export class MessageSender {
     }
 
     async sendReaction(input: SendReactionInput): Promise<SendResult> {
+        const tapback = this.#restored?.tapback;
+        // FP-006: group, emoji and part-N tapbacks go to their own command only while every switch
+        // the request needs is on. Otherwise the reviewed command below refuses them unchanged.
+        if (tapback?.canSend(input) === true) {
+            const sent = await tapback.sendTapback({
+                chatGuid: input.chatGuid,
+                messageGuid: input.messageGuid,
+                partIndex: input.partIndex ?? 0,
+                reactionType: input.reactionType,
+                ...(input.emoji === undefined ? {} : { emoji: input.emoji })
+            });
+            return { guid: sent.guid, viaPrivateApi: true };
+        }
         if (!this.#narrowReactionSender?.isConnected()) {
             throw new PrivateApiTransportError("not_dispatched", "iMessage reaction helper is unavailable");
         }

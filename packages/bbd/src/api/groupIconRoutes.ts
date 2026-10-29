@@ -146,6 +146,8 @@ function groupPhotoClientError(error: unknown): UploadHttpResponse | undefined {
 export interface GroupIconRoutesDeps {
     groupPhoto: IMessageGroupPhotoSender;
     chatReader: IMessageGroupPhotoTargetReader;
+    /** `any;+;` group targets only while the running helper accepts them (an FP-006 build). */
+    acceptsAnyGroupPrefix?: () => boolean;
     idempotency?: IdempotencyCache<unknown>;
     auth: AuthConfig;
     logger: Logger;
@@ -245,7 +247,11 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                         );
                 }
                 try {
-                    assertExistingIMessageGroupPhotoTarget(deps.chatReader, guid);
+                    assertExistingIMessageGroupPhotoTarget(
+                        deps.chatReader,
+                        guid,
+                        deps.acceptsAnyGroupPrefix?.() === true
+                    );
                 } catch (error) {
                     const response = groupPhotoClientError(error);
                     if (!response) throw error;
@@ -537,7 +543,11 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                         sha256: stagedFile.sha256 ?? createHash("sha256").update(imageBytes).digest("hex")
                     });
                     const dispatch = async (lease: IdempotencyLease): Promise<{ viaPrivateApi: true }> => {
-                        assertExistingIMessageGroupPhotoTarget(deps.chatReader, chatGuid);
+                        assertExistingIMessageGroupPhotoTarget(
+                            deps.chatReader,
+                            chatGuid,
+                            deps.acceptsAnyGroupPrefix?.() === true
+                        );
                         if (!deps.groupPhoto.isConnected()) throw new IMessageGroupPhotoUnavailableError();
                         if (!stagedDirectory || !stagedFile || !filePath) {
                             throw new Error("staged group icon identity is unavailable");

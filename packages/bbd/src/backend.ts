@@ -361,6 +361,9 @@ async function composeAndStartBackend(
             // outcome-unknown after dispatch. Keep both source gates false in production.
             enableFaceTimeCallAnswer: false,
             enableFaceTimeCallLeave: false,
+            // FP-006 owner switch, read live. It does nothing unless the admitted helper is a listed
+            // FP-006 build (none is listed until the owner signs and pins it).
+            imessageRestoredFeaturesEnabled: () => Boolean(configService.get().imessageRestoredFeaturesEnabled),
             attachmentStagingDirectory: attachmentStagingDir,
             attachmentStager: attachmentWrites.stager,
             appleScriptRunner: options.appleScriptRunner,
@@ -621,6 +624,7 @@ async function composeAndStartBackend(
             attachmentWriteOptions: {
                 sender,
                 groupPhoto: privateApi.imessageGroupPhotoSender,
+                acceptsAnyGroupPrefix: () => privateApi.imessageRestoredFeatures.acceptsAnyGroupPrefix(),
                 chatReader,
                 isExistingOneToOneIMessageChat: guid =>
                     isExactIMessageChat(chatReader.getChatByGuid(guid), guid, "direct"),

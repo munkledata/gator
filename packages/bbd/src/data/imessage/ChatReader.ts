@@ -137,7 +137,12 @@ export class ChatReader {
      * Prove the server-side half of the narrow edit target before dispatch. The native helper
      * repeats this check at mutation time because chat.db can change after this read.
      */
-    isMessageEligibleForEdit(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean {
+    isMessageEligibleForEdit(
+        chatGuid: string,
+        messageGuid: string,
+        nowUnixMs: number,
+        chatKind: "direct" | "group" = "direct"
+    ): boolean {
         const requiredChatColumns = ["guid", "service_name", "style"] as const;
         const requiredMessageColumns = [
             "ROWID",
@@ -177,7 +182,8 @@ export class ChatReader {
             `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
             `JOIN chat ON chat.ROWID = cmj.chat_id ` +
             `WHERE chat.guid = @chatGuid AND chat.service_name = 'iMessage' ` +
-            `AND typeof(chat.style) = 'integer' AND chat.style = 45 ` +
+            // FP-006 group edit/unsend prove a group (43); the reviewed path stays one-to-one (45).
+            `AND typeof(chat.style) = 'integer' AND chat.style = ${chatKind === "group" ? 43 : 45} ` +
             `AND message.guid = @messageGuid AND ${this.#visibleMessagePredicate("message")} ` +
             `AND NOT EXISTS (` +
             `SELECT 1 FROM message_attachment_join maj WHERE maj.message_id = message.ROWID` +
@@ -244,7 +250,12 @@ export class ChatReader {
     }
 
     /** Prove the stricter, short-lived part-zero target admitted for remote unsend. */
-    isMessageEligibleForUnsend(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean {
+    isMessageEligibleForUnsend(
+        chatGuid: string,
+        messageGuid: string,
+        nowUnixMs: number,
+        chatKind: "direct" | "group" = "direct"
+    ): boolean {
         const requiredChatColumns = ["guid", "service_name", "style"] as const;
         const requiredMessageColumns = [
             "ROWID",
@@ -285,7 +296,8 @@ export class ChatReader {
             `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
             `JOIN chat ON chat.ROWID = cmj.chat_id ` +
             `WHERE chat.guid = @chatGuid AND chat.service_name = 'iMessage' ` +
-            `AND typeof(chat.style) = 'integer' AND chat.style = 45 ` +
+            // FP-006 group edit/unsend prove a group (43); the reviewed path stays one-to-one (45).
+            `AND typeof(chat.style) = 'integer' AND chat.style = ${chatKind === "group" ? 43 : 45} ` +
             `AND message.guid = @messageGuid AND ${this.#visibleMessagePredicate("message")} ` +
             `AND NOT EXISTS (` +
             `SELECT 1 FROM message_attachment_join maj WHERE maj.message_id = message.ROWID` +

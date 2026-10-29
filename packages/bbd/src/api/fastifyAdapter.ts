@@ -405,6 +405,7 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
         ["GET /api/v1/chat/:guid/background", ["messages:read"]],
         ["HEAD /api/v1/chat/:guid/background", ["messages:read"]],
         ["POST /api/v1/message/attachment/upload", ["messages:write"]],
+        ["POST /api/v1/message/attachments/upload", ["messages:write"]],
         ["POST /api/v1/chat/:guid/icon", ["messages:write"]]
     ]);
 

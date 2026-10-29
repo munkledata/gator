@@ -1,11 +1,11 @@
 import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import { matchesReviewedGroupGuidPrefix } from "./IMessageRestoredFeatures";
 
 export const IMESSAGE_MENTION_TEXT_MAX_UTF8_BYTES = 64 * 1024;
 export const IMESSAGE_MENTION_ADDRESS_MAX_UTF8_BYTES = 512;
 export const IMESSAGE_MENTION_MAX_RANGES = 64;
 export const IMESSAGE_MENTION_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
-const GROUP_CHAT_GUID = /^iMessage;\+;.+$/s;
 const HELPER_OUTCOME_UNKNOWN_ERROR = "mention dispatch outcome unknown";
 const HELPER_REJECTION_CODE = "INVALID_HELPER_REQUEST";
 const INVALID_TARGET_MESSAGE = "The iMessage mention target is invalid or unavailable";
@@ -25,10 +25,10 @@ const hasDisallowedTextControl = (value: string): boolean =>
         );
     });
 
-export function isValidIMessageMentionChatGuid(value: unknown): value is string {
+export function isValidIMessageMentionChatGuid(value: unknown, acceptAnyGroupPrefix = false): value is string {
     return (
         typeof value === "string" &&
-        GROUP_CHAT_GUID.test(value) &&
+        matchesReviewedGroupGuidPrefix(value, acceptAnyGroupPrefix) &&
         !hasControlCharacter(value) &&
         Buffer.byteLength(value, "utf8") <= 1024 &&
         isRoundTripUtf8(value)
@@ -208,10 +208,17 @@ export interface IMessageMentionSender {
 export class HelperIMessageMentionSender implements IMessageMentionSender {
     readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
     readonly #enabled: boolean;
+    /** `any;+;` only while the running helper accepts it (an FP-006 build); never with the pinned 49514a1. */
+    readonly #acceptsAnyGroupPrefix: () => boolean;
 
-    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">, enabled: boolean) {
+    constructor(
+        transport: Pick<PrivateApiTransport, "isConnected" | "send">,
+        enabled: boolean,
+        acceptsAnyGroupPrefix: () => boolean = () => false
+    ) {
         this.#transport = transport;
         this.#enabled = enabled;
+        this.#acceptsAnyGroupPrefix = acceptsAnyGroupPrefix;
     }
 
     isConnected(): boolean {
@@ -222,7 +229,7 @@ export class HelperIMessageMentionSender implements IMessageMentionSender {
         if (
             input == null ||
             Object.keys(input).sort().join(",") !== "chatGuid,mentions,message" ||
-            !isValidIMessageMentionChatGuid(input.chatGuid) ||
+            !isValidIMessageMentionChatGuid(input.chatGuid, this.#acceptsAnyGroupPrefix()) ||
             !isValidIMessageMentionMessage(input.message) ||
             !areValidIMessageMentionRanges(input.message, input.mentions)
         ) {

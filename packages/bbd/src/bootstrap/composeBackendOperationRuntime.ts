@@ -291,6 +291,7 @@ export function composeBackendOperationRuntime(
             supportsIMessageContact: privateApi.supportsIMessageContact,
             supportsIMessageReplies: privateApi.supportsIMessageReplies,
             supportsIMessageLocation: privateApi.supportsIMessageLocation,
+            supportsIMessageRestoredFeature: privateApi.supportsIMessageRestoredFeature,
             supportsFaceTimeLinkCreation: privateApi.supportsFaceTimeLinkCreation,
             supportsFaceTimeCallStart: privateApi.supportsFaceTimeCallStart,
             supportsFaceTimeCallAnswer: privateApi.supportsFaceTimeCallAnswer,
