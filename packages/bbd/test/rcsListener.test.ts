@@ -4608,7 +4608,7 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
     }
 });
 
-test("RcsListener: sends that could not be recorded for linking get at most one warning an hour, counts only", async () => {
+test("RcsListener: sends that could not be recorded for linking are counted in at most one line an hour, counts only", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unrecorded-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const capture = makeRcsLogCapture();
@@ -4668,7 +4668,8 @@ test("RcsListener: sends that could not be recorded for linking get at most one 
         unrecordedSend();
         unrecordedSend();
         assert.deepEqual(await lineAt(30), [], "not before the hour is up");
-        const first = "rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app";
+        const first =
+            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2; unrecorded sends may show twice in the app";
         assert.deepEqual(await lineAt(60), [first]);
 
         unrecordedSend();
@@ -4681,7 +4682,8 @@ test("RcsListener: sends that could not be recorded for linking get at most one 
         }
         cache.openOutboundSendRecord("tmp_000000000001");
         assert.deepEqual(await lineAt(90), [first], "at most one an hour");
-        const second = "rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app";
+        const second =
+            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2; unrecorded sends may show twice in the app";
         assert.deepEqual(await lineAt(121), [first, second]);
         assert.deepEqual(await lineAt(190), [first, second], "an hour with none says nothing");
 
@@ -4692,7 +4694,7 @@ test("RcsListener: sends that could not be recorded for linking get at most one 
         assert.deepEqual(await lineAt(160), [
             first,
             second,
-            "rcs: 1 RCS send could not be recorded for linking in the last hour; it may show twice in the app"
+            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=1; unrecorded sends may show twice in the app"
         ]);
 
         const warnings = capture.entries.filter(entry => entry.message.startsWith("rcs: "));
@@ -4702,7 +4704,7 @@ test("RcsListener: sends that could not be recorded for linking get at most one 
         }
         const logged = warnings.map(entry => entry.message).join("\n");
         for (const secret of [...RCS_PRIVATE_LOG_CANARIES, "temp-unrecorded", "test-phone", "conv1", "tmp_"]) {
-            assert.equal(logged.includes(secret), false, `the warning never carries ${secret}`);
+            assert.equal(logged.includes(secret), false, `the line never carries ${secret}`);
         }
     } finally {
         await listener.stop();
@@ -4711,11 +4713,11 @@ test("RcsListener: sends that could not be recorded for linking get at most one 
     }
 });
 
-test("RcsListener: a log write that fails on the unrecorded-send warning never costs the stream line it was checked on", async () => {
+test("RcsListener: a log write that fails on the send-linking line never costs the stream line it was checked on", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unrecorded-log-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const capture = makeRcsLogCapture();
-    // A log sink that fails on the warning, as a closed log stream would.
+    // A log sink that fails on the send-linking line, as a closed log stream would.
     const logger: Logger = {
         ...capture.logger,
         warn: (message, ...args) => {
@@ -4765,7 +4767,7 @@ test("RcsListener: a log write that fails on the unrecorded-send warning never c
             () => "not-a-tmp-id"
         );
         assert.equal(cache.unrecordedSends, 1);
-        // The first line after the hour is checked for the warning, whose log write then fails.
+        // The first line after the hour is checked for the send-linking line, whose log write then fails.
         clock = 61 * 60_000;
         push(msgLine({ messageID: "in-after-hour", phoneID: "test-phone" }));
         await waitFor(() => emitted.includes("new-message"));
@@ -4776,6 +4778,121 @@ test("RcsListener: a log write that fails on the unrecorded-send warning never c
             false,
             "the line itself never failed"
         );
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: the hourly send-linking line counts our own messages that linked or found no send, each once", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-send-linking-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const MINUTE_MS = 60_000;
+    let clock = 0;
+    let push!: (line: string) => void;
+    // One stream fed a line at a time, which ends like any other when the listener stops.
+    const fedStream = (signal?: AbortSignal): ReadableStream<Uint8Array> =>
+        new ReadableStream<Uint8Array>({
+            start(controller) {
+                push = line => controller.enqueue(encoder.encode(line + "\n"));
+                signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+            }
+        });
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        const body = eventCalls === 1 ? fedStream(opts?.signal) : pendingStream(opts?.signal);
+        return { ok: true, body } as unknown as Response;
+    }) as unknown as typeof fetch;
+    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        now: () => clock
+    });
+    // The cache links by its own clock, the real one, so our messages are dated now.
+    const sentAt = Date.now();
+    const own = (messageID: string, text: string, over: Record<string, unknown> = {}): string =>
+        msgLine({
+            messageID,
+            senderIsMe: true,
+            sender: "me",
+            text,
+            phoneID: "test-phone",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE",
+            timestampMs: sentAt,
+            ...over
+        });
+    const delivered = { status: "delivered", statusRaw: "OUTGOING_DELIVERED" };
+    // Feed `lines` at `minutes` past the start; returns the send-linking lines written so far. Each
+    // batch ends with someone else's message, whose arrival shows the whole batch was handled.
+    let batch = 0;
+    const feedAt = async (minutes: number, ...lines: string[]): Promise<string[]> => {
+        clock = minutes * MINUTE_MS;
+        batch += 1;
+        const marker = `in-${batch}`;
+        for (const line of [...lines, msgLine({ messageID: marker, phoneID: "test-phone" })]) push(line);
+        await waitFor(() => cache.getMessage(marker) !== undefined);
+        return capture.entries.filter(entry => entry.message.startsWith("rcs: ")).map(entry => entry.message);
+    };
+    try {
+        listener.start();
+        recordAppSend(cache, "conv1", "On my way", "temp-linked", "67676767-6767-4676-8676-676767676767", 1);
+        // A picture and a text with the same words, both handed over.
+        const picture = cache.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "conv1",
+            correlation: createRcsAttemptCorrelation("temp-look-picture", "68686868-6868-4686-8686-686868686868", 1)
+                .wireTmpId,
+            content: { text: "Look", mimeType: "image/jpeg" }
+        });
+        assert.ok(picture);
+        cache.openOutboundSendRecord(picture);
+        recordAppSend(cache, "conv1", "Look", "temp-look-text", "69696969-6969-4696-8696-696969696969", 1);
+
+        const firstBatch = [
+            own("out-linked", "On my way"),
+            own("out-linked", "On my way", delivered),
+            // Typed on the phone: no send fits.
+            own("out-phone", "Typed on the phone"),
+            // Fits both the picture's record and the text's, so it takes neither.
+            own("out-unclear", "Look"),
+            // From history, an hour before any send, so it is never looked for.
+            own("out-history", "Typed on the phone", { timestampMs: sentAt - 60 * MINUTE_MS })
+        ];
+        assert.deepEqual(await feedAt(10, ...firstBatch), [], "not before the hour is up");
+        assert.equal(cache.getOutboundAttempt("out-linked", "test-phone")?.tempGuid, "temp-linked");
+        const firstHour = "rcs: send linking in the last hour: linked=1 unmatched=2 unrecorded=0";
+        assert.deepEqual(await feedAt(60), [firstHour]);
+        // A later frame of a stored message never counts again.
+        assert.deepEqual(await feedAt(90, own("out-phone", "Typed on the phone", delivered)), [firstHour]);
+        assert.deepEqual(await feedAt(121), [firstHour], "an hour with nothing to count says nothing");
+        assert.deepEqual(await feedAt(130, own("out-phone-2", "Typed on the phone again")), [firstHour]);
+        assert.deepEqual(await feedAt(150), [firstHour], "at most one line an hour");
+        assert.deepEqual(await feedAt(181), [
+            firstHour,
+            "rcs: send linking in the last hour: linked=0 unmatched=1 unrecorded=0"
+        ]);
+
+        const written = capture.entries.filter(entry => entry.message.startsWith("rcs: "));
+        for (const entry of written) {
+            assert.equal(entry.level, "warn", "written where production keeps it");
+            assert.deepEqual(entry.args, []);
+        }
+        const logged = written.map(entry => entry.message).join("\n");
+        const secrets = ["On my way", "Look", "Typed on the phone", "temp-", "out-", "test-phone", "conv1", "tmp_"];
+        for (const secret of secrets) {
+            assert.equal(logged.includes(secret), false, `the line never carries ${secret}`);
+        }
     } finally {
         await listener.stop();
         cache.close();

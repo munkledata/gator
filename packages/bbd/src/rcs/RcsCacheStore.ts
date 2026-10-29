@@ -340,6 +340,14 @@ const SEND_RECORD_COPY_LEAD_MS = 5 * 60_000;
 const LINKABLE_COPY_STATUSES: ReadonlySet<string> = new Set(["sending", "sent", "delivered", "read", "failed"]);
 
 /**
+ * What looking for the send of one of our own messages found (see RcsCacheStore.#claimSendRecord):
+ * the attempt envelope of the send it linked to, or undefined when it found none.
+ */
+interface SendRecordLookup {
+    correlation: string | undefined;
+}
+
+/**
  * The send-link columns of a new rcs_outbound_tmp_ids row (see RcsCacheStore.mintOutboundTmpId): a
  * text's record opens when it is minted, a file's stays pending until its hand-off, and a row
  * without content has none, like the rows Gator 2.0.36 writes.
@@ -684,11 +692,15 @@ export class RcsCacheStore {
     #conversationWritesPaused = false;
     /**
      * RCS sends since start whose short tmp id could not be kept, so they used the long envelope;
-     * read by unrecordedSends (the hourly unrecorded-send warning) and the health detail.
+     * read by unrecordedSends (the hourly send-linking line) and the health detail.
      */
     #shortTmpIdFallbacks = 0;
     /** RCS sends since start whose record could not be opened or closed (see openOutboundSendRecord). */
     #sendRecordFailures = 0;
+    /** Our own messages since start that linked to their send when first stored (see linkedCopies). */
+    #linkedCopies = 0;
+    /** Our own messages since start that could have linked but found no send (see unmatchedCopies). */
+    #unmatchedCopies = 0;
 
     constructor(dbPath: string, options: RcsCacheStoreOptions = {}) {
         this.#now = options.now ?? Date.now;
@@ -952,7 +964,7 @@ export class RcsCacheStore {
     }
 
     #upsertClassifiedMessage(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
-        return this.#sqlite.transaction(() => {
+        const { result, lookup } = this.#sqlite.transaction(() => {
             const existing = this.#db
                 .select({
                     id: rcsMessagesTable.id,
@@ -977,15 +989,19 @@ export class RcsCacheStore {
             let incomingWire = senderIsMe
                 ? this.resolveOutboundTmpId(msg.tmpID, msg.conversationID, msg.providerEpoch)
                 : undefined;
+            // What looking for this message's send found, when it could have linked to one.
+            let lookup: SendRecordLookup | undefined;
             if (senderIsMe && existing == null && !msg.tmpID) {
                 // Google does not return our tmpID on the frames bbd sees, so the first frame of our
                 // own message without one may be Google's copy of a recorded send. Any other tmpID was
                 // made elsewhere, and a message already stored is never linked again.
-                incomingWire = this.#claimSendRecord(msg);
+                lookup = this.#claimSendRecord(msg);
+                incomingWire = lookup?.correlation;
             } else if (senderIsMe && existing == null && incomingWire !== undefined && isRcsShortTmpId(msg.tmpID)) {
                 // Should Google ever return our short tmpID, the send it names is taken as well, so a
                 // look-alike without one never takes that send too.
                 this.#markSendRecordTaken(msg.tmpID);
+                lookup = { correlation: incomingWire };
             }
             const incomingCorrelation =
                 incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
@@ -1106,8 +1122,13 @@ export class RcsCacheStore {
                     existing.text !== row.text ||
                     correlationLearned ||
                     newMediaIds.size > 0);
-            return { isNew: existing == null, changed };
+            return { result: { isNew: existing == null, changed }, lookup };
         })();
+        // Counted only once the write is kept, so a message whose write failed counts once, when it
+        // comes again.
+        if (lookup?.correlation !== undefined) this.#linkedCopies += 1;
+        else if (lookup !== undefined) this.#unmatchedCopies += 1;
+        return result;
     }
 
     /**
@@ -1182,8 +1203,8 @@ export class RcsCacheStore {
     }
 
     /**
-     * The attempt envelope of the recorded send (see mintOutboundTmpId) that a frame is Google's copy
-     * of, taken so no other frame can have it. Google does not return our tmpID, so the copy is
+     * Look for the recorded send (see mintOutboundTmpId) that a frame is Google's copy of, and take
+     * its record so no other frame can have it. Google does not return our tmpID, so the copy is
      * matched by what was sent. The caller passes only the first frame of our own message, without a
      * tmpID. The frame must also have a status a send has (gator-rcs reports a tombstone as
      * `received`), name the paired phone and the pairing the cache is bound to, list at most one
@@ -1198,11 +1219,17 @@ export class RcsCacheStore {
      * bubble. Of several of one kind, the one handed over first wins, because Google returns copies
      * in the order it got the sends.
      *
+     * Returns what the lookup found: the attempt envelope of the send whose record the frame took, or
+     * none. The message write counts each as linked or unmatched (see linkedCopies and
+     * unmatchedCopies). Returns undefined instead, counted as neither, when the frame fails one of
+     * its checks above or is older than any open record could fit.
+     *
      * Runs inside the message write's transaction, in a savepoint of its own, so the claim is kept
      * only with the message. Fail-soft like resolveOutboundTmpId: when the claim fails the frame is
-     * stored unlinked, as before; a failure that ended the whole transaction is rethrown.
+     * stored unlinked, as before, and counts as unmatched, since it may show twice; a failure that
+     * ended the whole transaction is rethrown.
      */
-    #claimSendRecord(msg: RcsSidecarMessage): string | undefined {
+    #claimSendRecord(msg: RcsSidecarMessage): SendRecordLookup | undefined {
         const attachments = msg.attachments ?? [];
         if (
             !LINKABLE_COPY_STATUSES.has(msg.status) ||
@@ -1221,7 +1248,7 @@ export class RcsCacheStore {
             const handedUntil = msg.timestampMs + SEND_RECORD_COPY_LEAD_MS;
             // A message from history, older than any open record could fit, needs no lookup.
             if (handedUntil < handedFrom) return undefined;
-            return this.#sqlite.transaction((): string | undefined => {
+            return this.#sqlite.transaction((): SendRecordLookup | undefined => {
                 const boundEpoch = this.#sqlite
                     .prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'")
                     .pluck()
@@ -1250,21 +1277,21 @@ export class RcsCacheStore {
                 // takes neither: a wrong pick would put it in the other send's bubble.
                 const fitsText = records.some(candidate => candidate.mediaKind === "");
                 const fitsFile = records.some(candidate => candidate.mediaKind !== "");
-                if (fitsText && fitsFile) return undefined;
+                if (fitsText && fitsFile) return { correlation: undefined };
                 const record = records[0];
-                if (typeof record?.correlation !== "string") return undefined;
+                if (typeof record?.correlation !== "string") return { correlation: undefined };
                 const claimed = this.#sqlite
                     .prepare(
                         "UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ? AND link_state = 'open'"
                     )
                     .run(record.tmpId).changes;
-                return claimed === 1 ? record.correlation : undefined;
+                return { correlation: claimed === 1 ? record.correlation : undefined };
             })();
         } catch (error) {
-            // Only this savepoint rolled back: the frame is stored unlinked. A failure that ended
-            // the whole transaction must reach the caller.
+            // Only this savepoint rolled back: the frame is stored unlinked and counts as unmatched.
+            // A failure that ended the whole transaction must reach the caller.
             if (!this.#sqlite.inTransaction) throw error;
-            return undefined;
+            return { correlation: undefined };
         }
     }
 
@@ -1407,6 +1434,23 @@ export class RcsCacheStore {
      */
     get unrecordedSends(): number {
         return this.#shortTmpIdFallbacks + this.#sendRecordFailures;
+    }
+
+    /**
+     * Our own messages since start that linked to their send when first stored: Google's copy of a
+     * send, linked by content, and a frame that carried our own short tmpID.
+     */
+    get linkedCopies(): number {
+        return this.#linkedCopies;
+    }
+
+    /**
+     * Our own messages since start that passed every check for linking when first stored (see
+     * #claimSendRecord) but found no send: none fit, both a text's record and a file's did, or the
+     * lookup failed. A message typed in Google Messages on the paired phone counts here too.
+     */
+    get unmatchedCopies(): number {
+        return this.#unmatchedCopies;
     }
 
     /**

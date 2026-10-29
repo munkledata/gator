@@ -113,8 +113,8 @@ const RCS_BACKFILL_PAGE_MAX_BYTES = 16 * 1024 * 1024;
 const RCS_RETAINED_LOG_COUNT_MAX = 10_000;
 /** Upper bound for timeout metadata retained in logs. */
 const RCS_RETAINED_LOG_TIMEOUT_MS_MAX = 60_000;
-/** How often the warning about sends that could not be recorded for linking may be written. */
-const RCS_UNRECORDED_SEND_WINDOW_MS = 60 * 60_000;
+/** How often the send-linking line (see RcsListener.#reportSendLinking) may be written. */
+const RCS_SEND_LINKING_WINDOW_MS = 60 * 60_000;
 const INVALID_BACKFILL_PAGE_MESSAGE = "messages page response was invalid";
 const INVALID_BACKFILL_REACTIONS_MESSAGE = "backfill message reactions were invalid";
 type BackfillAttemptResult = "success" | "failed" | "stale";
@@ -122,6 +122,16 @@ type BackfillAttemptResult = "success" | "failed" | "stale";
 interface OwnDataValue {
     present: boolean;
     value?: unknown;
+}
+
+/**
+ * The RCS cache's counts since start that the hourly send-linking line reports: RcsCacheStore's
+ * linkedCopies, unmatchedCopies and unrecordedSends.
+ */
+interface SendLinkingCounts {
+    linked: number;
+    unmatched: number;
+    unrecorded: number;
 }
 
 interface UnclassifiedRcsMessagesPage {
@@ -353,7 +363,7 @@ export interface RcsListenerDeps {
     cache: RcsCacheStore;
     fanout: RcsFanoutSinks;
     logger: Logger;
-    /** Server clock for the hourly unrecorded-send warning; defaults to Date.now. */
+    /** Server clock for the hourly send-linking line; defaults to Date.now. */
     now?: () => number;
     /** Injectable for tests; defaults to the global `fetch`. */
     fetchImpl?: typeof fetch;
@@ -472,15 +482,15 @@ export class RcsListener implements Service {
     readonly #attemptByMessageKey = new Map<string, RcsAttemptCorrelation>();
     static readonly #MAX_ATTEMPTS_TRACKED = 2000;
     readonly #now: () => number;
-    /** When the hour of the unrecorded-send warning began, and the cache's count at that time. */
-    #unrecordedWindowStart: number;
-    #unrecordedAtWindowStart: number;
+    /** When the hour of the send-linking line began, and the cache's counts at that time. */
+    #sendLinkingWindowStart: number;
+    #sendLinkingAtWindowStart: SendLinkingCounts;
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
         this.#now = deps.now ?? Date.now;
-        this.#unrecordedWindowStart = this.#now();
-        this.#unrecordedAtWindowStart = this.#unrecordedSendCount();
+        this.#sendLinkingWindowStart = this.#now();
+        this.#sendLinkingAtWindowStart = this.#sendLinkingCounts();
         this.#fetch = deps.fetchImpl ?? globalThis.fetch;
         this.#reconnectMs = deps.reconnectDelayMs ?? 5000;
         this.#backfillPerConv = deps.backfillPerConversation ?? BACKFILL_MSGS_PER_CONV;
@@ -897,7 +907,7 @@ export class RcsListener implements Service {
     /** Parse + dispatch one NDJSON line by its `kind`. */
     #handleLine(line: string, generation: number): void {
         if (!this.#canIngest(generation)) return;
-        this.#reportUnrecordedSends();
+        this.#reportSendLinking();
         let evt: Record<string, unknown> | null;
         try {
             evt = JSON.parse(line) as Record<string, unknown>;
@@ -1212,43 +1222,47 @@ export class RcsListener implements Service {
         return true;
     }
 
-    /** The cache's count of sends that could not be recorded for linking; 0 if it cannot be read. */
-    #unrecordedSendCount(): number {
-        try {
-            const count = this.#deps.cache.unrecordedSends;
-            return Number.isSafeInteger(count) && count >= 0 ? count : 0;
-        } catch {
-            return 0;
-        }
+    /** The cache's send-linking counts since start; a count that cannot be read is 0. */
+    #sendLinkingCounts(): SendLinkingCounts {
+        const cache = this.#deps.cache;
+        return {
+            linked: cacheCount(() => cache.linkedCopies),
+            unmatched: cacheCount(() => cache.unmatchedCopies),
+            unrecorded: cacheCount(() => cache.unrecordedSends)
+        };
     }
 
     /**
-     * At most once an hour, warn (counts only) that RCS sends could not be recorded for linking
-     * Google's copy, so those messages may show twice in the app. Production keeps only warnings and
-     * errors. Checked with each stream line, so after a gap in the stream the count covers the gap.
+     * At most once an hour, and only in an hour when one of them is above 0, write three counts as a
+     * warning (production keeps only warnings and errors), with no ids, text or phone numbers: our
+     * own messages that linked to their send when first stored, those that could have linked but
+     * found no send (messages typed on the paired phone, copies that fit both a text's and a file's
+     * record, and copies whose lookup failed), and sends that could not be recorded for linking.
+     * Checked with each stream line, so after a gap in the stream the counts cover the gap.
      */
-    #reportUnrecordedSends(): void {
+    #reportSendLinking(): void {
         try {
             const now = this.#now();
-            if (now < this.#unrecordedWindowStart) {
+            if (now < this.#sendLinkingWindowStart) {
                 // The clock was set back: start the hour again and keep what it counted so far.
-                this.#unrecordedWindowStart = now;
+                this.#sendLinkingWindowStart = now;
                 return;
             }
-            if (now - this.#unrecordedWindowStart < RCS_UNRECORDED_SEND_WINDOW_MS) return;
-            const count = this.#unrecordedSendCount();
-            const unrecorded = retainedLogCount(count - this.#unrecordedAtWindowStart);
-            this.#unrecordedWindowStart = now;
-            this.#unrecordedAtWindowStart = count;
-            if (unrecorded === 0) return;
+            if (now - this.#sendLinkingWindowStart < RCS_SEND_LINKING_WINDOW_MS) return;
+            const counts = this.#sendLinkingCounts();
+            const before = this.#sendLinkingAtWindowStart;
+            const linked = retainedLogCount(counts.linked - before.linked);
+            const unmatched = retainedLogCount(counts.unmatched - before.unmatched);
+            const unrecorded = retainedLogCount(counts.unrecorded - before.unrecorded);
+            this.#sendLinkingWindowStart = now;
+            this.#sendLinkingAtWindowStart = counts;
+            if (linked === 0 && unmatched === 0 && unrecorded === 0) return;
             this.#deps.logger.warn(
-                unrecorded === 1
-                    ? "rcs: 1 RCS send could not be recorded for linking in the last hour; it may show twice in the app"
-                    : `rcs: ${unrecorded} RCS sends could not be recorded for linking in the last hour; ` +
-                          "they may show twice in the app"
+                `rcs: send linking in the last hour: linked=${linked} unmatched=${unmatched} unrecorded=${unrecorded}` +
+                    (unrecorded > 0 ? "; unrecorded sends may show twice in the app" : "")
             );
         } catch {
-            // The warning never costs the stream line it was checked on.
+            // The line never costs the stream line it was checked on.
         }
     }
 
@@ -1669,6 +1683,16 @@ function positiveSafeInteger(value: number, name: string): number {
 function retainedLogCount(value: number): number {
     if (!Number.isSafeInteger(value) || value <= 0) return 0;
     return Math.min(value, RCS_RETAINED_LOG_COUNT_MAX);
+}
+
+/** A count read from the RCS cache, or 0 when it cannot be read or is not a count. */
+function cacheCount(read: () => number): number {
+    try {
+        const count = read();
+        return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+    } catch {
+        return 0;
+    }
 }
 
 function retainedLogTimeoutMs(value: number): number {

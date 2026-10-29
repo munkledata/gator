@@ -5220,6 +5220,12 @@ function withLinkingStore(fn: (store: RcsCacheStore, clock: { now: number }, dbP
     withBoundStore((store, dbPath) => fn(store, clock, dbPath), { now: () => clock.now });
 }
 
+/** How many of our own messages the store counted as linked to their send, and as finding none. */
+const linkCounts = (store: RcsCacheStore): { linked: number; unmatched: number } => ({
+    linked: store.linkedCopies,
+    unmatched: store.unmatchedCopies
+});
+
 test("Google's copy of a recorded text links to its send, so the app gets the send's three ids", () => {
     withLinkingStore((store, _clock, dbPath) => {
         const tmpId = recordSend(store, { text: "Lunch at noon?" }, "temp-lunch");
@@ -5622,6 +5628,7 @@ test("a failure after the claim rolls the claim back with the message, and a cla
         assert.equal(store.getMessage("m-soft")?.senderIsMe, true, "stored, as before linking existed");
         assert.equal(linkedSend(store, "m-soft"), undefined);
         assert.equal(sendRecordRow(dbPath, tmpId)?.linkState, "open");
+        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 1 }, "stored unlinked, so it may show twice");
 
         nativePrototype.prepare = failClaim(true);
         try {
@@ -5630,6 +5637,89 @@ test("a failure after the claim rolls the claim back with the message, and a cla
             nativePrototype.prepare = originalPrepare;
         }
         assert.equal(store.getMessage("m-ended"), undefined, "a failure that ended the write keeps nothing");
+        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 1 }, "and counts nothing");
+    });
+});
+
+test("a message whose write failed is counted once, when it is stored", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const tmpId = recordSend(store, { text: "", mimeType: "image/jpeg" }, "temp-again");
+        store.openOutboundSendRecord(tmpId);
+        const setTrigger = (sql: string): void => {
+            const raw = new Database(dbPath);
+            try {
+                raw.exec(sql);
+            } finally {
+                raw.close();
+            }
+        };
+        setTrigger(`CREATE TRIGGER reject_copy_attachment BEFORE INSERT ON rcs_attachments
+                    BEGIN SELECT RAISE(ABORT, 'forced attachment insert failure'); END`);
+        const copy = copyOf({ text: "", attachments: [pic("A")] });
+        assert.throws(() => store.upsertMessage(copy), /forced attachment insert failure/);
+        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 0 }, "a write that failed counts nothing");
+        setTrigger("DROP TRIGGER reject_copy_attachment");
+        // The same message comes again (a replay or a sweep), then its later frames.
+        store.upsertMessage(copy);
+        store.upsertMessage({ ...copy, status: "delivered", statusRaw: "OUTGOING_DELIVERED" });
+        assert.equal(linkedSend(store), "temp-again");
+        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 0 });
+    });
+});
+
+test("each of our own messages that could link counts once, when first stored, as linked or unmatched", () => {
+    withLinkingStore(store => {
+        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 0 });
+        recordSend(store, { text: "Lunch at noon?" }, "temp-lunch");
+        store.upsertMessage(copyOf());
+        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 0 }, "Google's copy of a send");
+        // Later frames of a stored message never count again, live or swept.
+        store.upsertMessage(copyOf({ status: "delivered", statusRaw: "OUTGOING_DELIVERED" }));
+        store.upsertMessageFromSweep(copyOf({ status: "read", statusRaw: "OUTGOING_DISPLAYED" }));
+        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 0 });
+
+        // A message typed on the paired phone passes every check and finds no send.
+        store.upsertMessage(copyOf({ messageID: "m-phone", text: "Typed on the phone" }));
+        // One that fits both a text's record and a picture's takes neither.
+        store.openOutboundSendRecord(recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture"));
+        recordSend(store, { text: "On my way" }, "temp-text");
+        store.upsertMessage(copyOf({ messageID: "m-unclear", text: "On my way" }));
+        // A message from history up to 35 minutes old could still fit an open record, so it is looked for.
+        store.upsertMessage(
+            copyOf({ messageID: "m-recent", text: "Typed on the phone", timestampMs: HANDED_AT - 34 * MINUTE_MS })
+        );
+        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 3 });
+        store.upsertMessage(
+            copyOf({
+                messageID: "m-phone",
+                text: "Typed on the phone",
+                status: "delivered",
+                statusRaw: "OUTGOING_DELIVERED"
+            })
+        );
+        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 3 }, "a later frame never counts again");
+
+        // A frame that carries our own short tmpID links through it, which counts as linked too.
+        const echoed = recordSend(store, { text: "Echoed" }, "temp-echoed");
+        store.upsertMessage(copyOf({ messageID: "m-echo", text: "Echoed", tmpID: echoed }));
+        assert.deepEqual(linkCounts(store), { linked: 2, unmatched: 3 });
+
+        // Each of these fails one check, so it could never link and counts as neither.
+        for (const [messageID, frame] of [
+            ["m-theirs", { senderIsMe: false, sender: "+15555550100", statusRaw: "STATUS_UNKNOWN" }],
+            ["m-other-tmp-id", { tmpID: "sent-from-another-web-session" }],
+            ["m-unknown-short-tmp-id", { tmpID: "tmp_000000000999" }],
+            ["m-tombstone", { status: "received", statusRaw: "MESSAGE_DELETED" }],
+            ["m-other-phone", { phoneID: "phone-B" }],
+            ["m-other-pairing", { providerEpoch: REPLACEMENT_PROVIDER_EPOCH }],
+            ["m-two-files", { attachments: [pic("A"), pic("B")] }],
+            ["m-dated-0", { timestampMs: 0 }],
+            ["m-history", { timestampMs: HANDED_AT - 36 * MINUTE_MS }]
+        ] as Array<[string, Partial<RcsSidecarMessage>]>) {
+            store.upsertMessage(copyOf({ ...frame, messageID, text: "Typed on the phone" }));
+            assert.ok(store.getMessage(messageID), `${messageID} was stored`);
+        }
+        assert.deepEqual(linkCounts(store), { linked: 2, unmatched: 3 });
     });
 });
 

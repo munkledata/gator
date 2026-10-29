@@ -271,8 +271,8 @@ the ops-relevant summary of what the server half now does.
   never fires. From the release after 2.0.37, each row also records what its send carried, and bbd
   links Google's copy to the send by content (see "How a send links to its copy" below). If that
   table cannot be written, the send carries the envelope itself, as before, and is not recorded for
-  linking: the hourly unrecorded-send warning counts such sends (the RCS cache's health detail counts
-  them too, but no screen or log shows a health detail).
+  linking: the `unrecorded=` count of the hourly send-linking line counts such sends (the RCS
+  cache's health detail counts them too, but no screen or log shows a health detail).
   A later frame naming the exact attempt of the same send replaces its bare stored temp id, never a
   different send's correlation. A live frame then tells the app with a push, and a reconcile sweep
   tells an app that is connected at the time; a history backfill only stores it, and the app sees it
@@ -539,15 +539,32 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   typed on the phone up to 5 minutes plus that difference before the send, and stored for the first
   time after it (by a sweep or a replay), can then take the send's record. Duplicates already in the
   app from before this release stay; nothing re-links old messages.
-- bbd.log gets at most one warning an hour, counts only, when sends could not be recorded for
-  linking (no short tmpID could be kept, or the record could not be opened or closed):
-  `rcs: 2 RCS sends could not be recorded for linking in the last hour; they may show twice in the app`
-  (for one send: `rcs: 1 RCS send could not be recorded ...; it may show twice in the app`). It is
-  checked with each line of the RCS event stream (gator-rcs sends a heartbeat every 20 seconds), so
-  after a gap in the stream the count covers the whole gap. If it keeps coming, check free disk
-  space, then quit and reopen Gator.
+- **The hourly send-linking line.** bbd.log gets at most one line an hour about linking, counts
+  only, and only in an hour when one of its counts is above 0. It is a warning, so it is there
+  without `persistLogs`:
+  `rcs: send linking in the last hour: linked=2 unmatched=1 unrecorded=0`
+    - `linked`: our own messages that took a send's record when bbd first stored them (or carried
+      our own short tmpID).
+    - `unmatched`: our own messages that passed every check under "Which messages may link" but took
+      no record: none fit, both a text's record and a file's record fit (see "A text and a picture
+      with the same words"), or the lookup failed. A message typed in Google Messages on the paired
+      phone passes the same checks and finds no record, so it counts here too. `unmatched` above 0
+      on its own is therefore normal; an `unmatched` count that rises in hours when the app is
+      sending is the sign that sends from the app show twice again.
+    - `unrecorded`: sends from the app that could not be recorded for linking (no short tmpID could
+      be kept, or the record could not be opened or closed). When it is above 0, the line ends with
+      `; unrecorded sends may show twice in the app`. If that keeps coming, check free disk space,
+      then quit and reopen Gator.
+    - Each message counts once, when bbd first stores it from a live frame, Google's replay, a
+      history backfill or a sweep; its later frames do not count. A message dated more than 35
+      minutes before bbd stores it is not counted, since no open record could fit it.
+    - The counts start at 0 when bbd starts. The line is checked with each line of the RCS event
+      stream (gator-rcs sends a heartbeat every 20 seconds), so after a gap in the stream the counts
+      cover the whole gap.
 - **Checking it:** in the owner's counts-only check10, the `linked=` column shows `yes` for sends
-  from the app and `no` for a text sent from Google Messages on the phone.
+  from the app and `no` for a text sent from Google Messages on the phone. The next send-linking
+  lines in bbd.log (at most one an hour) count those sends from the app under `linked`, and the text
+  from Google Messages under `unmatched`.
 - **Rollback:** an older Gator ignores the four new columns and simply stops linking. Links already
   saved stay, and older builds read them the same way. Gator 2.0.31 and later insert into that table
   by column name, so they keep working on the upgraded file, and the rows they write have no state,
