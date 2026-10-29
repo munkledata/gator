@@ -103,15 +103,15 @@ const expectedMessagesHelperContract = {
     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
     product: "BlueBubblesHelper",
     version: "0.0.20",
-    size: 601520,
-    sha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
+    size: 658480,
+    sha256: "7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938",
     architectures: ["arm64e"],
     helperRole: "messages",
     helperProtocolVersion: 3,
     minimumMacOS: "26.0",
     sdk: "27.0",
     installName: "@rpath/BlueBubblesHelper.dylib",
-    machOUuid: "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C",
+    machOUuid: "E4C958F9-50E3-3DDC-BCE8-4D5268D14000",
     packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
     sourceSignature: {
         kind: "apple-development",
@@ -127,17 +127,17 @@ const expectedMessagesHelperContract = {
     provenance: {
         status: "pinned-repository-bundle",
         sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-        sourceRevision: "49514a1c4b4b1b273c0a3eab3bb329e8ed769465",
+        sourceRevision: "7b5d0e16d784f88d3af0807e21fb5ef50234482f",
         sourceDirectory: "Messages/MacOS-11+",
         sourceBundlePath:
-            "provenance/bluebubbles-helper/bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle",
-        sourceBundleSha256: "170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c",
-        sourceBinarySize: 601520,
-        sourceBinarySha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
-        unsignedBuildSha256: "708c8be1dadf8b2742301cb2ec45593a199fa176bd8186b5ea2544aefa309a1d",
+            "provenance/bluebubbles-helper/bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle",
+        sourceBundleSha256: "6fff9ab6b0262e32ff91c67eebc20e7ee5700e9db4a1dfe2a93a1c032c6d6d04",
+        sourceBinarySize: 658480,
+        sourceBinarySha256: "7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938",
+        unsignedBuildSha256: "23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602",
         buildCommand: messagesHelperBuildCommand,
         buildEnvironment: {
-            xcode: "27.0 (27A266a)",
+            xcode: "27.1 (27A9275)",
             cocoaPods: "1.17.0"
         },
         admissionTransform:

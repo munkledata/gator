@@ -380,6 +380,20 @@ Completed acceptance slices from the dated device checkpoints (bound to their re
 - [ ] Complete disposable-group mutations and peer-visible typing; group mutations are owner-deferred as of 2026-09-29.
 - [ ] Admit and exercise the requested FaceTime paths.
 
+### FP-006 helper pin — 2026-10-29 repository checkpoint
+
+The repository now pins the FP-006 Messages helper. Its bytes were built from helper source
+`1881a5650d091b3e1fadfb3b9bbd4f119a32b66b`; the bundled checkpoint
+`7b5d0e16d784f88d3af0807e21fb5ef50234482f` (tree `02fddf602c9a2433306543a433d6caef28976c4e`) adds
+only `FP006-CONTRACT.md`. Signed SHA-256 is
+`7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938`, size 658480, Mach-O UUID
+`E4C958F9-50E3-3DDC-BCE8-4D5268D14000`; unsigned SHA-256 is
+`23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602`; the source bundle SHA-256 is
+`6fff9ab6b0262e32ff91c67eebc20e7ee5700e9db4a1dfe2a93a1c032c6d6d04`. The helper validator passed
+**320 / 0** and **129/129** checked selectors resolved. No package, installation, or live check has
+run against these bytes, and every FP-006 capability stays off by default. The `49514a1...` checkpoint
+below is the preceding artifact.
+
 ### Ordinary-phone-send identity repair — 2026-09-29 implementation checkpoint
 
 The approved repair adds one explicit narrow path rather than matching old duplicates by text or
