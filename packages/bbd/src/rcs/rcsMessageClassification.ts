@@ -78,26 +78,6 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
     };
 }
 
-/** The first field that refused a message frame; for id-free diagnostics only. */
-export type RcsMessageRefusal =
-    | "record"
-    | "messageID"
-    | "conversationID"
-    | "providerEpoch"
-    | "sender"
-    | "senderIsMe"
-    | "text"
-    | "timestampMs"
-    | "type"
-    | "status"
-    | "statusRaw"
-    | "tmpID"
-    | "phoneID"
-    | "isOld"
-    | "attachments"
-    | "attachment"
-    | "error";
-
 /**
  * Google's outgoing statuses are codes 1 to 99. The library the helper ships names the ones it knows
  * (1 to 22) `OUTGOING_…`; a newer code it does not know arrives as its number. Upstream treats every
@@ -109,16 +89,9 @@ export function isOutgoingStatusRaw(statusRaw: string): boolean {
 
 /** Validate and detach the message fields admitted by the RCS persistence boundary. */
 export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSidecarMessageCore | undefined {
-    return classifyRcsSidecarMessageCoreWithReason(value).core;
-}
-
-/** {@link classifyRcsSidecarMessageCore}, also naming the first field that refused the frame. */
-export function classifyRcsSidecarMessageCoreWithReason(
-    value: unknown
-): { core: ClassifiedRcsSidecarMessageCore; refusal?: undefined } | { core?: undefined; refusal: RcsMessageRefusal } {
     try {
         const record = plainRecord(value);
-        if (!record) return { refusal: "record" };
+        if (!record) return undefined;
 
         const messageID = ownDataValue(record, "messageID");
         const conversationID = ownDataValue(record, "conversationID");
@@ -136,60 +109,59 @@ export function classifyRcsSidecarMessageCoreWithReason(
         const attachments = ownDataValue(record, "attachments");
 
         if (!messageID?.present || !isRcsSourceId(messageID.value)) {
-            return { refusal: "messageID" };
+            return undefined;
         }
         if (!conversationID?.present || !isRcsSourceId(conversationID.value)) {
-            return { refusal: "conversationID" };
+            return undefined;
         }
         if (!providerEpoch || (providerEpoch.present && !isRcsProviderEpoch(providerEpoch.value))) {
-            return { refusal: "providerEpoch" };
+            return undefined;
         }
-        if (!sender?.present || typeof sender.value !== "string") return { refusal: "sender" };
-        if (!senderIsMe?.present || typeof senderIsMe.value !== "boolean") return { refusal: "senderIsMe" };
-        if (!text?.present || typeof text.value !== "string") return { refusal: "text" };
+        if (!sender?.present || typeof sender.value !== "string") return undefined;
+        if (!senderIsMe?.present || typeof senderIsMe.value !== "boolean") return undefined;
+        if (!text?.present || typeof text.value !== "string") return undefined;
         if (
             !timestampMs?.present ||
             typeof timestampMs.value !== "number" ||
             !Number.isSafeInteger(timestampMs.value) ||
             timestampMs.value < 0
         ) {
-            return { refusal: "timestampMs" };
+            return undefined;
         }
         if (!type?.present || typeof type.value !== "string" || !RCS_MESSAGE_TYPES.has(type.value)) {
-            return { refusal: "type" };
+            return undefined;
         }
         if (!status?.present || typeof status.value !== "string" || !RCS_MESSAGE_STATUSES.has(status.value)) {
-            return { refusal: "status" };
+            return undefined;
         }
-        if (!statusRaw?.present || typeof statusRaw.value !== "string") return { refusal: "statusRaw" };
-        if (!tmpID || (tmpID.present && typeof tmpID.value !== "string")) return { refusal: "tmpID" };
+        if (!statusRaw?.present || typeof statusRaw.value !== "string") return undefined;
+        if (!tmpID || (tmpID.present && typeof tmpID.value !== "string")) return undefined;
         if (!phoneID || (phoneID.present && (!isBoundedRcsPhoneId(phoneID.value) || phoneID.value.length === 0))) {
-            return { refusal: "phoneID" };
+            return undefined;
         }
-        if (!isOld?.present || typeof isOld.value !== "boolean") return { refusal: "isOld" };
+        if (!isOld?.present || typeof isOld.value !== "boolean") return undefined;
         if (!attachments?.present || !Array.isArray(attachments.value) || utilTypes.isProxy(attachments.value)) {
-            return { refusal: "attachments" };
+            return undefined;
         }
 
         const copiedAttachments: RcsSidecarAttachment[] = [];
         for (let index = 0; index < attachments.value.length; index += 1) {
             const item = Object.getOwnPropertyDescriptor(attachments.value, String(index));
-            if (!item || !Object.hasOwn(item, "value")) return { refusal: "attachment" };
+            if (!item || !Object.hasOwn(item, "value")) return undefined;
             const attachment = classifyAttachment(item.value);
-            if (!attachment) return { refusal: "attachment" };
+            if (!attachment) return undefined;
             copiedAttachments.push(attachment);
         }
 
-        const core: ClassifiedRcsSidecarMessageCore = {
+        return {
             messageID: messageID.value,
             conversationID: conversationID.value,
             ...(providerEpoch.present ? { providerEpoch: providerEpoch.value as string } : {}),
             sender: sender.value,
-            // Google can leave SenderParticipant.IsMe unset on our own frames (the own-frame
-            // diagnostic points to the first echo of a send, the one that carries our tmpID), and
-            // the helper then reports them as not ours. Upstream decides the direction by status
-            // instead, so an outgoing status makes a frame ours. Promote only: any other status
-            // keeps the frame's own flag.
+            // Google can leave SenderParticipant.IsMe unset on our own frames, and the helper then
+            // reports them as not ours. Upstream decides the direction by status instead, so an
+            // outgoing status makes a frame ours. Promote only: any other status keeps the frame's
+            // own flag.
             senderIsMe: senderIsMe.value || isOutgoingStatusRaw(statusRaw.value),
             text: text.value,
             timestampMs: timestampMs.value,
@@ -201,9 +173,8 @@ export function classifyRcsSidecarMessageCoreWithReason(
             isOld: isOld.value,
             attachments: copiedAttachments
         };
-        return { core };
     } catch {
-        return { refusal: "error" };
+        return undefined;
     }
 }
 

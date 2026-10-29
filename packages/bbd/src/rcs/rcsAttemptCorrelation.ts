@@ -76,9 +76,10 @@ function decodeCanonicalBase64Url(value: string): string | undefined {
 }
 
 /**
- * Encode the app's logical send id plus one server-owned physical-attempt id into the sidecar's
- * opaque tmpID. Google Messages echoes this value on outbound status frames, so the exact attempt
- * survives beyond the originating HTTP request without changing the sidecar protocol.
+ * Encode the app's logical send id plus one server-owned physical-attempt id into one attempt
+ * envelope, which the RCS cache keeps for the send (see RcsCacheStore.mintOutboundTmpId), so the
+ * exact attempt survives beyond the originating HTTP request without changing the sidecar protocol.
+ * The envelope itself is the sidecar's opaque tmpID only when no short one can be kept.
  */
 export function createRcsAttemptCorrelation(
     requestedTempGuid: string | undefined,
@@ -126,10 +127,10 @@ export function isRcsShortTmpId(value: unknown): value is `tmp_${string}` {
 }
 
 /**
- * A fresh Google-shaped tmpID for one outbound send. Google is expected to echo ids of its own shape,
- * unlike the long correlation envelope (the own-frame diagnostic counts whether it does), so the
- * server sends this and keeps the envelope it stands for in the RCS cache (see
- * RcsCacheStore.mintOutboundTmpId).
+ * A fresh Google-shaped tmpID for one outbound send. The server sends this and keeps the envelope it
+ * stands for in the RCS cache (see RcsCacheStore.mintOutboundTmpId). Google does not echo it on the
+ * frames bbd sees (Gator 2.0.36, 2026-10-28), so the cache links Google's copy of the message to the
+ * send by content instead; a frame that does carry one still resolves to its exact attempt.
  */
 export function mintRcsShortTmpId(): string {
     return `tmp_${randomInt(0, RCS_SHORT_TMP_ID_SPACE).toString().padStart(12, "0")}`;

@@ -10,7 +10,6 @@ import { RcsListener, type RcsEventSource, type RcsFanoutSinks, type RcsListener
 import type { RcsMediaCache } from "./RcsMediaCache";
 import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import { RcsReconciler, type RcsReconcilerSource } from "./RcsReconciler";
-import { RcsOwnFrameDiagnostics, rcsOwnFrameSendCounters } from "./rcsOwnFrameDiagnostics";
 import { RcsRefreshIpcService } from "./RcsRefreshIpcService";
 import type { RcsSender } from "./RcsSender";
 import { readFirefoxGoogleCookies } from "./firefoxCookies";
@@ -71,8 +70,6 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         );
     };
 
-    // One set of counts for live, sweep and history frames; the listener writes the summary.
-    const ownFrameDiagnostics = new RcsOwnFrameDiagnostics(rcsOwnFrameSendCounters(options.cache));
     const listener = new RcsListener({
         source: options.sidecar,
         enabled: options.enabled,
@@ -84,8 +81,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         fanout: options.fanout,
         notifyBridgeDown: options.notifyBridgeDown,
         prefetchMedia: (messageId, mediaId, providerEpoch) => options.media.prefetch(messageId, mediaId, providerEpoch),
-        logger: options.logger,
-        ownFrameDiagnostics
+        logger: options.logger
     });
 
     // Assigned after the reconciler is constructed because each side's lifecycle callbacks need
@@ -95,7 +91,6 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
     const reconciler = new RcsReconciler({
         source: options.sidecar,
         cache: options.cache,
-        ownFrameDiagnostics,
         enabled: options.enabled,
         reconcileEnabled: options.reconcileEnabled,
         discoveryMinutes: options.discoveryMinutes,

@@ -4,11 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
-import {
-    classifyRcsSidecarMessageCore,
-    classifyRcsSidecarMessageCoreWithReason,
-    classifyRcsSidecarReactionSnapshot
-} from "../src/rcs/rcsMessageClassification";
+import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "../src/rcs/rcsMessageClassification";
 import type { RcsSidecarReaction } from "../src/rcs/rcsTypes";
 
 // classifyRcsSidecarReactionSnapshot checks the reaction list on each message the RCS sidecar sends
@@ -140,7 +136,7 @@ test("the cache store saves and reads back each listed reaction list the boundar
     }
 });
 
-test("the message boundary names the first field that refused a frame, and nothing else changes", () => {
+test("the message boundary keeps a valid frame exactly and refuses a frame with any invalid field", () => {
     const valid = {
         messageID: "m1",
         conversationID: "c1",
@@ -156,26 +152,21 @@ test("the message boundary names the first field that refused a frame, and nothi
         isOld: false,
         attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" }]
     };
-    // Exactly what 2.0.31's classifyRcsSidecarMessageCore returned for this frame.
-    const accepted = classifyRcsSidecarMessageCoreWithReason(valid);
-    assert.deepEqual(accepted, {
-        core: {
-            messageID: "m1",
-            conversationID: "c1",
-            sender: "me",
-            senderIsMe: true,
-            text: "hi",
-            timestampMs: 1,
-            type: "RCS",
-            status: "sent",
-            statusRaw: "OUTGOING_COMPLETE",
-            tmpID: "tmp_000000000001",
-            phoneID: "phone-A",
-            isOld: false,
-            attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" }]
-        }
+    assert.deepEqual(classifyRcsSidecarMessageCore(valid), {
+        messageID: "m1",
+        conversationID: "c1",
+        sender: "me",
+        senderIsMe: true,
+        text: "hi",
+        timestampMs: 1,
+        type: "RCS",
+        status: "sent",
+        statusRaw: "OUTGOING_COMPLETE",
+        tmpID: "tmp_000000000001",
+        phoneID: "phone-A",
+        isOld: false,
+        attachments: [{ mediaID: "A", mimeType: "image/jpeg", fileName: "a.jpg" }]
     });
-    assert.deepEqual(classifyRcsSidecarMessageCore(valid), accepted.core);
 
     const cases: Array<[Record<string, unknown> | unknown, string]> = [
         [null, "record"],
@@ -204,13 +195,9 @@ test("the message boundary names the first field that refused a frame, and nothi
     });
     cases.push([{ ...valid, attachments: accessorAttachments }, "attachment"]);
     for (const [frame, field] of cases) {
-        const result = classifyRcsSidecarMessageCoreWithReason(frame);
-        assert.equal(result.core, undefined, field);
-        assert.equal(result.refusal, field);
         assert.equal(classifyRcsSidecarMessageCore(frame), undefined, field);
     }
-    // A proxy is refused by the record check before any of its traps run. The `error` reason is a
-    // safety net for a throw inside the checks; no known input reaches it.
+    // A proxy whose traps throw is refused, never thrown.
     const throwing = new Proxy(
         {},
         {
@@ -219,7 +206,7 @@ test("the message boundary names the first field that refused a frame, and nothi
             }
         }
     );
-    assert.equal(classifyRcsSidecarMessageCoreWithReason(throwing).refusal, "record");
+    assert.equal(classifyRcsSidecarMessageCore(throwing), undefined);
 });
 
 test("the boundary keeps a valid attachment part id, drops an invalid one, and never takes a public media id", () => {
@@ -246,19 +233,6 @@ test("the boundary keeps a valid attachment part id, drops an invalid one, and n
     // Only the cache names an attachment by another media id; a frame cannot.
     const spoofed = classifyRcsSidecarMessageCore(frame({ partID: "p1", publicMediaID: "someone-else" }));
     assert.equal(Object.hasOwn(spoofed!.attachments[0]!, "publicMediaID"), false);
-    // The variant that names a refusal accepts every one of these frames the same way: a part id
-    // that is not valid is dropped, never a reason to refuse the frame.
-    const attachments: Array<Record<string, unknown>> = [
-        { partID: "p1" },
-        {},
-        { partID: "p1", publicMediaID: "someone-else" },
-        ...["", "x".repeat(10_000), "bad\u0007part", 7, null].map(partID => ({ partID }))
-    ];
-    for (const attachment of attachments) {
-        const withReason = classifyRcsSidecarMessageCoreWithReason(frame(attachment));
-        assert.equal(withReason.refusal, undefined);
-        assert.deepEqual(withReason.core, classifyRcsSidecarMessageCore(frame(attachment)));
-    }
 });
 
 test("a frame with an outgoing status is ours even when the helper says it is not; nothing is made incoming", () => {
@@ -276,7 +250,7 @@ test("a frame with an outgoing status is ours even when the helper says it is no
             isOld: false,
             attachments: []
         })?.senderIsMe;
-    // A first echo as the 2.0.32 diagnostic suggests Google sends it: IsMe unset, but an outgoing status.
+    // IsMe unset, but an outgoing status.
     assert.equal(direction(false, "OUTGOING_YET_TO_SEND", "sending"), true);
     assert.equal(direction(false, "OUTGOING_SENDING", "sending"), true);
     assert.equal(direction(false, "OUTGOING_COMPLETE", "sent"), true);

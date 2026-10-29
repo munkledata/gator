@@ -3952,41 +3952,6 @@ test("rcs.db gets the short tmp id table and its index, in a new file and in an 
     }
 });
 
-test("the own-frame diagnostic can tell a short tmp id minted here from one that never was, and counts mints", () => {
-    withBoundStore((store, dbPath) => {
-        const correlation = createRcsAttemptCorrelation("temp-minted", SHORT_ATTEMPT, 1).wireTmpId;
-        assert.equal(store.shortTmpIdsMinted, 0);
-        const tmpId = store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation });
-        assert.ok(isRcsShortTmpId(tmpId));
-        assert.equal(store.shortTmpIdsMinted, 1);
-        assert.equal(
-            store.mintOutboundTmpId({
-                providerEpoch: REPLACEMENT_PROVIDER_EPOCH,
-                conversationId: "conv1",
-                correlation
-            }),
-            undefined
-        );
-        assert.equal(store.shortTmpIdsMinted, 1, "a send that kept no short id is not counted");
-
-        assert.equal(
-            store.resolveOutboundTmpId(tmpId, "conv2"),
-            undefined,
-            "it does not resolve in another conversation"
-        );
-        assert.equal(store.wasOutboundTmpIdMinted(tmpId), true, "but it was minted here");
-        assert.equal(store.wasOutboundTmpIdMinted("tmp_000000000099"), false);
-        assert.equal(store.wasOutboundTmpIdMinted("not-a-short-id"), false);
-        const raw = new Database(dbPath);
-        try {
-            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
-        } finally {
-            raw.close();
-        }
-        assert.equal(store.wasOutboundTmpIdMinted(tmpId), false, "a table that cannot be read counts as not minted");
-    });
-});
-
 // ---- attachments by part (Google's ActionMessageID) ----
 
 const pic = (mediaID: string, over: Partial<RcsSidecarAttachment> = {}): RcsSidecarAttachment => ({
@@ -4724,7 +4689,7 @@ test("a full picture that arrives after its message is a change the app hears ab
     });
 });
 
-test("sends that could not keep a short tmp id are counted for the own-frame line and the cache's health", () => {
+test("sends that could not keep a short tmp id are counted in the cache's health", () => {
     withBoundStore((store, dbPath) => {
         const correlation = createRcsAttemptCorrelation("temp-health", SHORT_ATTEMPT, 1).wireTmpId;
         const mint = (fixed?: string) =>
@@ -4740,7 +4705,6 @@ test("sends that could not keep a short tmp id are counted for the own-frame lin
         );
         assert.equal(mint("tmp_000000000011"), "tmp_000000000011");
         assert.equal(store.health().detail, "RCS cache database is open");
-        assert.equal(store.shortTmpIdFallbacks, 0);
         // Counted: a mint that only repeats a taken id, one that gives a malformed id, and a table
         // that cannot be written.
         assert.equal(mint("tmp_000000000011"), undefined);
@@ -4758,7 +4722,6 @@ test("sends that could not keep a short tmp id are counted for the own-frame lin
             health.detail,
             "RCS cache database is open; 3 RCS sends used the long tmp id because no short one could be kept"
         );
-        assert.equal(store.shortTmpIdFallbacks, 3, "the own-frame line reads the same count");
     });
 });
 

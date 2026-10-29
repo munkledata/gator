@@ -682,11 +682,9 @@ export class RcsCacheStore {
     readonly #maxMessages: number;
     #closed = false;
     #conversationWritesPaused = false;
-    /** RCS sends since start that got a short tmp id; read by the own-frame diagnostic. */
-    #shortTmpIdsMinted = 0;
     /**
      * RCS sends since start whose short tmp id could not be kept, so they used the long envelope;
-     * read by the own-frame diagnostic's `fallbacks=` and the health detail.
+     * read by unrecordedSends (the hourly unrecorded-send warning) and the health detail.
      */
     #shortTmpIdFallbacks = 0;
     /** RCS sends since start whose record could not be opened or closed (see openOutboundSendRecord). */
@@ -1280,7 +1278,7 @@ export class RcsCacheStore {
             return undefined;
         }
         try {
-            const minted = this.#sqlite.transaction((): string | undefined => {
+            return this.#sqlite.transaction((): string | undefined => {
                 const boundEpoch = this.#sqlite
                     .prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'")
                     .pluck()
@@ -1316,8 +1314,6 @@ export class RcsCacheStore {
                 this.#shortTmpIdFallbacks += 1;
                 return undefined;
             })();
-            if (minted !== undefined) this.#shortTmpIdsMinted += 1;
-            return minted;
         } catch {
             this.#shortTmpIdFallbacks += 1;
             return undefined;
@@ -1368,35 +1364,6 @@ export class RcsCacheStore {
      */
     get unrecordedSends(): number {
         return this.#shortTmpIdFallbacks + this.#sendRecordFailures;
-    }
-
-    /** RCS sends since start that got a short tmp id (for the own-frame diagnostic's `minted=`). */
-    get shortTmpIdsMinted(): number {
-        return this.#shortTmpIdsMinted;
-    }
-
-    /** RCS sends since start that used the long tmp id (for the own-frame diagnostic's `fallbacks=`). */
-    get shortTmpIdFallbacks(): number {
-        return this.#shortTmpIdFallbacks;
-    }
-
-    /**
-     * Whether a row for this short tmp id exists in any conversation or pairing, so a short id that
-     * did not resolve can be told apart: minted here but not matched, or never minted here (or pruned).
-     * For the own-frame diagnostic only: read-only, count-only and fail-soft (false if unreadable).
-     */
-    wasOutboundTmpIdMinted(tmpId: string): boolean {
-        if (!isRcsShortTmpId(tmpId)) return false;
-        try {
-            return (
-                this.#sqlite
-                    .prepare("SELECT 1 FROM rcs_outbound_tmp_ids WHERE tmp_id = ? LIMIT 1")
-                    .pluck()
-                    .get(tmpId) !== undefined
-            );
-        } catch {
-            return false;
-        }
     }
 
     /**

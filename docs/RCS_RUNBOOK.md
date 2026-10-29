@@ -183,6 +183,11 @@ event/message shape, update `normalize.go` and the bbd `RcsListener`/`rcsMapping
 in lockstep. The sidecar is isolated — a broken bump never takes down iMessage; just pin
 back to the last-good version.
 
+When gator-rcs next changes, also reword the comment on `report()` in
+`packages/rcs-sidecar/fullsize.go`: it still mentions bbd's hourly own-frame summary, which the
+release after 2.0.37 removed. It was left as it was then so that the helper binary stayed
+byte-identical.
+
 ## Architecture quick map
 
 - **`packages/rcs-sidecar/`** — Go daemon embedding libgm (AGPL-3.0-or-later) as a separate
@@ -256,14 +261,13 @@ the ops-relevant summary of what the server half now does.
   with the logical `tempGuid` in an attempt envelope. The sidecar's `tmpID` is a short Google-shaped
   id (`tmp_` and 12 random digits); `rcs.db` keeps the envelope it stands for in
   `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves an echoed id
-  from outbound frames. Google does not echo it: on 2026-10-28 the own-frame diagnostic below
-  (Gator 2.0.36) found no tmpID on any of our own frames, live or swept, so that lookup never fires.
-  From the release after 2.0.37, each row also records what its send carried, and bbd links Google's
-  copy to the send by content (see "How a send links to its copy" below). If that table cannot be
-  written, the send carries the envelope itself, as before, and is not recorded for linking: the
-  hourly own-frame line below counts such sends as `fallbacks`, and so does the hourly
-  unrecorded-send warning (the RCS cache's health detail counts them too, but no screen or log
-  shows a health detail).
+  from outbound frames. Google does not echo it: on 2026-10-28 the temporary own-frame diagnostic
+  (in Gator 2.0.32 to 2.0.37) found no tmpID on any of our own frames, live or swept, so that lookup
+  never fires. From the release after 2.0.37, each row also records what its send carried, and bbd
+  links Google's copy to the send by content (see "How a send links to its copy" below). If that
+  table cannot be written, the send carries the envelope itself, as before, and is not recorded for
+  linking: the hourly unrecorded-send warning counts such sends (the RCS cache's health detail counts
+  them too, but no screen or log shows a health detail).
   A later frame naming the exact attempt of the same send replaces its bare stored temp id, never a
   different send's correlation. A live frame then tells the app with a push, and a reconcile sweep
   tells an app that is connected at the time; a history backfill only stores it, and the app sees it
@@ -272,25 +276,20 @@ the ops-relevant summary of what the server half now does.
     another Google Messages web session) is reported under the message's own guid, so the app marks
     that message failed instead of matching nothing.
   - Google can leave its "is me" flag unset on our own frames (bbd's store already allowed for
-    that in history sweeps), and the 2.0.32 diagnostic points to the first echo of a send, the one
-    that carries our short tmpID, as one of them. bbd therefore treats a frame with an outgoing
-    status as ours: a named `OUTGOING_` status, or a code from 1 to 99 that arrives as digits
-    because the helper's library does not know it. That is the one part of upstream's rule bbd
-    follows: unlike upstream, it keeps the frame's own flag for `INCOMING_` statuses, tombstones,
-    `STATUS_UNKNOWN` and `MESSAGE_DELETED`, and has no participant-id fallback. Gator 2.0.32 and
-    2.0.33 store such a frame as an incoming message and never look its tmpID up, which fits both
-    the duplicates and a diagnostic that shows every own live frame as `none` with `linked=0`. The
-    release after 2.0.33 fixes this; its diagnostic shows `short-resolved` and `linked` above 0 if
-    this was the cause.
+    that in history sweeps). bbd therefore treats a frame with an outgoing status as ours: a named
+    `OUTGOING_` status, or a code from 1 to 99 that arrives as digits because the helper's library
+    does not know it. That is the one part of upstream's rule bbd follows: unlike upstream, it keeps
+    the frame's own flag for `INCOMING_` statuses, tombstones, `STATUS_UNKNOWN` and
+    `MESSAGE_DELETED`, and has no participant-id fallback. Gator 2.0.32 and 2.0.33 store such a
+    frame as an incoming message; the release after 2.0.33 fixes this. That did not stop the
+    duplicates, because Google does not echo our tmpID (see above).
   - From the release after 2.0.33, a message bbd still holds as ours stays ours, for live frames,
     history backfill and sweeps alike. On 2.0.33 and older, a later live or backfill frame without
     IsMe could flip one back to incoming (sweeps were already guarded).
   - Limits of the direction rule, left for later:
-    - The listener still uses each frame's own flag, not the stored one, for its own counts (the
-      own-frame diagnostic's per-source counts and the per-frame info line; from the release after
-      2.0.35 its `notOurs` and `heldOurs` sections read the stored one), its read-back fallback, and
-      its send-failure and attempt checks, live and recovered. In practice only the send-failure
-      check matters.
+    - The listener still uses each frame's own flag, not the stored one, for its per-frame info line
+      (`fromMe=`), its read-back fallback, and its send-failure and attempt checks, live and
+      recovered. In practice only the send-failure check matters.
     - A later live or backfill frame without IsMe whose status is not outgoing still replaces a
       message's delivered or read status, as before. A sweep keeps the higher status; only
       `failed` ranks above it.
@@ -448,10 +447,7 @@ socket/webhook event rather than risking cross-attempt FCM deduplication. Short 
 the same age and count bounds and are cleared on unpair or a new pairing. Production showed that
 Google does not echo the short `tmpID` (see above), so a send links to its copy by content instead
 (see "How a send links to its copy" below); a paired phone must prove that the link, and the matching
-FCM error, reach the app. Each live frame of our own that the cache stores still logs
-`tmpIdShape=none|short-resolved|short-minted-unmatched|short-foreign|envelope|other` (never the id).
-That is an info line, which production does not keep; production gets the hourly warning described
-under "Own-frame diagnostic" below. Do not treat host mocks as that native/service evidence.
+FCM error, reach the app. Do not treat host mocks as that native/service evidence.
 
 ### How a send links to its copy (from the release after 2.0.37)
 
@@ -589,142 +585,6 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
       lines.
 - A full picture arrives under a new media id, so the app gets one silent push for it even when
   nothing new shows on screen yet. That is expected.
-
-### Own-frame diagnostic (temporary, from 2.0.32)
-
-Production keeps only warnings and errors, and over 7 days it stored no outbound correlation for any
-of our own messages (0 of 63). To find out why, bbd writes one id-free warning when the listener
-starts, `rcs-diagnostic: own message frames armed; window=60m`, and then at most one an hour:
-
-`rcs-diagnostic: own message frames; window=<minutes>m; minted=<n>; fallbacks=<n>; live=<n> none=…
-short-resolved=… short-minted-unmatched=… short-foreign=… envelope=… other=… replays=… linked=…;
-sweep=…; backfill=…; notOurs=<n> live=… sweep=… backfill=… short-resolved=… short-minted-unmatched=…
-short-foreign=… envelope=… other=… status-outgoing=… status-incoming=… status-unknown=…
-status-tombstone=… status-other=…; heldOurs=<n> short-resolved=… short-minted-unmatched=…
-short-foreign=… envelope=… other=…; unread=<n>; refused=<n> fromMe=… fromMeShort=…
-<reason>=<all>/<ours> …`
-
-Gator 2.0.32 and 2.0.33 print the same line without `fallbacks=`, and with `isOld=` where later builds
-print `replays=` (the per-source count just before `linked=`). Gator 2.0.35 and older print no
-`notOurs`, `heldOurs` or `unread` sections.
-
-- `minted` is how many RCS send attempts got a short tmpID in the window: the denominator. Text
-  sends get it at the bridge call; media sends get it before the media slot is taken and the file is
-  read, so a JSON attachment or contact card refused as busy counts too, and each retry counts again.
-- `fallbacks` is how many send attempts in the window could not keep a short tmpID, because `rcs.db`
-  could not write `rcs_outbound_tmp_ids` (for example a full disk, another process holding `rcs.db`
-  past its busy timeout, or a damaged table). It is counted at the same point as `minted`, so media
-  refused as busy and each retry count too.
-- Per source (live event, reconcile sweep, history backfill) it counts the frames of our own messages
-  that bbd stored, by the shape of their tmpID: none; `short-resolved` (a short id this server minted,
-  matched in this conversation and pairing); `short-minted-unmatched` (minted here, but not matched in
-  this conversation and pairing); `short-foreign` (no row for that id: made elsewhere, such as on the
-  phone, or pruned, or unreadable); the long `envelope`; or `other`. `replays` counts history
-  replays (frames the helper marked `isOld`; `isOld` in the refused section is that field failing).
-  `linked` counts frames whose message has the exact attempt the app receives stored by then, so later
-  frames of a linked send count too. Sweep frames include re-reads of messages bbd already holds.
-- `refused` counts live message frames the listener dropped, `fromMe` how many were ours (by the
-  "is me" flag, or, from the release after 2.0.33, by an outgoing status), and `fromMeShort` how
-  many of ours carried a short tmpID. Each `<reason>=<all>/<ours>` names the first field that
-  failed, or `reactions`, or `identity` (the phone and pairing check: an own frame without the
-  paired phone's id lands here).
-- The `notOurs`, `heldOurs` and `unread` sections (from the release after 2.0.35) are about stored
-  frames whose own flags say someone else's (no "is me" flag and no outgoing status) that still
-  carried a tmpID. Each such frame counts in exactly one of them, by the message bbd stored. Their
-  tmpID shapes come from the same read-only lookups as for our own frames, which are fail-soft: a
-  lookup that fails reads as `short-minted-unmatched` or `short-foreign`.
-- `notOurs` counts those for a message bbd does not hold as ours, so it never looked the tmpID up.
-  They are split by source, by the same tmpID shapes (`none` is never counted here), and by the
-  class of the raw status: `status-incoming` (100 to 199), `status-unknown` (`STATUS_UNKNOWN`, which
-  the helper passes on as the short status `sent`), `status-tombstone` (200 to 300, including
-  `MESSAGE_DELETED`), `status-other`, and `status-outgoing`, which stays 0 because bbd takes every
-  outgoing status as ours. With none it prints `notOurs=0` alone.
-- `heldOurs` counts those for a message bbd already held as ours, so its store looked the tmpID up
-  (see "a message bbd still holds as ours stays ours" under Send reliability), split by the same
-  tmpID shapes. A `short-resolved` one gave the store the send's attempt, so the send is linked
-  unless the message already names another send; a `short-minted-unmatched` one came back in
-  another conversation id or pairing, so the lookup missed it. With none it prints `heldOurs=0`
-  alone.
-- `unread` counts those whose stored message was missing or could not be read.
-- The line is written only for an hour holding a send (`minted` or `fallbacks` above 0), one of our
-  frames, a frame in the `notOurs`, `heldOurs` or `unread` section, or a refused frame that may have
-  been ours, and only when a stream line arrives. While the RCS stream is connected, no line in an
-  hour after `armed` means nothing like that happened; after a gap in the stream the next line
-  covers the whole gap (its `window=` is above 60m). With `rcsReconcileEnabled` on, `sweep=0` for
-  more than a day of sends means the reconciler is not counting.
-
-Read it for a window with at least one send from the app (`minted` or `fallbacks` above 0) and no
-messages sent from the phone itself:
-
-- Own live frames that are never `short-resolved` or `envelope`, mostly `none`: this can come from
-  the "is me" problem above (the release after 2.0.33 changes that) or from Google not echoing our
-  tmpID on the frames bbd stores (`none` alone is normal for later status updates). From the release
-  after 2.0.35, the `notOurs` and `heldOurs` sections show whether our id came back on frames
-  without the "is me" flag instead.
-- `short-minted-unmatched`: our id came back, but in another conversation id or pairing, so bbd's
-  lookup is what loses the link.
-- `minted` above 0 with `live=0` for our own frames (the first `live=`), `live=0` in `notOurs` and
-  `heldOurs=0`: no frame of those sends reached bbd; check for send errors and busy refusals first,
-  since a send that failed at the bridge, or a JSON media send refused as busy (not logged), still
-  counts in `minted`.
-- `fallbacks` above 0: those that went out used the long tmpID, as before 2.0.31, so they can show
-  twice in the app. With `minted=0` too, no send could keep a short id: check free disk space, then
-  quit and reopen Gator, and keep the logs if it goes on.
-- `short-foreign` or `other` for sends made from the app: the id came back changed, by the helper or
-  Google.
-- `refused` with `fromMe`, and especially `fromMeShort`: our echo frames are dropped before storage;
-  the reason names the check.
-- `short-resolved` frames are `linked` whenever the send named its exact attempt, as the app's sends
-  do, since bbd stores every attempt it can resolve.
-- `notOurs` with `short-resolved` above 0: Google returned our id, in the right conversation and
-  pairing, on a frame bbd took for someone else's, so the link was lost before any lookup. The
-  status class names that frame. The fix is to look up an id minted here whatever the frame's flags
-  say.
-- `notOurs` with `short-minted-unmatched` above 0: our id came back on such a frame, but in another
-  conversation id or pairing, as with own frames above. Looking it up whatever the flags say would
-  still miss it, because the conversation and pairing match is what loses it.
-- `heldOurs` with `short-resolved` above 0: Google returned our id on a later frame without the "is
-  me" flag, of a message bbd already held as ours, and the store linked the send from it. Those
-  sends are linked, only later than their first echo.
-- `heldOurs` with `short-minted-unmatched` above 0: our id came back on such a frame, but in another
-  conversation id or pairing, so the store's lookup missed it, as with own frames above.
-- `unread` above 0: frames whose stored message could not be read. If it stays above 0, check the
-  RCS cache's errors in the log.
-- Sends (`minted` above 0) whose own frames stay `none`, with no `short-resolved` or
-  `short-minted-unmatched` in `notOurs` or `heldOurs`, and `fromMeShort=0` in `refused`: Google does
-  not return our id on any frame bbd sees, so linking needs another key, such as the text and time
-  of the send. Gator 2.0.36 showed this case on 2026-10-28; from the release after 2.0.37 bbd links
-  by content (see "How a send links to its copy" above), and `linked` counts those links too.
-- `short-foreign` or `other` alone in `notOurs`: ids made elsewhere, such as on other people's
-  phones; nothing to fix.
-- `short-foreign` or `other` in `heldOurs`: one of our own messages carried an id this server did
-  not mint. In a window with no sends from the phone itself, read it like `short-foreign` or `other`
-  for sends made from the app above: the id came back changed.
-
-Remove it once a production line has shown which case applies and the release that fixes that cause
-has shipped, or two weeks after the release that added `notOurs`, whichever comes first. Delete
-`packages/bbd/src/rcs/rcsOwnFrameDiagnostics.ts` and its test, the `ownFrameDiagnostics` fields and
-their call sites (`recordStoredOwnFrame` and `recordStoredNotOursFrame` among them) in
-`RcsListener.ts`, `RcsReconciler.ts` and `composeRcsControlRuntime.ts`,
-`RcsCacheStore.shortTmpIdsMinted` with its `#shortTmpIdsMinted` field and the increment in
-`mintOutboundTmpId`, the `RcsCacheStore.shortTmpIdFallbacks` getter (keep its `#shortTmpIdFallbacks`
-field, which the cache's health detail and `unrecordedSends` use), and this section. From the release
-after 2.0.37 the hourly unrecorded-send warning (see "How a send links to its copy") counts those
-sends, so the count stays visible after the removal. Reword
-the text that names the diagnostic: the short tmp id paragraph above, the "Limits of the direction
-rule" note under Send reliability, the comment on `mintRcsShortTmpId` in `rcsAttemptCorrelation.ts`,
-the comment on the `#shortTmpIdFallbacks` field, the comment on the `senderIsMe` promotion in
-`rcsMessageClassification.ts`, the comment on `report()` in `packages/rcs-sidecar/fullsize.go` (a Go
-change, so rebuild the helper with the calibrated recipe), and, if you keep
-`wasOutboundTmpIdMinted`, its comment. If you keep the per-frame info line, also reword its
-paragraph's pointer to the hourly warning. The per-frame info line described above uses
-`rcsTmpIdShape` and `ownFrameTmpIdShape` from that file: keep the line by moving both into
-`RcsListener.ts` (and keeping `RcsCacheStore.wasOutboundTmpIdMinted`), or drop its `tmpIdShape=`
-field, that paragraph and `wasOutboundTmpIdMinted`. Remove the diagnostic's tests in `rcsListener.test.ts`,
-`rcsReconciler.test.ts` (and the harness's default counter) and `rcsCacheStore.test.ts` (including
-the `shortTmpIdFallbacks` checks in its health-detail test) with it. Keep
-`classifyRcsSidecarMessageCoreWithReason` and its test in `rcsMessageClassification.test.ts` only if
-something else uses it by then.
 
 ### Recovering idempotency capacity
 

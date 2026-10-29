@@ -16,21 +16,7 @@ import {
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
 import type { ChatV1 } from "@bluebubbles/protocol";
-import {
-    classifyRcsSidecarMessageCore,
-    classifyRcsSidecarMessageCoreWithReason,
-    classifyRcsSidecarReactionSnapshot,
-    isOutgoingStatusRaw
-} from "./rcsMessageClassification";
-import {
-    ownFrameTmpIdShape,
-    recordStoredNotOursFrame,
-    rcsTmpIdShape,
-    recordStoredOwnFrame,
-    type RcsLiveFrameRefusal,
-    type RcsOwnFrameDiagnostics,
-    type RcsTmpIdShape
-} from "./rcsOwnFrameDiagnostics";
+import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
     mapRcsConversationToChat,
@@ -338,10 +324,10 @@ export interface RcsFanoutSinks {
     relayEvent?: (event: string, data: Record<string, unknown>) => void | Promise<void>;
     /**
      * Report a FAILED outbound (from-me) send to the app as `message-send-error`, keyed by the guid
-     * its optimistic bubble is stored under — the app's `tempGuid` when libgm echoed it, else the
-     * real epoch-qualified RCS message guid. Lets a Google delivery failure flip the bubble to failed/retry instead
-     * of leaving it looking un-sent. Optional: when absent, a `failed` frame falls through to the
-     * ordinary message fanout (legacy behavior, no regression).
+     * its optimistic bubble is stored under — the app's `tempGuid` when the frame is linked to its
+     * send, else the real epoch-qualified RCS message guid. Lets a Google delivery failure flip the
+     * bubble to failed/retry instead of leaving it looking un-sent. Optional: when absent, a `failed`
+     * frame falls through to the ordinary message fanout (legacy behavior, no regression).
      */
     sendError?: (
         bubbleGuid: string,
@@ -367,11 +353,6 @@ export interface RcsListenerDeps {
     cache: RcsCacheStore;
     fanout: RcsFanoutSinks;
     logger: Logger;
-    /**
-     * Hourly, id-free counts of our own message frames and of refused live frames, written as one
-     * warning so production logs show why sends are or are not linked to their server copies.
-     */
-    ownFrameDiagnostics?: RcsOwnFrameDiagnostics;
     /** Server clock for the hourly unrecorded-send warning; defaults to Date.now. */
     now?: () => number;
     /** Injectable for tests; defaults to the global `fetch`. */
@@ -549,14 +530,6 @@ export class RcsListener implements Service {
         this.#acceptingFanout = true;
         this.#orphanRepairPending = true;
         this.#repairOrphanedConversationsIfReady();
-        const diagnostics = this.#deps.ownFrameDiagnostics;
-        if (diagnostics) {
-            try {
-                this.#deps.logger.warn(diagnostics.armedLine());
-            } catch {
-                // Diagnostics only.
-            }
-        }
         // Detached: never block the daemon's ordered startup on a long-lived stream.
         this.#loop = this.#runForever().catch(e => {
             this.#deps.logger.warn(`rcs-listener: loop crashed; ${formatSafeErrorMetadata(e)}`);
@@ -925,7 +898,6 @@ export class RcsListener implements Service {
     #handleLine(line: string, generation: number): void {
         if (!this.#canIngest(generation)) return;
         this.#reportUnrecordedSends();
-        this.#reportOwnFrameDiagnostics();
         let evt: Record<string, unknown> | null;
         try {
             evt = JSON.parse(line) as Record<string, unknown>;
@@ -939,19 +911,15 @@ export class RcsListener implements Service {
                 const reactionSnapshot = classifyRcsSidecarReactionSnapshot(evt);
                 if (!reactionSnapshot) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-reactions");
-                    this.#noteRefusedFrame("reactions", evt);
                     return;
                 }
-                const classified = classifyRcsSidecarMessageCoreWithReason(evt);
-                const core = classified.core;
+                const core = classifyRcsSidecarMessageCore(evt);
                 if (!core) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-message");
-                    this.#noteRefusedFrame(classified.refusal, evt);
                     return;
                 }
                 if (!this.#deps.acceptsIdentity(core.phoneID, core.providerEpoch)) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
-                    this.#noteRefusedFrame("identity", { ...evt, senderIsMe: core.senderIsMe });
                     return;
                 }
                 this.#ingestMessage({ ...core, reactions: reactionSnapshot.reactions }, generation);
@@ -1077,29 +1045,6 @@ export class RcsListener implements Service {
             return;
         }
 
-        // Worked out once, from the lookup above, for both the info line and the hourly counts.
-        let ownShape: RcsTmpIdShape | undefined;
-        if (msg.senderIsMe) {
-            try {
-                ownShape = ownFrameTmpIdShape(this.#deps.cache, msg, providerEpoch, { wire: incomingWire });
-            } catch {
-                // Diagnostics only: without the second lookup an unresolved short id reads as foreign.
-                ownShape = rcsTmpIdShape(msg.tmpID, incomingWire, () => false);
-            }
-        }
-        if (ownShape !== undefined) {
-            recordStoredOwnFrame(
-                this.#deps.ownFrameDiagnostics,
-                "live",
-                this.#deps.cache,
-                msg,
-                providerEpoch,
-                ownShape
-            );
-        } else {
-            recordStoredNotOursFrame(this.#deps.ownFrameDiagnostics, "live", this.#deps.cache, msg, providerEpoch);
-        }
-
         // DELIBERATELY NO WATERMARK HERE. The watermark means "a sweep has proven we hold every
         // message up to this id", and one live frame proves nothing about the ids beneath it: after
         // an outage, or a reconnect replay that is only partial, message 201 can arrive while
@@ -1114,10 +1059,7 @@ export class RcsListener implements Service {
                 `fromMe=${msg.senderIsMe === true}; attachmentCount=${retainedLogCount(
                     msg.attachments?.length ?? 0
                 )}; ` +
-                `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}` +
-                // Our own frames also say which tmpID shape Google echoed, so a phone session can
-                // measure how often a send's attempt comes back. The id itself is never logged.
-                (ownShape !== undefined ? `; tmpIdShape=${ownShape}` : "")
+                `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}`
         );
 
         // Track the app + attempt identities for this OUTBOUND message so a later status-only
@@ -1270,15 +1212,6 @@ export class RcsListener implements Service {
         return true;
     }
 
-    /** Count a refused frame; ours by its IsMe flag or, as for stored frames, by an outgoing status. */
-    #noteRefusedFrame(reason: RcsLiveFrameRefusal, evt: Record<string, unknown>): void {
-        const statusRaw = evt["statusRaw"];
-        this.#deps.ownFrameDiagnostics?.recordRefusedLiveFrame(reason, {
-            senderIsMe: evt["senderIsMe"] === true || (typeof statusRaw === "string" && isOutgoingStatusRaw(statusRaw)),
-            tmpID: evt["tmpID"]
-        });
-    }
-
     /** The cache's count of sends that could not be recorded for linking; 0 if it cannot be read. */
     #unrecordedSendCount(): number {
         try {
@@ -1316,16 +1249,6 @@ export class RcsListener implements Service {
             );
         } catch {
             // The warning never costs the stream line it was checked on.
-        }
-    }
-
-    /** Write the hourly own-frame summary when one is due. Counts only, never ids or text. */
-    #reportOwnFrameDiagnostics(): void {
-        try {
-            const summary = this.#deps.ownFrameDiagnostics?.takeSummary();
-            if (summary) this.#deps.logger.warn(summary);
-        } catch {
-            // Diagnostics only: the current stream line is handled either way.
         }
     }
 
@@ -1616,23 +1539,6 @@ export class RcsListener implements Service {
                     };
                     try {
                         this.#deps.cache.upsertMessage(m);
-                        if (m.senderIsMe) {
-                            recordStoredOwnFrame(
-                                this.#deps.ownFrameDiagnostics,
-                                "backfill",
-                                this.#deps.cache,
-                                m,
-                                providerEpoch
-                            );
-                        } else {
-                            recordStoredNotOursFrame(
-                                this.#deps.ownFrameDiagnostics,
-                                "backfill",
-                                this.#deps.cache,
-                                m,
-                                providerEpoch
-                            );
-                        }
                         // Seed the reaction diff baseline for history WITHOUT emitting (no reaction
                         // spam for old messages). Only when non-empty, so a backfill sweep can't wipe
                         // a snapshot a live frame already recorded for the same message.

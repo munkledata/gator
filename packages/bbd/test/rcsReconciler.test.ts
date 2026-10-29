@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
-import { RcsOwnFrameDiagnostics } from "../src/rcs/rcsOwnFrameDiagnostics";
 import { RcsCacheStore, type RcsCacheStoreOptions } from "../src/rcs/RcsCacheStore";
 import { RcsListener } from "../src/rcs/RcsListener";
 import { RcsPhoneEpochGate } from "../src/rcs/RcsPhoneEpochGate";
@@ -105,7 +104,6 @@ function harness(opts: {
     resetPhoneEpoch?: (phoneId: string, providerEpoch: string, store: RcsCacheStore) => Promise<boolean>;
     /** Cache options, e.g. a separate retention clock. */
     storeOptions?: RcsCacheStoreOptions;
-    ownFrameDiagnostics?: RcsOwnFrameDiagnostics;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
     const dbPath = path.join(dir, "rcs.db");
@@ -200,9 +198,7 @@ function harness(opts: {
                 phoneID: m.phoneID,
                 providerEpoch: m.providerEpoch
             }),
-        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`),
-        // Production always counts; so does every reconciler test, with a window none of them reaches.
-        ownFrameDiagnostics: opts.ownFrameDiagnostics ?? new RcsOwnFrameDiagnostics()
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`)
     };
     let rec = new RcsReconciler(deps);
     return {
@@ -574,115 +570,6 @@ test("THE ACCEPTANCE CASE: a conversation with a live snippet and zero stored me
         const st = h.store.getSyncState("39");
         assert.equal(st?.outcome, "clean");
         assert.equal(st?.hwMsgId, 749, "the watermark now reflects what we actually hold");
-    } finally {
-        h.cleanup();
-    }
-});
-
-test("our own swept messages are counted as sweep frames, linked when their short id resolves; expired ones are not", async () => {
-    const diagnostics = new RcsOwnFrameDiagnostics({ windowMs: 0 });
-    let storeNow = 1_000;
-    const own = (id: string, over: Partial<RcsSidecarMessage> = {}) =>
-        message(id, "39", { senderIsMe: true, sender: "me", status: "sent", statusRaw: "OUTGOING_COMPLETE", ...over });
-    const h = harness({
-        routes: {
-            "/status": { paired: true, phoneID: "p1" },
-            "folder=inbox": [conv("39", "749")],
-            "folder=archive": [],
-            "/conversations/39/messages": {
-                messages: [own("747"), own("748", { tmpID: "tmp_000000000748" }), message("749", "39")]
-            }
-        },
-        ownFrameDiagnostics: diagnostics,
-        storeOptions: { now: () => storeNow, retentionMs: 100 }
-    });
-    try {
-        // 747 was stored before and removed by retention, so the sweep must not bring it back or count it.
-        h.store.upsertMessage(own("747"));
-        storeNow = 2_000;
-        assert.equal(h.store.runRetention().messagesRemoved, 1);
-        h.store.mintOutboundTmpId(
-            {
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "39",
-                correlation: createRcsAttemptCorrelation("temp-swept", "59595959-5959-4595-8595-595959595959", 1)
-                    .wireTmpId
-            },
-            () => "tmp_000000000748"
-        );
-        await h.rec.tick();
-        assert.equal(h.store.getMessage("747"), undefined, "the expired message stays gone");
-        assert.equal(h.store.countMessages("39"), 2);
-        assert.equal(
-            diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
-            "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; " +
-                "sweep=1 none=0 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0 replays=0 linked=1; " +
-                "backfill=0; notOurs=0; heldOurs=0; unread=0; refused=0"
-        );
-    } finally {
-        h.cleanup();
-    }
-});
-
-test("swept frames not taken as ours that carry a tmpID are counted by the message bbd stored", async () => {
-    const diagnostics = new RcsOwnFrameDiagnostics({ windowMs: 0 });
-    const h = harness({
-        routes: {
-            "/status": { paired: true, phoneID: "p1" },
-            "folder=inbox": [conv("39", "749")],
-            "folder=archive": [],
-            "/conversations/39/messages": {
-                messages: [
-                    // A later frame without IsMe, carrying our id, of a message bbd already holds as ours.
-                    message("746", "39", { status: "sent", statusRaw: "STATUS_UNKNOWN", tmpID: "tmp_000000000746" }),
-                    // Our minted short id on a frame with neither IsMe nor an outgoing status.
-                    message("747", "39", { status: "sent", statusRaw: "STATUS_UNKNOWN", tmpID: "tmp_000000000747" }),
-                    // A short id this server never minted.
-                    message("748", "39", { tmpID: "tmp_000000000748" }),
-                    // Without a tmpID the frame is not counted.
-                    message("749", "39")
-                ]
-            }
-        },
-        ownFrameDiagnostics: diagnostics
-    });
-    try {
-        h.store.mintOutboundTmpId(
-            {
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "39",
-                correlation: createRcsAttemptCorrelation("temp-not-ours", "5c5c5c5c-5c5c-45c5-85c5-5c5c5c5c5c5c", 1)
-                    .wireTmpId
-            },
-            () => "tmp_000000000747"
-        );
-        h.store.upsertMessage(
-            message("746", "39", { senderIsMe: true, sender: "me", status: "sent", statusRaw: "OUTGOING_COMPLETE" })
-        );
-        h.store.mintOutboundTmpId(
-            {
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "39",
-                correlation: createRcsAttemptCorrelation("temp-held", "5e5e5e5e-5e5e-45e5-85e5-5e5e5e5e5e5e", 1)
-                    .wireTmpId
-            },
-            () => "tmp_000000000746"
-        );
-        await h.rec.tick();
-        assert.equal(h.store.countMessages("39"), 4);
-        assert.equal(
-            h.store.getOutboundAttempt("746", "p1")?.attemptGuid,
-            "5e5e5e5e-5e5e-45e5-85e5-5e5e5e5e5e5e",
-            "the held frame's id was looked up and linked"
-        );
-        assert.equal(h.store.getMessage("747")?.senderIsMe, false, "counting does not make the frame ours");
-        assert.equal(
-            diagnostics.takeSummary()?.replace(/window=\d+m; /, ""),
-            "rcs-diagnostic: own message frames; minted=0; fallbacks=0; live=0; sweep=0; backfill=0; " +
-                "notOurs=2 live=0 sweep=2 backfill=0 short-resolved=1 short-minted-unmatched=0 short-foreign=1 envelope=0 other=0 " +
-                "status-outgoing=0 status-incoming=1 status-unknown=1 status-tombstone=0 status-other=0; " +
-                "heldOurs=1 short-resolved=1 short-minted-unmatched=0 short-foreign=0 envelope=0 other=0; unread=0; refused=0"
-        );
     } finally {
         h.cleanup();
     }
@@ -2819,9 +2706,7 @@ test("a 502 from the sidecar is retried once; a 400 is not", async () => {
     }
 });
 
-test("a swept frame with an outgoing status but no IsMe is stored and counted as ours", async () => {
-    let now = 0;
-    const diagnostics = new RcsOwnFrameDiagnostics({ now: () => now });
+test("a swept frame with an outgoing status but no IsMe is stored as ours", async () => {
     const h = harness({
         routes: {
             "/status": { paired: true, phoneID: "p1" },
@@ -2830,15 +2715,12 @@ test("a swept frame with an outgoing status but no IsMe is stored and counted as
             "/conversations/c1/messages": {
                 messages: [message("500", "c1", { senderIsMe: false, status: "sent", statusRaw: "OUTGOING_COMPLETE" })]
             }
-        },
-        ownFrameDiagnostics: diagnostics
+        }
     });
     try {
         h.store.advanceWatermark("c1", "400", 10, "p1");
         await h.rec.tick();
         assert.equal(h.store.getMessage("500")?.senderIsMe, true);
-        now = 60 * 60_000;
-        assert.match(diagnostics.takeSummary() ?? "", /; sweep=1 none=1 /);
     } finally {
         h.cleanup();
     }
