@@ -316,7 +316,9 @@ async function composeAndStartBackend(
             userDataDirectory: userDataPath,
             privateTemporaryDirectory,
             logger,
-            registerEagerResource: resource => compositionGuard.register(resource)
+            registerEagerResource: resource => compositionGuard.register(resource),
+            // Live read: toggling the setting changes the next query, no restart.
+            exposeAppleScreening: () => configStore.getConfig().exposeAppleScreening === true
         });
         const {
             unavailable: readPathDegraded,

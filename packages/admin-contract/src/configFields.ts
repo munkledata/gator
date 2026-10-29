@@ -149,6 +149,7 @@ export const CONFIG_READ_FIELDS = Object.freeze({
     messageBackupRetainSnapshots: readWrite("message_backup_retain_snapshots", isPositiveConfigInteger),
     persistLogs: readWrite("persist_logs", isConfigBoolean),
     errorLogIngestionEnabled: readWrite("error_log_ingestion_enabled", isConfigBoolean),
+    exposeAppleScreening: readWrite("expose_apple_screening", isConfigBoolean),
     proxyService: readWrite("proxy_service", isConfigString),
     startMinimized: readWrite("start_minimized", isConfigBoolean),
     startViaTerminal: readWrite("start_via_terminal", isConfigBoolean),

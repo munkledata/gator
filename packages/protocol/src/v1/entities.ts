@@ -233,6 +233,12 @@ interface MessageV1Fields {
      * otherwise — byte-identical to before.
      */
     handle?: HandleV1 | null;
+    /**
+     * Additive: Apple's `message.is_spam` flag. Emitted only while the server advertises
+     * {@link ServerInfoV1.supports_apple_screening} and the chat.db has the column; omitted
+     * otherwise, so those messages stay byte-identical to before.
+     */
+    isSpam?: boolean;
 }
 
 /**
@@ -303,6 +309,13 @@ export interface ChatV1 {
      * macOS that lacks it, so those chats stay byte-identical to before.
      */
     lastReadMessageTimestamp?: number | null;
+    /**
+     * Additive: Apple's `chat.is_filtered` flag — true when Messages moved the chat out of its
+     * main list (unknown-sender screening). Emitted only while the server advertises
+     * {@link ServerInfoV1.supports_apple_screening} and the chat.db has the column; omitted
+     * otherwise, so those chats stay byte-identical to before.
+     */
+    isFiltered?: boolean;
 }
 
 /** v1 handle DTO — wire-compatible with the legacy HandleResponse. */
@@ -567,6 +580,12 @@ export interface ServerInfoV1 {
      * byte-identical to before for old servers.
      */
     supports_error_log_upload?: boolean;
+    /**
+     * Additive: true when the server emits Apple's Messages screening flags — `ChatV1.isFiltered`
+     * and `MessageV1.isSpam` (config `exposeAppleScreening`, off by default). When false or omitted
+     * the fields are never sent, so a client must not read their absence as "not filtered".
+     */
+    supports_apple_screening?: boolean;
 }
 
 /** One phone number on a {@link ContactCardV1}. `label` (e.g. "cell", "home", "work") is optional. */

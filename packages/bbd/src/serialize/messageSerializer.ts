@@ -242,6 +242,9 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
     // the live listener — do NOT suppress) let clients badge a synced-but-pending row. Presence-driven
     // (style (b)): emitted only when schedule_type === 2; ordinary rows and older macOS omit the key.
     if (numOrNull(row["schedule_type"]) === SCHEDULE_TYPE.SCHEDULED) out.isScheduled = true;
+    // Apple's spam flag. Presence-driven on the ROW KEY: readers project `is_spam` only while the
+    // operator's `exposeAppleScreening` setting is on, so the key is omitted entirely while it is off.
+    if ("is_spam" in row) out.isSpam = bool(row["is_spam"]);
     // Presence (the property existing on `extra`), not value, drives each wire field: an
     // absent property means that hydration wasn't requested (key omitted — byte-identical
     // to before); a present one always emits, even when empty (`[]` / `null`).

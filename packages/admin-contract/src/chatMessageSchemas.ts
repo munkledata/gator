@@ -370,7 +370,8 @@ export const ChatMessageBaseSchema = z
         isScheduled: z.boolean().optional(),
         payloadData: PayloadDataSchema.optional(),
         attachments: z.array(AttachmentSchema).optional(),
-        handle: HandleSchema.nullable().optional()
+        handle: HandleSchema.nullable().optional(),
+        isSpam: z.boolean().optional()
     })
     .strict();
 
@@ -482,7 +483,8 @@ export const ChatSchema = z
         participants: z.array(HandleSchema).optional(),
         lastMessage: ChatMessageSchema.nullable().optional(),
         backgroundChannelGuid: z.string().nullable().optional(),
-        lastReadMessageTimestamp: NullableFiniteNumber.optional()
+        lastReadMessageTimestamp: NullableFiniteNumber.optional(),
+        isFiltered: z.boolean().optional()
     })
     .strict();
 

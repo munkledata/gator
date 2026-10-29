@@ -120,6 +120,7 @@ export const SANITIZED_CONFIG_FIXTURE = canonicalFixture(SanitizedConfigResultSc
     messageBackupRetainSnapshots: 7,
     persistLogs: false,
     errorLogIngestionEnabled: false,
+    exposeAppleScreening: false,
     tutorialIsDone: false,
     tutorial_is_done: false,
     notifications: {
