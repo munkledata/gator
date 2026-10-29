@@ -1637,7 +1637,9 @@ test("send-reaction on an iMessage guid never falls through to RCS or the broad 
         ctx,
         auth
     );
-    assertGenericInternalError(r, ["reaction helper is unavailable"]);
+    // This fixture's chat.db has no such chat, so the exact-chat proof refuses it first (A03).
+    assert.equal(r.status, 400);
+    assert.equal(r.error?.type, "imessage_reaction_invalid_target");
     assert.equal(transport.requests.length, 0);
     assert.equal(calls.length, 0);
 });

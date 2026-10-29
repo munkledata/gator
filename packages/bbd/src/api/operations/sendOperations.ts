@@ -35,6 +35,7 @@ import {
     IMESSAGE_REPLY_TEXT_MAX_UTF8_BYTES,
     IMessageReplyUnavailableError
 } from "../../private-api/IMessageReplySender";
+import { IMessageReactionUnavailableError } from "../../private-api/IMessageReactionSender";
 import {
     IMESSAGE_LOCATION_REPLAY_TTL_MS,
     IMessageLocationUnavailableError
@@ -56,10 +57,12 @@ import {
     ATTACHMENT_DISPATCH_ERRORS,
     IMESSAGE_CONTACT_ERRORS,
     IMESSAGE_REPLY_ERRORS,
+    IMESSAGE_REACTION_ERRORS,
     IMESSAGE_LOCATION_ERRORS,
     IMESSAGE_RESTORED_SEND_ERRORS,
     IMessageContactInvalidTargetError,
     IMessageContactTooLargeError,
+    IMessageReactionInvalidTargetError,
     IMessageReplyInvalidTargetError,
     IMessageLocationInvalidTargetError
 } from "./actionOperationContracts";
@@ -942,7 +945,8 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
             outputSchema: SendResultSchema,
             errors: actionOperationErrors("send-reaction", [
                 UNSUPPORTED_RCS_REACTION_ERROR,
-                ...IMESSAGE_RESTORED_SEND_ERRORS
+                ...IMESSAGE_RESTORED_SEND_ERRORS,
+                ...IMESSAGE_REACTION_ERRORS
             ]),
             examples: [
                 {
@@ -957,22 +961,32 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
             ],
             summary: "Send an RCS reaction or a separately gated classic iMessage tapback on exact part zero",
             handler: async (_ctx, input) => {
-                // FP-006 tapbacks: chat.db must prove the exact iMessage chat (group or one-to-one) and
-                // that the target message belongs to it before the command is dispatched.
-                if (!isRcsChatGuid(input.chatGuid) && deps.sender.restored?.tapback?.canSend(input) === true) {
-                    const kind = restoredChatKind(input.chatGuid);
+                if (!isRcsChatGuid(input.chatGuid)) {
+                    // chat.db must prove the exact iMessage chat and that the target message belongs to it
+                    // before anything reaches the helper (review A03). An FP-006 tapback the switches allow
+                    // may be a group or one-to-one chat and answers with the restored errors; every other
+                    // iMessage reaction is the classic one-to-one path (the input schema allows nothing
+                    // else) and answers with the reaction errors. A failed read can't prove it.
+                    const restored = deps.sender.restored?.tapback?.canSend(input) === true;
+                    const kind = restored ? restoredChatKind(input.chatGuid) : "direct";
                     let row: Record<string, unknown> | undefined;
                     let targetInChat: boolean;
                     try {
                         row = deps.chatReader.getChatByGuid(input.chatGuid);
                         targetInChat = deps.chatReader.hasMessageInChat?.(input.chatGuid, input.messageGuid) === true;
                     } catch {
-                        throw new IMessageRestoredSendUnavailableError();
+                        throw restored
+                            ? new IMessageRestoredSendUnavailableError()
+                            : new IMessageReactionUnavailableError();
                     }
                     if (kind === undefined || !isExactIMessageChat(row, input.chatGuid, kind) || !targetInChat) {
-                        throw new IMessageRestoredSendInvalidTargetError();
+                        throw restored
+                            ? new IMessageRestoredSendInvalidTargetError()
+                            : new IMessageReactionInvalidTargetError();
                     }
                 }
+                // A disconnected classic helper throws IMessageReactionUnavailableError (typed 503, nothing
+                // dispatched); a helper input refusal or an unknown outcome surfaces unchanged.
                 return requirePerformedMessagingReaction(
                     await messagingGateway.sendReaction({
                         chatGuid: input.chatGuid,
