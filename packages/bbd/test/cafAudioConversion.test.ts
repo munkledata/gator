@@ -6,16 +6,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AttachmentStreamer } from "../src/data/imessage/AttachmentStreamer";
-import { mountAttachmentRoutes } from "../src/api/attachmentRoutes";
+import { mountAttachmentRoutes, VOICE_MESSAGE_CONVERSION_ERROR } from "../src/api/attachmentRoutes";
 import {
     CafAudioConverter,
+    isConversionFailure,
     type AfconvertExecutionOptions,
     type AfconvertRunner,
+    type ConversionFailure,
     type ConvertedAudio
 } from "../src/data/imessage/cafAudioConversion";
 import { convertedCafTransferName, isCafAudio } from "../src/data/imessage/cafAudio";
 import { serializeAttachment } from "../src/serialize/attachmentSerializer";
 import { serializeMessage } from "../src/serialize/messageSerializer";
+import { ConversationExporter } from "../src/message-backup/ConversationExporter";
+import { emptyManifest } from "../src/message-backup/manifest";
 import { createConsoleLogger } from "../src/core/logger";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
@@ -41,31 +45,51 @@ function tmpRoot(): string {
 interface AfconvertCall {
     args: readonly string[];
     options: AfconvertExecutionOptions;
+    /** The bytes afconvert was given to read. */
+    input: Buffer;
 }
 
 /** A test double for afconvert that records its calls and writes `output` to the output path. */
 function fakeAfconvert(output: Buffer | Error = M4A_BYTES): { runner: AfconvertRunner; calls: AfconvertCall[] } {
     const calls: AfconvertCall[] = [];
     const runner: AfconvertRunner = async (args, options) => {
-        calls.push({ args: [...args], options });
+        calls.push({ args: [...args], options, input: fs.readFileSync(options.inputPath) });
         if (output instanceof Error) throw output;
         fs.writeFileSync(args[args.length - 1]!, output);
     };
     return { runner, calls };
 }
 
-function readConverted(converted: ConvertedAudio): Buffer {
+function converted(result: ConvertedAudio | ConversionFailure | null): ConvertedAudio {
+    assert.ok(
+        result !== null && !isConversionFailure(result),
+        `expected a converted file, got ${JSON.stringify(result)}`
+    );
+    return result;
+}
+
+function readConverted(result: ConvertedAudio | ConversionFailure | null): Buffer {
+    const file = converted(result);
     try {
-        const bytes = Buffer.alloc(converted.size);
-        fs.readSync(converted.fd, bytes, 0, bytes.length, 0);
+        const bytes = Buffer.alloc(file.size);
+        fs.readSync(file.fd, bytes, 0, bytes.length, 0);
         return bytes;
     } finally {
-        fs.closeSync(converted.fd);
+        fs.closeSync(file.fd);
     }
 }
 
-function openSource(filePath: string): { path: string; fd: number } {
-    return { path: filePath, fd: fs.openSync(filePath, "r") };
+async function convertFile(
+    converter: CafAudioConverter,
+    guid: string,
+    filePath: string
+): Promise<ConvertedAudio | ConversionFailure> {
+    const fd = fs.openSync(filePath, "r");
+    try {
+        return await converter.convert(guid, { fd });
+    } finally {
+        fs.closeSync(fd);
+    }
 }
 
 function cacheEntries(cacheDirectory: string): string[] {
@@ -79,17 +103,31 @@ function seedVoiceMemo(root: string, transferName = "Audio Message.caf", body: B
     return file;
 }
 
-test("isCafAudio recognizes a voice message by uti, mime or extension, and nothing else", () => {
+/** A chat.db attachment table with the uti column, like a real one. */
+function attachmentDb(
+    rows: Array<[guid: string, file: string, mime: string | null, name: string | null, uti: string | null]>
+) {
+    const db = new Database(":memory:");
+    db.exec(
+        "CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT, uti TEXT)"
+    );
+    const insert = db.prepare(
+        "INSERT INTO attachment(guid, filename, mime_type, transfer_name, uti) VALUES (?,?,?,?,?)"
+    );
+    for (const row of rows) insert.run(...row);
+    return db;
+}
+
+test("isCafAudio recognizes a voice message by uti, mime or name, and nothing else", () => {
     assert.equal(isCafAudio({ uti: "com.apple.coreaudio-format", mimeType: null, transferName: null }), true);
     assert.equal(isCafAudio({ mimeType: "audio/x-caf" }), true);
     assert.equal(isCafAudio({ transferName: "Audio Message.CAF" }), true);
-    assert.equal(isCafAudio({ path: "/a/b/Audio Message.caf" }), true);
 
     for (const other of [
         { uti: "public.mpeg-4-audio", mimeType: "audio/mp4", transferName: "Audio Message.m4a" },
         { uti: "public.mp3", mimeType: "audio/mpeg", transferName: "song.mp3" },
         { uti: "org.3gpp.adaptive-multi-rate-audio", mimeType: "audio/amr", transferName: "memo.amr" },
-        { mimeType: "audio/aac", transferName: "x.aac", path: "/a/x.aac" },
+        { mimeType: "audio/aac", transferName: "x.aac" },
         { transferName: ".caf" },
         {}
     ]) {
@@ -102,66 +140,65 @@ test("isCafAudio recognizes a voice message by uti, mime or extension, and nothi
     assert.equal(convertedCafTransferName(null), null);
 });
 
-test("the converter runs afconvert with an argument array inside a private temp folder, then caches", async () => {
+test("the converter runs afconvert with an argument array on a private copy, then caches", async () => {
     const root = tmpRoot();
     const input = seedVoiceMemo(root);
     const cacheDirectory = path.join(root, "cache", "voice-audio");
     const { runner, calls } = fakeAfconvert();
     const converter = new CafAudioConverter(silent, cacheDirectory, { afconvert: runner, timeoutMs: 1234 });
 
-    const first = openSource(input);
-    try {
-        const converted = await converter.convert("guid-1", first);
-        assert.ok(converted, "a CAF converts");
-        assert.equal(converted.mimeType, "audio/mp4");
-        assert.deepEqual(readConverted(converted), M4A_BYTES);
-    } finally {
-        fs.closeSync(first.fd);
-    }
+    assert.deepEqual(readConverted(await convertFile(converter, "guid-1", input)), M4A_BYTES);
 
     assert.equal(calls.length, 1);
     const call = calls[0]!;
     assert.ok(Array.isArray(call.args), "afconvert receives an argument array (execFile, no shell)");
-    assert.deepEqual(call.args.slice(0, 5), ["-f", "m4af", "-d", "aac", input]);
-    const outputPath = call.args[5]!;
     assert.equal(call.args.length, 6);
+    assert.deepEqual(call.args.slice(0, 4), ["-f", "m4af", "-d", "aac"]);
+    const [inputCopy, outputPath] = [call.args[4]!, call.args[5]!];
+    assert.equal(inputCopy, call.options.inputPath);
+    assert.equal(path.dirname(inputCopy), call.options.outputDirectory, "afconvert reads a private copy");
     assert.equal(path.dirname(outputPath), call.options.outputDirectory);
     assert.equal(path.dirname(call.options.outputDirectory), cacheDirectory, "afconvert writes only its temp folder");
-    assert.equal(call.options.inputPath, input);
+    assert.deepEqual(call.input, CAF_BYTES);
     assert.equal(call.options.timeoutMs, 1234);
     assert.ok(call.options.maxBuffer > 0);
 
-    // The temp folder is gone; one cache entry remains.
+    // The temp folder is gone; one owner-only cache entry remains.
     const entries = cacheEntries(cacheDirectory);
     assert.equal(entries.length, 1);
     assert.match(entries[0]!, /^[0-9a-f]{40}\.m4a$/);
     assert.equal(fs.statSync(path.join(cacheDirectory, entries[0]!)).mode & 0o777, 0o600);
 
     // Cache hit: no second afconvert run, same bytes.
-    const second = openSource(input);
-    try {
-        const cached = await converter.convert("guid-1", second);
-        assert.ok(cached);
-        assert.deepEqual(readConverted(cached), M4A_BYTES);
-    } finally {
-        fs.closeSync(second.fd);
-    }
+    assert.deepEqual(readConverted(await convertFile(converter, "guid-1", input)), M4A_BYTES);
     assert.equal(calls.length, 1, "the cache hit does not run afconvert");
 
     // A changed source file (new size/mtime) is a different cache key and converts again.
     fs.writeFileSync(input, Buffer.concat([CAF_BYTES, Buffer.from("MORE")]));
-    const changed = openSource(input);
-    try {
-        const reconverted = await converter.convert("guid-1", changed);
-        assert.ok(reconverted);
-        fs.closeSync(reconverted.fd);
-    } finally {
-        fs.closeSync(changed.fd);
-    }
+    fs.closeSync(converted(await convertFile(converter, "guid-1", input)).fd);
     assert.equal(calls.length, 2);
 });
 
-test("afconvert failure, timeout or unusable output returns null, caches nothing and leaves no temp folder", async () => {
+test("afconvert converts the bytes of the opened descriptor even if the stored file is replaced", async () => {
+    const root = tmpRoot();
+    const input = seedVoiceMemo(root);
+    const { runner, calls } = fakeAfconvert();
+    const converter = new CafAudioConverter(silent, path.join(root, "cache"), { afconvert: runner });
+    const fd = fs.openSync(input, "r");
+    try {
+        // Replace the name with different bytes after the descriptor (and so the key) was taken.
+        const replacement = `${input}.new`;
+        fs.writeFileSync(replacement, Buffer.from("caff-SOMETHING-ELSE-ENTIRELY"));
+        fs.renameSync(replacement, input);
+        const result = await converter.convert("guid", { fd });
+        fs.closeSync(converted(result).fd);
+    } finally {
+        fs.closeSync(fd);
+    }
+    assert.deepEqual(calls[0]!.input, CAF_BYTES, "the converted bytes match the cache key's file");
+});
+
+test("afconvert failure, timeout or unusable output is 'unconvertible', caches nothing, leaves no temp folder", async () => {
     const timeout = Object.assign(new Error("Command failed"), { killed: true, signal: "SIGKILL", code: null });
     const cases: Array<[string, Buffer | Error]> = [
         ["failure", Object.assign(new Error("Command failed"), { code: 1 })],
@@ -175,18 +212,32 @@ test("afconvert failure, timeout or unusable output returns null, caches nothing
         const cacheDirectory = path.join(root, "cache");
         const { runner, calls } = fakeAfconvert(output);
         const converter = new CafAudioConverter(silent, cacheDirectory, { afconvert: runner });
-        const source = openSource(input);
-        try {
-            assert.equal(await converter.convert("guid", source), null, label);
-        } finally {
-            fs.closeSync(source.fd);
-        }
+        assert.deepEqual(await convertFile(converter, "guid", input), { failure: "unconvertible" }, label);
         assert.equal(calls.length, 1, label);
         assert.deepEqual(cacheEntries(cacheDirectory), [], `${label}: nothing cached, temp folder removed`);
     }
 });
 
-test("an oversized source is served as stored without running afconvert", async () => {
+test("a failed conversion is remembered for a short time, then retried", async () => {
+    const root = tmpRoot();
+    const input = seedVoiceMemo(root);
+    let clock = 1_700_000_000_000;
+    const { runner, calls } = fakeAfconvert(Object.assign(new Error("Command failed"), { code: 1 }));
+    const converter = new CafAudioConverter(silent, path.join(root, "cache"), {
+        afconvert: runner,
+        failureMemoMs: 60_000,
+        now: () => clock
+    });
+    assert.deepEqual(await convertFile(converter, "guid", input), { failure: "unconvertible" });
+    clock += 59_000;
+    assert.deepEqual(await convertFile(converter, "guid", input), { failure: "unconvertible" });
+    assert.equal(calls.length, 1, "within the memo time afconvert does not run again");
+    clock += 2_000;
+    assert.deepEqual(await convertFile(converter, "guid", input), { failure: "unconvertible" });
+    assert.equal(calls.length, 2, "after the memo time it is retried");
+});
+
+test("an oversized source is 'unconvertible' without running afconvert", async () => {
     const root = tmpRoot();
     const input = seedVoiceMemo(root);
     const { runner, calls } = fakeAfconvert();
@@ -194,12 +245,7 @@ test("an oversized source is served as stored without running afconvert", async 
         afconvert: runner,
         maxSourceBytes: CAF_BYTES.length - 1
     });
-    const source = openSource(input);
-    try {
-        assert.equal(await converter.convert("guid", source), null);
-    } finally {
-        fs.closeSync(source.fd);
-    }
+    assert.deepEqual(await convertFile(converter, "guid", input), { failure: "unconvertible" });
     assert.equal(calls.length, 0);
 });
 
@@ -214,24 +260,35 @@ test("concurrent requests for one voice message share a single conversion", asyn
         await gate;
         fs.writeFileSync(args[args.length - 1]!, M4A_BYTES);
     };
-    const converter = new CafAudioConverter(silent, path.join(root, "cache"), { afconvert: runner });
-    const sources = [openSource(input), openSource(input), openSource(input)];
-    try {
-        const pending = sources.map(source => converter.convert("guid", source));
-        await new Promise(resolve => setImmediate(resolve));
-        release();
-        const results = await Promise.all(pending);
-        for (const result of results) {
-            assert.ok(result);
-            assert.deepEqual(readConverted(result), M4A_BYTES);
-        }
-    } finally {
-        for (const source of sources) fs.closeSync(source.fd);
-    }
+    const converter = new CafAudioConverter(silent, path.join(root, "cache"), { afconvert: runner, maxConcurrent: 4 });
+    const pending = [0, 1, 2].map(() => convertFile(converter, "guid", input));
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    for (const result of await Promise.all(pending)) assert.deepEqual(readConverted(result), M4A_BYTES);
     assert.equal(runs, 1);
 });
 
-test("the cache evicts least recently used entries beyond its entry and byte bounds", async () => {
+test("too many waiting conversions are answered 'busy'", async () => {
+    const root = tmpRoot();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    const runner: AfconvertRunner = async args => {
+        await gate;
+        fs.writeFileSync(args[args.length - 1]!, M4A_BYTES);
+    };
+    const converter = new CafAudioConverter(silent, path.join(root, "cache"), {
+        afconvert: runner,
+        maxConcurrent: 1,
+        maxQueued: 0
+    });
+    const first = convertFile(converter, "a", seedVoiceMemo(root, "a.caf"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await convertFile(converter, "b", seedVoiceMemo(root, "b.caf")), { failure: "busy" });
+    release();
+    fs.closeSync(converted(await first).fd);
+});
+
+test("the cache evicts least recently used entries beyond its entry bound", async () => {
     const root = tmpRoot();
     const cacheDirectory = path.join(root, "cache");
     let clock = 1_700_000_000_000;
@@ -244,15 +301,7 @@ test("the cache evicts least recently used entries beyond its entry and byte bou
     const names: string[] = [];
     for (const guid of ["a", "b", "c"]) {
         clock += 60_000;
-        const input = seedVoiceMemo(root, `${guid}.caf`);
-        const source = openSource(input);
-        try {
-            const converted = await converter.convert(guid, source);
-            assert.ok(converted);
-            fs.closeSync(converted.fd);
-        } finally {
-            fs.closeSync(source.fd);
-        }
+        fs.closeSync(converted(await convertFile(converter, guid, seedVoiceMemo(root, `${guid}.caf`))).fd);
         // Each served entry's last-used time is the converter's clock, which orders eviction.
         names.push(...cacheEntries(cacheDirectory).filter(name => !names.includes(name)));
     }
@@ -262,19 +311,54 @@ test("the cache evicts least recently used entries beyond its entry and byte bou
     assert.ok(remaining.includes(names[2]!), "the newest entry stays");
 });
 
+test("the cache is pruned by age at first use and periodically, without a new conversion", async () => {
+    const root = tmpRoot();
+    const cacheDirectory = path.join(root, "cache");
+    fs.mkdirSync(cacheDirectory, { recursive: true, mode: 0o700 });
+    let clock = Date.now();
+    const old = path.join(cacheDirectory, `${"a".repeat(40)}.m4a`);
+    fs.writeFileSync(old, M4A_BYTES, { mode: 0o600 });
+    const staleTemp = path.join(cacheDirectory, ".tmp-stale");
+    fs.mkdirSync(staleTemp);
+    const longAgo = new Date(clock - 40 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(old, longAgo, longAgo);
+    fs.utimesSync(staleTemp, longAgo, longAgo);
+
+    const input = seedVoiceMemo(root);
+    const { runner, calls } = fakeAfconvert();
+    const converter = new CafAudioConverter(silent, cacheDirectory, {
+        afconvert: runner,
+        maxCacheAgeMs: 30 * 24 * 60 * 60 * 1000,
+        pruneIntervalMs: 60 * 60 * 1000,
+        now: () => clock
+    });
+    const fd = fs.openSync(input, "r");
+    try {
+        assert.equal(converter.cached("guid", { fd }), null, "a cache-only lookup converts nothing");
+    } finally {
+        fs.closeSync(fd);
+    }
+    assert.equal(calls.length, 0);
+    assert.deepEqual(cacheEntries(cacheDirectory), [], "first use pruned the expired entry and stale temp folder");
+
+    // A later entry that expires is pruned once the interval passes, again without converting.
+    const later = path.join(cacheDirectory, `${"b".repeat(40)}.m4a`);
+    fs.writeFileSync(later, M4A_BYTES, { mode: 0o600 });
+    clock += 31 * 24 * 60 * 60 * 1000;
+    const fd2 = fs.openSync(input, "r");
+    try {
+        converter.cached("guid", { fd: fd2 });
+    } finally {
+        fs.closeSync(fd2);
+    }
+    assert.deepEqual(cacheEntries(cacheDirectory), []);
+    assert.equal(calls.length, 0);
+});
+
 test("the download route serves a voice message as converted audio/mp4 .m4a, with Range", async () => {
     const root = tmpRoot();
     const file = seedVoiceMemo(root);
-    const db = new Database(":memory:");
-    db.exec(
-        "CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT)"
-    );
-    db.prepare("INSERT INTO attachment(guid, filename, mime_type, transfer_name) VALUES (?,?,?,?)").run(
-        "voice",
-        file,
-        null,
-        "Audio Message.caf"
-    );
+    const db = attachmentDb([["voice", file, null, "Audio Message.caf", "com.apple.coreaudio-format"]]);
     const { runner, calls } = fakeAfconvert();
     const converter = new CafAudioConverter(silent, path.join(root, "cache"), { afconvert: runner });
     const app = Fastify();
@@ -284,6 +368,16 @@ test("the download route serves a voice message as converted audio/mp4 .m4a, wit
         auth: { password: "pw" }
     });
     try {
+        // HEAD before any conversion: the .m4a type, no length, and afconvert does not run.
+        const head = await app.inject({
+            method: "HEAD",
+            url: "/api/v1/attachment/voice/download",
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(head.statusCode, 200);
+        assert.match(head.headers["content-type"] as string, /^audio\/mp4/);
+        assert.equal(calls.length, 0, "HEAD does not start a conversion");
+
         const ok = await app.inject({
             method: "GET",
             url: "/api/v1/attachment/voice/download",
@@ -307,37 +401,82 @@ test("the download route serves a voice message as converted audio/mp4 .m4a, wit
         assert.equal(ranged.statusCode, 206);
         assert.deepEqual(ranged.rawPayload, M4A_BYTES.subarray(4, 12));
         assert.equal(ranged.headers["content-range"], `bytes 4-11/${M4A_BYTES.length}`);
-        assert.equal(calls.length, 1, "the second request is a cache hit");
 
-        // Opt-out: the stored CAF, without touching the converter.
-        const original = await app.inject({
-            method: "GET",
-            url: "/api/v1/attachment/voice/download?original=true",
+        const headCached = await app.inject({
+            method: "HEAD",
+            url: "/api/v1/attachment/voice/download",
             headers: PASSWORD_HEADERS
         });
-        assert.equal(original.statusCode, 200);
-        assert.deepEqual(original.rawPayload, CAF_BYTES);
-        assert.equal(calls.length, 1);
+        assert.match(headCached.headers["content-type"] as string, /^audio\/mp4/);
+        assert.equal(calls.length, 1, "later requests are cache hits");
+
+        const metadata = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/voice/metadata",
+            headers: PASSWORD_HEADERS
+        });
+        assert.deepEqual(metadata.json().data, {
+            mimeType: "audio/mp4",
+            transferName: "Audio Message.m4a",
+            size: M4A_BYTES.length,
+            width: null,
+            height: null
+        });
+        const storedMetadata = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/voice/metadata?original=true",
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(storedMetadata.json().data.transferName, "Audio Message.caf");
+        assert.equal(storedMetadata.json().data.size, CAF_BYTES.length);
     } finally {
         await app.close();
         db.close();
     }
 });
 
-test("the download route converts only CAF and serves the stored file when conversion fails", async () => {
+test("?original=true returns the stored CAF without converting", async () => {
+    const root = tmpRoot();
+    const file = seedVoiceMemo(root);
+    const db = attachmentDb([["voice", file, null, "Audio Message.caf", "com.apple.coreaudio-format"]]);
+    const { runner, calls } = fakeAfconvert();
+    const app = Fastify();
+    mountAttachmentRoutes(app, {
+        streamer: new AttachmentStreamer(db, path.join(root, "Attachments")),
+        audioConverter: new CafAudioConverter(silent, path.join(root, "cache"), { afconvert: runner }),
+        auth: { password: "pw" }
+    });
+    try {
+        for (const flag of ["true", "1"]) {
+            const original = await app.inject({
+                method: "GET",
+                url: `/api/v1/attachment/voice/download?original=${flag}`,
+                headers: PASSWORD_HEADERS
+            });
+            assert.equal(original.statusCode, 200);
+            assert.deepEqual(original.rawPayload, CAF_BYTES);
+        }
+        assert.equal(calls.length, 0);
+    } finally {
+        await app.close();
+        db.close();
+    }
+});
+
+test("the download route converts only CAF, and a failed conversion is a typed error, never the CAF", async () => {
     const root = tmpRoot();
     const voice = seedVoiceMemo(root);
+    const busyVoice = seedVoiceMemo(root, "Busy.caf");
     const m4a = seedVoiceMemo(root, "Recording.m4a", M4A_BYTES);
     const mp3Bytes = Buffer.concat([Buffer.from("ID3"), Buffer.from("MP3-AUDIO")]);
     const mp3 = seedVoiceMemo(root, "song.mp3", mp3Bytes);
-    const db = new Database(":memory:");
-    db.exec(
-        "CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT)"
-    );
-    const insert = db.prepare("INSERT INTO attachment(guid, filename, mime_type, transfer_name) VALUES (?,?,?,?)");
-    insert.run("voice", voice, null, "Audio Message.caf");
-    insert.run("m4a", m4a, "audio/mp4", "Recording.m4a");
-    insert.run("mp3", mp3, "audio/mpeg", "song.mp3");
+    const db = attachmentDb([
+        // uti alone marks it: a voice message whose name lost its extension is still converted.
+        ["voice", voice, null, "Audio Message", "com.apple.coreaudio-format"],
+        ["busy", busyVoice, null, "Busy.caf", null],
+        ["m4a", m4a, "audio/mp4", "Recording.m4a", "public.mpeg-4-audio"],
+        ["mp3", mp3, "audio/mpeg", "song.mp3", "public.mp3"]
+    ]);
 
     const seen: string[] = [];
     const app = Fastify();
@@ -346,8 +485,9 @@ test("the download route converts only CAF and serves the stored file when conve
         audioConverter: {
             convert: async guid => {
                 seen.push(guid);
-                return null; // conversion failed
-            }
+                return { failure: guid === "busy" ? "busy" : "unconvertible" };
+            },
+            cached: () => null
         },
         auth: { password: "pw" }
     });
@@ -366,14 +506,26 @@ test("the download route converts only CAF and serves the stored file when conve
         }
         assert.deepEqual(seen, [], "other audio is never converted");
 
-        const fallback = await app.inject({
+        const failed = await app.inject({
             method: "GET",
             url: "/api/v1/attachment/voice/download",
             headers: PASSWORD_HEADERS
         });
-        assert.equal(fallback.statusCode, 200);
-        assert.deepEqual(fallback.rawPayload, CAF_BYTES, "a failed conversion serves the stored CAF");
-        assert.deepEqual(seen, ["voice"]);
+        assert.equal(failed.statusCode, 500);
+        assert.match(failed.headers["content-type"] as string, /application\/json/);
+        assert.deepEqual(failed.json().error.type, VOICE_MESSAGE_CONVERSION_ERROR);
+        assert.equal(failed.json().error.retryable, false);
+        assert.equal(failed.rawPayload.includes(CAF_BYTES), false, "the CAF is never sent under the .m4a label");
+
+        const busy = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/busy/download",
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(busy.statusCode, 503);
+        assert.equal(busy.json().error.type, VOICE_MESSAGE_CONVERSION_ERROR);
+        assert.equal(busy.json().error.retryable, true);
+        assert.deepEqual(seen, ["voice", "busy"]);
     } finally {
         await app.close();
         db.close();
@@ -393,21 +545,6 @@ test("the attachment list describes a voice message as audio/mp4 .m4a and leaves
     assert.equal(voice.uti, "com.apple.coreaudio-format", "uti still names the stored format");
     assert.equal(voice.totalBytes, 203002);
 
-    const stored = serializeAttachment(
-        { guid: "voice", uti: "com.apple.coreaudio-format", mime_type: null, transfer_name: "Audio Message.caf" },
-        null,
-        { storedTypes: true }
-    );
-    assert.equal(stored.mimeType, null, "an export of stored files keeps the stored description");
-    assert.equal(stored.transferName, "Audio Message.caf");
-    const exported = serializeMessage(
-        { guid: "m", ROWID: 1 },
-        {
-            attachments: [{ guid: "voice", uti: "com.apple.coreaudio-format", transfer_name: "Audio Message.caf" }],
-            storedAttachmentTypes: true
-        }
-    );
-    assert.equal(exported.attachments?.[0]?.transferName, "Audio Message.caf");
     const served = serializeMessage(
         { guid: "m", ROWID: 1 },
         { attachments: [{ guid: "voice", uti: "com.apple.coreaudio-format", transfer_name: "Audio Message.caf" }] }
@@ -423,4 +560,40 @@ test("the attachment list describes a voice message as audio/mp4 .m4a and leaves
     });
     assert.equal(recording.mimeType, "audio/x-m4a");
     assert.equal(recording.transferName, "Recording.m4a");
+});
+
+test("the conversation backup keeps describing a voice message as the stored CAF it copies", async () => {
+    const db = new Database(":memory:");
+    db.exec(`
+        CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, chat_identifier TEXT,
+            display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, group_id TEXT);
+        CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, date INTEGER,
+            handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0);
+        CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE handle(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, country TEXT, service TEXT, uncanonicalized_id TEXT);
+        CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, mime_type TEXT, transfer_name TEXT,
+            total_bytes INTEGER, uti TEXT, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+        INSERT INTO handle(id, country, service) VALUES ('+1111', 'us', 'iMessage');
+        INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES ('iMessage;-;+1111', '+1111', 'Alice', 45);
+        INSERT INTO message(guid, text, date) VALUES ('m-voice', NULL, 1000);
+        INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, 1);
+        INSERT INTO chat_handle_join(chat_id, handle_id) VALUES (1, 1);
+        INSERT INTO attachment(guid, mime_type, transfer_name, total_bytes, uti)
+            VALUES ('voice', NULL, 'Audio Message.caf', 203002, 'com.apple.coreaudio-format');
+        INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1, 1);
+    `);
+    const root = tmpRoot();
+    try {
+        await new ConversationExporter(db).exportChanged(root, emptyManifest(), { nowMs: 1 });
+        const directory = path.join(root, "conversations");
+        const [file] = fs.readdirSync(directory);
+        const exported = JSON.parse(fs.readFileSync(path.join(directory, file!), "utf8"));
+        const attachment = exported.messages[0].attachments[0];
+        assert.equal(attachment.transferName, "Audio Message.caf");
+        assert.equal(attachment.mimeType, null);
+    } finally {
+        db.close();
+    }
 });
