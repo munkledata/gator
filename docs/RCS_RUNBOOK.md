@@ -520,16 +520,22 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   text sent while a picture with the same caption is still uploading shows twice. A small picture's
   copy lists its file, so it still takes the picture's record. A large picture's copy that arrives
   while that text's record is still open (up to 30 minutes after the text) is left unlinked too, so
-  that picture shows twice as well. Neither ever shows in the other's bubble. A picture without a
-  caption is not affected: the app never sends a text without words.
+  that picture shows twice as well. Neither shows in the other's bubble, with one exception: a send
+  whose record is already closed (it ended with an unknown result such as a 504, although Google got
+  it) or whose copy arrives more than 30 minutes after its hand-off is invisible to this rule, so its
+  copy can still take the other send's record and show in its bubble. And because neither copy links,
+  a send of the pair that then ends with an unknown result (a 502, a 504 or a timeout) is marked
+  failed in the app even if it went out, as before linking existed. A picture without a caption is
+  not affected: the app never sends a text without words.
 - **What a wrong link does.** Usually the bubble count stays right and the bubbles hold the same
   words; only which server id each one gets swaps. But a bubble's delivery status comes with its
   server id: if the message that took the record fails (a failed text typed on the phone, or the
   failed send's late copy above), the app marks its sending or sent bubble failed, while the app's
   message that did go out shows separately as delivered. Sending it again then gives the recipient
-  the words twice. For pictures the worst case is two caption-less pictures in one chat within
-  minutes: a bubble can then keep showing its own local picture while holding the other picture's
-  server id, until the app downloads it again.
+  the words twice. For files the worst case is two caption-less files in one chat within minutes,
+  of the same kind or not (for example a picture and a video, whose first copies can both come
+  without their file and return out of order): a bubble can then keep showing its own local file
+  while holding the other file's server id, until the app downloads it again.
 - **What still shows twice:** a copy whose words or file type Google changed on the way (for example
   GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
   hand-off, a copy from a phone whose clock is more than 5 minutes behind the Mac's, a copy dated 0,

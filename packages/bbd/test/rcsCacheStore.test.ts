@@ -5519,6 +5519,45 @@ test("a copy without a file takes neither a text's nor a picture's record when b
     }
 });
 
+test("a copy without a file takes neither record when the text was handed over before the picture", () => {
+    withLinkingStore((store, clock, dbPath) => {
+        // A text "On my way" is handed over at 5 s, a picture captioned with the same words at 10 s.
+        clock.now = HANDED_AT + 5_000;
+        const text = recordSend(store, { text: "On my way" }, "temp-text");
+        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+        clock.now = HANDED_AT + 10_000;
+        store.openOutboundSendRecord(picture);
+        // The oldest fitting record is the text's, but the copy could be the picture's first copy too.
+        store.upsertMessage(copyOf({ messageID: "m-either", text: "On my way", timestampMs: HANDED_AT + 11_000 }));
+        assert.equal(linkedSend(store, "m-either"), undefined);
+        assert.equal(sendRecordRow(dbPath, text)?.linkState, "open");
+        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "open");
+    });
+});
+
+// The refusal looks only at the records the claim itself may take, so a picture with the same words
+// in another chat, or handed over too long ago, does not stop a text's copy from linking.
+test("a picture's record in another chat does not stop a copy without a file from taking a text's record", () => {
+    withLinkingStore(store => {
+        store.openOutboundSendRecord(
+            recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture", "conv2")
+        );
+        recordSend(store, { text: "On my way" }, "temp-text");
+        store.upsertMessage(copyOf({ text: "On my way" }));
+        assert.equal(linkedSend(store), "temp-text");
+    });
+});
+
+test("a picture's record handed over more than 30 minutes ago does not stop a copy without a file from taking a text's record", () => {
+    withLinkingStore((store, clock) => {
+        store.openOutboundSendRecord(recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture"));
+        clock.now = HANDED_AT + 31 * MINUTE_MS;
+        recordSend(store, { text: "On my way" }, "temp-text");
+        store.upsertMessage(copyOf({ text: "On my way", timestampMs: HANDED_AT + 31 * MINUTE_MS + 1_000 }));
+        assert.equal(linkedSend(store), "temp-text");
+    });
+});
+
 // Each chat holds an open text, an open captioned picture and an open picture without a caption,
 // each with other words, and the copy has the words of exactly one of them.
 for (const { name, words, takes } of [
