@@ -27,7 +27,9 @@ export interface DomainEvents {
     "participant-added": unknown;
     "participant-removed": unknown;
     "participant-left": unknown;
-    "chat-read-status-changed": unknown;
+    // A chat was read on the Mac or another Apple device (IMessageListener, from incoming messages'
+    // advancing date_read). `read` is always true: chat.db cannot be watched for "marked unread".
+    "chat-read-status-changed": { chatGuid: string; read: true };
     "typing-indicator": unknown;
     "new-server": string;
     "server-update": unknown;

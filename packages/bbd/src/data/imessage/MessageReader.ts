@@ -568,6 +568,52 @@ export class MessageReader {
     }
 
     /**
+     * The GUIDs of the chats that the given incoming messages read through: each chat holding one of
+     * `readRowIds` and no unread incoming message after the newest of them. The app marks a whole chat
+     * read on `chat-read-status-changed`, so a chat with a newer unread message is left out rather
+     * than marked read too early. Bounded: at most 250 ROWIDs per statement.
+     */
+    chatsReadThrough(readRowIds: readonly number[]): string[] {
+        const ids = [...new Set(readRowIds.filter(rowId => Number.isSafeInteger(rowId) && rowId > 0))];
+        if (ids.length === 0 || !["ROWID", "is_from_me", "is_read"].every(column => this.#message.has(column))) {
+            return [];
+        }
+        const readThrough = new Map<number, number>();
+        for (let start = 0; start < ids.length; start += 250) {
+            const batch = ids.slice(start, start + 250);
+            const rows = this.#db
+                .prepare(
+                    "SELECT chat_id AS chatId, MAX(message_id) AS readThrough FROM chat_message_join " +
+                        `WHERE message_id IN (${batch.map(() => "?").join(",")}) GROUP BY chat_id`
+                )
+                .all(...batch) as { chatId: unknown; readThrough: unknown }[];
+            for (const row of rows) {
+                if (typeof row.chatId !== "number" || typeof row.readThrough !== "number") continue;
+                readThrough.set(row.chatId, Math.max(readThrough.get(row.chatId) ?? 0, row.readThrough));
+            }
+        }
+        const ordinary = [
+            this.#message.has("item_type") ? "AND COALESCE(message.item_type, 0) = 0 " : "",
+            this.#message.has("associated_message_type") ? "AND COALESCE(message.associated_message_type, 0) = 0 " : ""
+        ].join("");
+        const stmt = this.#db.prepare(
+            "SELECT chat.guid AS guid, EXISTS(SELECT 1 FROM chat_message_join j " +
+                "JOIN message ON message.ROWID = j.message_id " +
+                "WHERE j.chat_id = chat.ROWID AND j.message_id > @readThrough " +
+                "AND message.is_from_me = 0 AND COALESCE(message.is_read, 0) = 0 " +
+                ordinary +
+                `AND ${this.#visibleMessagePredicate()}) AS hasUnread ` +
+                "FROM chat WHERE chat.ROWID = @chatId"
+        );
+        const guids: string[] = [];
+        for (const [chatId, through] of [...readThrough].sort((a, b) => a[0] - b[0])) {
+            const row = stmt.get({ chatId, readThrough: through }) as { guid: unknown; hasUnread: unknown } | undefined;
+            if (row && typeof row.guid === "string" && row.guid.length > 0 && row.hasUnread === 0) guids.push(row.guid);
+        }
+        return guids;
+    }
+
+    /**
      * Global incremental query (all chats) for the app's wake/reconnect sync: every
      * message AFTER a cursor, oldest-first, capped by `limit`.
      *

@@ -8,7 +8,7 @@ import { serializeMessage, type MessageExtra } from "./messageSerializer";
 
 export type MessageFanoutEvent = keyof Pick<
     DomainEvents,
-    "new-message" | "updated-message" | "message-deleted"
+    "new-message" | "updated-message" | "message-deleted" | "chat-read-status-changed"
 >;
 
 /**
@@ -123,6 +123,36 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     };
     bus.on("new-message", handler("new-message"));
     bus.on("updated-message", handler("updated-message"));
+
+    // Remote read (IMessageListener): the small `{ chatGuid, read: true }` payload the app's
+    // ReadStatusPayload accepts, delivered to the same three sinks. The push is a data-only sync
+    // that clears the chat's badge and notification on the phone, never a display notification.
+    bus.on("chat-read-status-changed", (raw: DomainEvents["chat-read-status-changed"]) => {
+        const dto = { chatGuid: raw.chatGuid, read: true as const };
+        deps.emit("chat-read-status-changed", dto);
+        const pending = [
+            settleSink(
+                () => deps.webhook("chat-read-status-changed", dto),
+                e =>
+                    deps.logger?.error(
+                        `webhook fanout (chat-read-status-changed) failed; ${formatSafeErrorMetadata(e)}`
+                    )
+            )
+        ];
+        const notify = deps.notify;
+        if (notify) {
+            pending.push(
+                settleSink(
+                    () => notify("chat-read-status-changed", dto),
+                    e =>
+                        deps.logger?.error(
+                            `push fanout (chat-read-status-changed) failed; ${formatSafeErrorMetadata(e)}`
+                        )
+                )
+            );
+        }
+        return Promise.all(pending).then(() => undefined);
+    });
 
     // Deletion fanout (schema-gaps P6): IMessageListener emits `message-deleted` with a
     // raw DeletedMessageRow (delete_date in Apple nanos). Project it to the MessageDeletedV1 wire

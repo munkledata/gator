@@ -51,6 +51,8 @@ const FCM_V3_EVENT_TTL_MS = {
     "updated-message": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
     "message-deleted": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
     "message-send-error": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
+    // A late read hint could clear a newer unread message on the phone, so it expires quickly.
+    "chat-read-status-changed": 2 * 60 * 1_000,
     "test-notification": 5 * 60 * 1_000,
     "rcs-bridge-down": 60 * 60 * 1_000
 } as const;
@@ -62,7 +64,8 @@ const PUSH_MESSAGE_EVENT_LOG_LABELS: Record<PushMessageEvent, PushMessageEvent> 
     "new-message": "new-message",
     "updated-message": "updated-message",
     "message-deleted": "message-deleted",
-    "message-send-error": "message-send-error"
+    "message-send-error": "message-send-error",
+    "chat-read-status-changed": "chat-read-status-changed"
 };
 
 export interface TestPushResult {
