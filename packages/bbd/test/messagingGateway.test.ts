@@ -915,31 +915,35 @@ test("a copy never takes a file that has not been handed to gator-rcs yet", asyn
                     })
             });
             await new Promise<void>(resolve => setImmediate(resolve));
-            // Same words, no file yet: an earlier picture's copy, or one typed on the phone.
-            store.upsertMessage(copyFrame("m-before", "Look"));
+            // A picture's own copy carries no words, its caption coming as a message of its own. One
+            // with no file yet before the hand-off is an earlier picture's, or one sent from the phone.
+            store.upsertMessage(copyFrame("m-before", ""));
             assert.equal(store.getOutboundAttempt("m-before", "phone-A"), undefined);
             releaseFile("QQ==");
             await attempt.outcome;
-            store.upsertMessage(copyFrame("m-after", "Look"));
+            store.upsertMessage(copyFrame("m-after", ""));
             assert.equal(store.getOutboundAttempt("m-after", "phone-A")?.tempGuid, "temp-photo");
         }
     );
 });
 
 test("a file whose copy took its record before its background send failed is reported failed only if it never left", async () => {
-    for (const { failure, reported } of [
+    for (const { failure, reported, copy } of [
         // A 504, a timeout or a lost answer: Google's copy shows the file got there, and the app
-        // already shows it as sent.
-        { failure: "unknown", reported: [] },
+        // already shows it as sent. The picture's own copy carries no words; its caption's copy,
+        // a message of its own, shows the same.
+        { failure: "unknown", reported: [], copy: "picture" },
+        { failure: "unknown", reported: [], copy: "caption" },
         // A refused connection proves the file never left, so the copy was another message.
-        { failure: "refused", reported: ["temp-photo"] }
+        { failure: "refused", reported: ["temp-photo"], copy: "picture" },
+        { failure: "refused", reported: ["temp-photo"], copy: "caption" }
     ]) {
         const errors: string[] = [];
         const diagnosed: boolean[] = [];
         await withCachedGateway(
             (_path, store) => {
                 // Google's copy (its file not listed yet) is stored while gator-rcs is still answering.
-                store.upsertMessage(copyFrame("m-photo", "see this"));
+                store.upsertMessage(copyFrame("m-photo", copy === "picture" ? "" : "see this"));
                 if (failure === "refused") {
                     throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
                 }
@@ -966,8 +970,12 @@ test("a file whose copy took its record before its background send failed is rep
                     await new Promise<void>(resolve => setImmediate(resolve));
                 }
                 assert.deepEqual(diagnosed, [failure === "refused"], "the send failed in the background");
-                assert.equal(store.getOutboundAttempt("m-photo", "phone-A")?.tempGuid, "temp-photo");
-                assert.deepEqual(errors, reported, failure);
+                assert.equal(
+                    store.getOutboundAttempt("m-photo", "phone-A")?.tempGuid,
+                    copy === "picture" ? "temp-photo" : undefined,
+                    "only the picture's copy takes the app's bubble"
+                );
+                assert.deepEqual(errors, reported, `${failure}, ${copy}`);
             },
             { onRcsSendError: tempGuid => errors.push(tempGuid) }
         );

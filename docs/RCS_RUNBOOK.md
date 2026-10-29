@@ -464,7 +464,10 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   tidied text (Unicode NFC, every run of white space made one space, none at either end; never the
   text itself), the file's broad kind (image, video, audio or other; none for a text), a state and
   the server time of the hand-off to gator-rcs. A text's record opens when it is handed over. A
-  file's opens only when its bytes are handed over, so a file refused as busy never opens. Any
+  file's opens only when its bytes are handed over, so a file refused as busy never opens. A file's
+  record has the fingerprint of no words, even when it has a caption, because Google returns a
+  captioned file as two messages (see "A picture with a caption" below); a file with a caption gets
+  a second row, its caption record, with the caption's fingerprint and the file's kind. Any
   failure of the send call, an unknown result such as a 504 included, closes the record: the app
   already shows that send as failed, so a late copy of it never takes that record, and the retry or
   re-send makes a new record of its own. The late copy can still take the retry's record when they
@@ -485,7 +488,7 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   the same broad kind; sizes are never compared, because Google re-encodes pictures. A message
   without a file that both a text's record and a file's record fit takes neither (see "A text and a
   picture with the same words" below). Otherwise, when several fit, the one handed over first wins,
-  and each record is taken once.
+  except that a text's record always comes before a caption record, and each record is taken once.
 - The claim is saved in the same database transaction as the message, so both are kept or neither
   is. It is fail-soft: if it fails, the message is stored unlinked, as before. Live frames, Google's
   replays, history backfill and sweeps all store messages the same way, so all of them link. A live
@@ -503,30 +506,58 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   (`attachment rcs background send failed`). A refused connection proves the file never left, so
   that failure is still reported. A text needs none of this: its failure is the answer to the app's
   own request, which the app ignores once a copy has replaced its bubble.
+- **A picture with a caption.** gator-rcs hands Google a file and its caption in one send, but
+  Google stores them as two messages: the caption on its own, then the file without words (device
+  check of 2.0.38 on 2026-10-29, a ~0.9 MB picture captioned in the self-chat; Google Messages on the
+  phone showed the caption, then the picture). 2.0.38 kept one record under the caption's words, so
+  the caption's copy took it and the picture's copy found nothing: the app showed the picture twice
+  and downloaded it again. Now the file's copy (no words, its file listed or still to come) takes
+  the file's record and links, so the picture takes the app's bubble. The caption's copy (the
+  caption's words, no file) takes the caption record and links to nothing: it shows as the message
+  of its own Google made. A message with the caption and a file of the same kind (one message with
+  both, as an MMS can be) is the whole send: it takes both records and links. If the send then ends
+  with an unknown result after its caption's copy arrived, nothing is closed, because Google got it:
+  the app is not told the send failed, and the picture's copy can still link. **In the app** the
+  sending bubble keeps the caption it was sent with (the app never clears a bubble's words when a
+  copy has none), so on the phone that sent it the caption shows twice: under the picture and as
+  its own message. The picture shows once and is not downloaded again. Other devices, and the app
+  after a reinstall, show it as Google does. Showing the caption once needs a change in the app.
 - **What it cannot tell apart.** Nothing ties a copy to one particular send, so another message with
   the same words can take a send's record before that send's own copy arrives:
     - A text typed in Google Messages on the paired phone also arrives as our own message without a
       tmpID. With the same words, in the same chat, within 30 minutes of an app send whose copy has
       not arrived yet, it can take that send's record.
     - Google can return the copies of two same-word sends out of order.
+    - Every picture's own copy now carries no words, so two pictures of the same kind in one chat
+      within minutes, with captions or without, can take each other's records (see "What a wrong
+      link does").
+    - A large picture sent as one message with its caption (an MMS) whose first copy has no file
+      yet looks like a caption's copy: it takes the caption record and links to nothing, so that
+      picture shows twice.
     - A late copy of a send that failed (for example with a 504, although Google got it) can take
       the record of the app's retry with the same words. That happens when bbd first stores it (for
       example from a replay or a sweep) after the retry was handed over, and it is dated no more than
       5 minutes before that hand-off. The retry's own copy then shows as a message of its own.
-- **A text and a picture with the same words.** A picture's record opens when it is handed to
-  gator-rcs, before gator-rcs uploads the file to Google, and a large picture's first copy comes
-  without its file. So a copy without a file that has the same words as both an open text's record
-  and an open file's record could be either one's copy, and bbd links it to neither. For example, a
-  text sent while a picture with the same caption is still uploading shows twice. A small picture's
-  copy lists its file, so it still takes the picture's record. A large picture's copy that arrives
-  while that text's record is still open (up to 30 minutes after the text) is left unlinked too, so
-  that picture shows twice as well. Neither shows in the other's bubble, with one exception: a send
-  whose record is already closed (it ended with an unknown result such as a 504, although Google got
-  it) or whose copy arrives more than 30 minutes after its hand-off is invisible to this rule, so its
-  copy can still take the other send's record and show in its bubble. And because neither copy links,
-  a send of the pair that then ends with an unknown result (a 502, a 504 or a timeout) is marked
-  failed in the app even if it went out, as before linking existed. A picture without a caption is
-  not affected: the app never sends a text without words.
+- **A text and a picture with the same words.** This build keys a file's record on no words, and a
+  text never has none, so this applies only to a file record 2.0.38 wrote under its caption that is
+  still open after an upgrade (at most 30 minutes). A text and a caption with the same words are no
+  conflict: a copy without a file takes the text's record first, and the other copy takes the
+  caption record; both copies are words only, so whichever takes which, the app shows the same
+  thing. The rest of this item describes 2.0.38's records. A picture's record opens when it is
+  handed to gator-rcs, before gator-rcs uploads the file to Google, and a large picture's first copy
+  comes without its file. So a copy without a file that has the same words as both an open text's
+  record and an open file's record could be either one's copy, and bbd links it to neither. For
+  example, a text sent while a picture with the same caption is still uploading shows twice. A small
+  picture's copy lists its file, so it still takes the picture's record. A large picture's copy that
+  arrives while that text's record is still open (up to 30 minutes after the text) is left unlinked
+  too, so that picture shows twice as well. Neither shows in the other's bubble, with one exception:
+  a send whose record is already closed (it ended with an unknown result such as a 504, although
+  Google got it) or whose copy arrives more than 30 minutes after its hand-off is invisible to this
+  rule, so its copy can still take the other send's record and show in its bubble. And because
+  neither copy links, a send of the pair that then ends with an unknown result (a 502, a 504 or a
+  timeout) is marked failed in the app even if it went out, as before linking existed. A picture
+  without a caption is not affected: the app never sends a text without words. A caption of white
+  space only counts as no caption and gets no caption record.
 - **What a wrong link does.** Usually the bubble count stays right and the bubbles hold the same
   words; only which server id each one gets swaps. But a bubble's delivery status comes with its
   server id: if the message that took the record fails (a failed text typed on the phone, or the
@@ -539,9 +570,12 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
 - **What still shows twice:** a copy whose words or file type Google changed on the way (for example
   GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
   hand-off, a copy from a phone whose clock is more than 5 minutes behind the Mac's, a copy dated 0,
-  the text and large picture of "A text and a picture with the same words" above, and a send whose
-  record could not be written. A phone clock that runs fast (or a Mac clock that runs slow) still
-  links, but stretches the 5-minute history guard by the same amount: a message with the same words
+  the text and large picture of "A text and a picture with the same words" above (2.0.38's records
+  only), a large picture sent as one message with its caption whose first copy has no file (see
+  "What it cannot tell apart"), and a send whose record could not be written. A picture sent with
+  a caption shows once, but its caption shows twice on the phone that sent it (see "A picture with
+  a caption"). A phone clock that runs fast (or a Mac clock that runs slow) still links, but
+  stretches the 5-minute history guard by the same amount: a message with the same words
   typed on the phone up to 5 minutes plus that difference before the send, and stored for the first
   time after it (by a sweep or a replay), can then take the send's record. Duplicates already in the
   app from before this release stay; nothing re-links old messages.
@@ -550,7 +584,8 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   without `persistLogs`:
   `rcs: send linking in the last hour: linked=2 unmatched=1 unrecorded=0`
     - `linked`: our own messages that took a send's record when bbd first stored them (or carried
-      our own short tmpID).
+      our own short tmpID). A captioned picture counts twice: its picture, which links, and its
+      caption, which took its caption record but stays a message of its own.
     - `unmatched`: our own messages that passed every check under "Which messages may link" but took
       no record: none fit, both a text's record and a file's record fit (see "A text and a picture
       with the same words"), or the lookup failed. A message typed in Google Messages on the paired
@@ -571,10 +606,17 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   from the app and `no` for a text sent from Google Messages on the phone. The next send-linking
   lines in bbd.log (at most one an hour) count those sends from the app under `linked`, and the text
   from Google Messages under `unmatched`.
-- **Rollback:** an older Gator ignores the four new columns and simply stops linking. Links already
-  saved stay, and older builds read them the same way. Gator 2.0.31 and later insert into that table
-  by column name, so they keep working on the upgraded file, and the rows they write have no state,
-  so this build never links them by content after rolling forward.
+  For a captioned picture, send one ~1 MB JPEG with a caption from the app to the self-chat. It
+  passes when the picture shows once, the Caddy access log shows no GET of
+  `/api/v1/rcs/attachment/<id>/download` for it, and the caption shows as its own message (and,
+  on that phone, still under the picture too); check10 shows `linked=yes` for the picture's message
+  and `no` for the caption's, and the send-linking line counts both under `linked`.
+- **Rollback:** an older Gator ignores the four new columns and simply stops linking. 2.0.38 looks
+  only for records in the `open` state, so it never takes a caption record (`open-caption`), and it
+  links a captioned picture's own copy to the file's record keyed on no words, as this build does.
+  Links already saved stay, and older builds read them the same way. Gator 2.0.31 and later insert
+  into that table by column name, so they keep working on the upgraded file, and the rows they write
+  have no state, so this build never links them by content after rolling forward.
 
 ### Large pictures: full-size requests (from the release after 2.0.34)
 
@@ -641,9 +683,10 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
       label, not a measurement. No download of this picture is expected: the app keeps showing its
       own copy, so the Caddy access log shows no GET of its attachment.
     - To check the download route as well, send one ~1 MB JPEG from Google Messages on the paired
-      phone, with a caption that matches no send from the app in that chat in the last 30 minutes
-      (a picture without a caption can take the record of a caption-less picture the app sent). The
-      app has no copy of it, so it downloads it: the Caddy access log shows a GET of
+      phone, at least 30 minutes after the last picture sent from the app in that chat (a picture's
+      own copy carries no words, so it can take the record of a picture the app sent, with a
+      caption or without, whose copy has not arrived). The app has no copy of it, so it downloads
+      it: the Caddy access log shows a GET of
       `/api/v1/rcs/attachment/<id>/download` answered 200 with a response size above 0 and at least
       about the size of the full picture, much larger than a preview of about 21 KB. The app
       downloads by itself only when automatic downloads are on, the picture is at most 5 MiB and the

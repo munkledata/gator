@@ -4847,7 +4847,7 @@ test("RcsListener: the hourly send-linking line counts our own messages that lin
     try {
         listener.start();
         recordAppSend(cache, "conv1", "On my way", "temp-linked", "67676767-6767-4676-8676-676767676767", 1);
-        // A picture and a text with the same words, both handed over.
+        // A picture captioned "Look" and a text with the same words, both handed over.
         const picture = cache.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
@@ -4864,14 +4864,21 @@ test("RcsListener: the hourly send-linking line counts our own messages that lin
             own("out-linked", "On my way", delivered),
             // Typed on the phone: no send fits.
             own("out-phone", "Typed on the phone"),
-            // Fits both the picture's record and the text's, so it takes neither.
-            own("out-unclear", "Look"),
+            // The text's copy takes the text's record before the picture's caption record.
+            own("out-text", "Look"),
+            // Google returns the captioned picture as two messages: the caption, which takes the
+            // caption record and links to nothing, and the picture without words, which links.
+            own("out-caption", "Look"),
+            own("out-picture", ""),
             // From history, an hour before any send, so it is never looked for.
             own("out-history", "Typed on the phone", { timestampMs: sentAt - 60 * MINUTE_MS })
         ];
         assert.deepEqual(await feedAt(10, ...firstBatch), [], "not before the hour is up");
         assert.equal(cache.getOutboundAttempt("out-linked", "test-phone")?.tempGuid, "temp-linked");
-        const firstHour = "rcs: send linking in the last hour: linked=1 unmatched=2 unrecorded=0";
+        assert.equal(cache.getOutboundAttempt("out-text", "test-phone")?.tempGuid, "temp-look-text");
+        assert.equal(cache.getOutboundAttempt("out-caption", "test-phone"), undefined);
+        assert.equal(cache.getOutboundAttempt("out-picture", "test-phone")?.tempGuid, "temp-look-picture");
+        const firstHour = "rcs: send linking in the last hour: linked=4 unmatched=1 unrecorded=0";
         assert.deepEqual(await feedAt(60), [firstHour]);
         // A later frame of a stored message never counts again.
         assert.deepEqual(await feedAt(90, own("out-phone", "Typed on the phone", delivered)), [firstHour]);

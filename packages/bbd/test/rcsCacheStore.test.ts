@@ -5035,7 +5035,7 @@ test("a send's record keeps a fingerprint of its words, never the words; a text 
     withBoundStore(
         (store, dbPath) => {
             const text = mintSend(store, { text: "  Lunch at noon?\r\n" });
-            const picture = mintSend(store, { text: "PRIVATE caption", mimeType: "image/heic" });
+            const picture = mintSend(store, { text: "PRIVATE photo note", mimeType: "image/heic" });
             const bare = mintSend(store);
             assert.deepEqual(sendRecordRow(dbPath, text), {
                 contentKey: rcsContentKey("Lunch at noon?"),
@@ -5043,12 +5043,17 @@ test("a send's record keeps a fingerprint of its words, never the words; a text 
                 linkState: "open",
                 handedAtMs: 50_000
             });
-            assert.deepEqual(sendRecordRow(dbPath, picture), {
-                contentKey: rcsContentKey("PRIVATE caption"),
-                mediaKind: "image",
-                linkState: "pending",
-                handedAtMs: null
-            });
+            assert.deepEqual(
+                sendRecordRow(dbPath, picture),
+                { contentKey: rcsContentKey(""), mediaKind: "image", linkState: "pending", handedAtMs: null },
+                "a file's own copy carries no words"
+            );
+            assert.deepEqual(
+                sendRecordRow(dbPath, `${picture}:caption`),
+                { contentKey: rcsContentKey("PRIVATE photo note"), mediaKind: "image", linkState: "pending", handedAtMs: null },
+                "its caption has a record of its own"
+            );
+            assert.equal(sendRecordRow(dbPath, `${text}:caption`), undefined, "a text has no caption record");
             assert.deepEqual(
                 sendRecordRow(dbPath, bare),
                 { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null },
@@ -5057,7 +5062,7 @@ test("a send's record keeps a fingerprint of its words, never the words; a text 
             const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
             try {
                 const stored = JSON.stringify(raw.prepare("SELECT * FROM rcs_outbound_tmp_ids").all());
-                for (const words of ["Lunch", "noon", "PRIVATE", "caption"]) {
+                for (const words of ["Lunch", "noon", "PRIVATE", "photo note"]) {
                     assert.equal(stored.includes(words), false, `the table never holds "${words}"`);
                 }
             } finally {
@@ -5067,16 +5072,27 @@ test("a send's record keeps a fingerprint of its words, never the words; a text 
             now = 51_000;
             store.openOutboundSendRecord(picture);
             assert.deepEqual(sendRecordRow(dbPath, picture), {
-                contentKey: rcsContentKey("PRIVATE caption"),
+                contentKey: rcsContentKey(""),
                 mediaKind: "image",
                 linkState: "open",
                 handedAtMs: 51_000
             });
+            assert.deepEqual(
+                sendRecordRow(dbPath, `${picture}:caption`),
+                {
+                    contentKey: rcsContentKey("PRIVATE photo note"),
+                    mediaKind: "image",
+                    linkState: "open-caption",
+                    handedAtMs: 51_000
+                },
+                "the caption record opens with it, in a state older builds never look for"
+            );
             now = 52_000;
             store.openOutboundSendRecord(picture);
             store.openOutboundSendRecord(text);
             store.openOutboundSendRecord(bare);
             assert.equal(sendRecordRow(dbPath, picture)?.handedAtMs, 51_000, "a record opens once");
+            assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.handedAtMs, 51_000);
             assert.equal(sendRecordRow(dbPath, text)?.handedAtMs, 50_000, "a text is never opened again");
             assert.equal(sendRecordRow(dbPath, bare)?.linkState, null);
         },
@@ -5225,6 +5241,21 @@ const linkCounts = (store: RcsCacheStore): { linked: number; unmatched: number }
     linked: store.linkedCopies,
     unmatched: store.unmatchedCopies
 });
+
+/**
+ * Rewrite a captioned file's records the way Gator 2.0.38 wrote them: the file's record keyed on its
+ * caption, and no caption record. Such a record can still be open just after an upgrade, so the
+ * rule for a copy without a file that fits both a text's record and a file's is tested with it.
+ */
+function keyOnCaptionAsGator2038(dbPath: string, tmpId: string, caption: string): void {
+    const raw = new Database(dbPath);
+    try {
+        raw.prepare("UPDATE rcs_outbound_tmp_ids SET content_key = ? WHERE tmp_id = ?").run(rcsContentKey(caption), tmpId);
+        raw.prepare("DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id = ?").run(`${tmpId}:caption`);
+    } finally {
+        raw.close();
+    }
+}
 
 test("Google's copy of a recorded text links to its send, so the app gets the send's three ids", () => {
     withLinkingStore((store, _clock, dbPath) => {
@@ -5478,21 +5509,23 @@ test("copies take sends in the order they were handed over, each send once", () 
         assert.equal(linkedSend(store, "m-3"), undefined, "a third copy finds no send left");
     });
     withLinkingStore((store, clock) => {
-        // Two pictures with the same caption: the one minted first is handed over second. Their
-        // copies list no file yet, so either could take either record.
+        // Two pictures with other captions: the one minted first is handed over second. Their own
+        // copies carry no words and list no file yet, so either could take either record.
         const mintedFirst = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-minted-first");
-        const mintedSecond = recordSend(store, { text: "Look", mimeType: "image/png" }, "temp-minted-second");
+        const mintedSecond = recordSend(store, { text: "See", mimeType: "image/png" }, "temp-minted-second");
         clock.now = HANDED_AT + 1_000;
         store.openOutboundSendRecord(mintedSecond);
         clock.now = HANDED_AT + 2_000;
         store.openOutboundSendRecord(mintedFirst);
-        store.upsertMessage(copyOf({ messageID: "m-1", text: "Look", timestampMs: HANDED_AT + 3_000 }));
-        store.upsertMessage(copyOf({ messageID: "m-2", text: "Look", timestampMs: HANDED_AT + 4_000 }));
+        store.upsertMessage(copyOf({ messageID: "m-1", text: "", timestampMs: HANDED_AT + 3_000 }));
+        store.upsertMessage(copyOf({ messageID: "m-2", text: "", timestampMs: HANDED_AT + 4_000 }));
         assert.equal(linkedSend(store, "m-1"), "temp-minted-second", "handed over first, so its copy came first");
         assert.equal(linkedSend(store, "m-2"), "temp-minted-first");
     });
 });
 
+// This build keys a file's record on no words (its caption has a record of its own; see the
+// captioned file tests below), so the next tests give the picture a record as Gator 2.0.38 wrote it.
 test("a copy without a file takes neither a text's nor a picture's record when both have its words", () => {
     for (const { pictureCopy, pictureTakes } of [
         // A small picture's copy lists its file, so it can only be the picture's.
@@ -5503,6 +5536,7 @@ test("a copy without a file takes neither a text's nor a picture's record when b
         withLinkingStore((store, clock, dbPath) => {
             // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
             const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+            keyOnCaptionAsGator2038(dbPath, picture, "On my way");
             clock.now = HANDED_AT + 5_000;
             store.openOutboundSendRecord(picture);
             clock.now = HANDED_AT + 10_000;
@@ -5525,6 +5559,7 @@ test("a copy without a file takes neither record when the text was handed over b
         clock.now = HANDED_AT + 5_000;
         const text = recordSend(store, { text: "On my way" }, "temp-text");
         const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+        keyOnCaptionAsGator2038(dbPath, picture, "On my way");
         clock.now = HANDED_AT + 10_000;
         store.openOutboundSendRecord(picture);
         // The oldest fitting record is the text's, but the copy could be the picture's first copy too.
@@ -5538,10 +5573,10 @@ test("a copy without a file takes neither record when the text was handed over b
 // The refusal looks only at the records the claim itself may take, so a picture with the same words
 // in another chat, or handed over too long ago, does not stop a text's copy from linking.
 test("a picture's record in another chat does not stop a copy without a file from taking a text's record", () => {
-    withLinkingStore(store => {
-        store.openOutboundSendRecord(
-            recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture", "conv2")
-        );
+    withLinkingStore((store, _clock, dbPath) => {
+        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture", "conv2");
+        keyOnCaptionAsGator2038(dbPath, picture, "On my way");
+        store.openOutboundSendRecord(picture);
         recordSend(store, { text: "On my way" }, "temp-text");
         store.upsertMessage(copyOf({ text: "On my way" }));
         assert.equal(linkedSend(store), "temp-text");
@@ -5549,8 +5584,10 @@ test("a picture's record in another chat does not stop a copy without a file fro
 });
 
 test("a picture's record handed over more than 30 minutes ago does not stop a copy without a file from taking a text's record", () => {
-    withLinkingStore((store, clock) => {
-        store.openOutboundSendRecord(recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture"));
+    withLinkingStore((store, clock, dbPath) => {
+        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+        keyOnCaptionAsGator2038(dbPath, picture, "On my way");
+        store.openOutboundSendRecord(picture);
         clock.now = HANDED_AT + 31 * MINUTE_MS;
         recordSend(store, { text: "On my way" }, "temp-text");
         store.upsertMessage(copyOf({ text: "On my way", timestampMs: HANDED_AT + 31 * MINUTE_MS + 1_000 }));
@@ -5567,9 +5604,10 @@ for (const { name, words, takes } of [
     { name: "a caption-less picture's record", words: "", takes: "temp-captionless" }
 ]) {
     test(`a copy without a file still links when only ${name} has its words`, () => {
-        withLinkingStore(store => {
+        withLinkingStore((store, _clock, dbPath) => {
             recordSend(store, { text: "On my way" }, "temp-text");
             const captioned = recordSend(store, { text: "Look at this", mimeType: "image/jpeg" }, "temp-captioned");
+            keyOnCaptionAsGator2038(dbPath, captioned, "Look at this");
             store.openOutboundSendRecord(captioned);
             store.openOutboundSendRecord(recordSend(store, { text: "", mimeType: "image/png" }, "temp-captionless"));
             store.upsertMessage(copyOf({ text: words }));
@@ -5577,6 +5615,106 @@ for (const { name, words, takes } of [
         });
     });
 }
+
+// ---- a captioned file: Google returns its caption and its file as two messages ----
+
+// Device check of Gator 2.0.38 (2026-10-29): a picture sent with a caption shows in Google Messages
+// as the caption alone, then the picture. A large picture's own copy lists its file only later.
+for (const { order, fileCopy } of [
+    { order: "caption first", fileCopy: {} },
+    { order: "picture first", fileCopy: {} },
+    { order: "caption first", fileCopy: { attachments: [pic("small")] } },
+    { order: "picture first", fileCopy: { attachments: [pic("small")] } }
+] as Array<{ order: string; fileCopy: Partial<RcsSidecarMessage> }>) {
+    const size = fileCopy.attachments ? "a small picture" : "a large picture";
+    test(`${size}'s own copy links to its captioned send, and its caption stays a message of its own (${order})`, () => {
+        withLinkingStore((store, _clock, dbPath) => {
+            const picture = recordSend(store, { text: "Big photo", mimeType: "image/jpeg" }, "temp-captioned");
+            store.openOutboundSendRecord(picture);
+            const caption = copyOf({ messageID: "m-caption", text: "Big photo", timestampMs: HANDED_AT + 2_000 });
+            const file = copyOf({ messageID: "m-file", text: "", timestampMs: HANDED_AT + 3_000, ...fileCopy });
+            for (const frame of order === "caption first" ? [caption, file] : [file, caption]) store.upsertMessage(frame);
+            assert.equal(linkedSend(store, "m-file"), "temp-captioned", "the picture takes the app's bubble");
+            assert.equal(linkedSend(store, "m-caption"), undefined, "the caption shows as the message Google made");
+            store.upsertMessage({ ...file, attachments: [pic("full")] });
+            assert.equal(linkedSend(store, "m-file"), "temp-captioned", "its full picture keeps the link");
+            assert.equal(sendRecordRow(dbPath, picture)?.linkState, "linked");
+            assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "linked");
+            assert.deepEqual(linkCounts(store), { linked: 2, unmatched: 0 }, "both copies were expected");
+        });
+    });
+}
+
+test("a text's copy takes the text's record before a captioned picture's caption record with the same words", () => {
+    withLinkingStore((store, clock, dbPath) => {
+        // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
+        clock.now = HANDED_AT + 5_000;
+        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+        store.openOutboundSendRecord(picture);
+        clock.now = HANDED_AT + 10_000;
+        recordSend(store, { text: "On my way" }, "temp-text");
+        store.upsertMessage(copyOf({ messageID: "m-text", text: "On my way", timestampMs: HANDED_AT + 11_000 }));
+        assert.equal(linkedSend(store, "m-text"), "temp-text", "a caption record is no file's record to refuse over");
+        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "open-caption");
+        // The picture comes back as one message with both (as an MMS can): it is the whole send.
+        store.upsertMessage(
+            copyOf({ messageID: "m-both", text: "On my way", timestampMs: HANDED_AT + 12_000, attachments: [pic("A")] })
+        );
+        assert.equal(linkedSend(store, "m-both"), "temp-picture");
+    });
+});
+
+test("a captioned picture returned as one message with both takes its caption record and its file's, and links", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-both");
+        store.openOutboundSendRecord(picture);
+        const video = { attachments: [pic("V", { mimeType: "video/mp4", fileName: "V.mp4" })] };
+        store.upsertMessage(copyOf({ messageID: "m-video", text: "Look", ...video }));
+        assert.equal(linkedSend(store, "m-video"), undefined, "a file of another kind takes nothing");
+        store.upsertMessage(copyOf({ messageID: "m-both", text: "Look", attachments: [pic("A")] }));
+        assert.equal(linkedSend(store, "m-both"), "temp-both");
+        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "linked");
+        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "linked");
+        store.upsertMessage(copyOf({ messageID: "m-no-words", text: "" }));
+        assert.equal(linkedSend(store, "m-no-words"), undefined, "nothing is left for a copy without words");
+    });
+});
+
+test("a captioned file's records open together at its hand-off and close together when its send fails", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const failed = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-failed");
+        store.upsertMessage(copyOf({ messageID: "m-early", text: "Look" }));
+        assert.equal(sendRecordRow(dbPath, `${failed}:caption`)?.linkState, "pending", "nothing takes it before the hand-off");
+        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 1 });
+        store.openOutboundSendRecord(failed);
+        assert.equal(store.closeOutboundSendRecord(failed), false);
+        assert.equal(sendRecordRow(dbPath, failed)?.linkState, "closed");
+        assert.equal(sendRecordRow(dbPath, `${failed}:caption`)?.linkState, "closed");
+        store.upsertMessage(copyOf({ messageID: "m-late", text: "Look" }));
+        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 2 }, "a failed send's late caption takes nothing");
+    });
+});
+
+test("a captioned file whose caption came back is never closed: Google got it, and its picture can still link", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-got-it");
+        store.openOutboundSendRecord(picture);
+        store.upsertMessage(copyOf({ messageID: "m-caption", text: "Look" }));
+        // The send then ends with an unknown result, such as a 504.
+        assert.equal(store.closeOutboundSendRecord(picture), true, "so the app is not told it failed");
+        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "open");
+        store.upsertMessage(copyOf({ messageID: "m-file", text: "" }));
+        assert.equal(linkedSend(store, "m-file"), "temp-got-it");
+    });
+});
+
+test("a file whose caption is white space only gets no caption record", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const picture = recordSend(store, { text: " \n ", mimeType: "image/png" }, "temp-blank");
+        assert.equal(sendRecordRow(dbPath, picture)?.contentKey, rcsContentKey(""));
+        assert.equal(sendRecordRow(dbPath, `${picture}:caption`), undefined);
+    });
+});
 
 test("a failed send's late copy takes the record of the app's retry with the same words, if stored after the retry was handed over", () => {
     withLinkingStore((store, clock) => {
@@ -5651,7 +5789,7 @@ test("a failure after the claim rolls the claim back with the message, and a cla
         const originalPrepare = nativePrototype.prepare;
         const failClaim = (endTransaction: boolean) =>
             function (this: Database.Database, source: string) {
-                if (source.includes("media_kind AS mediaKind FROM rcs_outbound_tmp_ids")) {
+                if (source.includes("media_kind AS mediaKind, link_state AS linkState")) {
                     // Like a disk or memory error after which SQLite has rolled the transaction back.
                     if (endTransaction && this.inTransaction) this.exec("ROLLBACK");
                     throw new Error("injected claim failure");
@@ -5707,7 +5845,7 @@ test("a message whose write failed is counted once, when it is stored", () => {
 });
 
 test("each of our own messages that could link counts once, when first stored, as linked or unmatched", () => {
-    withLinkingStore(store => {
+    withLinkingStore((store, _clock, dbPath) => {
         assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 0 });
         recordSend(store, { text: "Lunch at noon?" }, "temp-lunch");
         store.upsertMessage(copyOf());
@@ -5720,7 +5858,9 @@ test("each of our own messages that could link counts once, when first stored, a
         // A message typed on the paired phone passes every check and finds no send.
         store.upsertMessage(copyOf({ messageID: "m-phone", text: "Typed on the phone" }));
         // One that fits both a text's record and a picture's takes neither.
-        store.openOutboundSendRecord(recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture"));
+        const unclear = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+        keyOnCaptionAsGator2038(dbPath, unclear, "On my way");
+        store.openOutboundSendRecord(unclear);
         recordSend(store, { text: "On my way" }, "temp-text");
         store.upsertMessage(copyOf({ messageID: "m-unclear", text: "On my way" }));
         // A message from history up to 35 minutes old could still fit an open record, so it is looked for.

@@ -197,7 +197,9 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
              -- content_key, a SHA-256 fingerprint of the tidied text (never the text itself);
              -- media_kind, '' for a text or the file's broad kind; link_state ('pending' until a file
              -- is handed to gator-rcs, 'open' from the hand-off, 'linked' once a copy took it, 'closed'
-             -- when the send failed); and handed_at_ms, the server time of the hand-off. Older builds
+             -- when the send failed); and handed_at_ms, the server time of the hand-off. A file with a
+             -- caption has a second row, tmp_id '<its tmp id>:caption', for the caption's own copy;
+             -- it is 'open-caption' while open, a state older builds never look for. Older builds
              -- insert by column name and never write these four, so their rows have no state and never
              -- link by content. addSendLinkColumns adds them to a file that lacks them.
              CREATE TABLE IF NOT EXISTS rcs_outbound_tmp_ids (

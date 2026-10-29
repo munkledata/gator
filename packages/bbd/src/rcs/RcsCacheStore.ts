@@ -341,16 +341,33 @@ const LINKABLE_COPY_STATUSES: ReadonlySet<string> = new Set(["sending", "sent", 
 
 /**
  * What looking for the send of one of our own messages found (see RcsCacheStore.#claimSendRecord):
- * the attempt envelope of the send it linked to, or undefined when it found none.
+ * the attempt envelope of the send it linked to, or undefined when it found none. `caption` is true
+ * when it took a captioned file's caption record, which links nothing (the caption is a message of
+ * its own) but is the send's expected copy, so it counts as linked.
  */
 interface SendRecordLookup {
     correlation: string | undefined;
+    caption?: true;
 }
+
+/**
+ * The fingerprint of no words: what a file's own copy carries, since Google returns a captioned
+ * file's caption as a message of its own (device check of Gator 2.0.38, 2026-10-29).
+ */
+const NO_WORDS_CONTENT_KEY = rcsContentKey("");
+/** The tmp_id of a captioned file's caption record is the file's own short tmp id plus this. */
+const CAPTION_RECORD_SUFFIX = ":caption";
+/**
+ * The state of an open caption record. Older builds look only for 'open', so they never take one;
+ * pending, linked and closed are spelled as for any record.
+ */
+const OPEN_CAPTION_STATE = "open-caption";
 
 /**
  * The send-link columns of a new rcs_outbound_tmp_ids row (see RcsCacheStore.mintOutboundTmpId): a
  * text's record opens when it is minted, a file's stays pending until its hand-off, and a row
- * without content has none, like the rows Gator 2.0.36 writes.
+ * without content has none, like the rows Gator 2.0.36 writes. A file's record has the fingerprint
+ * of no words whatever its caption, because its copy carries none.
  */
 function sendRecordColumns(content: RcsSendContent | undefined, mintedAtMs: number) {
     if (content === undefined) return { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null };
@@ -358,11 +375,22 @@ function sendRecordColumns(content: RcsSendContent | undefined, mintedAtMs: numb
         return { contentKey: rcsContentKey(content.text), mediaKind: "", linkState: "open", handedAtMs: mintedAtMs };
     }
     return {
-        contentKey: rcsContentKey(content.text),
+        contentKey: NO_WORDS_CONTENT_KEY,
         mediaKind: rcsMediaKind(content.mimeType),
         linkState: "pending",
         handedAtMs: null
     };
+}
+
+/**
+ * The fingerprint and file kind of a file send's caption record, or undefined for a text, a file
+ * without a caption, or a caption of white space only (its fingerprint is that of no words).
+ */
+function captionRecordColumns(content: RcsSendContent | undefined) {
+    if (content?.mimeType === undefined) return undefined;
+    const contentKey = rcsContentKey(content.text);
+    if (contentKey === NO_WORDS_CONTENT_KEY) return undefined;
+    return { contentKey, mediaKind: rcsMediaKind(content.mimeType) };
 }
 
 function stringOrUndefined(value: unknown): string | undefined {
@@ -1126,7 +1154,7 @@ export class RcsCacheStore {
         })();
         // Counted only once the write is kept, so a message whose write failed counts once, when it
         // comes again.
-        if (lookup?.correlation !== undefined) this.#linkedCopies += 1;
+        if (lookup?.correlation !== undefined || lookup?.caption) this.#linkedCopies += 1;
         else if (lookup !== undefined) this.#unmatchedCopies += 1;
         return result;
     }
@@ -1219,10 +1247,18 @@ export class RcsCacheStore {
      * bubble. Of several of one kind, the one handed over first wins, because Google returns copies
      * in the order it got the sends.
      *
+     * A captioned file has two records (see mintOutboundTmpId): the file's, under the fingerprint of
+     * no words, and its caption's, under the caption's fingerprint with the file's kind. Google
+     * returns such a send as two messages, the caption alone and the file without words. The file's
+     * copy takes the file's record and links. The caption's copy takes the caption record and links
+     * to nothing, so it shows as the message of its own Google made it; a text's record with the
+     * same words is taken before it. A frame with the caption and a file of that kind (one message
+     * with both) takes the caption record and the file's record, and links.
+     *
      * Returns what the lookup found: the attempt envelope of the send whose record the frame took, or
-     * none. The message write counts each as linked or unmatched (see linkedCopies and
-     * unmatchedCopies). Returns undefined instead, counted as neither, when the frame fails one of
-     * its checks above or is older than any open record could fit.
+     * none, and whether it took a caption record. The message write counts each as linked or
+     * unmatched (see linkedCopies and unmatchedCopies). Returns undefined instead, counted as neither,
+     * when the frame fails one of its checks above or is older than any open record could fit.
      *
      * Runs inside the message write's transaction, in a savepoint of its own, so the claim is kept
      * only with the message. Fail-soft like resolveOutboundTmpId: when the claim fails the frame is
@@ -1255,14 +1291,16 @@ export class RcsCacheStore {
                     .get();
                 const boundPhone = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").pluck().get();
                 if (boundEpoch !== providerEpoch || boundPhone !== phoneId) return undefined;
+                // A caption record comes after any text's record, so a text's copy never takes it.
                 const records = this.#sqlite
                     .prepare(
-                        `SELECT tmp_id AS tmpId, correlation, media_kind AS mediaKind FROM rcs_outbound_tmp_ids
+                        `SELECT tmp_id AS tmpId, correlation, media_kind AS mediaKind, link_state AS linkState
+                         FROM rcs_outbound_tmp_ids
                          WHERE provider_epoch = @epoch AND conv_id = @conv AND content_key = @key
-                           AND link_state = 'open' AND typeof(handed_at_ms) = 'integer'
+                           AND link_state IN ('open', '${OPEN_CAPTION_STATE}') AND typeof(handed_at_ms) = 'integer'
                            AND handed_at_ms >= @handedFrom AND handed_at_ms <= @handedUntil
                            AND (@kind IS NULL OR media_kind = @kind)
-                         ORDER BY handed_at_ms, rowid`
+                         ORDER BY link_state = '${OPEN_CAPTION_STATE}', handed_at_ms, rowid`
                     )
                     .all({
                         epoch: providerEpoch,
@@ -1271,21 +1309,33 @@ export class RcsCacheStore {
                         handedFrom,
                         handedUntil,
                         kind: attachments[0] ? rcsMediaKind(attachments[0].mimeType) : null
-                    }) as Array<{ tmpId: unknown; correlation: unknown; mediaKind: unknown }>;
+                    }) as Array<{ tmpId: unknown; correlation: unknown; mediaKind: unknown; linkState: unknown }>;
                 // Only a frame without a file can fit both a text's record and a file's. It may be the
                 // text's copy or a picture's whose file comes later, and nothing tells which, so it
-                // takes neither: a wrong pick would put it in the other send's bubble.
-                const fitsText = records.some(candidate => candidate.mediaKind === "");
-                const fitsFile = records.some(candidate => candidate.mediaKind !== "");
+                // takes neither: a wrong pick would put it in the other send's bubble. A caption
+                // record is not a file's record here: its copy is words only.
+                const sendRecords = records.filter(candidate => candidate.linkState === "open");
+                const fitsText = sendRecords.some(candidate => candidate.mediaKind === "");
+                const fitsFile = sendRecords.some(candidate => candidate.mediaKind !== "");
                 if (fitsText && fitsFile) return { correlation: undefined };
                 const record = records[0];
-                if (typeof record?.correlation !== "string") return { correlation: undefined };
-                const claimed = this.#sqlite
-                    .prepare(
-                        "UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ? AND link_state = 'open'"
-                    )
-                    .run(record.tmpId).changes;
-                return { correlation: claimed === 1 ? record.correlation : undefined };
+                if (typeof record?.correlation !== "string" || typeof record.tmpId !== "string") {
+                    return { correlation: undefined };
+                }
+                const take = this.#sqlite.prepare(
+                    "UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ? AND link_state = ?"
+                );
+                const claimed = take.run(record.tmpId, record.linkState).changes;
+                if (claimed !== 1) return { correlation: undefined };
+                if (record.linkState !== OPEN_CAPTION_STATE) return { correlation: record.correlation };
+                // Google returns a captioned file as two messages: the caption alone, then the file
+                // without words, which takes the file's own record. The caption stays a message of
+                // its own, as Google shows it. A frame that carries the file as well (one message
+                // with both, as an MMS can be) is the whole send: it takes the file's record too and
+                // links.
+                if (attachments.length === 0) return { correlation: undefined, caption: true };
+                take.run(record.tmpId.slice(0, -CAPTION_RECORD_SUFFIX.length), "open");
+                return { correlation: record.correlation };
             })();
         } catch (error) {
             // Only this savepoint rolled back: the frame is stored unlinked and counts as unmatched.
@@ -1325,8 +1375,11 @@ export class RcsCacheStore {
      * carries our tmpID (see #claimSendRecord): a fingerprint of `content`'s text and, for a file,
      * its broad kind. A text is minted immediately before it is handed to gator-rcs, so its record
      * opens at once. A file is minted before its bytes are read, so its record stays pending until
-     * openOutboundSendRecord. Without `content` the row is written as Gator 2.0.36 wrote it: no
-     * state, never linked by content.
+     * openOutboundSendRecord. A file's record has the fingerprint of no words, because Google
+     * returns its caption as a message of its own; a file with a caption gets a second row, its
+     * caption record (the tmpID plus ":caption", which is never sent), with the caption's
+     * fingerprint and the file's kind. Without `content` the row is written as Gator 2.0.36 wrote
+     * it: no state, never linked by content.
      */
     mintOutboundTmpId(
         input: { providerEpoch: string; conversationId: string; correlation: string; content?: RcsSendContent },
@@ -1371,7 +1424,22 @@ export class RcsCacheStore {
                         record.linkState,
                         record.handedAtMs
                     ).changes;
-                    if (added === 1) return tmpId;
+                    if (added !== 1) continue;
+                    const caption = captionRecordColumns(input.content);
+                    if (caption) {
+                        insert.run(
+                            `${tmpId}${CAPTION_RECORD_SUFFIX}`,
+                            input.providerEpoch,
+                            input.conversationId,
+                            input.correlation,
+                            createdAt,
+                            caption.contentKey,
+                            caption.mediaKind,
+                            "pending",
+                            null
+                        );
+                    }
+                    return tmpId;
                 }
                 this.#shortTmpIdFallbacks += 1;
                 return undefined;
@@ -1383,19 +1451,21 @@ export class RcsCacheStore {
     }
 
     /**
-     * Open a file send's record when the file is handed to gator-rcs, so Google's copy may link to it
-     * from then on. Only a pending record opens, once. Fail-soft: a failure is counted (see
-     * unrecordedSends) and never fails the send.
+     * Open a file send's record, and its caption record when it has one, when the file is handed to
+     * gator-rcs, so Google's copies may link to it from then on. Only a pending record opens, once.
+     * Fail-soft: a failure is counted (see unrecordedSends) and never fails the send.
      */
     openOutboundSendRecord(tmpId: string): void {
         if (!isRcsShortTmpId(tmpId)) return;
         try {
             this.#sqlite
                 .prepare(
-                    `UPDATE rcs_outbound_tmp_ids SET link_state = 'open', handed_at_ms = ?
-                     WHERE tmp_id = ? AND link_state = 'pending'`
+                    `UPDATE rcs_outbound_tmp_ids
+                     SET link_state = CASE WHEN tmp_id = @tmpId THEN 'open' ELSE '${OPEN_CAPTION_STATE}' END,
+                         handed_at_ms = @now
+                     WHERE tmp_id IN (@tmpId, @captionId) AND link_state = 'pending'`
                 )
-                .run(this.#retentionNow(), tmpId);
+                .run({ tmpId, captionId: `${tmpId}${CAPTION_RECORD_SUFFIX}`, now: this.#retentionNow() });
         } catch {
             this.#sendRecordFailures += 1;
         }
@@ -1403,24 +1473,26 @@ export class RcsCacheStore {
 
     /**
      * Close the record of a send whose call to gator-rcs failed in any way, an unknown result such
-     * as a 504 included, so no later copy links to a send the app shows as failed. A record a copy
-     * already took stays linked, and then this returns true. Fail-soft, like openOutboundSendRecord:
-     * a failure returns false.
+     * as a 504 included, so no later copy links to a send the app shows as failed, and its caption
+     * record with it. When a copy already took either one, Google got the send: nothing is closed,
+     * so the file's own copy can still link after its caption's, and this returns true. Fail-soft,
+     * like openOutboundSendRecord: a failure returns false.
      */
     closeOutboundSendRecord(tmpId: string): boolean {
         if (!isRcsShortTmpId(tmpId)) return false;
         try {
-            const state = this.#sqlite
-                .prepare("SELECT link_state FROM rcs_outbound_tmp_ids WHERE tmp_id = ?")
+            const records = [tmpId, `${tmpId}${CAPTION_RECORD_SUFFIX}`];
+            const states = this.#sqlite
+                .prepare("SELECT link_state FROM rcs_outbound_tmp_ids WHERE tmp_id IN (?, ?)")
                 .pluck()
-                .get(tmpId);
-            if (state === "linked") return true;
+                .all(...records);
+            if (states.includes("linked")) return true;
             this.#sqlite
                 .prepare(
                     `UPDATE rcs_outbound_tmp_ids SET link_state = 'closed'
-                     WHERE tmp_id = ? AND link_state IN ('pending', 'open')`
+                     WHERE tmp_id IN (?, ?) AND link_state IN ('pending', 'open', '${OPEN_CAPTION_STATE}')`
                 )
-                .run(tmpId);
+                .run(...records);
             return false;
         } catch {
             this.#sendRecordFailures += 1;
@@ -1438,7 +1510,8 @@ export class RcsCacheStore {
 
     /**
      * Our own messages since start that linked to their send when first stored: Google's copy of a
-     * send, linked by content, and a frame that carried our own short tmpID.
+     * send, linked by content, and a frame that carried our own short tmpID. A captioned file's
+     * caption copy that took its caption record counts here too, though it stays a message of its own.
      */
     get linkedCopies(): number {
         return this.#linkedCopies;
