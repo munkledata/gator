@@ -379,8 +379,8 @@ test(
             );
             const fd = fs.openSync(caf, "r");
             try {
-                const converted = await converter.convert("real-voice", { path: caf, fd });
-                assert.ok(converted, "the sandboxed afconvert produced a usable .m4a");
+                const converted = await converter.convert("real-voice", { fd });
+                assert.ok(!("failure" in converted), "the sandboxed afconvert produced a usable .m4a");
                 const head = Buffer.alloc(12);
                 fs.readSync(converted.fd, head, 0, head.length, 0);
                 fs.closeSync(converted.fd);

@@ -3,8 +3,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { AttachmentStreamer, OpenAttachmentLocation } from "../data/imessage/AttachmentStreamer";
 import type { ImageProcessor, TransformResult } from "../data/imessage/imageProcessing";
-import type { CafAudioConverter } from "../data/imessage/cafAudioConversion";
-import { convertedCafTransferName, isCafAudio } from "../data/imessage/cafAudio";
+import { isConversionFailure, type CafAudioConverter } from "../data/imessage/cafAudioConversion";
+import { CONVERTED_CAF_MIME_TYPE, convertedCafTransferName, isCafAudio } from "../data/imessage/cafAudio";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
 import type { AuthConfig } from "./execute";
 import {
@@ -21,7 +21,7 @@ export interface AttachmentRoutesDeps {
      * afconvert-backed CAF -> .m4a conversion for voice messages (optional; absent -> CAF served
      * as stored). On by default for CAF only; `?original=true` asks for the stored file.
      */
-    audioConverter?: Pick<CafAudioConverter, "convert">;
+    audioConverter?: Pick<CafAudioConverter, "convert" | "cached">;
     auth: AuthConfig;
 }
 
@@ -46,8 +46,10 @@ function applyAttachmentResponseHeaders(reply: FastifyReply): void {
  * `/metadata` endpoint (dimensions + byte size).
  *
  * Voice messages: a CAF attachment (iPhone voice message) is served as AAC in an .m4a file, type
- * audio/mp4, because Android's players cannot open CAF. `?original=true` skips the conversion, and
- * any conversion failure serves the stored file.
+ * audio/mp4, because Android's players cannot open CAF, and the attachment list describes it that
+ * way. So that the bytes always match that description, a conversion that cannot run is a typed
+ * JSON error (503 busy, retryable; 500 unconvertible), never the CAF under the .m4a name.
+ * `?original=true` returns the stored CAF. HEAD never starts a conversion.
  */
 export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRoutesDeps): void {
     /** Shared auth gate. Returns one verified descriptor, or null after sending the error reply. */
@@ -87,21 +89,9 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
 
             const query = request.query as Record<string, unknown>;
 
-            // Voice message: serve the cached/converted .m4a (with Range, since it is a stable file),
-            // or fall through to the stored CAF when conversion is unavailable or the client opts out.
+            // Voice message: serve the cached/converted .m4a (with Range, since it is a stable file).
             if (deps.audioConverter && !isTruthyFlag(query.original) && isCafAudio(location)) {
-                const guid = (request.params as { guid: string }).guid;
-                const converted = await deps.audioConverter.convert(guid, location);
-                if (converted) {
-                    closeAttachment(location.fd);
-                    return sendWithRange(request, reply, {
-                        path: location.path,
-                        fd: converted.fd,
-                        size: converted.size,
-                        mimeType: converted.mimeType,
-                        transferName: convertedCafTransferName(location.transferName)
-                    });
-                }
+                return sendConvertedVoiceMessage(request, reply, location, deps.audioConverter);
             }
 
             const wantsTransform =
@@ -171,6 +161,25 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
             if (!location) return reply;
 
             try {
+                // A voice message is described as the .m4a the download serves; its size is known
+                // only once converted (null before). `?original=true` describes the stored CAF.
+                const query = request.query as Record<string, unknown>;
+                if (deps.audioConverter && !isTruthyFlag(query.original) && isCafAudio(location)) {
+                    const guid = (request.params as { guid: string }).guid;
+                    const cached = deps.audioConverter.cached(guid, location);
+                    if (cached) closeAttachment(cached.fd);
+                    return reply.send({
+                        status: 200,
+                        message: "Success",
+                        data: {
+                            mimeType: CONVERTED_CAF_MIME_TYPE,
+                            transferName: convertedCafTransferName(location.transferName),
+                            size: cached ? cached.size : null,
+                            width: null,
+                            height: null
+                        }
+                    });
+                }
                 let width: number | null = null;
                 let height: number | null = null;
                 if (deps.imageProcessor && (location.mimeType ?? "").startsWith("image/")) {
@@ -197,6 +206,57 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
         }
     );
 }
+
+/**
+ * Serve a voice message as its converted .m4a. Owns `location.fd` (always closed). HEAD answers
+ * from the cache only: a miss gets the .m4a headers without a length rather than starting afconvert.
+ */
+async function sendConvertedVoiceMessage(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    location: OpenAttachmentLocation,
+    converter: Pick<CafAudioConverter, "convert" | "cached">
+): Promise<FastifyReply> {
+    const guid = (request.params as { guid: string }).guid;
+    const transferName = convertedCafTransferName(location.transferName);
+    let result: Awaited<ReturnType<CafAudioConverter["convert"]>> | null;
+    try {
+        result = request.method === "HEAD" ? converter.cached(guid, location) : await converter.convert(guid, location);
+    } finally {
+        closeAttachment(location.fd);
+    }
+    if (result === null) {
+        reply.type(CONVERTED_CAF_MIME_TYPE);
+        reply.header(
+            "Content-Disposition",
+            transferName ? `inline; filename="${encodeURIComponent(transferName)}"` : "inline"
+        );
+        reply.header("Accept-Ranges", "bytes");
+        return reply.send();
+    }
+    if (isConversionFailure(result)) {
+        const busy = result.failure === "busy";
+        return reply.status(busy ? 503 : 500).send(
+            failure(busy ? 503 : 500, busy ? ResponseMessage.SERVICE_UNAVAILABLE : ResponseMessage.SERVER_ERROR, {
+                type: VOICE_MESSAGE_CONVERSION_ERROR,
+                message: busy
+                    ? "The server is converting other voice messages; try again shortly."
+                    : "This voice message could not be converted; ?original=true returns the stored CAF.",
+                retryable: busy
+            })
+        );
+    }
+    return sendWithRange(request, reply, {
+        path: location.path,
+        fd: result.fd,
+        size: result.size,
+        mimeType: result.mimeType,
+        transferName
+    });
+}
+
+/** `error.type` of the JSON error a voice message download returns when it cannot be converted. */
+export const VOICE_MESSAGE_CONVERSION_ERROR = "voice_message_conversion_failed";
 
 /** Stream a file, honoring a single `Range: bytes=start-end` request with a 206 response. */
 function sendWithRange(request: FastifyRequest, reply: FastifyReply, location: OpenAttachmentLocation): FastifyReply {

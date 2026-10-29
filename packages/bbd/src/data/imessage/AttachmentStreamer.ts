@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import type DatabaseType from "better-sqlite3";
-import { hasMessageAttachmentIdentity, hasRecoverableMessageIdentity } from "./schema";
+import { hasMessageAttachmentIdentity, hasRecoverableMessageIdentity, introspectTable } from "./schema";
 
 // Darwin's O_NOFOLLOW_ANY rejects symlinks in every path component. Node exposes only
 // O_NOFOLLOW, which protects the final component, so use the macOS SDK value already reviewed in
@@ -13,6 +13,8 @@ export interface AttachmentLocation {
     path: string;
     mimeType: string | null;
     transferName: string | null;
+    /** Apple's type identifier, when this chat.db has the column (voice messages: CAF). */
+    uti?: string | null;
 }
 
 /** An HTTP attachment opened once and verified before any response consumes it. */
@@ -41,6 +43,7 @@ export class AttachmentStreamer {
     readonly #root: string;
     readonly #openFileForRead: (filePath: string, flags: number) => number;
     readonly #hasRecoverableMessageJoin: boolean;
+    readonly #hasUti: boolean;
 
     constructor(
         db: DatabaseType.Database,
@@ -53,6 +56,7 @@ export class AttachmentStreamer {
             options.includeRecoverableMessages !== true &&
             hasRecoverableMessageIdentity(db) &&
             hasMessageAttachmentIdentity(db);
+        this.#hasUti = introspectTable(db, "attachment").has("uti");
         // Canonicalize the root through realpath so the post-symlink containment check
         // below compares like-for-like (e.g. on macOS the temp/Messages dir may itself be a
         // symlink — /var -> /private/var — and a resolved file path would otherwise never
@@ -82,10 +86,11 @@ export class AttachmentStreamer {
             : "";
         const row = this.#db
             .prepare(
-                `SELECT filename, mime_type, transfer_name FROM attachment ` +
+                `SELECT filename, mime_type, transfer_name${this.#hasUti ? ", uti" : ""} FROM attachment ` +
                 `WHERE guid = @guid${visibility} LIMIT 1`
             )
-            .get({ guid }) as { filename?: unknown; mime_type?: unknown; transfer_name?: unknown } | undefined;
+            .get({ guid }) as
+            { filename?: unknown; mime_type?: unknown; transfer_name?: unknown; uti?: unknown } | undefined;
         if (!row || typeof row.filename !== "string" || row.filename.length === 0) return null;
 
         let filePath = row.filename;
@@ -117,7 +122,8 @@ export class AttachmentStreamer {
         return {
             path: real,
             mimeType: typeof row.mime_type === "string" ? row.mime_type : null,
-            transferName: typeof row.transfer_name === "string" ? row.transfer_name : null
+            transferName: typeof row.transfer_name === "string" ? row.transfer_name : null,
+            uti: typeof row.uti === "string" ? row.uti : null
         };
     }
 
