@@ -1159,11 +1159,11 @@ test("admin single-device removal binds the result to the requested ID", async (
 });
 
 test("config patch key families explicitly and uniquely cover the frozen update surface", () => {
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 50);
+    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 51);
 
     const pairedFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias !== null);
     const spellingIndependentFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias === null);
-    assert.equal(pairedFamilies.length, 48);
+    assert.equal(pairedFamilies.length, 49);
     assert.deepEqual(spellingIndependentFamilies, [
         { canonical: "notifications", alias: null },
         { canonical: "password", alias: null }
@@ -1184,7 +1184,7 @@ test("config patch key families explicitly and uniquely cover the frozen update 
     const physicalKeys = CONFIG_PATCH_KEY_FAMILIES.flatMap(family =>
         family.alias === null ? [family.canonical] : [family.canonical, family.alias]
     );
-    assert.equal(physicalKeys.length, 98);
+    assert.equal(physicalKeys.length, 100);
     assert.equal(new Set(physicalKeys).size, physicalKeys.length, "every physical key appears once");
     assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
 
@@ -1212,8 +1212,8 @@ test("config patch key families explicitly and uniquely cover the frozen update 
 
 test("config schemas expose the exact finite update surface while keeping legacy reads open", async () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
-    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 90);
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 98);
+    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 92);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(configPatchTypeIsCoveredByTable, true);
     assert.deepEqual(unadvertisedRuntimeOnlyConfigPatchKeys, runtimeOnlyConfigPatchKeys);
