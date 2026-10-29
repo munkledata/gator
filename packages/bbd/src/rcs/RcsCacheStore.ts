@@ -1251,9 +1251,11 @@ export class RcsCacheStore {
      * no words, and its caption's, under the caption's fingerprint with the file's kind. Google
      * returns such a send as two messages, the caption alone and the file without words. The file's
      * copy takes the file's record and links. The caption's copy takes the caption record and links
-     * to nothing, so it shows as the message of its own Google made it; a text's record with the
-     * same words is taken before it. A frame with the caption and a file of that kind (one message
-     * with both) takes the caption record and the file's record, and links.
+     * to nothing, so it shows as the message of its own Google made it. A caption record counts as a
+     * file's record for the rule above, so a frame without a file that fits both a text's record and
+     * a caption record takes neither. A frame with the caption and a file of that kind (one message
+     * with both) takes the file's record and the caption record, and links; when the file's record
+     * is already taken it takes neither.
      *
      * Returns what the lookup found: the attempt envelope of the send whose record the frame took, or
      * none, and whether it took a caption record. The message write counts each as linked or
@@ -1291,7 +1293,8 @@ export class RcsCacheStore {
                     .get();
                 const boundPhone = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").pluck().get();
                 if (boundEpoch !== providerEpoch || boundPhone !== phoneId) return undefined;
-                // A caption record comes after any text's record, so a text's copy never takes it.
+                // An open record comes before a caption record, so a frame with a file and the caption
+                // takes a 2.0.38 file record keyed on the caption before a caption record.
                 const records = this.#sqlite
                     .prepare(
                         `SELECT tmp_id AS tmpId, correlation, media_kind AS mediaKind, link_state AS linkState
@@ -1313,10 +1316,10 @@ export class RcsCacheStore {
                 // Only a frame without a file can fit both a text's record and a file's. It may be the
                 // text's copy or a picture's whose file comes later, and nothing tells which, so it
                 // takes neither: a wrong pick would put it in the other send's bubble. A caption
-                // record is not a file's record here: its copy is words only.
-                const sendRecords = records.filter(candidate => candidate.linkState === "open");
-                const fitsText = sendRecords.some(candidate => candidate.mediaKind === "");
-                const fitsFile = sendRecords.some(candidate => candidate.mediaKind !== "");
+                // record counts as a file's here: a caption's copy and a text's look the same, and
+                // Google may return either first.
+                const fitsText = records.some(candidate => candidate.mediaKind === "");
+                const fitsFile = records.some(candidate => candidate.mediaKind !== "");
                 if (fitsText && fitsFile) return { correlation: undefined };
                 const record = records[0];
                 if (typeof record?.correlation !== "string" || typeof record.tmpId !== "string") {
@@ -1325,16 +1328,20 @@ export class RcsCacheStore {
                 const take = this.#sqlite.prepare(
                     "UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ? AND link_state = ?"
                 );
-                const claimed = take.run(record.tmpId, record.linkState).changes;
-                if (claimed !== 1) return { correlation: undefined };
-                if (record.linkState !== OPEN_CAPTION_STATE) return { correlation: record.correlation };
                 // Google returns a captioned file as two messages: the caption alone, then the file
                 // without words, which takes the file's own record. The caption stays a message of
                 // its own, as Google shows it. A frame that carries the file as well (one message
-                // with both, as an MMS can be) is the whole send: it takes the file's record too and
-                // links.
+                // with both, as an MMS can be) is the whole send: it takes the file's record first,
+                // and takes nothing when another copy without words already took that record, so
+                // no two messages link to one send.
+                if (record.linkState === OPEN_CAPTION_STATE && attachments.length > 0) {
+                    const fileTmpId = record.tmpId.slice(0, -CAPTION_RECORD_SUFFIX.length);
+                    if (take.run(fileTmpId, "open").changes !== 1) return { correlation: undefined };
+                }
+                const claimed = take.run(record.tmpId, record.linkState).changes;
+                if (claimed !== 1) return { correlation: undefined };
+                if (record.linkState !== OPEN_CAPTION_STATE) return { correlation: record.correlation };
                 if (attachments.length === 0) return { correlation: undefined, caption: true };
-                take.run(record.tmpId.slice(0, -CAPTION_RECORD_SUFFIX.length), "open");
                 return { correlation: record.correlation };
             })();
         } catch (error) {
@@ -1346,20 +1353,20 @@ export class RcsCacheStore {
     }
 
     /**
-     * Mark taken the record of a send whose copy carried our own short tmpID, so a look-alike without
-     * one never takes that send as well. Only an open (or pending) record changes. Runs inside the
-     * message write's transaction and is fail-soft like #claimSendRecord: SQLite undoes only this one
-     * statement, and the copy still links through its tmpID; a failure that ended the whole
-     * transaction is rethrown.
+     * Mark taken the record of a send whose copy carried our own short tmpID, and its caption record
+     * when it has one, so a look-alike without one never takes that send as well. Only an open (or
+     * pending) record changes. Runs inside the message write's transaction and is fail-soft like
+     * #claimSendRecord: SQLite undoes only this one statement, and the copy still links through its
+     * tmpID; a failure that ended the whole transaction is rethrown.
      */
     #markSendRecordTaken(tmpId: string): void {
         try {
             this.#sqlite
                 .prepare(
                     `UPDATE rcs_outbound_tmp_ids SET link_state = 'linked'
-                     WHERE tmp_id = ? AND link_state IN ('pending', 'open')`
+                     WHERE tmp_id IN (?, ?) AND link_state IN ('pending', 'open', '${OPEN_CAPTION_STATE}')`
                 )
-                .run(tmpId);
+                .run(tmpId, `${tmpId}${CAPTION_RECORD_SUFFIX}`);
         } catch (error) {
             if (!this.#sqlite.inTransaction) throw error;
         }
@@ -1647,7 +1654,9 @@ export class RcsCacheStore {
                     )
                     .run().changes,
             // Short tmp ids follow the message rules: a future time is pulled back to now, then ids
-            // older than the window, or beyond the newest maxMessages, go.
+            // older than the window, or beyond the newest maxMessages, go. A caption record sorts just
+            // below its file's record, so at the cap the file's record, which an echoed tmpID needs,
+            // is kept over its caption record.
             () => {
                 this.#sqlite
                     .prepare(
@@ -1668,7 +1677,11 @@ export class RcsCacheStore {
                         .prepare(
                             `DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id IN (
                                  SELECT tmp_id FROM rcs_outbound_tmp_ids
-                                 ORDER BY created_at_ms DESC, tmp_id DESC
+                                 ORDER BY created_at_ms DESC,
+                                     CASE WHEN tmp_id LIKE '%${CAPTION_RECORD_SUFFIX}'
+                                         THEN substr(tmp_id, 1, length(tmp_id) - ${CAPTION_RECORD_SUFFIX.length})
+                                         ELSE tmp_id END DESC,
+                                     tmp_id LIKE '%${CAPTION_RECORD_SUFFIX}'
                                  LIMIT -1 OFFSET ?
                              )`
                         )

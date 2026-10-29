@@ -5645,23 +5645,86 @@ for (const { order, fileCopy } of [
     });
 }
 
-test("a text's copy takes the text's record before a captioned picture's caption record with the same words", () => {
-    withLinkingStore((store, clock, dbPath) => {
-        // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
+// A caption's copy and a text's copy with the same words look the same, and Google may return
+// either first (a large picture's records open before its upload, so a text sent during the upload
+// can reach Google first). So neither takes a record, and neither goes into the other's bubble.
+for (const order of ["caption first", "text first"]) {
+    test(`a copy without a file takes neither a text's record nor a caption record with the same words (${order})`, () => {
+        withLinkingStore((store, clock, dbPath) => {
+            // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
+            clock.now = HANDED_AT + 5_000;
+            const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
+            store.openOutboundSendRecord(picture);
+            clock.now = HANDED_AT + 10_000;
+            const text = recordSend(store, { text: "On my way" }, "temp-text");
+            const caption = copyOf({ messageID: "m-caption", text: "On my way", timestampMs: HANDED_AT + 6_000 });
+            const textCopy = copyOf({ messageID: "m-text", text: "On my way", timestampMs: HANDED_AT + 11_000 });
+            for (const frame of order === "caption first" ? [caption, textCopy] : [textCopy, caption]) {
+                store.upsertMessage(frame);
+            }
+            assert.equal(linkedSend(store, "m-caption"), undefined, "the caption never goes into the text's bubble");
+            assert.equal(linkedSend(store, "m-text"), undefined);
+            assert.equal(sendRecordRow(dbPath, text)?.linkState, "open");
+            assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "open-caption");
+            assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 2 });
+            // So a text send that then fails is still reported failed.
+            assert.equal(store.closeOutboundSendRecord(text), false);
+            // The picture's own copy still links.
+            store.upsertMessage(copyOf({ messageID: "m-file", text: "", timestampMs: HANDED_AT + 12_000 }));
+            assert.equal(linkedSend(store, "m-file"), "temp-picture");
+        });
+    });
+}
+
+test("a picture returned as one message with its caption links even while a text with the same words is open", () => {
+    withLinkingStore((store, clock) => {
         clock.now = HANDED_AT + 5_000;
         const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
         store.openOutboundSendRecord(picture);
         clock.now = HANDED_AT + 10_000;
         recordSend(store, { text: "On my way" }, "temp-text");
-        store.upsertMessage(copyOf({ messageID: "m-text", text: "On my way", timestampMs: HANDED_AT + 11_000 }));
-        assert.equal(linkedSend(store, "m-text"), "temp-text", "a caption record is no file's record to refuse over");
-        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "open-caption");
-        // The picture comes back as one message with both (as an MMS can): it is the whole send.
         store.upsertMessage(
             copyOf({ messageID: "m-both", text: "On my way", timestampMs: HANDED_AT + 12_000, attachments: [pic("A")] })
         );
-        assert.equal(linkedSend(store, "m-both"), "temp-picture");
+        assert.equal(linkedSend(store, "m-both"), "temp-picture", "a frame with a file never fits a text's record");
     });
+});
+
+test("a captioned picture returned as one message takes nothing when its file's record was already taken", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const picture = recordSend(store, { text: "hi", mimeType: "image/jpeg" }, "temp-picture");
+        store.openOutboundSendRecord(picture);
+        // Another picture without words (sent from Google Messages on the phone) takes the file's record.
+        store.upsertMessage(copyOf({ messageID: "m-other", text: "", attachments: [pic("O")] }));
+        assert.equal(linkedSend(store, "m-other"), "temp-picture");
+        // The send's own copy, as one message with both, must not link to the same send a second time.
+        store.upsertMessage(copyOf({ messageID: "m-both", text: "hi", timestampMs: HANDED_AT + 3_000, attachments: [pic("A")] }));
+        assert.equal(linkedSend(store, "m-both"), undefined, "no two messages link to one send");
+        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "open-caption", "nothing half taken");
+        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 1 });
+    });
+});
+
+test("a copy that carries a captioned file's tmpID takes its caption record too", () => {
+    withLinkingStore((store, _clock, dbPath) => {
+        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-echoed");
+        store.openOutboundSendRecord(picture);
+        store.upsertMessage(copyOf({ messageID: "m-echo", text: "", tmpID: picture, attachments: [pic("A")] }));
+        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "linked");
+        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "linked", "taken by tmpID or by content alike");
+    });
+});
+
+test("at the cap a captioned file's own record is kept over its caption record", () => {
+    withBoundStore(
+        (store, dbPath) => {
+            const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-capped");
+            store.runRetention();
+            assert.notEqual(sendRecordRow(dbPath, picture), undefined, "an echoed tmpID needs the file's record");
+            assert.equal(sendRecordRow(dbPath, `${picture}:caption`), undefined);
+        },
+        { now: () => HANDED_AT, retentionMs: 60 * MINUTE_MS, maxMessages: 1 }
+    );
 });
 
 test("a captioned picture returned as one message with both takes its caption record and its file's, and links", () => {

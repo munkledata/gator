@@ -486,9 +486,9 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   from history never takes a new send. A text's record takes only a message without a file. A file's
   takes a message without a file yet (Google sends a large picture's file later) or with one file of
   the same broad kind; sizes are never compared, because Google re-encodes pictures. A message
-  without a file that both a text's record and a file's record fit takes neither (see "A text and a
-  picture with the same words" below). Otherwise, when several fit, the one handed over first wins,
-  except that a text's record always comes before a caption record, and each record is taken once.
+  without a file that both a text's record and a file's record (or a caption record) fit takes
+  neither (see "A text and a picture with the same words" below). Otherwise, when several fit, the
+  one handed over first wins, a caption record after any other, and each record is taken once.
 - The claim is saved in the same database transaction as the message, so both are kept or neither
   is. It is fail-soft: if it fails, the message is stored unlinked, as before. Live frames, Google's
   replays, history backfill and sweeps all store messages the same way, so all of them link. A live
@@ -515,13 +515,18 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   the file's record and links, so the picture takes the app's bubble. The caption's copy (the
   caption's words, no file) takes the caption record and links to nothing: it shows as the message
   of its own Google made. A message with the caption and a file of the same kind (one message with
-  both, as an MMS can be) is the whole send: it takes both records and links. If the send then ends
-  with an unknown result after its caption's copy arrived, nothing is closed, because Google got it:
-  the app is not told the send failed, and the picture's copy can still link. **In the app** the
-  sending bubble keeps the caption it was sent with (the app never clears a bubble's words when a
-  copy has none), so on the phone that sent it the caption shows twice: under the picture and as
-  its own message. The picture shows once and is not downloaded again. Other devices, and the app
-  after a reinstall, show it as Google does. Showing the caption once needs a change in the app.
+  both, as an MMS can be) is the whole send: it takes both records and links; if another copy
+  without words already took the file's record, it takes neither and shows as a message of its own,
+  so no two messages link to one send. If the send then ends with an unknown result after its
+  caption's copy arrived, nothing is closed, because Google got it: the app is not told the send
+  failed, and the picture's copy can still link. If that picture's copy then never arrives, or
+  arrives more than 30 minutes after the hand-off, the app's bubble stays sent, not failed, with no
+  server message of its own. **In the app** the sending bubble keeps the caption it was sent with
+  (the app never clears a bubble's words when a copy has none), so on the phone that sent it the
+  caption shows twice: first as its own message, then under the picture. The bubble takes the
+  picture copy's time when that copy links, so it moves once, to just below the caption; that is
+  expected, not a bug. The picture shows once and is not downloaded again. Other devices, and the
+  app after a reinstall, show it as Google does. Showing the caption once needs a change in the app.
 - **What it cannot tell apart.** Nothing ties a copy to one particular send, so another message with
   the same words can take a send's record before that send's own copy arrives:
     - A text typed in Google Messages on the paired phone also arrives as our own message without a
@@ -539,25 +544,32 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
       example from a replay or a sweep) after the retry was handed over, and it is dated no more than
       5 minutes before that hand-off. The retry's own copy then shows as a message of its own.
 - **A text and a picture with the same words.** This build keys a file's record on no words, and a
-  text never has none, so this applies only to a file record 2.0.38 wrote under its caption that is
-  still open after an upgrade (at most 30 minutes). A text and a caption with the same words are no
-  conflict: a copy without a file takes the text's record first, and the other copy takes the
-  caption record; both copies are words only, so whichever takes which, the app shows the same
-  thing. The rest of this item describes 2.0.38's records. A picture's record opens when it is
-  handed to gator-rcs, before gator-rcs uploads the file to Google, and a large picture's first copy
-  comes without its file. So a copy without a file that has the same words as both an open text's
-  record and an open file's record could be either one's copy, and bbd links it to neither. For
-  example, a text sent while a picture with the same caption is still uploading shows twice. A small
-  picture's copy lists its file, so it still takes the picture's record. A large picture's copy that
-  arrives while that text's record is still open (up to 30 minutes after the text) is left unlinked
-  too, so that picture shows twice as well. Neither shows in the other's bubble, with one exception:
-  a send whose record is already closed (it ended with an unknown result such as a 504, although
-  Google got it) or whose copy arrives more than 30 minutes after its hand-off is invisible to this
-  rule, so its copy can still take the other send's record and show in its bubble. And because
-  neither copy links, a send of the pair that then ends with an unknown result (a 502, a 504 or a
-  timeout) is marked failed in the app even if it went out, as before linking existed. A picture
-  without a caption is not affected: the app never sends a text without words. A caption of white
-  space only counts as no caption and gets no caption record.
+  text never has none, but a captioned file's caption record has the caption's words. A caption's
+  copy and a text's copy with the same words look the same, and Google can return either first (a
+  large picture's records open before its upload, so a text sent during the upload can reach Google
+  first). So a copy without a file that fits both an open text's record and an open caption record
+  takes neither, keeping 2.0.38's rule that a copy may show twice but never goes into another send's
+  bubble: had the caption's copy taken the text's record, the text's bubble would carry the caption
+  message's server id, and a text send that then failed would show as sent. The cost is that a text
+  sent within 30 minutes of a picture with the same caption (either one first) shows twice, and if
+  that text's send ends with an unknown result (a 502, a 504 or a timeout) it is marked failed in
+  the app even if it went out. The picture's own copy still links. The rest of this item describes
+  2.0.38's records; a file record 2.0.38 wrote under its caption that is still open after an upgrade
+  (at most 30 minutes) still follows it. A picture's record opens when it is handed to
+  gator-rcs, before gator-rcs uploads the file to Google, and a large picture's first copy comes
+  without its file. So a copy without a file that has the same words as both an open text's record
+  and an open file's record could be either one's copy, and bbd links it to neither. For example, a
+  text sent while a picture with the same caption is still uploading shows twice. A small picture's
+  copy lists its file, so it still takes the picture's record. A large picture's copy that arrives
+  while that text's record is still open (up to 30 minutes after the text) is left unlinked too, so
+  that picture shows twice as well. Neither shows in the other's bubble, with one exception: a send
+  whose record is already closed (it ended with an unknown result such as a 504, although Google got
+  it) or whose copy arrives more than 30 minutes after its hand-off is invisible to this rule, so
+  its copy can still take the other send's record and show in its bubble. And because neither copy
+  links, a send of the pair that then ends with an unknown result (a 502, a 504 or a timeout) is
+  marked failed in the app even if it went out, as before linking existed. A picture without a
+  caption is not affected: the app never sends a text without words. A caption of white space only
+  counts as no caption and gets no caption record.
 - **What a wrong link does.** Usually the bubble count stays right and the bubbles hold the same
   words; only which server id each one gets swaps. But a bubble's delivery status comes with its
   server id: if the message that took the record fails (a failed text typed on the phone, or the
@@ -570,15 +582,16 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
 - **What still shows twice:** a copy whose words or file type Google changed on the way (for example
   GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
   hand-off, a copy from a phone whose clock is more than 5 minutes behind the Mac's, a copy dated 0,
-  the text and large picture of "A text and a picture with the same words" above (2.0.38's records
-  only), a large picture sent as one message with its caption whose first copy has no file (see
-  "What it cannot tell apart"), and a send whose record could not be written. A picture sent with
-  a caption shows once, but its caption shows twice on the phone that sent it (see "A picture with
-  a caption"). A phone clock that runs fast (or a Mac clock that runs slow) still links, but
-  stretches the 5-minute history guard by the same amount: a message with the same words
-  typed on the phone up to 5 minutes plus that difference before the send, and stored for the first
-  time after it (by a sweep or a replay), can then take the send's record. Duplicates already in the
-  app from before this release stay; nothing re-links old messages.
+  the text and large picture of "A text and a picture with the same words" above, a text sent within
+  30 minutes of a picture with the same caption, a large picture sent as one message with its
+  caption whose first copy has no file (see "What it cannot tell apart"), and a send whose record
+  could not be written. A picture sent with a caption shows once, but its caption shows twice on the
+  phone that sent it (see "A picture with a caption"). A phone clock that runs fast (or a Mac clock
+  that runs slow) still links, but stretches the 5-minute history guard by the same amount: a
+  message with the same words typed on the phone up to 5 minutes plus that difference before the
+  send, and stored for the first time after it (by a sweep or a replay), can then take the send's
+  record. Duplicates already in the app from before this release stay; nothing re-links old
+  messages.
 - **The hourly send-linking line.** bbd.log gets at most one line an hour about linking, counts
   only, and only in an hour when one of its counts is above 0. It is a warning, so it is there
   without `persistLogs`:
@@ -587,11 +600,11 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
       our own short tmpID). A captioned picture counts twice: its picture, which links, and its
       caption, which took its caption record but stays a message of its own.
     - `unmatched`: our own messages that passed every check under "Which messages may link" but took
-      no record: none fit, both a text's record and a file's record fit (see "A text and a picture
-      with the same words"), or the lookup failed. A message typed in Google Messages on the paired
-      phone passes the same checks and finds no record, so it counts here too. `unmatched` above 0
-      on its own is therefore normal; an `unmatched` count that rises in hours when the app is
-      sending is the sign that sends from the app show twice again.
+      no record: none fit, both a text's record and a file's or caption record fit (see "A text and
+      a picture with the same words"), or the lookup failed. A message typed in Google Messages on
+      the paired phone passes the same checks and finds no record, so it counts here too.
+      `unmatched` above 0 on its own is therefore normal; an `unmatched` count that rises in hours
+      when the app is sending is the sign that sends from the app show twice again.
     - `unrecorded`: sends from the app that could not be recorded for linking (no short tmpID could
       be kept, or the record could not be opened or closed). When it is above 0, the line ends with
       `; unrecorded sends may show twice in the app`. If that keeps coming, check free disk space,
@@ -608,9 +621,12 @@ message sent from it twice. bbd now links the copy to the send by what was sent:
   from Google Messages under `unmatched`.
   For a captioned picture, send one ~1 MB JPEG with a caption from the app to the self-chat. It
   passes when the picture shows once, the Caddy access log shows no GET of
-  `/api/v1/rcs/attachment/<id>/download` for it, and the caption shows as its own message (and,
-  on that phone, still under the picture too); check10 shows `linked=yes` for the picture's message
-  and `no` for the caption's, and the send-linking line counts both under `linked`.
+  `/api/v1/rcs/attachment/<id>/download` for it, and the caption shows as its own message (on that
+  phone the caption comes first, then the picture with the caption still under it, after the
+  picture's bubble moves once to below the caption); check10 shows `linked=yes` for the picture's
+  message and `no` for the caption's, and the send-linking line counts both under `linked`. If a
+  text with the same words as the caption was sent from the app in that chat in the last 30
+  minutes, the caption's copy takes nothing and counts under `unmatched` instead.
 - **Rollback:** an older Gator ignores the four new columns and simply stops linking. 2.0.38 looks
   only for records in the `open` state, so it never takes a caption record (`open-caption`), and it
   links a captioned picture's own copy to the file's record keyed on no words, as this build does.
