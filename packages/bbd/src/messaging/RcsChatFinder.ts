@@ -1,5 +1,6 @@
 import type { MessagingGatewayDependencies, MessagingMutationResult } from "./MessagingGateway";
 import { isRcsProviderEpoch } from "../rcs/rcsProviderIdentity";
+import { rcsSendErrorCode } from "../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
 
 export type RcsChatFinderDependencies = Pick<
@@ -42,9 +43,18 @@ export function createRcsChatFinder(deps: RcsChatFinderDependencies): RcsChatFin
                 admission.assertReady(
                     deps.rcsEnabled() && deps.rcsReady() && deps.rcsProviderEpoch() === providerEpoch
                 );
-            assertReady();
-            const conversation = await transport.getOrCreateConversation(address, providerEpoch);
-            assertReady();
+            let conversation: RcsSidecarConversation;
+            try {
+                assertReady();
+                conversation = await transport.getOrCreateConversation(address, providerEpoch);
+                assertReady();
+            } catch (error) {
+                // A bridge stop, an unreachable sidecar or a timeout (503/504). The find step sends
+                // nothing, so each of these is safe to retry and answers like a refused admission.
+                const code = rcsSendErrorCode(error);
+                if (code === 503 || code === 504) return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+                throw error;
+            }
             if (conversation.providerEpoch !== providerEpoch) {
                 throw new Error("RCS conversation belongs to an inactive provider epoch");
             }

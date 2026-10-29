@@ -3506,6 +3506,29 @@ test("find-or-create-rcs-chat never caches a group or a result that outlived its
     let dropped!: ReturnType<typeof setupRcsFinder>;
     dropped = setupRcsFinder({ onGetOrCreate: () => dropped.setReady(false) });
     const droppedResponse = await dropped.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
-    assert.notEqual(droppedResponse.status, 200);
+    assert.equal(droppedResponse.status, 503);
+    assert.equal(droppedResponse.error?.type, "bridge_unavailable");
     assert.equal(dropped.cached.length, 0);
+
+    // A sidecar that times out or refuses the connection sent nothing either: retryable 503.
+    for (const status of ["timeout", "sidecar_connection_refused"]) {
+        const failing = setupRcsFinder({
+            onGetOrCreate: () => {
+                throw new RcsSendError(status, "sidecar transport failed");
+            }
+        });
+        const response = await failing.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+        assert.equal(response.status, 503, status);
+        assert.equal(response.error?.type, "bridge_unavailable", status);
+        assert.equal(failing.cached.length, 0);
+    }
+
+    // A sidecar HTTP refusal is not a transport outage and keeps its generic answer.
+    const refused = setupRcsFinder({
+        onGetOrCreate: () => {
+            throw new RcsSendError("http_400", "RCS create-conversation failed (HTTP 400)");
+        }
+    });
+    const refusedResponse = await refused.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
+    assert.equal(refusedResponse.status, 500);
 });
