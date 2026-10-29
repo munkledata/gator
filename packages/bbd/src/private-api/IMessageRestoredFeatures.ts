@@ -11,11 +11,13 @@ import { PrivateApiTransportError, type PrivateApiTransport, type TransportRespo
  * 2. the owner turned on `imessageRestoredFeaturesEnabled` in the server config (default false);
  * 3. that helper is connected right now.
  *
- * The list of digests is empty on purpose: the FP-006 helper is not signed or pinned yet. When the
- * owner pins it, add the digest bbd receives as BBD_MESSAGES_HELPER_SHA256 for that build (the
- * manifest entry's `sha256`, which is the final packaged binary's digest).
+ * Each digest is the one bbd receives as BBD_MESSAGES_HELPER_SHA256 for that build (the manifest
+ * entry's `sha256`, which is the final packaged binary's digest). The listed build is the signed
+ * FP-006 helper, built from helper revision 1881a56.
  */
-export const FP006_MESSAGES_HELPER_SHA256S: ReadonlySet<string> = new Set<string>([]);
+export const FP006_MESSAGES_HELPER_SHA256S: ReadonlySet<string> = new Set<string>([
+    "7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938"
+]);
 
 /** The additive server-info switches. Each one defaults to false. */
 export const IMESSAGE_RESTORED_FEATURES = [

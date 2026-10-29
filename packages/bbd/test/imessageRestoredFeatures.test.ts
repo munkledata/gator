@@ -123,8 +123,11 @@ const unknown: TransportResponse = { error: "send outcome unknown", extra: { dis
 // Gate and defaults
 // ---------------------------------------------------------------------------------------------
 
-test("FP-006 switches all default to false: no helper build is listed until the owner pins one", () => {
-    assert.equal(FP006_MESSAGES_HELPER_SHA256S.size, 0);
+test("FP-006 switches all default to false: only the signed FP-006 helper build is listed", () => {
+    assert.deepEqual(
+        [...FP006_MESSAGES_HELPER_SHA256S],
+        ["7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938"]
+    );
     const pinnedHelper = createIMessageRestoredFeatureGate({
         // The currently pinned 49514a1 helper's digest is not listed.
         helperSha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
