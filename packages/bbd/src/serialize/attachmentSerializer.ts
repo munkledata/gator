@@ -1,4 +1,5 @@
 import type { AttachmentV1 } from "@bluebubbles/protocol";
+import { CONVERTED_CAF_MIME_TYPE, convertedCafTransferName, isCafAudio } from "../data/imessage/cafAudio";
 
 /**
  * The canonical wire shape lives in `@bluebubbles/protocol` (the frozen v1 contract).
@@ -23,12 +24,26 @@ export interface AttachmentDimensions {
  * threaded in when available; absent/null leaves `height`/`width` null (byte-identical to a
  * server that never resolves dimensions).
  */
-export function serializeAttachment(row: Record<string, unknown>, dims?: AttachmentDimensions | null): AttachmentV1 {
+export function serializeAttachment(
+    row: Record<string, unknown>,
+    dims?: AttachmentDimensions | null,
+    options: { storedTypes?: boolean } = {}
+): AttachmentV1 {
+    const uti = str(row["uti"]);
+    let mimeType = str(row["mime_type"]);
+    let transferName = str(row["transfer_name"]);
+    // A voice message (CAF; chat.db leaves its mime_type empty) downloads as converted AAC .m4a, so
+    // describe it that way: clients then render it as playable audio. `uti` keeps the original type.
+    // `storedTypes` (an export of the stored files) keeps the stored description.
+    if (options.storedTypes !== true && isCafAudio({ uti, mimeType, transferName })) {
+        mimeType = CONVERTED_CAF_MIME_TYPE;
+        transferName = convertedCafTransferName(transferName);
+    }
     const out: AttachmentV1 = {
         guid: str(row["guid"]) ?? "",
-        uti: str(row["uti"]),
-        mimeType: str(row["mime_type"]),
-        transferName: str(row["transfer_name"]),
+        uti,
+        mimeType,
+        transferName,
         totalBytes: numOrNull(row["total_bytes"]),
         isSticker: bool(row["is_sticker"]),
         hideAttachment: bool(row["hide_attachment"]),

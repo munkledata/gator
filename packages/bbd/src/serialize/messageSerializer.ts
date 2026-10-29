@@ -23,6 +23,11 @@ export interface MessageExtra {
      * (non-image or unreadable) serializes with null dimensions.
      */
     attachmentDimensions?: Map<string, AttachmentDimensions>;
+    /**
+     * Describe attachments exactly as stored. By default a voice message (CAF) is described as the
+     * audio/mp4 .m4a the download route serves; an export that copies the stored files sets this.
+     */
+    storedAttachmentTypes?: boolean;
     /** Chats this message belongs to (incremental sync routes on `chats[0].guid`). */
     chats?: Record<string, unknown>[];
     /** The message's sender handle; `null` when not resolvable (e.g. is-from-me). */
@@ -248,7 +253,9 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
     if (extra && "attachments" in extra) {
         const dims = extra.attachmentDimensions;
         out.attachments = attachmentsForProjection(extra.attachments ?? [], partProjection).map(row =>
-            serializeAttachment(row, dims?.get(typeof row["guid"] === "string" ? (row["guid"] as string) : ""))
+            serializeAttachment(row, dims?.get(typeof row["guid"] === "string" ? (row["guid"] as string) : ""), {
+                storedTypes: extra.storedAttachmentTypes === true
+            })
         );
     }
     if (extra && "chats" in extra) out.chats = (extra.chats ?? []).map(row => serializeChat(row));

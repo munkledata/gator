@@ -66,6 +66,7 @@ export function composeBackendReadModel(
         database,
         attachmentRoot: path.join(options.messagesDirectory, "Attachments"),
         privateTemporaryDirectory: options.privateTemporaryDirectory,
+        audioCacheDirectory: path.join(options.userDataDirectory, "cache", "voice-audio"),
         logger: options.logger
     });
     const chatBackgrounds = composeChatBackgrounds({

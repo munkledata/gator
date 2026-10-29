@@ -272,7 +272,12 @@ export class ConversationExporter {
             );
             const messages = rawMessages.map(row => {
                 const mguid = typeof row["guid"] === "string" ? (row["guid"] as string) : "";
-                return serializeMessage(row, { attachments: attachmentsByGuid.get(mguid) ?? [] });
+                // The backup copies stored attachment files, so describe them as stored (a voice
+                // message stays CAF rather than the .m4a the download route serves).
+                return serializeMessage(row, {
+                    attachments: attachmentsByGuid.get(mguid) ?? [],
+                    storedAttachmentTypes: true
+                });
             });
 
             const content = {

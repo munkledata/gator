@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import type { Logger } from "../core/logger";
 import { AttachmentDimensionService } from "../data/imessage/attachmentDimensions";
 import { AttachmentStreamer } from "../data/imessage/AttachmentStreamer";
+import { CafAudioConverter } from "../data/imessage/cafAudioConversion";
 import { ImageProcessor } from "../data/imessage/imageProcessing";
 import { mountAttachmentRoutes } from "./attachmentRoutes";
 import type { AuthConfig } from "./execute";
@@ -14,6 +15,8 @@ export interface AttachmentReadCompositionOptions {
     attachmentRoot: string;
     /** Owner-only scratch root under this daemon's userData directory. */
     privateTemporaryDirectory: string;
+    /** Owner-only cache of voice messages converted from CAF to .m4a, under userData/cache. */
+    audioCacheDirectory: string;
     logger: Logger;
 }
 
@@ -27,9 +30,10 @@ export function composeAttachmentReads(options: AttachmentReadCompositionOptions
     const streamer = new AttachmentStreamer(options.database, options.attachmentRoot);
     const imageProcessor = new ImageProcessor(options.logger, options.privateTemporaryDirectory);
     const dimensions = new AttachmentDimensionService(streamer, imageProcessor);
+    const audioConverter = new CafAudioConverter(options.logger, options.audioCacheDirectory);
 
     return {
         dimensions,
-        mountRoutes: (app, auth) => mountAttachmentRoutes(app, { streamer, imageProcessor, auth })
+        mountRoutes: (app, auth) => mountAttachmentRoutes(app, { streamer, imageProcessor, audioConverter, auth })
     };
 }

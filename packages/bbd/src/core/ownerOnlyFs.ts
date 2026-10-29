@@ -384,6 +384,22 @@ export function openOwnerOnlyFileReadStream(
 }
 
 /**
+ * Open a verified regular file read-only and return its descriptor and verified metadata, or null
+ * when it does not exist. The caller owns (and must close) the descriptor.
+ */
+export function openOwnerOnlyFile(
+    directory: OwnerOnlyDirectory,
+    fileName: string
+): { fd: number; stats: fs.BigIntStats } | null {
+    try {
+        return openExisting(directory, fileName, fs.constants.O_RDONLY);
+    } catch (error) {
+        if (isErrno(error, "ENOENT")) return null;
+        throw error;
+    }
+}
+
+/**
  * Open one verified file as a descriptor-backed stream bounded to its captured size. Appends after
  * admission cannot enter the stream; an empty snapshot closes its descriptor before returning.
  */
