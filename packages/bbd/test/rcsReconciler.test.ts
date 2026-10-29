@@ -2843,3 +2843,50 @@ test("a swept frame with an outgoing status but no IsMe is stored and counted as
         h.cleanup();
     }
 });
+
+test("a swept copy of an app send links to it and is recovered with it; an older identical message is not linked", async () => {
+    const storeNow = 1_000_000_000;
+    const own = (id: string, timestampMs: number) =>
+        message(id, "39", {
+            senderIsMe: true,
+            sender: "me",
+            text: "Same words",
+            timestampMs,
+            status: "delivered",
+            statusRaw: "OUTGOING_DELIVERED"
+        });
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("39", "749")],
+            "folder=archive": [],
+            "/conversations/39/messages": {
+                messages: [own("748", storeNow - 10 * 60_000), own("749", storeNow + 1_000)]
+            }
+        },
+        storeOptions: { now: () => storeNow }
+    });
+    try {
+        h.store.mintOutboundTmpId({
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId: "39",
+            correlation: createRcsAttemptCorrelation("temp-swept-copy", "65656565-6565-4656-8656-656565656565", 2)
+                .wireTmpId,
+            content: { text: "Same words" }
+        });
+        await h.rec.tick();
+        assert.deepEqual(h.store.getOutboundAttempt("749", "p1"), {
+            tempGuid: "temp-swept-copy",
+            attemptGuid: "65656565-6565-4656-8656-656565656565",
+            clientAttemptGeneration: 2
+        });
+        assert.equal(h.store.getOutboundAttempt("748", "p1"), undefined, "sent ten minutes before the send");
+        assert.deepEqual(
+            h.recovered.map(row => row.id).sort(),
+            ["748", "749"],
+            "both are recovered; the listener's fan-out reads the link from the store"
+        );
+    } finally {
+        h.cleanup();
+    }
+});

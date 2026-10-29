@@ -4921,3 +4921,195 @@ test("RcsListener: a later frame without IsMe never shows the app our own messag
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+// ---- Google's copy of a send from the app, which carries no tmpID ----
+
+/** Record one app text in `conversationId`, as the messaging gateway does right before its hand-off. */
+function recordAppSend(
+    cache: RcsCacheStore,
+    conversationId: string,
+    text: string,
+    tempGuid: string,
+    attemptGuid: string,
+    generation: number
+): void {
+    const tmpId = cache.mintOutboundTmpId({
+        providerEpoch: PROVIDER_EPOCH,
+        conversationId,
+        correlation: createRcsAttemptCorrelation(tempGuid, attemptGuid, generation).wireTmpId,
+        content: { text }
+    });
+    assert.ok(tmpId?.startsWith("tmp_"));
+}
+
+test("RcsListener: Google's copy of an app send, without a tmpID, reaches the app with the send's ids and a push", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-link-"));
+    const sentAttempt = "61616161-6161-4616-8616-616161616161";
+    const failedAttempt = "62626262-6262-4626-8626-626262626262";
+    const now = Date.now();
+    const ownFrame = (over: Record<string, unknown>) =>
+        msgLine({
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "test-phone",
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE",
+            timestampMs: now,
+            ...over
+        });
+    const h = runFixture(
+        [
+            ownFrame({ messageID: "out-copy", text: "On my way" }),
+            // The first frame stored for this send is already its failure.
+            ownFrame({ messageID: "out-copy-failed", text: "Call me", status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC" }),
+            // Typed on the phone itself, so the server recorded no such send.
+            ownFrame({ messageID: "out-phone-made", text: "Typed on the phone" })
+        ],
+        dir,
+        silent,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            recordAppSend(cache, "conv1", "On my way", "temp-copy", sentAttempt, 4);
+            recordAppSend(cache, "conv1", "Call me", "temp-copy-failed", failedAttempt, 2);
+        }
+    );
+    try {
+        await waitFor(() => h.sendErrors.length === 1 && h.emitted.filter(entry => entry.event === "new-message").length === 2);
+        const created = h.emitted
+            .filter(entry => entry.event === "new-message")
+            .map(entry => entry.data as Record<string, unknown>);
+        const copy = created.find(dto => dto["guid"] === rcsMessageGuid("out-copy", PROVIDER_EPOCH));
+        assert.equal(copy?.["isFromMe"], true);
+        assert.equal(copy?.["tempGuid"], "temp-copy", "the app swaps its sending bubble for this message");
+        assert.equal(copy?.["attemptGuid"], sentAttempt);
+        assert.equal(copy?.["clientAttemptGeneration"], 4);
+        const phoneMade = created.find(dto => dto["guid"] === rcsMessageGuid("out-phone-made", PROVIDER_EPOCH));
+        assert.equal(phoneMade?.["isFromMe"], true);
+        assert.equal(Object.hasOwn(phoneMade ?? {}, "tempGuid"), false, "a message no recorded send fits stays its own");
+        assert.deepEqual(h.notifyCalls, ["new-message", "new-message"], "both new messages are pushed");
+        assert.deepEqual(h.sendErrors, [
+            {
+                guid: "temp-copy-failed",
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
+                error: 1,
+                attemptGuid: failedAttempt,
+                clientAttemptGeneration: 2
+            }
+        ]);
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a swept copy of an app send fans out with the send's ids", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-swept-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const attemptGuid = "63636363-6363-4636-8636-636363636363";
+    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    recordAppSend(cache, "conv-swept", "Seen it?", "temp-swept-copy", attemptGuid, 3);
+    // A sweep stamps the verified phone on every message it stores.
+    const swept = JSON.parse(
+        msgLine({
+            messageID: "out-swept-copy",
+            conversationID: "conv-swept",
+            sender: "me",
+            senderIsMe: true,
+            text: "Seen it?",
+            timestampMs: Date.now(),
+            status: "delivered",
+            statusRaw: "OUTGOING_DELIVERED",
+            phoneID: "test-phone"
+        })
+    );
+    assert.equal(cache.upsertMessageFromSweep(swept).isNew, true);
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {}
+        },
+        logger: silent
+    });
+    try {
+        listener.fanoutRecovered(swept, true);
+        assert.equal(emitted.length, 1);
+        assert.equal(emitted[0]!.event, "new-message");
+        assert.equal(emitted[0]!.data.tempGuid, "temp-swept-copy");
+        assert.equal(emitted[0]!.data.attemptGuid, attemptGuid);
+        assert.equal(emitted[0]!.data.clientAttemptGeneration, 3);
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a copy in a history page links to its send, and an older identical message does not", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-backfill-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const conversation = {
+        conversationID: "history-copy-conv",
+        providerEpoch: PROVIDER_EPOCH,
+        type: "RCS",
+        name: "History",
+        participants: ["+15555550100"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    const now = Date.now();
+    const own = (messageID: string, timestampMs: number) =>
+        JSON.parse(
+            msgLine({
+                messageID,
+                conversationID: "history-copy-conv",
+                senderIsMe: true,
+                sender: "me",
+                text: "Same words again",
+                timestampMs,
+                status: "read",
+                statusRaw: "OUTGOING_DISPLAYED"
+            })
+        );
+    const page = [own("history-older", now - 60 * 60_000), own("history-copy", now)];
+    let eventCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventCalls += 1;
+            const ready = JSON.stringify({ kind: "ready", conversations: [conversation] });
+            return {
+                ok: true,
+                body: eventCalls === 1 ? fixtureStream([ready]) : pendingStream(opts?.signal)
+            } as unknown as Response;
+        }
+        return { ok: true, json: async () => ({ messages: page, providerEpoch: PROVIDER_EPOCH }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 10
+    });
+    try {
+        cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+        recordAppSend(cache, "history-copy-conv", "Same words again", "temp-history-copy", "64646464-6464-4646-8646-646464646464", 1);
+        listener.start();
+        await waitFor(() => cache.getCursor("history-copy-conv")?.backfilledComplete === true, 3_000);
+        assert.equal(cache.getOutboundAttempt("history-copy", "test-phone")?.tempGuid, "temp-history-copy");
+        assert.equal(cache.getOutboundAttempt("history-older", "test-phone"), undefined, "sent an hour before the send");
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

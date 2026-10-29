@@ -329,6 +329,15 @@ function refinesStoredCorrelation(stored: string, incoming: string): boolean {
 
 /** Tries before minting gives up; a 12-digit collision is already vanishingly rare. */
 const OUTBOUND_TMP_ID_MINT_TRIES = 3;
+/** How long after its hand-off to gator-rcs a send's record may still take Google's copy. */
+const SEND_RECORD_LINK_WINDOW_MS = 30 * 60_000;
+/**
+ * How long before a send's hand-off its copy's own timestamp (the phone's clock) may be: enough for
+ * a small clock difference, never enough for an old identical message read from history.
+ */
+const SEND_RECORD_COPY_LEAD_MS = 5 * 60_000;
+/** The statuses one of our sends can have; gator-rcs reports every tombstone as `received`. */
+const LINKABLE_COPY_STATUSES: ReadonlySet<string> = new Set(["sending", "sent", "delivered", "read", "failed"]);
 
 /**
  * The send-link columns of a new rcs_outbound_tmp_ids row (see RcsCacheStore.mintOutboundTmpId): a
@@ -967,9 +976,13 @@ export class RcsCacheStore {
             const senderIsMe =
                 msg.senderIsMe ||
                 (existing?.senderIsMeStorageClass === "integer" && booleanFromSqliteFlag(existing.senderIsMe) === true);
-            const incomingWire = senderIsMe
+            let incomingWire = senderIsMe
                 ? this.resolveOutboundTmpId(msg.tmpID, msg.conversationID, msg.providerEpoch)
                 : undefined;
+            // Google does not return our tmpID on the frames bbd sees, so the first frame of our own
+            // message without one may be Google's copy of a recorded send. Any other tmpID was made
+            // elsewhere, and a message already stored is never linked again.
+            if (senderIsMe && existing == null && !msg.tmpID) incomingWire = this.#claimSendRecord(msg);
             const incomingCorrelation =
                 incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
             const incomingPhoneId =
@@ -1165,17 +1178,95 @@ export class RcsCacheStore {
     }
 
     /**
+     * The attempt envelope of the recorded send (see mintOutboundTmpId) that a frame is Google's copy
+     * of, taken so no other frame can have it. Google does not return our tmpID, so the copy is
+     * matched by what was sent. The caller passes only the first frame of our own message, without a
+     * tmpID. The frame must also have a status a send has (gator-rcs reports a tombstone as
+     * `received`), name the paired phone and the pairing the cache is bound to, list at most one
+     * file and have a real timestamp. The record must be of that pairing and conversation, have the
+     * same fingerprint of the tidied text, be open, and have been handed to gator-rcs at most 30
+     * minutes ago by the server's clock and at most 5 minutes after the frame's own time, so an old
+     * identical message read from history never takes a new send. A text's record fits only a frame
+     * without a file; a file's fits a frame without one yet (a large picture's file comes later) or
+     * with one of the same broad kind. Sizes never count. Of several, the one handed over first wins,
+     * because Google returns copies in the order it got the sends.
+     *
+     * Runs inside the message write's transaction, in a savepoint of its own, so the claim is kept
+     * only with the message. Fail-soft like resolveOutboundTmpId: when the claim fails the frame is
+     * stored unlinked, as before; a failure that ended the whole transaction is rethrown.
+     */
+    #claimSendRecord(msg: RcsSidecarMessage): string | undefined {
+        const attachments = msg.attachments ?? [];
+        if (
+            !LINKABLE_COPY_STATUSES.has(msg.status) ||
+            !isBoundedRcsPhoneId(msg.phoneID) ||
+            msg.phoneID.length === 0 ||
+            !isRcsProviderEpoch(msg.providerEpoch) ||
+            attachments.length > 1 ||
+            !(msg.timestampMs > 0)
+        ) {
+            return undefined;
+        }
+        const phoneId = msg.phoneID;
+        const providerEpoch = msg.providerEpoch;
+        try {
+            const handedFrom = this.#retentionNow() - SEND_RECORD_LINK_WINDOW_MS;
+            const handedUntil = msg.timestampMs + SEND_RECORD_COPY_LEAD_MS;
+            // A message from history, older than any open record could fit, needs no lookup.
+            if (handedUntil < handedFrom) return undefined;
+            return this.#sqlite.transaction((): string | undefined => {
+                const boundEpoch = this.#sqlite
+                    .prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'")
+                    .pluck()
+                    .get();
+                const boundPhone = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").pluck().get();
+                if (boundEpoch !== providerEpoch || boundPhone !== phoneId) return undefined;
+                const record = this.#sqlite
+                    .prepare(
+                        `SELECT tmp_id AS tmpId, correlation FROM rcs_outbound_tmp_ids
+                         WHERE provider_epoch = @epoch AND conv_id = @conv AND content_key = @key
+                           AND link_state = 'open' AND typeof(handed_at_ms) = 'integer'
+                           AND handed_at_ms >= @handedFrom AND handed_at_ms <= @handedUntil
+                           AND (@kind IS NULL OR media_kind = @kind)
+                         ORDER BY handed_at_ms, rowid
+                         LIMIT 1`
+                    )
+                    .get({
+                        epoch: providerEpoch,
+                        conv: msg.conversationID,
+                        key: rcsContentKey(msg.text),
+                        handedFrom,
+                        handedUntil,
+                        kind: attachments[0] ? rcsMediaKind(attachments[0].mimeType) : null
+                    }) as { tmpId: unknown; correlation: unknown } | undefined;
+                if (typeof record?.correlation !== "string") return undefined;
+                const claimed = this.#sqlite
+                    .prepare(
+                        "UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ? AND link_state = 'open'"
+                    )
+                    .run(record.tmpId).changes;
+                return claimed === 1 ? record.correlation : undefined;
+            })();
+        } catch (error) {
+            // Only this savepoint rolled back: the frame is stored unlinked. A failure that ended
+            // the whole transaction must reach the caller.
+            if (!this.#sqlite.inTransaction) throw error;
+            return undefined;
+        }
+    }
+
+    /**
      * Mint a short Google-shaped tmpID for one outbound send and keep the attempt envelope it stands
      * for, bound to this pairing and conversation. Returns undefined (send the envelope itself)
      * when the cache is not bound to `providerEpoch`, the input is not an attempt envelope (one that
      * names an attempt id), or the write fails.
      *
      * The row is also the send's record for linking Google's copy of the message, which never
-     * carries our tmpID: a fingerprint of `content`'s text and, for a file, its broad kind. A text is
-     * minted immediately before it is handed to gator-rcs, so its record opens at once. A file is
-     * minted before its bytes are read, so its record stays pending until openOutboundSendRecord.
-     * Without `content` the row is written as Gator 2.0.36 wrote it: no state, never linked by
-     * content.
+     * carries our tmpID (see #claimSendRecord): a fingerprint of `content`'s text and, for a file,
+     * its broad kind. A text is minted immediately before it is handed to gator-rcs, so its record
+     * opens at once. A file is minted before its bytes are read, so its record stays pending until
+     * openOutboundSendRecord. Without `content` the row is written as Gator 2.0.36 wrote it: no
+     * state, never linked by content.
      */
     mintOutboundTmpId(
         input: { providerEpoch: string; conversationId: string; correlation: string; content?: RcsSendContent },
