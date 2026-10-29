@@ -10,6 +10,7 @@ import { EventBus } from "../src/core/bus";
 import { createConsoleLogger } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
 import { serializeMessage } from "../src/serialize/messageSerializer";
+import { wireMessageFanout } from "../src/serialize/messageFanout";
 
 const silent = createConsoleLogger("test", { level: "fatal" });
 const NOW = Date.UTC(2026, 9, 28, 12, 0, 0);
@@ -69,9 +70,11 @@ function listenerFor(db: Database.Database, store: CursorStore = new MemoryCurso
     const bus = new EventBus<DomainEvents>();
     const news: Record<string, unknown>[] = [];
     const updates: Record<string, unknown>[] = [];
+    const reads: DomainEvents["chat-read-status-changed"][] = [];
     bus.on("new-message", row => news.push(row));
     bus.on("updated-message", row => updates.push(row));
-    return { listener: new IMessageListener(reader, store, bus, silent), news, updates, store };
+    bus.on("chat-read-status-changed", payload => reads.push(payload));
+    return { listener: new IMessageListener(reader, store, bus, silent), news, updates, reads, store };
 }
 
 test("the serializer emits a non-zero chat.db error and omits zero or absent", () => {
@@ -131,4 +134,66 @@ test("delivered, incoming, and old messages are not watched for a send failure",
     db.prepare("UPDATE message SET error = 22").run();
     await listener.poll();
     assert.deepEqual(updates, []);
+});
+
+test("a message read on another device emits chat-read-status-changed for its chat", async () => {
+    const db = chatDb();
+    const { listener, reads, updates } = listenerFor(db);
+    await listener.init();
+    insert(db, { guid: "in-1", chat: 1 });
+    insert(db, { guid: "in-2", chat: 2 });
+    await listener.poll();
+    assert.deepEqual(reads, []);
+
+    const readAt = unixMsToAppleNanos(NOW);
+    db.prepare("UPDATE message SET is_read = 1, date_read = ? WHERE guid = 'in-1'").run(readAt);
+    await listener.poll();
+    assert.equal(updates.length, 1);
+    assert.deepEqual(reads, [{ chatGuid: "iMessage;-;+15550001111", read: true }]);
+
+    await listener.poll();
+    assert.equal(reads.length, 1, "sent once");
+});
+
+test("no read event while the chat still has a newer unread incoming message", async () => {
+    const db = chatDb();
+    const { listener, reads } = listenerFor(db);
+    await listener.init();
+    insert(db, { guid: "in-1", chat: 1, minutesAgo: 2 });
+    insert(db, { guid: "in-2", chat: 1, minutesAgo: 1 });
+    await listener.poll();
+
+    db.prepare("UPDATE message SET is_read = 1, date_read = ? WHERE guid = 'in-1'").run(unixMsToAppleNanos(NOW));
+    await listener.poll();
+    assert.deepEqual(reads, []);
+
+    db.prepare("UPDATE message SET is_read = 1, date_read = ? WHERE guid = 'in-2'").run(
+        unixMsToAppleNanos(NOW + 1_000)
+    );
+    await listener.poll();
+    assert.deepEqual(reads, [{ chatGuid: "iMessage;-;+15550001111", read: true }]);
+});
+
+test("the fanout delivers chat-read-status-changed to the socket, webhook and push sinks", async () => {
+    const bus = new EventBus<DomainEvents>();
+    const emitted: [string, unknown][] = [];
+    const webhooks: [string, unknown][] = [];
+    const pushes: [string, unknown][] = [];
+    wireMessageFanout(bus, {
+        emit: (type, dto) => emitted.push([type, dto]),
+        webhook: (type, dto) => {
+            webhooks.push([type, dto]);
+        },
+        notify: (type, dto) => {
+            pushes.push([type, dto]);
+        }
+    });
+    bus.emit("chat-read-status-changed", { chatGuid: "iMessage;-;+15550001111", read: true });
+    await bus.drain({ timeoutMs: 1_000 });
+    const expected: [string, unknown][] = [
+        ["chat-read-status-changed", { chatGuid: "iMessage;-;+15550001111", read: true }]
+    ];
+    assert.deepEqual(emitted, expected);
+    assert.deepEqual(webhooks, expected);
+    assert.deepEqual(pushes, expected);
 });

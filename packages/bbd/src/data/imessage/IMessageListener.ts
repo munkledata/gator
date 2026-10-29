@@ -225,6 +225,7 @@ export class IMessageListener {
 
         let suppressed = 0;
         let emitted = 0;
+        const readRowIds: number[] = [];
         for (const row of rows) {
             // Apple "Send Later" (schema-gaps P2): a still-PENDING scheduled row was INSERTed with a
             // FUTURE date and hasn't sent — emitting it would surface/notify a message from the future.
@@ -243,6 +244,28 @@ export class IMessageListener {
             const isNew = asNumber(row["ROWID"]) > previous.lastRowId;
             this.#bus.emit(isNew ? "new-message" : "updated-message", row);
             emitted++;
+            // An incoming message whose read date moved past the old mark was read on the Mac or
+            // another Apple device; collect it so the phone can clear that chat's unread state.
+            if (
+                row["is_from_me"] === 0 &&
+                row["is_read"] === 1 &&
+                asNumber(row["date_read"]) > previous.maxDateRead &&
+                asNumber(row["ROWID"]) > 0
+            ) {
+                readRowIds.push(asNumber(row["ROWID"]));
+            }
+        }
+        // One `chat-read-status-changed` per chat that is now read through its newest incoming
+        // message. A failed lookup only loses this live hint: the app still gets the per-message
+        // updates above, and its next sync carries the read state.
+        if (readRowIds.length > 0) {
+            try {
+                for (const chatGuid of this.#reader.chatsReadThrough(readRowIds)) {
+                    this.#bus.emit("chat-read-status-changed", { chatGuid, read: true });
+                }
+            } catch (e) {
+                this.#logger.warn(`imessage poll read-status lookup failed; ${formatSafeErrorMetadata(e)}`);
+            }
         }
 
         // Deletion detection, same tick. Ordered AFTER the message EMIT so a deletion-read failure
