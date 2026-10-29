@@ -426,7 +426,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         path: "/api/v1/message/attachments/upload",
         summary: "Send several files as one iMessage (FP-006)",
         description:
-            "Answers 503 imessage_restored_send_unavailable, before reading or staging any file, unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 100 MiB per file, 200 MiB per message, txt/csv at most 1 MiB of valid UTF-8. The chat must be an existing iMessage chat in chat.db. A tempGuid replay returns the first acknowledgement without sending again. RCS is not supported here.",
+            "Answers 503 imessage_restored_send_unavailable, before reading or staging any file, unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 100 MiB per file, 200 MiB per message, txt/csv at most 1 MiB of valid UTF-8. The chat is checked when the first file starts, before any bytes are staged: a target that is not an iMessage chat address (RCS or SMS, for example) or is not an existing iMessage chat in chat.db is a 400, and a group without its switch is a 503; it is checked again before dispatch. Retrying the same tempGuid with the same files replays a recorded acknowledgement without sending again; after an unknown outcome the retry answers 500 idempotency_outcome_unknown and is not sent.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         requestBody: {
@@ -496,7 +496,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             ),
             standardJsonError(
                 503,
-                "The FP-006 attachment switch is off or the helper is disconnected (imessage_restored_send_unavailable), or upload capacity or staging is temporarily unavailable."
+                "imessage_restored_send_unavailable: the attachment switch is off (refused before any staging or upload slot), a group's switch is off, or the helper is disconnected; or upload capacity or staging is temporarily unavailable."
             )
         ]
     },

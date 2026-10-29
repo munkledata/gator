@@ -167,6 +167,22 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
     const attachments = (): NonNullable<MessageSender["restored"]>["attachments"] => deps.sender.restored?.attachments;
 
     // A literal path, so the OpenAPI route inventory (test/openapi.test.ts) can see this mount.
+    /** The exact chat, switch and chat.db proof; undefined when the chat may receive these files. */
+    const admitChat = (chatGuid: string): UploadHttpResponse | undefined => {
+        const kind = restoredChatKind(chatGuid);
+        if (kind === undefined) return typedErrorResponse(new IMessageRestoredSendInvalidTargetError());
+        if (deps.sender.restored?.attachments?.canSend(chatGuid) !== true) return unavailableResponse();
+        let row: Record<string, unknown> | undefined;
+        try {
+            row = deps.chatReader.getChatByGuid(chatGuid);
+        } catch {
+            return unavailableResponse();
+        }
+        return isExactIMessageChat(row, chatGuid, kind)
+            ? undefined
+            : typedErrorResponse(new IMessageRestoredSendInvalidTargetError());
+    };
+
     app.post("/api/v1/message/attachments/upload", async (request, reply) => {
         const requestAuth = await authenticateFastifyRequest(request, deps.auth);
         if (rejectFastifyAuth(reply, requestAuth)) return reply;
@@ -177,8 +193,13 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                 .send(failure(400, ResponseMessage.BAD_REQUEST, { message: "expected multipart/form-data" }));
         }
         // The whole route is off unless the v2 switch is on; nothing is read or staged.
+        // Off means off: refuse before the staging folder, an upload slot or the staging sweep.
         const sender = attachments();
-        if (!sender || !deps.idempotency) {
+        if (
+            !sender ||
+            !deps.idempotency ||
+            deps.sender.restored?.gate.isEnabled("supports_imessage_attachments_v2") !== true
+        ) {
             const off = unavailableResponse();
             return reply.header("Connection", "close").status(off.statusCode).send(off.body);
         }
@@ -315,11 +336,14 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                                 "chatGuid must be provided before the first file"
                             );
                         }
-                        // Admit the transport before staging any bytes.
-                        if (!sender.canSend(chatGuid)) {
-                            part.file.resume();
-                            response = { ...unavailableResponse(), closeConnection: true };
-                            break;
+                        // Admit the transport and prove the chat before staging any bytes.
+                        if (staged.length === 0) {
+                            const refusal = admitChat(chatGuid);
+                            if (refusal) {
+                                part.file.resume();
+                                response = { ...refusal, closeConnection: true };
+                                break;
+                            }
                         }
                         const fileName = safeUploadFilename(part.filename, "");
                         if (restoredAttachmentKindForName(fileName) === undefined) {

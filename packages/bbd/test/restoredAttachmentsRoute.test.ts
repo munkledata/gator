@@ -68,7 +68,11 @@ async function build(
     reply: (request: TransportRequest) => TransportResponse = request => ({
         identifier: "new-message-guid",
         extra: { chatGuid: (request.data as { chatGuid: string }).chatGuid }
-    })
+    }),
+    options: {
+        uploadGate?: UploadConcurrencyGate;
+        service?: (guid: string) => string;
+    } = {}
 ): Promise<{ app: FastifyInstance; transport: FakeTransport; stagingDir: string }> {
     const stagingDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fp006-route-")));
     const transport = new FakeTransport(reply);
@@ -91,12 +95,16 @@ async function build(
     mountRestoredAttachmentsRoute(app, {
         sender,
         chatReader: {
-            getChatByGuid: guid => ({ guid, service_name: "iMessage", style: guid.includes(";+;") ? 43 : 45 })
+            getChatByGuid: guid => ({
+                guid,
+                service_name: options.service?.(guid) ?? "iMessage",
+                style: guid.includes(";+;") ? 43 : 45
+            })
         },
         idempotency: new IdempotencyCache<SendResult>(),
         auth: { password: "pw" },
         logger,
-        uploadGate: new UploadConcurrencyGate(),
+        uploadGate: options.uploadGate ?? new UploadConcurrencyGate(),
         imessageStagingDir: stagingDir
     });
     await app.ready();
@@ -280,5 +288,62 @@ test("a helper refusal is not-sent and removes staging; an unknown outcome keeps
     } finally {
         await unknown.app.close();
         fs.rmSync(unknown.stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("while switched off the upload takes no upload slot and runs no staging sweep", async () => {
+    const uploadGate = new UploadConcurrencyGate();
+    let slots = 0;
+    const acquire = uploadGate.tryAcquire.bind(uploadGate);
+    uploadGate.tryAcquire = async directory => {
+        slots += 1;
+        return await acquire(directory);
+    };
+    const { app, transport, stagingDir } = await build(DISABLED_IMESSAGE_RESTORED_FEATURES, undefined, { uploadGate });
+    // An old leftover folder that a sweep would remove.
+    const leftover = path.join(stagingDir, "gator-upload-00000000-0000-4000-8000-000000000000");
+    fs.mkdirSync(leftover, { mode: 0o700 });
+    const old = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    fs.utimesSync(leftover, old, old);
+    try {
+        const response = await app.inject({
+            method: "POST",
+            url: RESTORED_ATTACHMENTS_UPLOAD_PATH,
+            headers,
+            payload: body({ chatGuid: DIRECT, tempGuid: "off" }, [{ name: "a.png", data: PNG }])
+        });
+        assert.equal(response.statusCode, 503);
+        assert.equal(response.json().error.type, "imessage_restored_send_unavailable");
+        assert.equal(slots, 0, "no upload slot was taken");
+        assert.equal(fs.existsSync(leftover), true, "no staging sweep ran");
+        assert.equal(transport.requests.length, 0);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("the chat is proven when the first file starts, before any bytes are staged", async () => {
+    const { app, transport, stagingDir } = await build(
+        gate("supports_imessage_attachments_v2", "supports_imessage_group_attachment_upload"),
+        undefined,
+        { service: guid => (guid === "any;+;sms-group" ? "SMS" : "iMessage") }
+    );
+    try {
+        for (const chatGuid of ["any;+;sms-group", "RCS;-;conversation", "SMS;-;+15551234567"]) {
+            const response = await app.inject({
+                method: "POST",
+                url: RESTORED_ATTACHMENTS_UPLOAD_PATH,
+                headers,
+                payload: body({ chatGuid, tempGuid: `chat-${chatGuid}` }, [{ name: "a.png", data: PNG }])
+            });
+            assert.equal(response.statusCode, 400, chatGuid);
+            assert.equal(response.json().error.type, "imessage_restored_send_invalid_target", chatGuid);
+        }
+        assert.deepEqual(stagedFolders(stagingDir), [], "nothing was staged for a refused chat");
+        assert.equal(transport.requests.length, 0);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });

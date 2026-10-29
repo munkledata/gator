@@ -51,6 +51,24 @@ export function tapbackFeaturesFor(input: {
     return features;
 }
 
+/** The exact FP-006 tapback input rules (shape aside), shared by the route and the sender. */
+export function isValidTapbackInput(input: {
+    chatGuid: unknown;
+    messageGuid: unknown;
+    partIndex?: unknown;
+    reactionType: unknown;
+    emoji?: unknown;
+}): boolean {
+    if (typeof input.reactionType !== "string") return false;
+    const emoji = isEmojiType(input.reactionType);
+    return (
+        restoredChatKind(input.chatGuid) !== undefined &&
+        isBoundedHelperString(input.messageGuid) &&
+        isValidRestoredPartIndex(input.partIndex ?? 0) &&
+        (emoji ? isSingleTapbackEmoji(input.emoji) : isClassicType(input.reactionType) && input.emoji === undefined)
+    );
+}
+
 export interface IMessageTapbackSender {
     /** True when every switch this request needs is on (and it needs at least one). */
     canSend(input: { chatGuid: string; reactionType: string; partIndex?: number }): boolean;
@@ -83,16 +101,7 @@ export class HelperIMessageTapbackSender implements IMessageTapbackSender {
                 (emoji
                     ? "chatGuid,emoji,messageGuid,partIndex,reactionType"
                     : "chatGuid,messageGuid,partIndex,reactionType");
-        if (
-            !validShape ||
-            restoredChatKind(input.chatGuid) === undefined ||
-            !isBoundedHelperString(input.messageGuid) ||
-            !isValidRestoredPartIndex(input.partIndex) ||
-            typeof input.reactionType !== "string" ||
-            !(emoji
-                ? isSingleTapbackEmoji(input.emoji)
-                : isClassicType(input.reactionType) && input.emoji === undefined)
-        ) {
+        if (!validShape || !isValidRestoredPartIndex(input.partIndex) || !isValidTapbackInput(input)) {
             throw new PrivateApiTransportError("not_dispatched", "iMessage tapback input is invalid");
         }
         if (!this.canSend(input) || !this.#transport.isConnected()) {

@@ -63,6 +63,11 @@ export interface IMessageRestoredFeatureGateOptions {
     helperConnected: () => boolean;
     /** Test seam only; production uses {@link FP006_MESSAGES_HELPER_SHA256S}. */
     admittedSha256s?: ReadonlySet<string>;
+    /**
+     * Called at most once, the first time the owner setting is seen on while an admitted helper is
+     * not a listed FP-006 build (for example a digest left out of the list). It names no digest.
+     */
+    onOwnerEnabledForUnlistedBuild?: () => void;
 }
 
 export function createIMessageRestoredFeatureGate(
@@ -81,7 +86,26 @@ export function createIMessageRestoredFeatureGate(
         }
     };
     // Each of the three guards alone keeps everything off (test/restoredGateProof.test.ts).
-    const open = (): boolean => newBuild && safe(options.ownerEnabled) && safe(options.helperConnected);
+    let warnedUnlistedBuild = false;
+    const open = (): boolean => {
+        if (!newBuild) {
+            if (
+                !warnedUnlistedBuild &&
+                typeof options.helperSha256 === "string" &&
+                options.onOwnerEnabledForUnlistedBuild !== undefined &&
+                safe(options.ownerEnabled)
+            ) {
+                warnedUnlistedBuild = true;
+                try {
+                    options.onOwnerEnabledForUnlistedBuild();
+                } catch {
+                    // A diagnostic must never open or break the gate.
+                }
+            }
+            return false;
+        }
+        return safe(options.ownerEnabled) && safe(options.helperConnected);
+    };
     return {
         acceptsAnyGroupPrefix: open,
         isEnabled: (feature: IMessageRestoredFeature) =>

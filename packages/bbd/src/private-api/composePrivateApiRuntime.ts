@@ -601,7 +601,17 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         helperSha256: artifactAvailable ? verifiedMessagesCandidate?.sha256 : undefined,
         ownerEnabled: () => options.imessageRestoredFeaturesEnabled?.() === true,
         helperConnected: () => availabilityTransport.isConnected(),
-        ...(options.fp006HelperSha256s ? { admittedSha256s: options.fp006HelperSha256s } : {})
+        ...(options.fp006HelperSha256s ? { admittedSha256s: options.fp006HelperSha256s } : {}),
+        onOwnerEnabledForUnlistedBuild: () => {
+            try {
+                options.logger.warn(
+                    "restored iMessage features are switched on, but the running Messages helper is not a listed " +
+                        "FP-006 build, so they stay off; add its digest to FP006_MESSAGES_HELPER_SHA256S once it is pinned"
+                );
+            } catch {
+                // Diagnostics are best-effort.
+            }
+        }
     });
     const acceptsAnyGroupPrefix = (): boolean => imessageRestoredFeatures.acceptsAnyGroupPrefix();
     const imessageAvailability = new HelperIMessageAvailabilityReader(availabilityTransport);

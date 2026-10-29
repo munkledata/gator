@@ -19,6 +19,7 @@ import { HelperIMessageGroupReadStateSender } from "../src/private-api/IMessageG
 import { HelperIMessageGroupEditSender } from "../src/private-api/IMessageGroupEditSender";
 import { HelperIMessageGroupEffectSender } from "../src/private-api/IMessageGroupEffectSender";
 import { HelperIMessageSubjectSender } from "../src/private-api/IMessageSubjectSender";
+import { HelperIMessagePartReplySender } from "../src/private-api/IMessagePartReplySender";
 import { HelperIMessageGroupPhotoSender } from "../src/private-api/IMessageGroupPhotoSender";
 import { HelperIMessageGroupRenameSender } from "../src/private-api/IMessageGroupRenameSender";
 import {
@@ -51,7 +52,7 @@ class FakeTransport implements PrivateApiTransport {
 
 const allOn: IMessageRestoredFeatureGate = { acceptsAnyGroupPrefix: () => true, isEnabled: () => true };
 
-function fixture(restoredGate: IMessageRestoredFeatureGate) {
+function fixture(restoredGate: IMessageRestoredFeatureGate, targetInChat = true) {
     const transport = new FakeTransport(request => {
         const data = request.data as { chatGuid: string; messageGuid?: string };
         if (request.action === "edit-narrow-group-message" || request.action === "edit-narrow-message") {
@@ -70,7 +71,8 @@ function fixture(restoredGate: IMessageRestoredFeatureGate) {
         groupEdit: new HelperIMessageGroupEditSender(transport, restoredGate),
         groupEffect: new HelperIMessageGroupEffectSender(transport, restoredGate),
         groupReadState: new HelperIMessageGroupReadStateSender(transport, restoredGate),
-        subject: new HelperIMessageSubjectSender(transport, restoredGate)
+        subject: new HelperIMessageSubjectSender(transport, restoredGate),
+        partReply: new HelperIMessagePartReplySender(transport, restoredGate)
     };
     const sender = new MessageSender(
         transport,
@@ -96,7 +98,7 @@ function fixture(restoredGate: IMessageRestoredFeatureGate) {
         getParticipants: () => new Map<number, Record<string, unknown>[]>(),
         isMessageEligibleForEdit: (_chat: string, _message: string, _now: number, kind?: "direct" | "group") =>
             kind === undefined || kind === "direct" || kind === "group",
-        hasMessageInChat: () => true
+        hasMessageInChat: () => targetInChat
     };
     const operations = buildActionOperations({
         sender,
@@ -230,4 +232,45 @@ test("subject sends use their own command only while the subject switch is on", 
         off.transport.requests.some(request => request.action === "send-narrow-subject-message"),
         false
     );
+});
+
+test("FP-006 tapback and part-reply input refusals are 400s, and tapbacks prove the chat and target in chat.db", async () => {
+    const on = fixture(allOn);
+    const twoEmoji = await on.run("send-reaction", {
+        chatGuid: GROUP,
+        messageGuid: TARGET,
+        reactionType: "emoji",
+        reactionEmoji: "🎉🎉",
+        partIndex: 0
+    });
+    assert.equal(twoEmoji.status, 400);
+    assert.equal(twoEmoji.error?.type, "validation");
+    const tooFarPart = await on.run("send-reaction", {
+        chatGuid: GROUP,
+        messageGuid: TARGET,
+        reactionType: "love",
+        partIndex: 64
+    });
+    assert.equal(tooFarPart.status, 400);
+    const controlText = await on.run("send-message", {
+        chatGuid: GROUP,
+        text: "bad\u0007bell",
+        selectedMessageGuid: TARGET,
+        partIndex: 1,
+        tempGuid: "pr-bad"
+    });
+    assert.equal(controlText.status, 400);
+    assert.equal(controlText.error?.type, "validation");
+    assert.deepEqual(on.transport.requests, [], "invalid input never reaches the helper");
+
+    const notInChat = fixture(allOn, false);
+    const foreign = await notInChat.run("send-reaction", {
+        chatGuid: GROUP,
+        messageGuid: TARGET,
+        reactionType: "love",
+        partIndex: 0
+    });
+    assert.equal(foreign.status, 400);
+    assert.equal(foreign.error?.type, "imessage_restored_send_invalid_target");
+    assert.deepEqual(notInChat.transport.requests, [], "a target outside the chat is never sent");
 });

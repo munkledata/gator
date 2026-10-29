@@ -18,8 +18,10 @@ import { IMessageNewChatInputSchema } from "../../private-api/IMessageNewChatCre
 import {
     IMessageRestoredSendInvalidTargetError,
     IMessageRestoredSendUnavailableError,
+    isValidRestoredText,
     restoredChatKind
 } from "../../private-api/IMessageRestoredFeatures";
+import { isValidTapbackInput } from "../../private-api/IMessageTapbackSender";
 import {
     IMESSAGE_CONTACT_MAX_BYTES,
     IMESSAGE_CONTACT_REPLAY_TTL_MS,
@@ -182,6 +184,15 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     }
                     // FP-006: part-N (and group) replies only while their switches are on.
                     const restoredReply = deps.sender.restored?.partReply?.canSend(input) === true;
+                    if (restoredReply && !isValidRestoredText(input.text)) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["text"],
+                            message:
+                                "group and part replies need nonblank text up to 64 KiB without control characters other than tab and newline"
+                        });
+                        return;
+                    }
                     if (input.partIndex !== 0 && !restoredReply) {
                         context.addIssue({
                             code: z.ZodIssueCode.custom,
@@ -843,7 +854,8 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                         isRcsChatGuid(v.chatGuid) ||
                         // FP-006: group, emoji and part-N tapbacks, only while every switch the request
                         // needs is on (a listed helper build plus the owner setting).
-                        deps.sender.restored?.tapback?.canSend(v) === true ||
+                        (deps.sender.restored?.tapback?.canSend(v) === true &&
+                            isValidTapbackInput({ ...v, emoji: v.reactionEmoji })) ||
                         (/^(?:iMessage|any);-;.+$/.test(v.chatGuid) &&
                             !Array.from(v.chatGuid).some(
                                 character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127
@@ -857,7 +869,10 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     }
                 ),
             outputSchema: SendResultSchema,
-            errors: actionOperationErrors("send-reaction", [UNSUPPORTED_RCS_REACTION_ERROR]),
+            errors: actionOperationErrors("send-reaction", [
+                UNSUPPORTED_RCS_REACTION_ERROR,
+                ...IMESSAGE_RESTORED_SEND_ERRORS
+            ]),
             examples: [
                 {
                     name: "sent-rcs-reaction",
@@ -871,6 +886,22 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
             ],
             summary: "Send an RCS reaction or a separately gated classic iMessage tapback on exact part zero",
             handler: async (_ctx, input) => {
+                // FP-006 tapbacks: chat.db must prove the exact iMessage chat (group or one-to-one) and
+                // that the target message belongs to it before the command is dispatched.
+                if (!isRcsChatGuid(input.chatGuid) && deps.sender.restored?.tapback?.canSend(input) === true) {
+                    const kind = restoredChatKind(input.chatGuid);
+                    let row: Record<string, unknown> | undefined;
+                    let targetInChat: boolean;
+                    try {
+                        row = deps.chatReader.getChatByGuid(input.chatGuid);
+                        targetInChat = deps.chatReader.hasMessageInChat?.(input.chatGuid, input.messageGuid) === true;
+                    } catch {
+                        throw new IMessageRestoredSendUnavailableError();
+                    }
+                    if (kind === undefined || !isExactIMessageChat(row, input.chatGuid, kind) || !targetInChat) {
+                        throw new IMessageRestoredSendInvalidTargetError();
+                    }
+                }
                 return requirePerformedMessagingReaction(
                     await messagingGateway.sendReaction({
                         chatGuid: input.chatGuid,
