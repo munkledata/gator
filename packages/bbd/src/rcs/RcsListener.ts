@@ -25,7 +25,7 @@ import {
     rcsMessageGuid,
     rcsHandle
 } from "./rcsMapping";
-import { diffReactions, emojiToAssociatedType, emojiToTapback } from "./rcsReactions";
+import { diffReactions, inboundRcsReaction } from "./rcsReactions";
 import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 
 /** The subset of {@link RcsSidecarService} the listener needs (narrow, so it's fakeable in tests). */
@@ -1341,9 +1341,9 @@ export class RcsListener implements Service {
     #emitReaction(msg: RcsSidecarMessage, chat: ChatV1, reaction: RcsSidecarReaction, isRemoval: boolean): void {
         if (!isRcsProviderEpoch(msg.providerEpoch)) return;
         const isFromMe = reaction.sender === "me";
-        const baseType = emojiToTapback(reaction.emoji);
+        const inbound = inboundRcsReaction(reaction.emoji, isRemoval);
         const senderKey = isFromMe ? "me" : reaction.sender.replace(/[^A-Za-z0-9]/g, "") || "peer";
-        const reactionId = `reaction-${msg.messageID}-${senderKey}-${baseType}`;
+        const reactionId = `reaction-${msg.messageID}-${senderKey}-${inbound.idKey}`;
         const base = mapRcsMessageToMessageV1(
             {
                 messageID: reactionId,
@@ -1365,7 +1365,8 @@ export class RcsListener implements Service {
         const dto: Record<string, unknown> = {
             ...base,
             associatedMessageGuid: rcsMessageGuid(msg.messageID, msg.providerEpoch),
-            associatedMessageType: emojiToAssociatedType(reaction.emoji, isRemoval),
+            associatedMessageType: inbound.associatedMessageType,
+            ...(inbound.associatedMessageEmoji ? { associatedMessageEmoji: inbound.associatedMessageEmoji } : {}),
             handle: isFromMe ? null : rcsHandle(reaction.sender),
             chatGuid: chat.guid
         };

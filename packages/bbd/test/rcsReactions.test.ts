@@ -5,6 +5,7 @@ import {
     UNKNOWN_EMOJI_FALLBACK,
     emojiToTapback,
     emojiToAssociatedType,
+    inboundRcsReaction,
     resolveOutboundReaction,
     diffReactions,
     normalizeEmoji
@@ -81,4 +82,20 @@ test("diff: first sight (empty prev) treats all reactions as added; empty next r
     const snap = [{ sender: "+1555", emoji: "❤️" }];
     assert.deepEqual(diffReactions([], snap), { added: snap, removed: [] });
     assert.deepEqual(diffReactions(snap, []), { added: [], removed: snap });
+});
+
+test("inboundRcsReaction keeps classic ids and passes any other emoji through with its glyph", () => {
+    assert.deepEqual(inboundRcsReaction("❤️", false), { idKey: "love", associatedMessageType: "love" });
+    assert.deepEqual(inboundRcsReaction("👍🏽", true), { idKey: "like", associatedMessageType: "-like" });
+    assert.deepEqual(inboundRcsReaction("🦄", false), {
+        idKey: "emoji-1f984",
+        associatedMessageType: "emoji",
+        associatedMessageEmoji: "🦄"
+    });
+    // A skin tone or VS16 doesn't change the id, so a removal finds the same reaction.
+    assert.equal(inboundRcsReaction("👋🏽", true).idKey, inboundRcsReaction("👋", false).idKey);
+    assert.equal(inboundRcsReaction("👋🏽", true).associatedMessageType, "-emoji");
+    // Empty or absurdly long glyphs keep the old fallback.
+    assert.deepEqual(inboundRcsReaction("", false), { idKey: "like", associatedMessageType: "like" });
+    assert.equal(inboundRcsReaction("🦄".repeat(20), false).associatedMessageType, "like");
 });
