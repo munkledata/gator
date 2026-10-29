@@ -844,10 +844,10 @@ no access log, so there was no way to tell whether anyone hit the exposed dashbo
 (10 MB per file, 10 files kept, 90 days). Caddy's own operational log stays in
 `~/caddy/logs/caddy.err.log` (access requests are excluded from it).
 
-**Read it:**
+**Read it** (the first command follows the log live; Ctrl-C stops it):
 
 ```bash
-tail -f ~/caddy/logs/access.log                       # live
+tail -f ~/caddy/logs/access.log
 ```
 
 ```bash
@@ -1003,13 +1003,14 @@ listeners, and invalidates outstanding short-lived download grants. Scoped devic
 sessions use independent credentials and are not disconnected by a shared-password rotation; review
 and revoke those credentials separately when the incident scope requires it.
 
-**Then verify the old one is actually dead:**
+**Then verify the old one is actually dead.** The first command must print `old: 401` and the second
+`new: 200`:
 
 ```bash
 curl -s -o /dev/null -w "old: %{http_code}\n" -H "Authorization: Bearer <OLD>" \
-  https://gator.munkledata.com/api/v1/server/info    # want 401
+  https://gator.munkledata.com/api/v1/server/info
 curl -s -o /dev/null -w "new: %{http_code}\n" -H "Authorization: Bearer <NEW>" \
-  https://gator.munkledata.com/api/v1/server/info    # want 200
+  https://gator.munkledata.com/api/v1/server/info
 ```
 
 Use the `Authorization` header for these checks, never `?password=` — Caddy redacts the header but
@@ -1062,9 +1063,9 @@ p=os.path.expanduser(\"~/Library/Application Support/gator-server/config.db\")
 rows=dict(sqlite3.connect(\"file:%s?mode=ro\"%p,uri=True).execute(\"select key,value from config\"))
 print(sorted(json.loads(rows.get(\"secrets\",\"{}\"))))"'
 
-# there must be NO plaintext key on disk
+# there must be NO plaintext key on disk: the count must be 0
 ssh bubbles@100.88.163.43 'cd ~/Library/Application\ Support/gator-server; \
-  cat config.db config.db-wal config.db-shm | strings | grep -c "BEGIN PRIVATE KEY"'   # want 0
+  cat config.db config.db-wal config.db-shm | strings | grep -c "BEGIN PRIVATE KEY"'
 ```
 
 **If you ever see a non-zero count**, the plaintext is lingering in stale pages. Purge it with the
@@ -1105,13 +1106,14 @@ open /Applications/Gator.app
 ## Caddy reload cheatsheet
 
 Caddy's TLS uses a Cloudflare token from `~/caddy/.env`, so you must load that env before
-validating/reloading or TLS provisioning fails:
+validating/reloading or TLS provisioning fails. Validate before applying; the reload is graceful, so
+no connections are dropped:
 
 ```bash
 set -a; . ~/caddy/.env; set +a
 CADDY=~/caddy/caddy_darwin_arm64_custom
-"$CADDY" validate --config ~/caddy/caddyfile.json    # check before applying
-"$CADDY" reload   --config ~/caddy/caddyfile.json    # graceful, no dropped connections
+"$CADDY" validate --config ~/caddy/caddyfile.json
+"$CADDY" reload --config ~/caddy/caddyfile.json
 ```
 
 Caddy runs under the `com.munkledata.caddy` LaunchAgent. The config is native JSON — edits with

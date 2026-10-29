@@ -223,8 +223,8 @@ NUL-containing text and Boolean values masquerading as numeric part zero. It rec
 membership, sets both thread fields, sends once, and reports uncertainty instead of permitting a
 blind retry when its fresh reply acknowledgement cannot be proved. On 2026-09-25, one live reply
 passed local packaged-Mac and physical-Samsung development-client acceptance with one send and no
-retry; the phone showed the quoted original and Delivered. The checkpoint alone does not activate a capability: the server gate,
-exact binary admission, and live helper connection must also pass. Developer-ID and Play-installed
+retry; the phone showed the quoted original and Delivered. The checkpoint alone does not activate a capability: exact binary
+admission and a live helper connection must also pass. Developer-ID and Play-installed
 release acceptance remain separate.
 
 The preceding checkpoint added the independently gated `send-narrow-location` command. It accepts only one
@@ -252,8 +252,8 @@ edit acceptance, but Unsend was rejected before dispatch. The later `c4741a5...`
 server-only correction passed narrow Unsend and cold-reopen acceptance, as recorded in the root
 post-remediation plan. The current `49514a1...` descendant retains those guards and needs its own
 matching ordinary-send/reopen/Unsend check. It also carries the independently gated
-`send-narrow-formatted-message` and `delete-narrow-whole-message` commands. Their source gates are
-enabled; the preceding artifact's formatted-sync and deletion checks passed, but those passes are not
+`send-narrow-formatted-message` and `delete-narrow-whole-message` commands. They are on for the exact
+admitted helper; the preceding artifact's formatted-sync and deletion checks passed, but those passes are not
 new-artifact live evidence. Package verification alone cannot satisfy live gates.
 Broad generic Messages mutations, general helper events, and FaceTime remain disabled.
 
@@ -261,5 +261,5 @@ The earlier source-only checkpoint, `e170955671645837ea6da13ead3e41d7fa485845`, 
 acknowledgements and remains retained in the complete
 `bluebubbles-helper-e170955671645837ea6da13ead3e41d7fa485845.bundle` (SHA-256
 `778f4676b1fdf44afa221b6e3bc3d71cab074047b2831d3140dec8e257946cd2`). Its source is now included
-in the current checkpoint; activation remains controlled by the separate server gate and live helper
+in the current checkpoint; activation remains controlled by exact binary admission and the live helper
 connection described above.
