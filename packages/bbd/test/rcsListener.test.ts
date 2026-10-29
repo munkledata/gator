@@ -4710,3 +4710,75 @@ test("RcsListener: sends that could not be recorded for linking get at most one 
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: a log write that fails on the unrecorded-send warning never costs the stream line it was checked on", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unrecorded-log-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    // A log sink that fails on the warning, as a closed log stream would.
+    const logger: Logger = {
+        ...capture.logger,
+        warn: (message, ...args) => {
+            if (message.startsWith("rcs: ")) throw new Error("log sink closed");
+            capture.logger.warn(message, ...args);
+        }
+    };
+    let clock = 0;
+    let push!: (line: string) => void;
+    const fedStream = (signal?: AbortSignal): ReadableStream<Uint8Array> =>
+        new ReadableStream<Uint8Array>({
+            start(controller) {
+                push = line => controller.enqueue(encoder.encode(line + "\n"));
+                signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+            }
+        });
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        const body = eventCalls === 1 ? fedStream(opts?.signal) : pendingStream(opts?.signal);
+        return { ok: true, body } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const emitted: string[] = [];
+    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: event => emitted.push(event), webhook: () => {} },
+        logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        now: () => clock
+    });
+    try {
+        listener.start();
+        // A send whose short tmp id cannot be kept, so it is not recorded either.
+        cache.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "conv1",
+                correlation: createRcsAttemptCorrelation("temp-unrecorded", "66666666-6666-4666-8666-666666666668", 1)
+                    .wireTmpId,
+                content: { text: "PRIVATE_RCS_MESSAGE_TEXT" }
+            },
+            () => "not-a-tmp-id"
+        );
+        assert.equal(cache.unrecordedSends, 1);
+        // The first line after the hour is checked for the warning, whose log write then fails.
+        clock = 61 * 60_000;
+        push(msgLine({ messageID: "in-after-hour", phoneID: "test-phone" }));
+        await waitFor(() => emitted.includes("new-message"));
+        assert.equal(cache.getMessage("in-after-hour")?.text, "hello", "the line was stored");
+        assert.deepEqual(emitted, ["new-message"], "and fanned out");
+        assert.equal(
+            capture.entries.some(entry => entry.message.startsWith("rcs-listener: stream frame failed")),
+            false,
+            "the line itself never failed"
+        );
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
