@@ -34,12 +34,21 @@ import { HelperIMessageAttachmentsSender } from "../src/private-api/IMessageAtta
 import { HelperIMessageSubjectSender } from "../src/private-api/IMessageSubjectSender";
 import { HelperIMessageReactionSender } from "../src/private-api/IMessageReactionSender";
 import { HelperIMessageReplySender } from "../src/private-api/IMessageReplySender";
+import { HelperIMessageContactSender } from "../src/private-api/IMessageContactSender";
+import { HelperIMessageLocationSender } from "../src/private-api/IMessageLocationSender";
 import { HelperIMessageReadStateSender } from "../src/private-api/IMessageReadStateSender";
 import { HelperIMessageEditSender } from "../src/private-api/IMessageEditSender";
 import { HelperIMessageUnsendSender } from "../src/private-api/IMessageUnsendSender";
 import { HelperIMessageEffectSender } from "../src/private-api/IMessageEffectSender";
 import { HelperIMessageGroupRenameSender } from "../src/private-api/IMessageGroupRenameSender";
 import { HelperIMessageMentionSender } from "../src/private-api/IMessageMentionSender";
+import { HelperIMessageGroupPhotoSender } from "../src/private-api/IMessageGroupPhotoSender";
+import { HelperIMessageGroupParticipantAdder } from "../src/private-api/IMessageGroupParticipantAdder";
+import { HelperIMessageGroupParticipantRemover } from "../src/private-api/IMessageGroupParticipantRemover";
+import { HelperIMessageGroupLeaver } from "../src/private-api/IMessageGroupLeaver";
+import { HelperIMessageRemoteDeleteSender } from "../src/private-api/IMessageRemoteDeleteSender";
+import { mountGroupIconRoute } from "../src/api/groupIconRoutes";
+import { DecodingGroupIconImageValidator } from "../src/api/groupIconImageValidator";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 
 /**
@@ -55,6 +64,10 @@ const DIRECT = "any;-;+15551234567";
 const TARGET = "11111111-2222-3333-4444-555555555555";
 const BOUNDARY = "----fp006-gate-boundary";
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+const ICON_PNG = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGUlEQVR4AQXBAQ0AAAzDIJbcv+UeRNJNwgM+/wYAjSzeDQAAAABJRU5ErkJggg==",
+    "base64"
+);
 
 type Scenario = "all-on" | "empty-digest-list" | "owner-off" | "helper-disconnected";
 
@@ -74,6 +87,23 @@ class KnobTransport implements PrivateApiTransport {
             return { identifier: data.chatGuid, extra: { displayName: (request.data as { newName: string }).newName } };
         }
         if (request.action === "send-narrow-mention") return { identifier: "new-message-guid" };
+        if (request.action === "set-narrow-group-photo")
+            return { identifier: data.chatGuid, extra: { operation: "set" } };
+        if (request.action === "remove-narrow-group-photo") {
+            return { identifier: data.chatGuid, extra: { operation: "remove" } };
+        }
+        if (request.action === "add-narrow-group-participant" || request.action === "remove-narrow-group-participant") {
+            const address = (request.data as { address: string }).address;
+            return {
+                identifier: data.chatGuid,
+                extra: { operation: request.action.startsWith("add") ? "add" : "remove", address }
+            };
+        }
+        if (request.action === "leave-narrow-group")
+            return { identifier: data.chatGuid, extra: { operation: "leave" } };
+        if (request.action === "delete-narrow-whole-message") {
+            return { identifier: data.messageGuid!, data: { deleted: true } };
+        }
         return { identifier: "new-message-guid", extra: { chatGuid: data.chatGuid } };
     }
     isConnected(): boolean {
@@ -83,19 +113,21 @@ class KnobTransport implements PrivateApiTransport {
     async stop(): Promise<void> {}
 }
 
-function scenarioGate(scenario: Scenario, transport: KnobTransport): IMessageRestoredFeatureGate {
+function scenarioGate(scenario: Scenario): IMessageRestoredFeatureGate {
     return createIMessageRestoredFeatureGate({
         helperSha256: DIGEST,
         ownerEnabled: () => scenario !== "owner-off",
-        helperConnected: () => transport.isConnected(),
+        // The socket below stays connected in every scenario, so in "helper-disconnected" only the
+        // gate's own connection guard can refuse: removing that guard makes this case fail.
+        helperConnected: () => scenario !== "helper-disconnected",
         // "empty-digest-list" uses the production list, which is empty until the owner pins a build.
         ...(scenario === "empty-digest-list" ? {} : { admittedSha256s: new Set([DIGEST]) })
     });
 }
 
 async function harness(scenario: Scenario) {
-    const transport = new KnobTransport(() => scenario !== "helper-disconnected");
-    const gate = scenarioGate(scenario, transport);
+    const transport = new KnobTransport(() => true);
+    const gate = scenarioGate(scenario);
     const stagingDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fp006-gate-")));
     const restored: IMessageRestoredSenders = {
         gate,
@@ -122,9 +154,9 @@ async function harness(scenario: Scenario) {
         undefined,
         new HelperIMessageReactionSender(transport),
         undefined,
-        undefined,
+        new HelperIMessageContactSender(transport, stagingDir),
         new HelperIMessageReplySender(transport),
-        undefined,
+        new HelperIMessageLocationSender(transport, stagingDir),
         restored
     );
     const idempotency = new IdempotencyCache<SendResult>({
@@ -143,7 +175,8 @@ async function harness(scenario: Scenario) {
                     1,
                     [
                         { id: "a@example.com", service: "iMessage" },
-                        { id: "b@example.com", service: "iMessage" }
+                        { id: "b@example.com", service: "iMessage" },
+                        { id: "d@example.com", service: "iMessage" }
                     ]
                 ]
             ]),
@@ -160,7 +193,28 @@ async function harness(scenario: Scenario) {
         imessageUnsend: new HelperIMessageUnsendSender(transport, true),
         imessageEffect: new HelperIMessageEffectSender(transport, true),
         imessageGroupRename: new HelperIMessageGroupRenameSender(transport, true, () => gate.acceptsAnyGroupPrefix()),
-        imessageMention: new HelperIMessageMentionSender(transport, true, () => gate.acceptsAnyGroupPrefix())
+        imessageMention: new HelperIMessageMentionSender(transport, true, () => gate.acceptsAnyGroupPrefix()),
+        imessageGroupPhoto: new HelperIMessageGroupPhotoSender(transport, true, () => gate.acceptsAnyGroupPrefix()),
+        imessageGroupParticipantAdd: new HelperIMessageGroupParticipantAdder(transport, true, () =>
+            gate.acceptsAnyGroupPrefix()
+        ),
+        imessageGroupParticipantRemove: new HelperIMessageGroupParticipantRemover(transport, true, () =>
+            gate.acceptsAnyGroupPrefix()
+        ),
+        imessageGroupLeave: new HelperIMessageGroupLeaver(transport, true, () => gate.acceptsAnyGroupPrefix()),
+        imessageRemoteDelete: new HelperIMessageRemoteDeleteSender(transport, true, () => gate.acceptsAnyGroupPrefix()),
+        imessageAvailability: { isConnected: () => true, check: async () => true },
+        imessageAccountStatus: {
+            isConnected: () => true,
+            read: async () => ({
+                appleId: null,
+                displayName: null,
+                activeAlias: null,
+                aliases: [],
+                vettedAliases: ["owner@example.com"],
+                loginStatusMessage: null
+            })
+        }
     } as Parameters<typeof buildActionOperations>[0]);
     const run = (name: string, input: Record<string, unknown>) =>
         executeOperation(
@@ -189,6 +243,18 @@ async function harness(scenario: Scenario) {
 
     const app = Fastify();
     app.register(fastifyMultipart, { throwFileSizeLimit: false });
+    const iconGate = new UploadConcurrencyGate();
+    mountGroupIconRoute(app, {
+        groupPhoto: new HelperIMessageGroupPhotoSender(transport, true, () => gate.acceptsAnyGroupPrefix()),
+        acceptsAnyGroupPrefix: () => gate.acceptsAnyGroupPrefix(),
+        chatReader,
+        idempotency,
+        auth: { password: "pw" },
+        logger: silent,
+        uploadGate: iconGate,
+        imageValidator: new DecodingGroupIconImageValidator(),
+        imessageStagingDir: stagingDir
+    });
     mountRestoredAttachmentsRoute(app, {
         sender,
         chatReader,
@@ -215,19 +281,37 @@ async function harness(scenario: Scenario) {
                 Buffer.from(`\r\n--${BOUNDARY}--\r\n`)
             ])
         });
+    const setIcon = async (chatGuid: string, tempGuid: string) => {
+        const answer = await app.inject({
+            method: "POST",
+            url: `/api/v1/chat/${encodeURIComponent(chatGuid)}/icon`,
+            headers: { "content-type": `multipart/form-data; boundary=${BOUNDARY}`, authorization: "Bearer pw" },
+            payload: Buffer.concat([
+                Buffer.from(
+                    `--${BOUNDARY}\r\nContent-Disposition: form-data; name="tempGuid"\r\n\r\n${tempGuid}\r\n` +
+                        `--${BOUNDARY}\r\nContent-Disposition: form-data; name="icon"; filename="icon.png"\r\n` +
+                        "Content-Type: image/png\r\n\r\n"
+                ),
+                ICON_PNG,
+                Buffer.from(`\r\n--${BOUNDARY}--\r\n`)
+            ])
+        });
+        return answer;
+    };
     const close = async () => {
         await app.close();
         idempotency.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     };
-    return { transport, broad, gate, run, info, upload, close };
+    return { transport, broad, gate, run, info, upload, setIcon, close };
 }
 
-/** Every new acceptance, each with its own tempGuid. Returns each request's HTTP status. */
-async function exerciseEverything(h: Awaited<ReturnType<typeof harness>>): Promise<Record<string, number>> {
-    const status: Record<string, number> = {};
-    const record = async (label: string, result: Promise<{ status: number }>) => {
-        status[label] = (await result).status;
+/** Every new acceptance, each with its own tempGuid. Returns each answer as "status error-type". */
+async function exerciseEverything(h: Awaited<ReturnType<typeof harness>>): Promise<Record<string, string>> {
+    const status: Record<string, string> = {};
+    const record = async (label: string, result: Promise<{ status: number; error?: { type?: string } }>) => {
+        const answer = await result;
+        status[label] = `${answer.status} ${answer.error?.type ?? ""}`.trim();
     };
     await record(
         "group tapback",
@@ -310,10 +394,62 @@ async function exerciseEverything(h: Awaited<ReturnType<typeof harness>>): Promi
             tempGuid: "m1"
         })
     );
-    status["direct upload"] = (await h.upload(DIRECT, "u1")).statusCode;
-    status["group upload"] = (await h.upload(GROUP, "u2")).statusCode;
+    await record("any;+; photo remove", h.run("remove-group-icon", { guid: GROUP, tempGuid: "p1" }));
+    await record(
+        "any;+; participant add",
+        h.run("add-imessage-group-participant", { guid: GROUP, address: "c@example.com", tempGuid: "pa1" })
+    );
+    await record(
+        "any;+; participant remove",
+        h.run("remove-imessage-group-participant", { guid: GROUP, address: "d@example.com", tempGuid: "pr1" })
+    );
+    await record("any;+; leave", h.run("leave-chat", { guid: GROUP, tempGuid: "lv1" }));
+    await record("any;+; group delete", h.run("remote-delete-message", { guid: TARGET, chatGuid: GROUP }));
+    {
+        const answer = await h.setIcon(GROUP, "ps1");
+        const type = answer.statusCode === 200 ? "" : ` ${answer.json().error?.type ?? ""}`;
+        status["any;+; photo set"] = `${answer.statusCode}${type}`.trimEnd();
+    }
+    for (const [label, chatGuid, tempGuid] of [
+        ["direct upload", DIRECT, "u1"],
+        ["group upload", GROUP, "u2"]
+    ] as const) {
+        const answer = await h.upload(chatGuid, tempGuid);
+        const type = answer.statusCode === 200 ? "" : ` ${answer.json().error?.type ?? ""}`;
+        status[label] = `${answer.statusCode}${type}`.trimEnd();
+    }
     return status;
 }
+
+/**
+ * The exact refusal (HTTP status and error type) for each acceptance while any one guard is closed.
+ * Subject keeps its pre-FP-006 answer: the retired broad text path refuses it with a 500.
+ */
+const EXPECTED_REFUSALS: Record<string, string> = {
+    "group tapback": "400 validation",
+    "emoji tapback": "400 validation",
+    "part tapback": "400 validation",
+    "group reply": "400 imessage_reply_invalid_target",
+    "part reply": "400 validation",
+    subject: "500 internal_error",
+    "group edit": "400 imessage_edit_invalid_target",
+    "group unsend": "400 imessage_unsend_invalid_target",
+    "group effect": "400 imessage_effect_invalid_target",
+    "group read": "400 imessage_read_state_invalid_target",
+    "group unread": "400 imessage_read_state_invalid_target",
+    "group contact": "400 imessage_contact_invalid_target",
+    "group location": "400 imessage_location_invalid_target",
+    "any;+; rename": "400 imessage_group_rename_invalid_target",
+    "any;+; mention": "400 imessage_mention_invalid_target",
+    "any;+; photo set": "400 imessage_group_photo_invalid_target",
+    "any;+; photo remove": "400 imessage_group_photo_invalid_target",
+    "any;+; participant add": "400 imessage_group_participant_add_invalid_target",
+    "any;+; participant remove": "400 imessage_group_participant_remove_invalid_target",
+    "any;+; leave": "400 imessage_group_leave_invalid_target",
+    "any;+; group delete": "400 imessage_remote_delete_invalid_target",
+    "direct upload": "503 imessage_restored_send_unavailable",
+    "group upload": "503 imessage_restored_send_unavailable"
+};
 
 const NEW_OR_WIDENED_ACTIONS =
     /tapback|part-reply|group-message|group-effect|narrow-group-read|narrow-group-unread|group-contact|group-location|narrow-attachments|subject-message/;
@@ -334,6 +470,12 @@ test("positive control: with all three guards satisfied the switches and routes 
             "group location",
             "any;+; rename",
             "any;+; mention",
+            "any;+; photo set",
+            "any;+; photo remove",
+            "any;+; participant add",
+            "any;+; participant remove",
+            "any;+; leave",
+            "any;+; group delete",
             "emoji tapback",
             "part tapback",
             "subject",
@@ -345,42 +487,55 @@ test("positive control: with all three guards satisfied the switches and routes 
             "direct upload",
             "group upload"
         ]) {
-            assert.equal(status[label], 200, `${label}: ${JSON.stringify(status)}`);
+            assert.equal(status[label], "200", `${label}: ${JSON.stringify(status)}`);
         }
         assert.ok(h.transport.requests.some(request => NEW_OR_WIDENED_ACTIONS.test(request.action)));
-        assert.ok(
-            h.transport.requests.some(
-                request =>
-                    request.action === "rename-narrow-group" &&
-                    (request.data as { chatGuid: string }).chatGuid === GROUP
-            ),
-            "any;+; rename reaches the FP-006 build"
-        );
+        for (const action of [
+            "rename-narrow-group",
+            "send-narrow-mention",
+            "set-narrow-group-photo",
+            "remove-narrow-group-photo",
+            "add-narrow-group-participant",
+            "remove-narrow-group-participant",
+            "leave-narrow-group",
+            "delete-narrow-whole-message"
+        ]) {
+            assert.ok(
+                h.transport.requests.some(
+                    request => request.action === action && (request.data as { chatGuid: string }).chatGuid === GROUP
+                ),
+                `${action} reaches the FP-006 build with the any;+; group`
+            );
+        }
     } finally {
         await h.close();
     }
 });
 
 for (const scenario of ["empty-digest-list", "owner-off", "helper-disconnected"] as const) {
-    test(`${scenario} alone keeps every FP-006 switch false and refuses every new acceptance`, async () => {
+    // Two separate checks, so a removed guard shows up in the switches AND in the routes on their own.
+    test(`${scenario} alone keeps every FP-006 server-info switch and the gate closed`, async () => {
         const h = await harness(scenario);
         try {
             const info = await h.info();
-            for (const feature of IMESSAGE_RESTORED_FEATURES)
+            for (const feature of IMESSAGE_RESTORED_FEATURES) {
                 assert.equal(info[feature], false, `${scenario}: ${feature}`);
-            assert.equal(h.gate.acceptsAnyGroupPrefix(), false, `${scenario}: any;+;`);
-            for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(h.gate.isEnabled(feature), false);
-
-            const status = await exerciseEverything(h);
-            for (const [label, code] of Object.entries(status)) {
-                assert.notEqual(code, 200, `${scenario}: ${label} was accepted (${JSON.stringify(status)})`);
+                assert.equal(h.gate.isEnabled(feature), false, `${scenario}: gate ${feature}`);
             }
-            const leaked = [...h.transport.requests, ...h.broad.requests].filter(
-                request =>
-                    NEW_OR_WIDENED_ACTIONS.test(request.action) ||
-                    (request.data as { chatGuid?: string } | undefined)?.chatGuid === GROUP
-            );
-            assert.deepEqual(leaked, [], `${scenario}: nothing new or any;+; reached the helper`);
+            assert.equal(h.gate.acceptsAnyGroupPrefix(), false, `${scenario}: any;+;`);
+        } finally {
+            await h.close();
+        }
+    });
+
+    test(`${scenario} alone refuses every new acceptance exactly and sends the helper nothing`, async () => {
+        const h = await harness(scenario);
+        try {
+            const status = await exerciseEverything(h);
+            // Each refusal is exactly the answer these routes gave before FP-006.
+            assert.deepEqual(status, EXPECTED_REFUSALS, `${scenario} routes`);
+            assert.deepEqual(h.transport.requests, [], `${scenario}: the helper received nothing at all`);
+            assert.deepEqual(h.broad.requests, [], `${scenario}: nothing fell back to a broad command`);
         } finally {
             await h.close();
         }
