@@ -125,10 +125,18 @@ test("sips and aa work inside the sandbox but cannot read or write anything else
         );
         assertGrayPicture(path.join(output, "o.jpg"), 32, 24);
 
-        // A file other than INPUT cannot be read: sips reports no size for it.
+        // A file other than INPUT cannot be read: sips reports no size for it. Up to macOS 27.0 it
+        // printed no size and exited 0; from 27.2 it fails with "Error querying file" (exit 13).
+        // Either way it never learns the size.
         const second = path.join(root, "second.png");
         fs.writeFileSync(second, grayPng());
-        assert.doesNotMatch(await run("/usr/bin/sips", ["-g", "pixelWidth", second], input), /pixelWidth: \d/);
+        const secondSizes = await run("/usr/bin/sips", ["-g", "pixelWidth", second], input).catch(
+            (error: { code?: unknown; stdout?: unknown }) => {
+                assert.equal(typeof error.code, "number", "sips itself refused, not the sandbox setup");
+                return typeof error.stdout === "string" ? error.stdout : "";
+            }
+        );
+        assert.doesNotMatch(secondSizes, /pixelWidth: \d/);
 
         // Writing outside OUTPUT fails and leaves nothing behind. That is sips' own failure, so it is
         // passed through unchanged rather than reported as a sandbox that could not start.
