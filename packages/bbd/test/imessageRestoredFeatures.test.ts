@@ -148,10 +148,11 @@ test("FP-006 gate needs a listed build AND the owner setting AND a connected hel
         helperConnected: () => connected,
         admittedSha256s: new Set([DIGEST])
     });
-    assert.equal(gate.acceptsAnyGroupPrefix(), true, "the listed build alone admits any;+; for reviewed commands");
+    assert.equal(gate.acceptsAnyGroupPrefix(), false, "owner setting off: any;+; stays refused");
     assert.equal(gate.isEnabled("supports_imessage_group_reactions"), false, "owner setting off");
     owner = true;
     assert.equal(gate.isEnabled("supports_imessage_group_reactions"), true);
+    assert.equal(gate.acceptsAnyGroupPrefix(), true);
     connected = false;
     assert.equal(gate.isEnabled("supports_imessage_group_reactions"), false, "helper disconnected");
     connected = true;

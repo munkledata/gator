@@ -39,9 +39,10 @@ export type IMessageRestoredFeature = (typeof IMESSAGE_RESTORED_FEATURES)[number
 
 export interface IMessageRestoredFeatureGate {
     /**
-     * True only while the running helper is a listed FP-006 build. This alone lets the reviewed
-     * group commands (rename, photo, participants, leave, mentions, group delete) address `any;+;`
-     * groups: the pinned helper 49514a1 refuses that prefix, the FP-006 build (1881a56) accepts it.
+     * The same three-way gate as {@link isEnabled}: a listed FP-006 build, the owner setting on and
+     * a connected helper. It lets the reviewed group commands (rename, photo, participants, leave,
+     * mentions, group delete) address `any;+;` groups: the pinned helper 49514a1 refuses that
+     * prefix, the FP-006 build (1881a56) accepts it.
      */
     acceptsAnyGroupPrefix(): boolean;
     /** True only for a listed build, the owner setting on, and a connected helper. */
@@ -79,13 +80,12 @@ export function createIMessageRestoredFeatureGate(
             return false;
         }
     };
+    // Each of the three guards alone keeps everything off (test/restoredGateProof.test.ts).
+    const open = (): boolean => newBuild && safe(options.ownerEnabled) && safe(options.helperConnected);
     return {
-        acceptsAnyGroupPrefix: () => newBuild,
+        acceptsAnyGroupPrefix: open,
         isEnabled: (feature: IMessageRestoredFeature) =>
-            newBuild &&
-            (IMESSAGE_RESTORED_FEATURES as readonly string[]).includes(feature) &&
-            safe(options.ownerEnabled) &&
-            safe(options.helperConnected)
+            (IMESSAGE_RESTORED_FEATURES as readonly string[]).includes(feature) && open()
     };
 }
 

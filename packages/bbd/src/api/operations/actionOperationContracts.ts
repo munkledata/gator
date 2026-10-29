@@ -103,7 +103,9 @@ const IMessageGroupRenameResultSchema = z
             .min(1)
             .refine(
                 value =>
-                    /^iMessage;\+;.+$/s.test(value) &&
+                    // `any;+;` is admitted only while an FP-006 helper build runs (the input side enforces
+                    // that); the result must then echo it rather than fail after the rename happened.
+                    /^(?:iMessage|any);\+;.+$/s.test(value) &&
                     !/\p{Cc}/u.test(value) &&
                     Buffer.byteLength(value, "utf8") <= 1024 &&
                     Buffer.from(value, "utf8").toString("utf8") === value,
