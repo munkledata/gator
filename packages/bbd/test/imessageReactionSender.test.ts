@@ -4,7 +4,11 @@ import {
     HelperIMessageReactionSender,
     IMessageReactionUnavailableError
 } from "../src/private-api/IMessageReactionSender";
-import { PrivateApiTransportError, type TransportRequest } from "../src/private-api/PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type TransportRequest
+} from "../src/private-api/PrivateApiTransport";
 
 test("narrow iMessage reaction adapter dispatches only one classic command", async () => {
     const requests: TransportRequest[] = [];
@@ -94,4 +98,13 @@ test("narrow iMessage reaction adapter maps a disconnect during the write to a t
         }
     });
     await assert.rejects(unknown.sendReaction(input), error => error === written);
+    // The group-target guard's typed refusal is not relabelled as a retryable outage.
+    const refusal = new PrivateApiGroupTargetRefusedError();
+    const refused = new HelperIMessageReactionSender({
+        isConnected: () => true,
+        send: async () => {
+            throw refusal;
+        }
+    });
+    await assert.rejects(refused.sendReaction(input), error => error === refusal);
 });

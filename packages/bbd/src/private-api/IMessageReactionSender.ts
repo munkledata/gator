@@ -1,4 +1,9 @@
-import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+import {
+    PrivateApiGroupTargetRefusedError,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportResponse
+} from "./PrivateApiTransport";
 
 /** The first reaction slice excludes emoji, groups, and ambiguous multipart targets. */
 const CLASSIC_REACTION_TYPES = new Set([
@@ -92,7 +97,12 @@ export class HelperIMessageReactionSender implements IMessageReactionSender {
             });
         } catch (error) {
             // The helper dropped between the check above and the write: nothing reached Messages.
-            if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
+            // The M1 group-target guard's refusal is a typed 400 of its own and passes through.
+            if (
+                error instanceof PrivateApiTransportError &&
+                error.dispatchState === "not_dispatched" &&
+                !(error instanceof PrivateApiGroupTargetRefusedError)
+            ) {
                 throw new IMessageReactionUnavailableError();
             }
             throw error;
