@@ -94,6 +94,14 @@ export interface ReadResult {
 }
 
 const TRACKED_SCHEDULED_QUERY_CHUNK = 400;
+/**
+ * How long an outgoing, not-yet-delivered message is re-read for a late send failure. Apple sets
+ * `error` on the existing row without touching any date the cursor tracks, so without this watch a
+ * failed iMessage would stay "Sent" on the phone until the next full sync.
+ */
+export const SEND_OUTCOME_WATCH_MS = 30 * 60 * 1000;
+/** Bound on the in-memory watch list; the lowest (oldest) ROWIDs drop first. */
+export const MAX_SEND_OUTCOME_WATCH_ROWS = 512;
 const BOUNDED_SEARCH_MAX_RESULTS = 50;
 const ATTRIBUTED_BODY_TEXT_SQL_FUNCTION = "gator_attributed_body_text";
 const MESSAGE_HAS_RETRACTION_SQL_FUNCTION = "gator_message_has_retraction";
@@ -105,6 +113,28 @@ const rowIdOf = (row: Record<string, unknown>): number | null => {
     const value = row["ROWID"];
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 };
+
+const sendFailed = (row: Record<string, unknown>): boolean => typeof row["error"] === "number" && row["error"] !== 0;
+
+/**
+ * True for an outgoing message whose send outcome is still open: sent by this account, no failure
+ * code yet, not delivered, not a pending Send-Later row, and newer than `sinceAppleNanos`.
+ */
+function awaitsSendOutcome(row: Record<string, unknown>, sinceAppleNanos: number): boolean {
+    const date = row["date"];
+    const dateDelivered = row["date_delivered"];
+    const itemType = row["item_type"];
+    return (
+        row["is_from_me"] === 1 &&
+        !sendFailed(row) &&
+        row["is_delivered"] !== 1 &&
+        !(typeof dateDelivered === "number" && dateDelivered > 0) &&
+        (itemType === undefined || itemType === null || itemType === 0) &&
+        !isPendingScheduled(row) &&
+        typeof date === "number" &&
+        date > sinceAppleNanos
+    );
+}
 
 function samePendingRowIds(left: number[] | null, right: number[] | null): boolean {
     if (left === null || right === null) return left === right;
@@ -139,17 +169,28 @@ export class MessageReader {
     readonly #hasRecoverableMessageJoin: boolean;
     readonly #screeningColumns: string[];
     readonly #exposeAppleScreening: AppleScreeningGate | undefined;
+    readonly #now: () => number;
+    readonly #watchesSendOutcomes: boolean;
+    /**
+     * ROWIDs of recent outgoing messages with no delivery and no failure yet. In memory only: after a
+     * restart the first read re-seeds it from chat.db, so only a failure that happens while the
+     * server is down is left to the app's next sync.
+     */
+    #sendOutcomeWatch = new Set<number>();
+    #sendOutcomeWatchSeeded = false;
 
     constructor(
         db: DatabaseType.Database,
         message: ColumnSet,
-        options: { exposeAppleScreening?: AppleScreeningGate } = {}
+        options: { exposeAppleScreening?: AppleScreeningGate; now?: () => number } = {}
     ) {
         this.#db = db;
         this.#message = message;
         this.#columns = message.project(WANTED_MESSAGE_COLUMNS);
         this.#screeningColumns = message.project(APPLE_SCREENING_MESSAGE_COLUMNS);
         this.#exposeAppleScreening = options.exposeAppleScreening;
+        this.#now = options.now ?? Date.now;
+        this.#watchesSendOutcomes = ["ROWID", "is_from_me", "error", "date"].every(column => message.has(column));
 
         // The phone can display a remote-only hit only when it has a stable message GUID, a
         // portable date ordering, and at least one routable chat GUID. Probe every table/column the
@@ -326,8 +367,8 @@ export class MessageReader {
         };
     }
 
-    /** Indexed, bounded primary-key reads for state-only Send-Later transitions. */
-    #readTrackedScheduledRows(rowIds: readonly number[]): Record<string, unknown>[] {
+    /** Indexed, bounded primary-key reads for state-only transitions (Send-Later, send failures). */
+    #readRowsById(rowIds: readonly number[]): Record<string, unknown>[] {
         const rows: Record<string, unknown>[] = [];
         for (let offset = 0; offset < rowIds.length; offset += TRACKED_SCHEDULED_QUERY_CHUNK) {
             const chunk = rowIds.slice(offset, offset + TRACKED_SCHEDULED_QUERY_CHUNK);
@@ -344,6 +385,74 @@ export class MessageReader {
             rows.push(...(this.#db.prepare(sql).all(params) as Record<string, unknown>[]));
         }
         return rows;
+    }
+
+    /**
+     * Re-read the watched outgoing messages and return the ones whose `error` became non-zero. The
+     * delta rows of this read add newly sent messages to the watch and remove delivered or failed
+     * ones; a watched row leaves the watch once it fails, is delivered, vanishes, or ages out. The
+     * first call also seeds the watch from recent undelivered rows at or below the cursor, so a
+     * restart keeps watching messages sent just before it.
+     */
+    #observeSendOutcomes(
+        lastRowId: number,
+        deltaRows: readonly Record<string, unknown>[]
+    ): { failedRows: Record<string, unknown>[]; commit: () => void } {
+        if (!this.#watchesSendOutcomes) return { failedRows: [], commit: () => undefined };
+        const since = unixMsToAppleNanos(this.#now() - SEND_OUTCOME_WATCH_MS);
+        const candidates = new Set(this.#sendOutcomeWatch);
+        if (!this.#sendOutcomeWatchSeeded && lastRowId > 0) {
+            const optional = [
+                this.#message.has("is_delivered") ? "AND COALESCE(message.is_delivered, 0) = 0 " : "",
+                this.#message.has("date_delivered") ? "AND COALESCE(message.date_delivered, 0) = 0 " : "",
+                this.#message.has("item_type") ? "AND COALESCE(message.item_type, 0) = 0 " : ""
+            ].join("");
+            const seedSql =
+                "SELECT message.ROWID AS ROWID FROM message " +
+                "WHERE message.ROWID <= @lastRowId AND message.date > @since " +
+                "AND message.is_from_me = 1 AND COALESCE(message.error, 0) = 0 " +
+                optional +
+                `AND ${this.#visibleMessagePredicate()} ` +
+                "ORDER BY message.ROWID DESC LIMIT @limit";
+            const seeded = this.#db
+                .prepare(seedSql)
+                .all({ lastRowId, since, limit: MAX_SEND_OUTCOME_WATCH_ROWS }) as Record<string, unknown>[];
+            for (const row of seeded) {
+                const rowId = rowIdOf(row);
+                if (rowId !== null) candidates.add(rowId);
+            }
+        }
+        const watchedRows = candidates.size === 0 ? [] : this.#readRowsById([...candidates]);
+
+        const next = new Set<number>();
+        for (const row of deltaRows) {
+            const rowId = rowIdOf(row);
+            if (rowId !== null && awaitsSendOutcome(row, since)) next.add(rowId);
+        }
+        const failedRows: Record<string, unknown>[] = [];
+        for (const row of watchedRows) {
+            const rowId = rowIdOf(row);
+            if (rowId === null) continue;
+            if (row["is_from_me"] === 1 && sendFailed(row) && !isPendingScheduled(row)) {
+                failedRows.push(row);
+                next.delete(rowId);
+            } else if (awaitsSendOutcome(row, since)) {
+                next.add(rowId);
+            } else {
+                next.delete(rowId);
+            }
+        }
+        let kept = [...next];
+        if (kept.length > MAX_SEND_OUTCOME_WATCH_ROWS) {
+            kept = kept.sort((a, b) => b - a).slice(0, MAX_SEND_OUTCOME_WATCH_ROWS);
+        }
+        return {
+            failedRows,
+            commit: () => {
+                this.#sendOutcomeWatch = new Set(kept);
+                this.#sendOutcomeWatchSeeded = true;
+            }
+        };
     }
 
     /**
@@ -382,7 +491,7 @@ export class MessageReader {
         }
 
         const trackedRowIds = workingCursor.pendingScheduledRowIds ?? [];
-        const trackedRows = this.#tracksScheduledMessages() ? this.#readTrackedScheduledRows(trackedRowIds) : [];
+        const trackedRows = this.#tracksScheduledMessages() ? this.#readRowsById(trackedRowIds) : [];
         const trackedSet = new Set(trackedRowIds);
         const trackedFound = new Set(trackedRows.map(rowIdOf).filter((rowId): rowId is number => rowId !== null));
 
@@ -439,9 +548,18 @@ export class MessageReader {
             const rowId = rowIdOf(row);
             if (rowId !== null && !isPendingScheduled(row)) eventRowsById.set(rowId, row);
         }
+        // A late send failure changes only `error`, which no tracked date reflects. The watched rows'
+        // fresh copies are read last, so a failure seen here wins over an older delta copy.
+        const sendOutcomes = this.#observeSendOutcomes(workingCursor.lastRowId, cursorRows);
+        for (const row of sendOutcomes.failedRows) {
+            const rowId = rowIdOf(row);
+            if (rowId !== null) eventRowsById.set(rowId, row);
+        }
         const eventRows = [...eventRowsWithoutId, ...eventRowsById.values()].sort(
             (left, right) => (rowIdOf(left) ?? 0) - (rowIdOf(right) ?? 0)
         );
+        // Every query has succeeded; only now replace the watch list, so a failed read retries it.
+        sendOutcomes.commit();
         return {
             rows: eventRows,
             cursor: nextCursor,

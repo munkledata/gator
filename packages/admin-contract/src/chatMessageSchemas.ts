@@ -351,6 +351,7 @@ export const ChatMessageBaseSchema = z
         isDelivered: z.boolean(),
         isRead: z.boolean(),
         isSent: z.boolean(),
+        error: z.number().int().optional(),
         wasDeliveredQuietly: z.boolean(),
         didNotifyRecipient: z.boolean(),
         isAudioMessage: z.boolean(),

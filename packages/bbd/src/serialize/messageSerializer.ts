@@ -194,6 +194,9 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         // Apple stores raw is_sent=1 even while a Send-Later row is pending. Preserve the wire
         // contract's lifecycle meaning by reporting false until schedule_state leaves {1,2}.
         isSent: pendingScheduled ? false : bool(row["is_sent"]),
+        // chat.db's failure code. Presence-driven: only a non-zero (failed) value is emitted, so
+        // ordinary messages stay byte-identical; absent means no reported failure.
+        ...(nonZero(row["error"]) && Number.isSafeInteger(row["error"]) ? { error: row["error"] as number } : {}),
         wasDeliveredQuietly: bool(row["was_delivered_quietly"]),
         didNotifyRecipient: bool(row["did_notify_recipient"]),
         isAudioMessage: bool(row["is_audio_message"]),
