@@ -4,6 +4,7 @@ import { attributedBodyText, MESSAGE_METADATA_BLOB_MAX_BYTES } from "./attribute
 import { parseMessageSummaryMetadata } from "./messageSummaryInfo";
 import { type Cursor, MAX_PENDING_SCHEDULED_ROW_IDS, buildDeltaQuery, advanceCursor } from "./cursor";
 import {
+    appleDateToUnixMs,
     isPendingScheduled,
     SCHEDULE_STATE,
     SCHEDULE_STATE_PENDING,
@@ -134,6 +135,12 @@ function awaitsSendOutcome(row: Record<string, unknown>, sinceAppleNanos: number
         typeof date === "number" &&
         date > sinceAppleNanos
     );
+}
+
+/** A chat.db read date as whole Unix ms, or null when absent/zero. */
+function readDateMs(value: unknown): number | null {
+    const ms = appleDateToUnixMs(typeof value === "number" ? value : null);
+    return ms === null ? null : Math.round(ms);
 }
 
 function samePendingRowIds(left: number[] | null, right: number[] | null): boolean {
@@ -568,12 +575,15 @@ export class MessageReader {
     }
 
     /**
-     * The GUIDs of the chats that the given incoming messages read through: each chat holding one of
-     * `readRowIds` and no unread incoming message after the newest of them. The app marks a whole chat
-     * read on `chat-read-status-changed`, so a chat with a newer unread message is left out rather
-     * than marked read too early. Bounded: at most 250 ROWIDs per statement.
+     * The chats that the given incoming messages read through: each chat holding one of `readRowIds`
+     * and no unread incoming message after the newest of them, with that newest message's GUID and
+     * read date (Unix ms). An older app marks a whole chat read on `chat-read-status-changed`, so a
+     * chat with a newer unread message is left out rather than marked read too early. Bounded: at
+     * most 250 ROWIDs per statement.
      */
-    chatsReadThrough(readRowIds: readonly number[]): string[] {
+    chatsReadThrough(
+        readRowIds: readonly number[]
+    ): { chatGuid: string; readThroughGuid: string; dateRead: number | null }[] {
         const ids = [...new Set(readRowIds.filter(rowId => Number.isSafeInteger(rowId) && rowId > 0))];
         if (ids.length === 0 || !["ROWID", "is_from_me", "is_read"].every(column => this.#message.has(column))) {
             return [];
@@ -596,21 +606,37 @@ export class MessageReader {
             this.#message.has("item_type") ? "AND COALESCE(message.item_type, 0) = 0 " : "",
             this.#message.has("associated_message_type") ? "AND COALESCE(message.associated_message_type, 0) = 0 " : ""
         ].join("");
+        const dateRead = this.#message.has("date_read") ? "rm.date_read" : "NULL";
         const stmt = this.#db.prepare(
-            "SELECT chat.guid AS guid, EXISTS(SELECT 1 FROM chat_message_join j " +
+            `SELECT chat.guid AS guid, rm.guid AS readThroughGuid, ${dateRead} AS dateRead, ` +
+                "EXISTS(SELECT 1 FROM chat_message_join j " +
                 "JOIN message ON message.ROWID = j.message_id " +
                 "WHERE j.chat_id = chat.ROWID AND j.message_id > @readThrough " +
                 "AND message.is_from_me = 0 AND COALESCE(message.is_read, 0) = 0 " +
                 ordinary +
                 `AND ${this.#visibleMessagePredicate()}) AS hasUnread ` +
-                "FROM chat WHERE chat.ROWID = @chatId"
+                "FROM chat JOIN message AS rm ON rm.ROWID = @readThrough WHERE chat.ROWID = @chatId"
         );
-        const guids: string[] = [];
+        const chats: { chatGuid: string; readThroughGuid: string; dateRead: number | null }[] = [];
         for (const [chatId, through] of [...readThrough].sort((a, b) => a[0] - b[0])) {
-            const row = stmt.get({ chatId, readThrough: through }) as { guid: unknown; hasUnread: unknown } | undefined;
-            if (row && typeof row.guid === "string" && row.guid.length > 0 && row.hasUnread === 0) guids.push(row.guid);
+            const row = stmt.get({ chatId, readThrough: through }) as
+                { guid: unknown; readThroughGuid: unknown; dateRead: unknown; hasUnread: unknown } | undefined;
+            if (
+                row &&
+                typeof row.guid === "string" &&
+                row.guid.length > 0 &&
+                typeof row.readThroughGuid === "string" &&
+                row.readThroughGuid.length > 0 &&
+                row.hasUnread === 0
+            ) {
+                chats.push({
+                    chatGuid: row.guid,
+                    readThroughGuid: row.readThroughGuid,
+                    dateRead: readDateMs(row.dateRead)
+                });
+            }
         }
-        return guids;
+        return chats;
     }
 
     /**

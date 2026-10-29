@@ -51,7 +51,9 @@ const FCM_V3_EVENT_TTL_MS = {
     "updated-message": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
     "message-deleted": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
     "message-send-error": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
-    // A late read hint could clear a newer unread message on the phone, so it expires quickly.
+    // A late read hint is stale, so it expires quickly. Only V3 devices carry this lifetime (it is
+    // in the V3 envelope); V2 and Web Push copies have no expiry, which is safe because the payload
+    // names its read-through message and a current app marks read only up to it.
     "chat-read-status-changed": 2 * 60 * 1_000,
     "test-notification": 5 * 60 * 1_000,
     "rcs-bridge-down": 60 * 60 * 1_000

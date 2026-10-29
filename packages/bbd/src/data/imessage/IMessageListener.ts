@@ -246,6 +246,9 @@ export class IMessageListener {
             emitted++;
             // An incoming message whose read date moved past the old mark was read on the Mac or
             // another Apple device; collect it so the phone can clear that chat's unread state.
+            // Note: a chat left open in a Messages window on the Mac marks each new message read
+            // the moment it arrives, so the phone then sees those messages as already read (as
+            // Apple's own devices do).
             if (
                 row["is_from_me"] === 0 &&
                 row["is_read"] === 1 &&
@@ -260,8 +263,8 @@ export class IMessageListener {
         // updates above, and its next sync carries the read state.
         if (readRowIds.length > 0) {
             try {
-                for (const chatGuid of this.#reader.chatsReadThrough(readRowIds)) {
-                    this.#bus.emit("chat-read-status-changed", { chatGuid, read: true });
+                for (const chat of this.#reader.chatsReadThrough(readRowIds)) {
+                    this.#bus.emit("chat-read-status-changed", { ...chat, read: true });
                 }
             } catch (e) {
                 this.#logger.warn(`imessage poll read-status lookup failed; ${formatSafeErrorMetadata(e)}`);

@@ -128,7 +128,12 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     // ReadStatusPayload accepts, delivered to the same three sinks. The push is a data-only sync
     // that clears the chat's badge and notification on the phone, never a display notification.
     bus.on("chat-read-status-changed", (raw: DomainEvents["chat-read-status-changed"]) => {
-        const dto = { chatGuid: raw.chatGuid, read: true as const };
+        const dto = {
+            chatGuid: raw.chatGuid,
+            read: true as const,
+            readThroughGuid: raw.readThroughGuid,
+            dateRead: raw.dateRead
+        };
         deps.emit("chat-read-status-changed", dto);
         const pending = [
             settleSink(
