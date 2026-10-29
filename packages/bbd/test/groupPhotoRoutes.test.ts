@@ -5,12 +5,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import Database from "better-sqlite3";
+import { AttachmentStreamer } from "../src/data/imessage/AttachmentStreamer";
 import { mountGroupPhotoRoutes } from "../src/api/groupPhotoRoutes";
 import type { GroupPhotoRoutesDeps } from "../src/api/groupPhotoRoutes";
 import {
     extractGroupPhotoGuid,
     isExactGroupChatGuid,
+    GROUP_PHOTO_FAILURE_RETRY_MS,
+    GROUP_PHOTO_MAX_SOURCE_BYTES,
     looksLikeGroupPhotoImage,
+    resetGroupPhotoFailureMemo,
     resolveGroupPhotoJpeg,
     type GroupPhotoCommandRunner
 } from "../src/data/imessage/groupPhoto";
@@ -212,7 +217,7 @@ test("resolveGroupPhotoJpeg shrinks the photo once with sips and then serves the
             fs.writeFileSync(out, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
             return "";
         }
-        return "pixelWidth: 512\n  pixelHeight: 384\n";
+        return "  pixelWidth: 1024\n  pixelHeight: 768\n";
     };
     let reads = 0;
     const readSource = () => {
@@ -222,15 +227,17 @@ test("resolveGroupPhotoJpeg shrinks the photo once with sips and then serves the
     const first = await resolveGroupPhotoJpeg({ cacheDir, photoGuid: PHOTO_GUID, readSource }, runner);
     assert.ok(first);
     assert.equal(first.fileName, `${PHOTO_GUID}.jpg`);
-    assert.deepEqual(calls[0]?.slice(0, 5), ["-s", "format", "jpeg", "-Z", "512"]);
-    assert.equal(calls.length, 2);
+    // Header read first, then the shrink, then the read-back of the result.
+    assert.deepEqual(calls[0]?.slice(0, 4), ["-g", "pixelWidth", "-g", "pixelHeight"]);
+    assert.deepEqual(calls[1]?.slice(0, 5), ["-s", "format", "jpeg", "-Z", "512"]);
+    assert.equal(calls.length, 3);
     // No temporary render folder is left behind.
     assert.deepEqual(fs.readdirSync(cacheDir), [`${PHOTO_GUID}.jpg`]);
 
     const second = await resolveGroupPhotoJpeg({ cacheDir, photoGuid: PHOTO_GUID, readSource }, runner);
     assert.ok(second);
     assert.equal(reads, 1);
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
 });
 
 test("resolveGroupPhotoJpeg refuses a non-picture or a failed render without caching", async () => {
@@ -248,14 +255,197 @@ test("resolveGroupPhotoJpeg refuses a non-picture or a failed render without cac
         null
     );
     assert.equal(ran, 0);
-    // sips "succeeds" but writes nothing.
+    // sips can't even read the picture's size: nothing is rendered or cached.
     assert.equal(
         await resolveGroupPhotoJpeg(
-            { cacheDir, photoGuid: PHOTO_GUID, readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)]) },
+            {
+                cacheDir,
+                photoGuid: "at_0_unreadable-photo",
+                readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)])
+            },
             runner
         ),
         null
     );
     assert.equal(ran, 1);
     assert.deepEqual(fs.readdirSync(cacheDir), []);
+});
+
+test("HEAD returns the headers of the cached photo with an empty body", async () => {
+    const { app } = appWithPhoto({ jpegBytes: "JPEG-BYTES" });
+    try {
+        const res = await app.inject({ method: "HEAD", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.headers["etag"], `"${PHOTO_GUID}"`);
+        assert.equal(res.headers["content-length"], String("JPEG-BYTES".length));
+        assert.equal(res.body, "");
+    } finally {
+        await app.close();
+    }
+});
+
+test("a photo file over the source cap is refused before any byte is read", async () => {
+    const dir = tmpDir();
+    const filePath = path.join(dir, "big.png");
+    fs.writeFileSync(filePath, PNG_HEAD);
+    const fd = fs.openSync(filePath, "r");
+    let closed = false;
+    const { app } = appWithPhoto({
+        attachments: {
+            openForRead: () => ({
+                path: filePath,
+                mimeType: null,
+                transferName: null,
+                fd,
+                size: GROUP_PHOTO_MAX_SOURCE_BYTES + 1
+            })
+        }
+    });
+    try {
+        const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+        assert.equal(res.statusCode, 404);
+        // The descriptor was closed by the route.
+        try {
+            fs.fstatSync(fd);
+        } catch {
+            closed = true;
+        }
+        assert.equal(closed, true);
+    } finally {
+        await app.close();
+    }
+});
+
+test("a picture over the pixel limits never reaches the shrink run", async () => {
+    resetGroupPhotoFailureMemo();
+    for (const header of ["pixelWidth: 9000\npixelHeight: 100\n", "pixelWidth: 5000\npixelHeight: 5000\n"]) {
+        const calls: (readonly string[])[] = [];
+        const runner: GroupPhotoCommandRunner = async args => {
+            calls.push(args);
+            return header;
+        };
+        const result = await resolveGroupPhotoJpeg(
+            { cacheDir: tmpDir(), photoGuid: PHOTO_GUID, readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)]) },
+            runner
+        );
+        assert.equal(result, null);
+        assert.deepEqual(
+            calls.map(args => args[0]),
+            ["-g"]
+        );
+    }
+});
+
+test("a failed photo is not rendered again until the retry window passes", async () => {
+    resetGroupPhotoFailureMemo();
+    const cacheDir = tmpDir();
+    let ran = 0;
+    const runner: GroupPhotoCommandRunner = async () => {
+        ran += 1;
+        return "";
+    };
+    let clock = 1_000_000;
+    const opts = { cacheDir, photoGuid: PHOTO_GUID, readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)]) };
+    assert.equal(await resolveGroupPhotoJpeg(opts, runner, () => clock), null);
+    assert.equal(await resolveGroupPhotoJpeg(opts, runner, () => clock), null);
+    assert.equal(ran, 1);
+    clock += GROUP_PHOTO_FAILURE_RETRY_MS + 1;
+    assert.equal(await resolveGroupPhotoJpeg(opts, runner, () => clock), null);
+    assert.equal(ran, 2);
+});
+
+test("concurrent requests for one photo share a single render", async () => {
+    resetGroupPhotoFailureMemo();
+    const cacheDir = tmpDir();
+    let shrinks = 0;
+    const runner: GroupPhotoCommandRunner = async args => {
+        if (args[0] === "-s") {
+            shrinks += 1;
+            await new Promise(resolve => setTimeout(resolve, 20));
+            fs.writeFileSync(args[args.indexOf("--out") + 1]!, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+            return "";
+        }
+        return "pixelWidth: 100\npixelHeight: 100\n";
+    };
+    const opts = { cacheDir, photoGuid: PHOTO_GUID, readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)]) };
+    const [a, b] = await Promise.all([resolveGroupPhotoJpeg(opts, runner), resolveGroupPhotoJpeg(opts, runner)]);
+    assert.ok(a && b);
+    assert.equal(shrinks, 1);
+});
+
+/** A real chat.db-shaped attachment table over a temp Attachments folder, read by the real streamer. */
+function realStreamer(attachmentRoot: string, filename: string): AttachmentStreamer {
+    const db = new Database(":memory:");
+    db.exec(
+        "CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT)"
+    );
+    db.prepare("INSERT INTO attachment (guid, filename, mime_type, transfer_name) VALUES (?, ?, NULL, NULL)").run(
+        PHOTO_GUID,
+        filename
+    );
+    return new AttachmentStreamer(db, attachmentRoot);
+}
+
+test(
+    "serves a real PNG under Attachments through the real streamer and the sandboxed sips, as a ≤512 px JPEG",
+    { skip: process.platform !== "darwin" },
+    async () => {
+        resetGroupPhotoFailureMemo();
+        const root = tmpDir();
+        const png = path.join(root, "GroupPhotoImage");
+        execFileSync("/usr/bin/sips", [
+            "-s",
+            "format",
+            "png",
+            "-Z",
+            "1024",
+            "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns",
+            "--out",
+            png
+        ]);
+        const app = Fastify();
+        mountGroupPhotoRoutes(app, {
+            chatReader: { getPropertiesBlob: () => PHOTO_BLOB },
+            attachments: realStreamer(root, png),
+            cacheDir: tmpDir(),
+            auth: { password: "pw" }
+        });
+        try {
+            const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+            assert.equal(res.statusCode, 200);
+            assert.match(res.headers["content-type"] as string, /image\/jpeg/);
+            const out = path.join(tmpDir(), "out.jpg");
+            fs.writeFileSync(out, res.rawPayload);
+            const info = execFileSync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", out], {
+                encoding: "utf8"
+            });
+            assert.match(info, /pixelWidth: 512/);
+            assert.match(info, /pixelHeight: 512/);
+            assert.match(info, /format: jpeg/);
+        } finally {
+            await app.close();
+        }
+    }
+);
+
+test("a group photo symlinked out of the Attachments folder is not served", async () => {
+    resetGroupPhotoFailureMemo();
+    const root = tmpDir();
+    const outside = path.join(tmpDir(), "secret.png");
+    fs.writeFileSync(outside, Buffer.concat([PNG_HEAD, Buffer.alloc(64)]));
+    const link = path.join(root, "GroupPhotoImage");
+    fs.symlinkSync(outside, link);
+    const app = Fastify();
+    mountGroupPhotoRoutes(app, {
+        chatReader: { getPropertiesBlob: () => PHOTO_BLOB },
+        attachments: realStreamer(root, link),
+        cacheDir: tmpDir(),
+        auth: { password: "pw" }
+    });
+    try {
+        const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+        assert.equal(res.statusCode, 404);
+    } finally {
+        await app.close();
+    }
 });

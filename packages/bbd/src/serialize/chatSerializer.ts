@@ -1,7 +1,7 @@
 import { serializeHandle } from "./handleSerializer";
 import { serializeMessage } from "./messageSerializer";
 import { extractBackgroundChannelGuid } from "../data/imessage/transcriptBackground";
-import { extractGroupPhotoGuid } from "../data/imessage/groupPhoto";
+import { extractGroupPhotoGuid, isExactGroupChatGuid } from "../data/imessage/groupPhoto";
 import { appleDateToUnixMs } from "../data/imessage/appleConstants";
 import type { ChatV1 } from "@bluebubbles/protocol";
 
@@ -37,9 +37,10 @@ export function serializeChat(row: Record<string, unknown>, extra?: ChatExtra): 
     // background stay byte-identical — the key is omitted, not set to null.
     const bgGuid = extractBackgroundChannelGuid(row["properties"]);
     if (bgGuid) out.backgroundChannelGuid = bgGuid;
-    // A group's own photo: emitted only for a group (style 43) that has one, as the version key for
-    // `GET /api/v1/chat/:guid/icon`. Every other chat stays byte-identical (key omitted).
-    if (out.style === 43) {
+    // A group's own photo: emitted only for an exact group (style 43, a guid the icon route serves)
+    // that has one, as the version key for `GET /api/v1/chat/:guid/icon`. Every other chat stays
+    // byte-identical (key omitted).
+    if (out.style === 43 && isExactGroupChatGuid(out.guid)) {
         const photoGuid = extractGroupPhotoGuid(row["properties"]);
         if (photoGuid) out.groupPhotoGuid = photoGuid;
     }

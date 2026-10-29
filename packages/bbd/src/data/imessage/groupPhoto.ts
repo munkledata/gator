@@ -17,8 +17,14 @@ export const GROUP_PHOTO_MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 /** The served JPEG: at most 512 px on its long edge, so well under this cap. */
 export const GROUP_PHOTO_MAX_JPEG_BYTES = 1024 * 1024;
 const GROUP_PHOTO_MAX_EDGE_PX = 512;
+/** The same limits the group-photo upload route applies (`GROUP_ICON_MAX_*` in groupIconImageValidator). */
+export const GROUP_PHOTO_MAX_SOURCE_DIMENSION = 8_192;
+export const GROUP_PHOTO_MAX_SOURCE_PIXELS = 16_000_000;
 const GROUP_PHOTO_COMMAND_TIMEOUT_MS = 30_000;
 const GROUP_PHOTO_COMMAND_MAX_BUFFER_BYTES = 1024 * 1024;
+/** A photo that failed to render is not retried for this long, so a bad file can't run sips per request. */
+export const GROUP_PHOTO_FAILURE_RETRY_MS = 10 * 60_000;
+const GROUP_PHOTO_FAILURE_MEMO_MAX = 256;
 const SOURCE_SNAPSHOT_NAME = "source.img";
 const RENDERED_NAME = "photo.jpg";
 
@@ -114,14 +120,71 @@ export interface ResolvedGroupPhotoJpeg {
     fileName: string;
 }
 
+/** Parse `sips -g pixelWidth -g pixelHeight` output; null unless both are present. */
+function parsePixelSize(output: string): { width: number; height: number } | null {
+    const width = /pixelWidth: (\d+)/.exec(output)?.[1];
+    const height = /pixelHeight: (\d+)/.exec(output)?.[1];
+    if (width === undefined || height === undefined) return null;
+    return { width: Number(width), height: Number(height) };
+}
+
+/** The group-photo upload route's own limits: 8,192 px on an axis and 16 million pixels. */
+function withinPixelLimits(size: { width: number; height: number }): boolean {
+    return (
+        size.width > 0 &&
+        size.height > 0 &&
+        size.width <= GROUP_PHOTO_MAX_SOURCE_DIMENSION &&
+        size.height <= GROUP_PHOTO_MAX_SOURCE_DIMENSION &&
+        size.width * size.height <= GROUP_PHOTO_MAX_SOURCE_PIXELS
+    );
+}
+
+const inFlight = new Map<string, Promise<ResolvedGroupPhotoJpeg | null>>();
+const recentFailures = new Map<string, number>();
+
+/** Test seam: forget remembered failures between cases. */
+export function resetGroupPhotoFailureMemo(): void {
+    recentFailures.clear();
+}
+
 /**
  * Resolve a group photo to a small owner-only JPEG, shrinking it on first use and caching it by
  * photo id (a changed photo gets a new id, so a new file). Returns null when the file is missing,
- * isn't a picture, is too large, or sips fails.
+ * isn't a picture, is too large in bytes or pixels, or sips fails. Concurrent requests for one
+ * photo share a single render, and a failed photo is not retried for
+ * {@link GROUP_PHOTO_FAILURE_RETRY_MS}.
  */
-export async function resolveGroupPhotoJpeg(
+export function resolveGroupPhotoJpeg(
     opts: ResolveGroupPhotoOpts,
-    runCommand: GroupPhotoCommandRunner = runGroupPhotoCommand
+    runCommand: GroupPhotoCommandRunner = runGroupPhotoCommand,
+    now: () => number = Date.now
+): Promise<ResolvedGroupPhotoJpeg | null> {
+    const key = `${opts.cacheDir}\u0000${opts.photoGuid}`;
+    const failedAt = recentFailures.get(key);
+    if (failedAt !== undefined && now() - failedAt < GROUP_PHOTO_FAILURE_RETRY_MS) return Promise.resolve(null);
+    const pending = inFlight.get(key);
+    if (pending) return pending;
+    const work = renderGroupPhotoJpeg(opts, runCommand)
+        .then(result => {
+            if (result === null) {
+                if (recentFailures.size >= GROUP_PHOTO_FAILURE_MEMO_MAX) {
+                    const oldest = recentFailures.keys().next().value;
+                    if (oldest !== undefined) recentFailures.delete(oldest);
+                }
+                recentFailures.set(key, now());
+            } else {
+                recentFailures.delete(key);
+            }
+            return result;
+        })
+        .finally(() => inFlight.delete(key));
+    inFlight.set(key, work);
+    return work;
+}
+
+async function renderGroupPhotoJpeg(
+    opts: ResolveGroupPhotoOpts,
+    runCommand: GroupPhotoCommandRunner
 ): Promise<ResolvedGroupPhotoJpeg | null> {
     const { cacheDir, photoGuid } = opts;
     if (!PHOTO_GUID_RE.test(photoGuid)) return null;
@@ -156,6 +219,14 @@ export async function resolveGroupPhotoJpeg(
         writeOwnerOnlyFileAtomic(renderDirectory, SOURCE_SNAPSHOT_NAME, source);
         const sourcePath = path.join(renderDirectory.path, SOURCE_SNAPSHOT_NAME);
         const renderedPath = path.join(renderDirectory.path, RENDERED_NAME);
+        // Read only the header first: an oversized picture never reaches the decode-and-resize run.
+        const sourceSize = parsePixelSize(
+            await runCommand(["-g", "pixelWidth", "-g", "pixelHeight", sourcePath], {
+                timeoutMs: GROUP_PHOTO_COMMAND_TIMEOUT_MS,
+                inputPath: sourcePath
+            })
+        );
+        if (sourceSize === null || !withinPixelLimits(sourceSize)) return null;
         await runCommand(
             ["-s", "format", "jpeg", "-Z", String(GROUP_PHOTO_MAX_EDGE_PX), sourcePath, "--out", renderedPath],
             { timeoutMs: GROUP_PHOTO_COMMAND_TIMEOUT_MS, inputPath: sourcePath, outputDirectory: renderDirectory.path }
@@ -166,7 +237,7 @@ export async function resolveGroupPhotoJpeg(
             timeoutMs: GROUP_PHOTO_COMMAND_TIMEOUT_MS,
             inputPath: renderedPath
         });
-        if (!/pixelWidth: \d+/.test(renderedSize) || !/pixelHeight: \d+/.test(renderedSize)) return null;
+        if (parsePixelSize(renderedSize) === null) return null;
         const rendered = readOwnerOnlyFileBuffer(renderDirectory, RENDERED_NAME, GROUP_PHOTO_MAX_JPEG_BYTES);
         if (rendered === null) return null;
 
