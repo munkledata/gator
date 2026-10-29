@@ -337,7 +337,7 @@ test("every operation's validation answers for a fixed corpus match the reviewed
     const digest = createHash("sha256").update(table).digest("hex");
     assert.equal(
         digest,
-        "56775b86d0e1b19f80e2afec0ded67d207cc0dd7fffd179208dac0b4ded3585e",
+        "946ddc10c7e546460e9feec013ddb1e1ab3e3e8ba808ad2989757ba3d77ad896",
         `the validation corpus answers changed (digest ${digest}); review a BBD_CONTRACT_CORPUS_DUMP diff before updating it`
     );
 });
