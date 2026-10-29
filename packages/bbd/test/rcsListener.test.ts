@@ -927,6 +927,38 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
     }
 });
 
+test("RcsListener: a non-classic RCS emoji passes through as an emoji tapback with its glyph", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-react-emoji-"));
+    const lines = [
+        msgLine({}),
+        msgLine({ reactions: [{ emoji: "🎉", sender: "+15551234567" }] }), // add 🎉
+        msgLine({ reactions: [] }) // remove 🎉
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(
+            () =>
+                h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 2
+        );
+        const reactions = h.emitted
+            .filter(e => e.event === "new-message")
+            .map(e => e.data as { associatedMessageType?: string; associatedMessageEmoji?: string; guid: string })
+            .filter(d => d.associatedMessageType);
+        assert.equal(reactions.length, 2);
+        assert.equal(reactions[0]!.associatedMessageType, "emoji");
+        assert.equal(reactions[0]!.associatedMessageEmoji, "🎉");
+        assert.equal(reactions[1]!.associatedMessageType, "-emoji");
+        assert.equal(reactions[1]!.guid, reactions[0]!.guid, "stable reaction guid across add→remove");
+        // The id's last segment is the base64url-encoded sidecar id: reaction-<msg>-<reactor>-emoji-<hex>.
+        const encodedId = reactions[0]!.guid.split(".").pop()!;
+        assert.match(Buffer.from(encodedId, "base64url").toString("utf8"), /^reaction-m1-.+-emoji-1f389$/);
+        assert.deepEqual(h.notifyCalls, ["new-message"], "reactions still never push");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener classifies reaction snapshots before live message side effects", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-reaction-classification-"));
     const capture = makeRcsLogCapture();

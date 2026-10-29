@@ -15,10 +15,10 @@
  *     an arbitrary-emoji tapback passes its glyph straight through (RCS is emoji-native).
  *   - Inbound (RCS → app): a reacted emoji → the nearest classic `associatedMessageType` string.
  *
- * IMPORTANT — only the six classic tapbacks round-trip: the RN app's reaction UI
- * (`src/core/reactions/reactionType.ts`) renders ONLY those six, so an inbound arbitrary emoji
- * that has no near match is mapped to a FALLBACK ({@link UNKNOWN_EMOJI_FALLBACK}) rather than
- * dropped — the app cannot display a raw-emoji tapback.
+ * Inbound arbitrary emoji: an emoji with a near classic match maps to that tapback; any other
+ * emoji passes through as an "emoji" tapback with its glyph ({@link inboundRcsReaction}). The
+ * app renders those like iMessage emoji tapbacks. {@link emojiToTapback} keeps the older
+ * nearest-classic mapping (with the {@link UNKNOWN_EMOJI_FALLBACK}) for callers that need one.
  */
 import type { RcsSidecarReaction } from "./rcsTypes";
 
@@ -111,6 +111,41 @@ export function emojiToTapback(emoji: string): ClassicTapback {
 export function emojiToAssociatedType(emoji: string, isRemoval: boolean): string {
     const base = emojiToTapback(emoji);
     return isRemoval ? `-${base}` : base;
+}
+
+/** The longest reacted emoji passed through as-is (a ZWJ family sequence is ~11 code points). */
+const MAX_PASSTHROUGH_EMOJI_CODE_POINTS = 16;
+
+/** One inbound RCS reaction as the app's associated-message fields. */
+export interface InboundRcsReaction {
+    /** Stable per glyph: the classic name ("love"), or `emoji-<hex code points>` for any other emoji. */
+    idKey: string;
+    /** "love"/"-love" for a classic match; "emoji"/"-emoji" for any other emoji. */
+    associatedMessageType: string;
+    /** The glyph, present only for an "emoji"/"-emoji" reaction. */
+    associatedMessageEmoji?: string;
+}
+
+/**
+ * Inbound: a reacted emoji → the app's reaction fields. An emoji in {@link EMOJI_TO_TAPBACK} keeps
+ * its classic tapback and id (so badges from earlier relays still clear); any other emoji now
+ * passes through as an "emoji" tapback carrying its glyph, which the app renders like an iMessage
+ * emoji tapback, instead of becoming a Like. An empty or oversized glyph keeps the old fallback.
+ */
+export function inboundRcsReaction(emoji: string, isRemoval: boolean): InboundRcsReaction {
+    const normalized = normalizeEmoji(emoji);
+    const classic = EMOJI_TO_TAPBACK[normalized];
+    const codePoints = [...normalized];
+    if (classic || codePoints.length === 0 || codePoints.length > MAX_PASSTHROUGH_EMOJI_CODE_POINTS) {
+        const base = classic ?? UNKNOWN_EMOJI_FALLBACK;
+        return { idKey: base, associatedMessageType: isRemoval ? `-${base}` : base };
+    }
+    const hex = codePoints.map(cp => cp.codePointAt(0)!.toString(16)).join("-");
+    return {
+        idKey: `emoji-${hex}`,
+        associatedMessageType: isRemoval ? "-emoji" : "emoji",
+        associatedMessageEmoji: emoji.trim()
+    };
 }
 
 /** The sidecar action + emoji an outbound app `send-reaction` maps to. */
