@@ -1,6 +1,7 @@
 import { serializeHandle } from "./handleSerializer";
 import { serializeMessage } from "./messageSerializer";
 import { extractBackgroundChannelGuid } from "../data/imessage/transcriptBackground";
+import { extractGroupPhotoGuid } from "../data/imessage/groupPhoto";
 import { appleDateToUnixMs } from "../data/imessage/appleConstants";
 import type { ChatV1 } from "@bluebubbles/protocol";
 
@@ -36,6 +37,12 @@ export function serializeChat(row: Record<string, unknown>, extra?: ChatExtra): 
     // background stay byte-identical — the key is omitted, not set to null.
     const bgGuid = extractBackgroundChannelGuid(row["properties"]);
     if (bgGuid) out.backgroundChannelGuid = bgGuid;
+    // A group's own photo: emitted only for a group (style 43) that has one, as the version key for
+    // `GET /api/v1/chat/:guid/icon`. Every other chat stays byte-identical (key omitted).
+    if (out.style === 43) {
+        const photoGuid = extractGroupPhotoGuid(row["properties"]);
+        if (photoGuid) out.groupPhotoGuid = photoGuid;
+    }
     // Read-state: the newest message the user has read on the Mac (Apple/Cocoa nanoseconds →
     // Unix ms). Presence-driven on the ROW KEY (style (b)): emit only when the column was
     // projected onto the row (older macOS lacking it omits the wire key entirely — byte-identical);

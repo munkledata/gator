@@ -656,6 +656,40 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         ]
     },
     {
+        operationId: "download-chat-group-icon",
+        method: "GET",
+        path: "/api/v1/chat/:guid/icon",
+        summary: "Read a group chat's photo",
+        description:
+            "Returns an exact group's own photo as a JPEG of at most 512 px and supports conditional requests by ETag (the chat's `groupPhotoGuid`).",
+        security: "authenticated",
+        networkScope: "all-api-listeners",
+        parameters: [
+            { name: "guid", in: "path", required: true, schema: IdentifierSchema, example: "any;+;chat123" },
+            {
+                name: "If-None-Match",
+                in: "header",
+                required: false,
+                schema: z.string(),
+                example: '"at_0_group-photo-version"'
+            }
+        ],
+        responses: [
+            {
+                status: 200,
+                description: "The group photo JPEG.",
+                content: [{ mediaType: "image/jpeg", rawSchema: BinarySchema }],
+                headers: { ETag: { schema: { type: "string" } } }
+            },
+            {
+                status: 304,
+                description: "The caller already has the current group photo.",
+                headers: { ETag: { schema: { type: "string" } } }
+            },
+            ...concealedReadErrors
+        ]
+    },
+    {
         operationId: "firebase-oauth-callback",
         method: "GET",
         path: "/oauth/callback",

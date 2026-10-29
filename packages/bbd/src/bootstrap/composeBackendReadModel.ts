@@ -9,6 +9,7 @@ import {
 } from "../api/composeChatBackgrounds";
 import { composeStats, type StatsComposition } from "../api/composeStats";
 import type { Logger } from "../core/logger";
+import { AttachmentStreamer } from "../data/imessage/AttachmentStreamer";
 import {
     composeChatDatabase,
     type ChatDatabaseComposition
@@ -75,7 +76,9 @@ export function composeBackendReadModel(
     const chatBackgrounds = composeChatBackgrounds({
         chatReader,
         messagesDirectory: options.messagesDirectory,
-        cacheDirectory: path.join(options.userDataDirectory, "cache", "backgrounds")
+        cacheDirectory: path.join(options.userDataDirectory, "cache", "backgrounds"),
+        groupPhotoAttachments: new AttachmentStreamer(database, path.join(options.messagesDirectory, "Attachments")),
+        groupPhotoCacheDirectory: path.join(options.userDataDirectory, "cache", "group-photos")
     });
 
     return {

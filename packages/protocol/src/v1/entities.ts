@@ -308,6 +308,12 @@ export interface ChatV1 {
      */
     backgroundChannelGuid?: string | null;
     /**
+     * Additive: the attachment id of a group chat's own photo, when one is set. Present only for
+     * groups (style 43) that have a photo; every other chat is byte-identical (key omitted). Also
+     * the version key: fetch `GET /api/v1/chat/:guid/icon` and refetch when this id changes.
+     */
+    groupPhotoGuid?: string | null;
+    /**
      * Additive: Unix-ms timestamp of the newest message the user has read on the Mac
      * (chat.last_read_message_timestamp), letting a client reconcile per-chat read markers.
      * Presence-driven (style (b)) — present (as `number | null`, null for the never-read

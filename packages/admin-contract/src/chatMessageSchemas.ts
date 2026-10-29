@@ -484,6 +484,7 @@ export const ChatSchema = z
         participants: z.array(HandleSchema).optional(),
         lastMessage: ChatMessageSchema.nullable().optional(),
         backgroundChannelGuid: z.string().nullable().optional(),
+        groupPhotoGuid: z.string().nullable().optional(),
         lastReadMessageTimestamp: NullableFiniteNumber.optional(),
         isFiltered: z.boolean().optional()
     })

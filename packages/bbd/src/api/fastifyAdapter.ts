@@ -133,7 +133,8 @@ const CONCEALED_AUTH_ROUTE_PATTERNS = new Set([
     "/api/v1/attachment/:guid/metadata",
     "/api/v1/rcs/attachment/:mediaID/download",
     "/api/v1/contact/:id/avatar",
-    "/api/v1/chat/:guid/background"
+    "/api/v1/chat/:guid/background",
+    "/api/v1/chat/:guid/icon"
 ]);
 
 function requestPath(request: FastifyRequest): string {
@@ -404,6 +405,8 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
         ["HEAD /api/v1/contact/:id/avatar", ["personal-data:read"]],
         ["GET /api/v1/chat/:guid/background", ["messages:read"]],
         ["HEAD /api/v1/chat/:guid/background", ["messages:read"]],
+        ["GET /api/v1/chat/:guid/icon", ["messages:read"]],
+        ["HEAD /api/v1/chat/:guid/icon", ["messages:read"]],
         ["POST /api/v1/message/attachment/upload", ["messages:write"]],
         ["POST /api/v1/message/attachments/upload", ["messages:write"]],
         ["POST /api/v1/chat/:guid/icon", ["messages:write"]]

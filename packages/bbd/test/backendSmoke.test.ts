@@ -1673,7 +1673,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 150, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 151, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 11, "the manual-route inventory remains exact");
         assert.equal(

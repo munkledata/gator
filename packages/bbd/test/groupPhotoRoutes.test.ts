@@ -1,0 +1,261 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import Fastify from "fastify";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { mountGroupPhotoRoutes } from "../src/api/groupPhotoRoutes";
+import type { GroupPhotoRoutesDeps } from "../src/api/groupPhotoRoutes";
+import {
+    extractGroupPhotoGuid,
+    isExactGroupChatGuid,
+    looksLikeGroupPhotoImage,
+    resolveGroupPhotoJpeg,
+    type GroupPhotoCommandRunner
+} from "../src/data/imessage/groupPhoto";
+import { RateLimiter } from "../src/api/auth";
+
+const PHOTO_GUID = "at_0_6F1C2B3A-1234-4D5E-8F90-ABCDEF012345";
+const GROUP_GUID = "any;+;chat123456789";
+const PASSWORD_HEADERS = { authorization: "Bearer pw" };
+const PNG_HEAD = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+
+function tmpDir(): string {
+    return fs.mkdtempSync(path.join(os.tmpdir(), `bbd-groupphoto-`));
+}
+
+function binaryPlist(dictInnerXml: string): Buffer {
+    const dir = tmpDir();
+    try {
+        const xmlPath = path.join(dir, "in.plist");
+        const binPath = path.join(dir, "out.plist");
+        fs.writeFileSync(
+            xmlPath,
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+                `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` +
+                `<plist version="1.0"><dict>${dictInnerXml}</dict></plist>`
+        );
+        execFileSync("/usr/bin/plutil", ["-convert", "binary1", xmlPath, "-o", binPath]);
+        return fs.readFileSync(binPath);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+const PHOTO_BLOB = binaryPlist(`<key>groupPhotoGuid</key><string>${PHOTO_GUID}</string>`);
+
+function appWithPhoto(opts?: {
+    blob?: Buffer | null;
+    jpegBytes?: string;
+    rateLimiter?: RateLimiter;
+    attachments?: GroupPhotoRoutesDeps["attachments"];
+}) {
+    const cacheDir = tmpDir();
+    if (opts?.jpegBytes !== undefined) fs.writeFileSync(path.join(cacheDir, `${PHOTO_GUID}.jpg`), opts.jpegBytes);
+    const readGuids: string[] = [];
+    const app = Fastify();
+    mountGroupPhotoRoutes(app, {
+        chatReader: {
+            getPropertiesBlob: (guid: string) => {
+                readGuids.push(guid);
+                return opts && "blob" in opts ? (opts.blob ?? null) : PHOTO_BLOB;
+            }
+        },
+        attachments: opts?.attachments ?? { openForRead: () => null },
+        cacheDir,
+        auth: { password: "pw", rateLimiter: opts?.rateLimiter }
+    });
+    return { app, readGuids };
+}
+
+const iconUrl = (guid: string) => `/api/v1/chat/${encodeURIComponent(guid)}/icon`;
+
+test("serves the cached group photo JPEG with the photo id as ETag", async () => {
+    const { app } = appWithPhoto({ jpegBytes: "JPEG-BYTES" });
+    try {
+        const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+        assert.equal(res.statusCode, 200);
+        assert.match(res.headers["content-type"] as string, /image\/jpeg/);
+        assert.equal(res.headers["etag"], `"${PHOTO_GUID}"`);
+        assert.match(res.headers["cache-control"] as string, /must-revalidate/);
+        assert.equal(res.headers["x-content-type-options"], "nosniff");
+        assert.equal(res.headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert.equal(res.body, "JPEG-BYTES");
+    } finally {
+        await app.close();
+    }
+});
+
+test("If-None-Match on the photo id → 304 with no body; a stale tag gets the photo", async () => {
+    const { app } = appWithPhoto({ jpegBytes: "JPEG-BYTES" });
+    try {
+        for (const inm of [`"${PHOTO_GUID}"`, `W/"${PHOTO_GUID}"`, `"old", "${PHOTO_GUID}"`]) {
+            const res = await app.inject({
+                method: "GET",
+                url: iconUrl(GROUP_GUID),
+                headers: { ...PASSWORD_HEADERS, "if-none-match": inm }
+            });
+            assert.equal(res.statusCode, 304, `for If-None-Match: ${inm}`);
+            assert.equal(res.body, "");
+        }
+        const res = await app.inject({
+            method: "GET",
+            url: iconUrl(GROUP_GUID),
+            headers: { ...PASSWORD_HEADERS, "if-none-match": `"at_0_old"` }
+        });
+        assert.equal(res.statusCode, 200);
+    } finally {
+        await app.close();
+    }
+});
+
+test("serves only exact group chats, without reading anything for other chats", async () => {
+    const { app, readGuids } = appWithPhoto({ jpegBytes: "JPEG-BYTES" });
+    try {
+        for (const guid of ["any;-;+15551234567", "iMessage;-;person@example.com", "RCS;-;+15551234567", "chat1"]) {
+            const res = await app.inject({ method: "GET", url: iconUrl(guid), headers: PASSWORD_HEADERS });
+            assert.equal(res.statusCode, 404, guid);
+        }
+        assert.deepEqual(readGuids, []);
+        const legacy = await app.inject({
+            method: "GET",
+            url: iconUrl("iMessage;+;chat123"),
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(legacy.statusCode, 200);
+    } finally {
+        await app.close();
+    }
+});
+
+test("bad password → 404 (no password/guid oracle)", async () => {
+    const { app } = appWithPhoto({ jpegBytes: "JPEG-BYTES" });
+    try {
+        for (const headers of [undefined, { authorization: "Bearer wrong" }]) {
+            const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers });
+            assert.equal(res.statusCode, 404);
+        }
+    } finally {
+        await app.close();
+    }
+});
+
+test("repeated bad passwords lock out with 403, even with the right password", async () => {
+    const { app } = appWithPhoto({ jpegBytes: "JPEG-BYTES", rateLimiter: new RateLimiter(1, 60_000) });
+    try {
+        const wrong = { authorization: "Bearer wrong" };
+        assert.equal((await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: wrong })).statusCode, 404);
+        assert.equal((await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: wrong })).statusCode, 403);
+        const right = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+        assert.equal(right.statusCode, 403);
+    } finally {
+        await app.close();
+    }
+});
+
+test("404 when the group has no photo, and when its file can't be read", async () => {
+    for (const blob of [binaryPlist(`<key>pv</key><integer>34</integer>`), null]) {
+        const { app } = appWithPhoto({ blob, jpegBytes: "JPEG-BYTES" });
+        try {
+            const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+            assert.equal(res.statusCode, 404);
+        } finally {
+            await app.close();
+        }
+    }
+    const opened: string[] = [];
+    const { app } = appWithPhoto({
+        attachments: {
+            openForRead: guid => {
+                opened.push(guid);
+                return null;
+            }
+        }
+    });
+    try {
+        const res = await app.inject({ method: "GET", url: iconUrl(GROUP_GUID), headers: PASSWORD_HEADERS });
+        assert.equal(res.statusCode, 404);
+        assert.deepEqual(opened, [PHOTO_GUID]);
+    } finally {
+        await app.close();
+    }
+});
+
+test("extractGroupPhotoGuid and isExactGroupChatGuid accept only safe, exact values", () => {
+    assert.equal(extractGroupPhotoGuid(PHOTO_BLOB), PHOTO_GUID);
+    assert.equal(extractGroupPhotoGuid(binaryPlist(`<key>groupPhotoGuid</key><string>a/b/../c</string>`)), null);
+    assert.equal(extractGroupPhotoGuid(Buffer.from("bplist-but-junk")), null);
+    assert.equal(extractGroupPhotoGuid(null), null);
+    assert.equal(isExactGroupChatGuid("any;+;chat1"), true);
+    assert.equal(isExactGroupChatGuid("iMessage;+;chat1"), true);
+    assert.equal(isExactGroupChatGuid("any;-;+15551234567"), false);
+    assert.equal(isExactGroupChatGuid("any;+;chat1/../x"), false);
+});
+
+test("looksLikeGroupPhotoImage recognises JPEG, PNG, GIF and HEIC by their first bytes", () => {
+    assert.equal(looksLikeGroupPhotoImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), true);
+    assert.equal(looksLikeGroupPhotoImage(PNG_HEAD), true);
+    assert.equal(looksLikeGroupPhotoImage(Buffer.from("GIF89a......")), true);
+    assert.equal(looksLikeGroupPhotoImage(Buffer.from("\0\0\0\x18ftypheic", "latin1")), true);
+    assert.equal(looksLikeGroupPhotoImage(Buffer.from("\0\0\0\x18ftypisom", "latin1")), false);
+    assert.equal(looksLikeGroupPhotoImage(Buffer.from("<html>not a picture")), false);
+});
+
+test("resolveGroupPhotoJpeg shrinks the photo once with sips and then serves the cache", async () => {
+    const cacheDir = tmpDir();
+    const calls: (readonly string[])[] = [];
+    const runner: GroupPhotoCommandRunner = async args => {
+        calls.push(args);
+        if (args[0] === "-s") {
+            const out = args[args.indexOf("--out") + 1]!;
+            fs.writeFileSync(out, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+            return "";
+        }
+        return "pixelWidth: 512\n  pixelHeight: 384\n";
+    };
+    let reads = 0;
+    const readSource = () => {
+        reads += 1;
+        return Buffer.concat([PNG_HEAD, Buffer.alloc(64)]);
+    };
+    const first = await resolveGroupPhotoJpeg({ cacheDir, photoGuid: PHOTO_GUID, readSource }, runner);
+    assert.ok(first);
+    assert.equal(first.fileName, `${PHOTO_GUID}.jpg`);
+    assert.deepEqual(calls[0]?.slice(0, 5), ["-s", "format", "jpeg", "-Z", "512"]);
+    assert.equal(calls.length, 2);
+    // No temporary render folder is left behind.
+    assert.deepEqual(fs.readdirSync(cacheDir), [`${PHOTO_GUID}.jpg`]);
+
+    const second = await resolveGroupPhotoJpeg({ cacheDir, photoGuid: PHOTO_GUID, readSource }, runner);
+    assert.ok(second);
+    assert.equal(reads, 1);
+    assert.equal(calls.length, 2);
+});
+
+test("resolveGroupPhotoJpeg refuses a non-picture or a failed render without caching", async () => {
+    const cacheDir = tmpDir();
+    let ran = 0;
+    const runner: GroupPhotoCommandRunner = async () => {
+        ran += 1;
+        return "";
+    };
+    assert.equal(
+        await resolveGroupPhotoJpeg(
+            { cacheDir, photoGuid: PHOTO_GUID, readSource: () => Buffer.from("<html>not a picture</html>") },
+            runner
+        ),
+        null
+    );
+    assert.equal(ran, 0);
+    // sips "succeeds" but writes nothing.
+    assert.equal(
+        await resolveGroupPhotoJpeg(
+            { cacheDir, photoGuid: PHOTO_GUID, readSource: () => Buffer.concat([PNG_HEAD, Buffer.alloc(8)]) },
+            runner
+        ),
+        null
+    );
+    assert.equal(ran, 1);
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+});
