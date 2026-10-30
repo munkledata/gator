@@ -436,6 +436,11 @@ export interface ServerInfoV1 {
     supports_imessage_attachment_caption_upload?: boolean;
     /** Separately gated classic tapbacks on a proven one-to-one iMessage target. */
     supports_imessage_reactions?: boolean;
+    /**
+     * Additive: POST /message/react accepts an optional tempGuid retry key on iMessage tapbacks; a retry
+     * with the same key replays the first answer instead of sending again.
+     */
+    supports_imessage_reaction_temp_guid?: boolean;
     /** Separately gated plain-text send with one of the twelve allowlisted iMessage effects. */
     supports_imessage_effects?: boolean;
     /** Separately gated bounded mention send to a proven existing iMessage group. */

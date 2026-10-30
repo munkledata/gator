@@ -74,6 +74,7 @@ const ServerInfoResultSchema = z
         supports_imessage_pdf_attachment_upload: z.boolean(),
         supports_imessage_attachment_caption_upload: z.boolean(),
         supports_imessage_reactions: z.boolean(),
+        supports_imessage_reaction_temp_guid: z.boolean(),
         supports_imessage_effects: z.boolean(),
         supports_imessage_mentions: z.boolean(),
         supports_imessage_formatted_messages: z.boolean(),
@@ -655,6 +656,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_imessage_pdf_attachment_upload: false,
                         supports_imessage_attachment_caption_upload: false,
                         supports_imessage_reactions: false,
+                        supports_imessage_reaction_temp_guid: true,
                         supports_imessage_effects: false,
                         supports_imessage_mentions: false,
                         supports_imessage_formatted_messages: false,
@@ -807,6 +809,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                             return false;
                         }
                     })(),
+                    // POST /message/react takes an optional tempGuid retry key for iMessage tapbacks. It is
+                    // an API shape only; whether a tapback can be sent is the reaction flags' job.
+                    supports_imessage_reaction_temp_guid: true,
                     supports_imessage_effects: (() => {
                         try {
                             return deps.supportsIMessageEffects?.() === true;

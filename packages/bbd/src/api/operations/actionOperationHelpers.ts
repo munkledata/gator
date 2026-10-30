@@ -201,8 +201,9 @@ export interface ActionOperationDeps {
  * That holds the key, so a retry with the same tempGuid is refused instead of sending again. The
  * action bodies use three different rules for this on purpose, so a new body should copy the rule
  * of the sibling it most resembles:
- * - MessageSender sends (send-message's reply branch, send-contact's iMessage branch and
- *   send-location) hold the key when `messageDispatchMayHaveOccurred(error)` is true.
+ * - MessageSender sends (send-message's reply branch, send-contact's iMessage branch,
+ *   send-location and send-reaction's keyed iMessage tapbacks) hold the key when
+ *   `messageDispatchMayHaveOccurred(error)` is true.
  * - Dedicated helper commands (send-imessage-effect, -mention and -formatted-message,
  *   rename-imessage-group, add/remove-imessage-group-participant, leave-chat and
  *   remove-group-icon) hold it only for that command's own outcome-unknown error.
