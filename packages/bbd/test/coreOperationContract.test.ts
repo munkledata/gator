@@ -588,6 +588,7 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
         supports_imessage_pdf_attachment_upload: boolean;
         supports_imessage_attachment_caption_upload: boolean;
         supports_imessage_reactions: boolean;
+        supports_imessage_reaction_temp_guid: boolean;
         supports_imessage_effects: boolean;
         supports_imessage_mentions: boolean;
         supports_imessage_formatted_messages: boolean;
@@ -618,6 +619,8 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
     assert.equal(defaults.supports_imessage_pdf_attachment_upload, false);
     assert.equal(defaults.supports_imessage_attachment_caption_upload, false);
     assert.equal(defaults.supports_imessage_reactions, false);
+    // An API shape, not a feature: the retry key is accepted even while reactions are off.
+    assert.equal(defaults.supports_imessage_reaction_temp_guid, true);
     assert.equal(defaults.supports_imessage_effects, false);
     assert.equal(defaults.supports_imessage_mentions, false);
     assert.equal(defaults.supports_imessage_formatted_messages, false);
@@ -647,6 +650,7 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
     assert.equal(live.supports_imessage_pdf_attachment_upload, true);
     assert.equal(live.supports_imessage_attachment_caption_upload, true);
     assert.equal(live.supports_imessage_reactions, true);
+    assert.equal(live.supports_imessage_reaction_temp_guid, true);
     assert.equal(live.supports_imessage_effects, true);
     assert.equal(live.supports_imessage_mentions, true);
     assert.equal(live.supports_imessage_formatted_messages, true);

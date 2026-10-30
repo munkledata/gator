@@ -35,7 +35,10 @@ import {
     IMESSAGE_REPLY_TEXT_MAX_UTF8_BYTES,
     IMessageReplyUnavailableError
 } from "../../private-api/IMessageReplySender";
-import { IMessageReactionUnavailableError } from "../../private-api/IMessageReactionSender";
+import {
+    IMESSAGE_REACTION_REPLAY_TTL_MS,
+    IMessageReactionUnavailableError
+} from "../../private-api/IMessageReactionSender";
 import {
     IMESSAGE_LOCATION_REPLAY_TTL_MS,
     IMessageLocationUnavailableError
@@ -911,7 +914,9 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     messageGuid: z.string().min(1),
                     // The emoji glyph, required when reactionType is "emoji"/"-emoji".
                     reactionEmoji: z.string().min(1).optional(),
-                    partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional()
+                    partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional(),
+                    // Optional retry key for iMessage tapbacks, checked like send-message's tempGuid.
+                    tempGuid: TempGuidInputSchema.optional()
                 })
                 // An emoji tapback needs a glyph; a classic tapback must not carry one (else the
                 // glyph would silently override the named type into an emoji tapback).
@@ -957,45 +962,82 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                         messageGuid: "example-message-guid"
                     },
                     output: { guid: "example-message-guid", viaPrivateApi: false }
+                },
+                {
+                    name: "sent-imessage-tapback-with-retry-key",
+                    input: {
+                        chatGuid: "iMessage;-;+15551234567",
+                        reactionType: "love",
+                        messageGuid: "target-message-guid",
+                        partIndex: 0,
+                        tempGuid: "client-generated-reaction-id"
+                    },
+                    output: { guid: "new-reaction-guid", viaPrivateApi: true }
                 }
             ],
             summary: "Send an RCS reaction or a separately gated classic iMessage tapback on exact part zero",
             handler: async (_ctx, input) => {
-                if (!isRcsChatGuid(input.chatGuid)) {
-                    // chat.db must prove the exact iMessage chat and that the target message belongs to it
-                    // before anything reaches the helper (review A03). An FP-006 tapback the switches allow
-                    // may be a group or one-to-one chat and answers with the restored errors; every other
-                    // iMessage reaction is the classic one-to-one path (the input schema allows nothing
-                    // else) and answers with the reaction errors. A failed read can't prove it.
-                    const restored = deps.sender.restored?.tapback?.canSend(input) === true;
-                    const kind = restored ? restoredChatKind(input.chatGuid) : "direct";
-                    let row: Record<string, unknown> | undefined;
-                    let targetInChat: boolean;
-                    try {
-                        row = deps.chatReader.getChatByGuid(input.chatGuid);
-                        targetInChat = deps.chatReader.hasMessageInChat?.(input.chatGuid, input.messageGuid) === true;
-                    } catch {
-                        throw restored
-                            ? new IMessageRestoredSendUnavailableError()
-                            : new IMessageReactionUnavailableError();
+                // An optional tempGuid joins the send-message retry ledger (withIdempotency, under its own
+                // "send-reaction" fingerprint), so a retried tapback replays its first answer instead of
+                // sending again. Without one the request runs exactly as before. RCS reactions are not
+                // keyed: their dispatch outcome is owned by MessagingGateway, so a key is refused there.
+                validateSendAttemptInput(input.tempGuid, undefined);
+                if (input.tempGuid) {
+                    if (isRcsChatGuid(input.chatGuid)) {
+                        throw new IdempotencyCacheError(
+                            "idempotency_key_invalid",
+                            "tempGuid is supported only for iMessage reactions"
+                        );
                     }
-                    if (kind === undefined || !isExactIMessageChat(row, input.chatGuid, kind) || !targetInChat) {
-                        throw restored
-                            ? new IMessageRestoredSendInvalidTargetError()
-                            : new IMessageReactionInvalidTargetError();
-                    }
+                    requireDurableSendLedger(deps, "durable iMessage reaction retry protection is unavailable");
                 }
-                // A disconnected classic helper throws IMessageReactionUnavailableError (typed 503, nothing
-                // dispatched); a helper input refusal or an unknown outcome surfaces unchanged.
-                return requirePerformedMessagingReaction(
-                    await messagingGateway.sendReaction({
-                        chatGuid: input.chatGuid,
-                        messageGuid: input.messageGuid,
-                        reactionType: input.reactionType,
-                        reactionEmoji: input.reactionEmoji,
-                        partIndex: input.partIndex
-                    })
-                );
+                return withIdempotency(deps, input.tempGuid, "send-reaction", input, async lease => {
+                    if (!isRcsChatGuid(input.chatGuid)) {
+                        // chat.db must prove the exact iMessage chat and that the target message belongs to it
+                        // before anything reaches the helper (review A03). An FP-006 tapback the switches allow
+                        // may be a group or one-to-one chat and answers with the restored errors; every other
+                        // iMessage reaction is the classic one-to-one path (the input schema allows nothing
+                        // else) and answers with the reaction errors. A failed read can't prove it.
+                        const restored = deps.sender.restored?.tapback?.canSend(input) === true;
+                        const kind = restored ? restoredChatKind(input.chatGuid) : "direct";
+                        let row: Record<string, unknown> | undefined;
+                        let targetInChat: boolean;
+                        try {
+                            row = deps.chatReader.getChatByGuid(input.chatGuid);
+                            targetInChat =
+                                deps.chatReader.hasMessageInChat?.(input.chatGuid, input.messageGuid) === true;
+                        } catch {
+                            throw restored
+                                ? new IMessageRestoredSendUnavailableError()
+                                : new IMessageReactionUnavailableError();
+                        }
+                        if (kind === undefined || !isExactIMessageChat(row, input.chatGuid, kind) || !targetInChat) {
+                            throw restored
+                                ? new IMessageRestoredSendInvalidTargetError()
+                                : new IMessageReactionInvalidTargetError();
+                        }
+                    }
+                    // A disconnected classic helper throws IMessageReactionUnavailableError (typed 503, nothing
+                    // dispatched); a helper input refusal or an unknown outcome surfaces unchanged.
+                    try {
+                        lease?.retainSuccessFor(IMESSAGE_REACTION_REPLAY_TTL_MS);
+                        return requirePerformedMessagingReaction(
+                            await messagingGateway.sendReaction({
+                                chatGuid: input.chatGuid,
+                                messageGuid: input.messageGuid,
+                                reactionType: input.reactionType,
+                                reactionEmoji: input.reactionEmoji,
+                                partIndex: input.partIndex
+                            })
+                        );
+                    } catch (error) {
+                        // Keyed only: a tapback that may have been sent holds its key, so a retry answers
+                        // idempotency_outcome_unknown and is never dispatched again. A proven non-send
+                        // (invalid target, refused, unavailable) frees the key, as for message sends.
+                        if (messageDispatchMayHaveOccurred(error)) lease?.retainRejection();
+                        throw error;
+                    }
+                });
             }
         })
     ];

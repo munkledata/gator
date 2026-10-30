@@ -24,6 +24,9 @@ const ONE_TO_ONE_CHAT_GUID = /^(?:iMessage|any);-;.+$/;
 const hasControlCharacter = (value: string): boolean =>
     Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
 
+/** How long a keyed (tempGuid) tapback replays its acknowledgement, like every other iMessage send. */
+export const IMESSAGE_REACTION_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
 /** The dedicated reaction command is disabled or disconnected; nothing was dispatched. */
 export class IMessageReactionUnavailableError extends PrivateApiTransportError {
     readonly status = 503;
