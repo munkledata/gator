@@ -1203,6 +1203,37 @@ export class RcsListener implements Service {
         }
     }
 
+    /**
+     * Relay a RECOVERED (swept) message's reaction snapshot the same way a live frame does: diff
+     * it against the cached one, emit each change (socket + webhook, never push), then save it.
+     *
+     * Exposed for the reconciler. Google may never send a live frame for a reaction made on
+     * another of the owner's devices; without this the sweep saved such a reaction silently, so
+     * every later live frame diffed empty and the other phones never heard about it.
+     *
+     * Returns false when this process may not relay the message (identity not ready or not the
+     * paired phone); the caller then keeps its silent save.
+     */
+    relayRecoveredReactions(msg: RcsSidecarMessage): boolean {
+        if (
+            !this.#deps.identityReady() ||
+            !this.#deps.acceptsIdentity(msg.phoneID, msg.providerEpoch) ||
+            !isRcsProviderEpoch(msg.providerEpoch)
+        ) {
+            return false;
+        }
+        let conversation: RcsSidecarConversation | undefined;
+        let lookupFailed = false;
+        try {
+            conversation = this.#deps.cache.getConversation(msg.conversationID);
+        } catch {
+            lookupFailed = true;
+        }
+        const conv = conversation ?? this.#syntheticConv(msg, !lookupFailed);
+        this.#relayReactions(msg, mapRcsConversationToChat(conv, msg.providerEpoch));
+        return true;
+    }
+
     /** Publish one terminal outbound failure instead of serializing it as an ordinary message. */
     #emitOutboundFailure(
         msg: RcsSidecarMessage,

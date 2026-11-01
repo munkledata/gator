@@ -5005,3 +5005,59 @@ test("RcsListener: the hourly send-linking line counts our own messages that lin
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: a swept reaction the owner made elsewhere reaches connected devices once", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-swept-reaction-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    let identityReady = false;
+    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+    // The owner's own message, already stored, with no live frame for the heart added on another phone.
+    const plain = JSON.parse(
+        msgLine({
+            messageID: "own-target",
+            conversationID: "conv-self",
+            sender: "me",
+            senderIsMe: true,
+            status: "delivered",
+            statusRaw: "OUTGOING_DELIVERED",
+            phoneID: "test-phone"
+        })
+    );
+    assert.equal(cache.upsertMessageFromSweep(plain).isNew, true);
+    const swept = { ...plain, reactions: [{ emoji: "❤️", sender: "me" }] };
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        identityReady: () => identityReady,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {}
+        },
+        logger: silent
+    });
+    try {
+        assert.equal(listener.relayRecoveredReactions(swept), false, "no relay before the phone is verified");
+        assert.equal(emitted.length, 0);
+        assert.deepEqual(cache.getReactions("own-target"), [], "and nothing saved, so the caller saves it");
+
+        identityReady = true;
+        assert.equal(listener.relayRecoveredReactions(swept), true);
+        assert.equal(emitted.length, 1, "the heart is relayed");
+        assert.equal(emitted[0]!.event, "new-message");
+        assert.equal(emitted[0]!.data.associatedMessageType, "love");
+        assert.equal(emitted[0]!.data.associatedMessageGuid, rcsMessageGuid("own-target", PROVIDER_EPOCH));
+        assert.equal(emitted[0]!.data.isFromMe, true);
+        assert.deepEqual(cache.getReactions("own-target"), [{ emoji: "❤️", sender: "me" }], "and saved");
+
+        // The next sweep, or a late live frame, sees the same snapshot and relays nothing again.
+        assert.equal(listener.relayRecoveredReactions(swept), true);
+        assert.equal(emitted.length, 1);
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
