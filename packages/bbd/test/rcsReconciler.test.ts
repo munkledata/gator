@@ -104,6 +104,8 @@ function harness(opts: {
     resetPhoneEpoch?: (phoneId: string, providerEpoch: string, store: RcsCacheStore) => Promise<boolean>;
     /** Cache options, e.g. a separate retention clock. */
     storeOptions?: RcsCacheStoreOptions;
+    /** Stands in for the listener's reaction relay. */
+    onRecoveredReactions?: (msg: RcsSidecarMessage) => boolean;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
     const dbPath = path.join(dir, "rcs.db");
@@ -198,7 +200,8 @@ function harness(opts: {
                 phoneID: m.phoneID,
                 providerEpoch: m.providerEpoch
             }),
-        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`)
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`),
+        ...(opts.onRecoveredReactions ? { onRecoveredReactions: opts.onRecoveredReactions } : {})
     };
     let rec = new RcsReconciler(deps);
     return {
@@ -2768,6 +2771,61 @@ test("a swept copy of an app send links to it and is recovered with it; an older
             ["748", "749"],
             "both are recovered; the listener's fan-out reads the link from the store"
         );
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("RcsReconciler relays a recent swept reaction after its message and saves an old one silently", async () => {
+    const DAY_MS = 24 * 60 * 60_000;
+    const NOW = 10 * DAY_MS;
+    const heart = [{ emoji: "❤️", sender: "me" }];
+    const order: string[] = [];
+    const h = harness({
+        now: NOW,
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "4")],
+            "folder=archive": [],
+            "/conversations/c1/messages": {
+                messages: [
+                    message("4", "c1", { timestampMs: NOW - 60_000, reactions: heart }),
+                    message("3", "c1", { timestampMs: NOW - 60_000, reactions: heart }),
+                    message("2", "c1", { timestampMs: NOW - 2 * DAY_MS, reactions: heart }),
+                    message("1", "c1", { timestampMs: NOW - 60_000, reactions: heart })
+                ]
+            }
+        },
+        onRecoveredReactions: m => {
+            order.push(`relay:${m.messageID}`);
+            if (m.messageID === "4") throw new Error("relay broke");
+            // The listener saves what it relays; "1" stands for a relay that could not run.
+            return m.messageID !== "1";
+        }
+    });
+    h.store.replaceReactions = (original => (id: string, reactions: Parameters<typeof original>[1]) => {
+        order.push(`silent:${id}`);
+        original(id, reactions);
+    })(h.store.replaceReactions.bind(h.store));
+    const recovered = h.recovered;
+    const realPush = recovered.push.bind(recovered);
+    recovered.push = (...items) => {
+        for (const item of items) order.push(`message:${item.id}`);
+        return realPush(...items);
+    };
+    try {
+        await h.rec.tick();
+        const forId = (id: string) => order.filter(e => e.endsWith(`:${id}`));
+        // Recent: the message reaches the app first, then its reactions are relayed, not saved silently.
+        assert.deepEqual(forId("3"), ["message:3", "relay:3"]);
+        // Old: saved silently, never replayed to connected devices.
+        assert.deepEqual(forId("2"), ["silent:2", "message:2"]);
+        // A relay that could not run, or threw, falls back to the silent save.
+        assert.deepEqual(forId("1"), ["message:1", "relay:1", "silent:1"]);
+        assert.deepEqual(forId("4"), ["message:4", "relay:4", "silent:4"]);
+        assert.deepEqual(h.store.getReactions("1"), heart);
+        assert.deepEqual(h.store.getReactions("4"), heart);
+        assert.equal(h.store.getSyncState("c1")?.outcome, "clean", "a failed relay does not fail the sweep");
     } finally {
         h.cleanup();
     }

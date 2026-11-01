@@ -154,6 +154,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                 }
             }),
         onRecovered: (message, isNew) => listener.fanoutRecovered(message, isNew),
+        onRecoveredReactions: message => listener.relayRecoveredReactions(message),
         prefetchMedia: (messageId, mediaId, providerEpoch) => options.media.prefetch(messageId, mediaId, providerEpoch),
         logger: options.logger
     });

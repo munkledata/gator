@@ -48,6 +48,11 @@ export interface RcsReconcilerDeps {
     discoveryMinutes?: () => number;
     /** Fan a recovered message out to socket + webhook. No push — see the sweep doc. */
     onRecovered?: (msg: RcsSidecarMessage, isNew: boolean) => void;
+    /**
+     * Diff, relay and save a recent swept message's reaction snapshot (socket + webhook, no push).
+     * Returns false when it could not relay, so the sweep saves the snapshot silently instead.
+     */
+    onRecoveredReactions?: (msg: RcsSidecarMessage) => boolean;
     /** Eager media capture for an exact recovered message/media pair while Google serves it. */
     prefetchMedia?: (messageID: string, mediaID: string, providerEpoch: string) => void;
     /** Injectable for tests; production uses native `fetch`. */
@@ -71,6 +76,11 @@ const DISCOVERY_COUNT = 100;
 const ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 /** How long a CAPPED conversation waits before resuming, so it cannot monopolise the queue. */
 const CAPPED_RETRY_MS = 5 * 60_000;
+/**
+ * A swept message this recent has its reaction changes relayed to connected devices; an older one
+ * has its reactions saved silently, so a first sweep or a long resync cannot replay old history.
+ */
+const RECOVERED_REACTION_RELAY_WINDOW_MS = 24 * 60 * 60_000;
 const RCS_RECONCILE_PAUSE_TIMEOUT_MS = 5_000;
 const INITIAL_PHONE_IDENTITY_TIMEOUT_MS = 10_000;
 const INVALID_RECOVERY_REACTIONS_MESSAGE = "invalid RCS recovery reaction snapshot";
@@ -1238,6 +1248,16 @@ export class RcsReconciler implements Service {
         return { recovered, complete: outcome === "clean" };
     }
 
+    /** True when the listener relayed (and saved) the snapshot; a relay that threw counts as false. */
+    #relayRecoveredReactions(m: RcsSidecarMessage): boolean {
+        try {
+            return this.#deps.onRecoveredReactions?.(m) === true;
+        } catch (error) {
+            this.#deps.logger.debug(`rcs-reconcile: reaction relay failed; ${formatSafeErrorMetadata(error)}`);
+            return false;
+        }
+    }
+
     /** Store one swept message and its reactions, then fan it out. */
     #ingest(
         m: RcsSidecarMessage,
@@ -1260,11 +1280,23 @@ export class RcsReconciler implements Service {
             // Only replace reactions when the incoming snapshot is non-empty: an empty list is
             // indistinguishable from "no data" on this path, and wiping a live snapshot would be
             // a regression caused by the recovery itself.
-            if (m.reactions && m.reactions.length > 0) {
-                this.#deps.cache.replaceReactions(m.messageID, m.reactions);
+            const reactions = m.reactions && m.reactions.length > 0 ? m.reactions : undefined;
+            // Google may send no live frame for a reaction the owner made on another device, so the
+            // sweep can be the first to see it. Saving it silently would make every later live
+            // frame diff empty and the owner's other phones would never show it.
+            const relayReactions =
+                reactions !== undefined &&
+                this.#deps.onRecoveredReactions !== undefined &&
+                m.timestampMs >= this.#now() - RECOVERED_REACTION_RELAY_WINDOW_MS;
+            if (reactions && !relayReactions) {
+                this.#deps.cache.replaceReactions(m.messageID, reactions);
             }
             if (res.isNew || res.changed) {
                 this.#deps.onRecovered?.(m, res.isNew);
+            }
+            // After the message itself, so a recovered message reaches the app before its reactions.
+            if (reactions && relayReactions && !this.#relayRecoveredReactions(m)) {
+                this.#deps.cache.replaceReactions(m.messageID, reactions);
             }
             // DELIBERATELY NO advanceWatermark HERE, and none on the live path either: one message
             // proves nothing about the ids beneath it. Advancing per message would raise the
