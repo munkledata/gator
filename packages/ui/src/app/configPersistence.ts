@@ -492,6 +492,8 @@ export function createConfigPersistenceListener() {
 
             const writeAttempt = beginConfigWriteWithDeadline(patch);
             let observedWriteTimedOut = false;
+            // Fields this write reported failed only because its 15 s observer gave up first.
+            let timedOutFailures: PendingConfigWrite[] = [];
             try {
                 const confirmed = await writeAttempt.observed;
                 const confirmedItems = configItems(confirmed);
@@ -610,9 +612,11 @@ export function createConfigPersistenceListener() {
                 const current = (listenerApi.getState() as StateWithConfig).config;
                 const rollback: ConfigRestoreItem[] = [];
                 const failedKeys: ConfigKey[] = [];
+                const failedItems: PendingConfigWrite[] = [];
                 for (const item of pendingByName.values()) {
                     if (generations.get(item.name) === item.generation) {
                         failedKeys.push(item.name);
+                        failedItems.push(item);
                         generations.delete(item.name);
                         if (!Object.is(current[item.name], item.requested)) continue;
                         rollback.push(authoritative.get(item.name) ?? item);
@@ -620,6 +624,7 @@ export function createConfigPersistenceListener() {
                 }
                 if (rollback.length > 0) listenerApi.dispatch(restoreConfigAfterFailure(rollback));
                 if (failedKeys.length > 0) listenerApi.dispatch(configWriteFailed(failedKeys));
+                if (observedWriteTimedOut) timedOutFailures = failedItems;
             } finally {
                 try {
                     if (observedWriteTimedOut) {
@@ -637,6 +642,22 @@ export function createConfigPersistenceListener() {
                             // fenced reread below remains the only authority for the final value.
                         }
                         await rereadAuthorityAfterAmbiguousWrite();
+                        // The late answer may have saved exactly what was asked (for example after
+                        // the owner took a minute to press Continue on the native prompt). When the
+                        // second reread shows the requested value, and no newer change to that key
+                        // has started (it would still be pending here, queued behind this write),
+                        // report the field saved instead of leaving the timeout's failure on screen.
+                        // The daemon never echoes secrets back, so write-only fields stay failed.
+                        const settled = (listenerApi.getState() as StateWithConfig).config;
+                        const reconfirmed = timedOutFailures
+                            .filter(
+                                item =>
+                                    !isWriteOnlyConfigKey(item.name) &&
+                                    !generations.has(item.name) &&
+                                    Object.is(settled[item.name], item.requested)
+                            )
+                            .map(item => item.name);
+                        if (reconfirmed.length > 0) listenerApi.dispatch(configWriteConfirmed(reconfirmed));
                     }
                 } finally {
                     if (observedWriteTimedOut) listenerApi.dispatch(configWriteSettlementChanged(false));

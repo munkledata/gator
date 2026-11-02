@@ -575,6 +575,136 @@ describe("versioned authority", () => {
         }
     });
 
+    // 2026-11-02: the owner read Gator's "Allow this administrator action?" prompt for about a
+    // minute before pressing Continue. The save landed, but the 15 s observer had already shown it
+    // failed, and the failure stayed on screen even after the late reread showed the saved value.
+    async function settleTimers(): Promise<void> {
+        for (let turn = 0; turn < 6; turn += 1) await vi.advanceTimersByTimeAsync(0);
+    }
+
+    it("reports a timed-out save as saved once its late answer lands and the reread shows the requested value", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            const write = deferred<Record<string, unknown>>();
+            mockUpdateConfig.mockReturnValueOnce(write.promise);
+            // While the prompt is open the server still has revision 1; after Continue, revision 2.
+            mockGetConfigSnapshot
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 1, { serverAddress: "https://rev1.example.test" }))
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" }));
+
+            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            await vi.advanceTimersByTimeAsync(15_000);
+            await settleTimers();
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(true);
+            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+
+            write.resolve({ server_address: "https://x.example.test" });
+            await settleTimers();
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
+            expect(store.getState().config.server_address).toBe("https://x.example.test");
+            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("keeps a timed-out save failed when the late answer did not save the requested value", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            const write = deferred<Record<string, unknown>>();
+            mockUpdateConfig.mockReturnValueOnce(write.promise);
+            mockGetConfigSnapshot
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 1, { serverAddress: "https://rev1.example.test" }))
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://rev1.example.test" }));
+
+            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            await vi.advanceTimersByTimeAsync(15_000);
+            await settleTimers();
+            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+
+            // For example the owner pressed Cancel on the native prompt.
+            write.reject(new Error("The owner declined the administrator prompt"));
+            await settleTimers();
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
+            expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("lets a newer change to the same field win over a timed-out save's late answer", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            const first = deferred<Record<string, unknown>>();
+            const second = deferred<Record<string, unknown>>();
+            mockUpdateConfig.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+            // Rereads: at the timeout, after the late answer, then the newer save's commit reread.
+            mockGetConfigSnapshot
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 1, { serverAddress: "https://rev1.example.test" }))
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" }))
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { serverAddress: "https://y.example.test" }));
+
+            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            await vi.advanceTimersByTimeAsync(15_000);
+            await settleTimers();
+            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+
+            // A newer choice queues behind the unsettled write.
+            store.dispatch(setConfig({ name: "server_address", value: "https://y.example.test" }));
+            await settleTimers();
+            first.resolve({ server_address: "https://x.example.test" });
+            await settleTimers();
+            // The late answer must not mark the field saved while the newer choice is pending.
+            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+            expect(store.getState().config.server_address).toBe("https://y.example.test");
+            expect(mockUpdateConfig).toHaveBeenLastCalledWith({ server_address: "https://y.example.test" });
+
+            second.resolve({ server_address: "https://y.example.test" });
+            await settleTimers();
+            expect(store.getState().config.server_address).toBe("https://y.example.test");
+            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("does not report a field saved while a newer save of the same value is still running", async () => {
+        vi.useFakeTimers();
+        try {
+            const store = versionedStore();
+            const first = deferred<Record<string, unknown>>();
+            const second = deferred<Record<string, unknown>>();
+            mockUpdateConfig.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+            mockGetConfigSnapshot
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 1, { serverAddress: "https://rev1.example.test" }))
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" }))
+                .mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { serverAddress: "https://x.example.test" }));
+
+            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            await vi.advanceTimersByTimeAsync(15_000);
+            await settleTimers();
+            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+
+            // The owner tries the same value again; it queues behind the unsettled first save.
+            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            await settleTimers();
+            first.resolve({ server_address: "https://x.example.test" });
+            await settleTimers();
+            expect(mockUpdateConfig).toHaveBeenCalledTimes(2);
+            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+
+            second.resolve({ server_address: "https://x.example.test" });
+            await settleTimers();
+            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("confirms a write with one POST, then one reread that supplies the other fields", async () => {
         const post = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(post.promise);
