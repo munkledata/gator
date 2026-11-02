@@ -137,6 +137,12 @@ failures:
   again.
 - `errSecInternalComponent`: the keychain is locked, or the build ran over SSH or in a sandbox. Run
   it again in the desktop session, with the Mac unlocked.
+- `the packaged daemon does not list the packaged Messages helper digest …`: the build
+  re-signed the Messages helper into bytes the server does not know yet (for example after a
+  macOS update changed codesign), so the restored iMessage features would stay off. The earlier
+  checks already proved the helper's code is the reviewed build. Add the digest from the message
+  to `FP006_MESSAGES_HELPER_SHA256S` in `packages/bbd/src/private-api/IMessageRestoredFeatures.ts`,
+  commit, and build again.
 
 **2. Check the build (build Mac).**
 

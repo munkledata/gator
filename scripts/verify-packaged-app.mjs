@@ -42,6 +42,8 @@ const APP_LOGICAL_ROOT = "Contents/Resources/app";
 const UI_ROOT = "Contents/Resources/ui";
 const UI_INDEX = `${UI_ROOT}/index.html`;
 const UI_MANIFEST = `${UI_ROOT}/.vite/manifest.json`;
+const DAEMON_ENTRY = "Contents/Resources/bbd/daemon-entry.cjs";
+const MAX_DAEMON_ENTRY_BYTES = 64 * 1024 * 1024;
 const MAX_UI_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_NATIVE_MANIFEST_BYTES = 1024 * 1024;
 const MAX_NATIVE_LICENSE_BYTES = 128 * 1024;
@@ -238,7 +240,7 @@ export const REQUIRED_FILES = [
     "Contents/Resources/app/package.json",
     "Contents/Resources/app/dist/main.js",
     "Contents/Resources/app/dist/preload.js",
-    "Contents/Resources/bbd/daemon-entry.cjs",
+    DAEMON_ENTRY,
     ...PACKAGED_RUNTIME_GRAPH_FILES,
     ...PACKAGED_MAC_NATIVE_ADDONS,
     "Contents/Resources/appResources/native-binary-manifest.json",
@@ -1106,6 +1108,18 @@ function readReviewedMessagesHelperSnapshots(app) {
         maxBytes: MAX_MESSAGES_HELPER_BYTES
     });
     return { packaged, source };
+}
+
+/**
+ * Electron hands bbd the packaged Messages helper's digest (its manifest entry's `sha256`), and bbd
+ * keeps every restored iMessage feature (FP-006) off unless that digest is in its
+ * FP006_MESSAGES_HELPER_SHA256S list. bbd uses a helper digest for nothing else, so finding this one
+ * as a whole hex string in the daemon bundle means the list holds it.
+ */
+export function daemonListsMessagesHelperDigest(daemonSource, helperSha256) {
+    assert.equal(typeof daemonSource, "string", "packaged daemon source must be text");
+    assert.match(String(helperSha256), /^[0-9a-f]{64}$/, "packaged Messages helper digest is not a lowercase SHA-256");
+    return new RegExp(`(?<![0-9A-Fa-f])${helperSha256}(?![0-9A-Fa-f])`).test(daemonSource);
 }
 
 function verifyMessagesHelperPackagingEvidence(entry, app, signaturePolicy, run) {
@@ -2574,6 +2588,28 @@ export function verifyPackagedApp(
             verifiedMessagesHelper && finalMessagesHelper.bytes.equals(verifiedMessagesHelper.bytes),
             "Messages helper changed after its content proof"
         );
+
+        // Packaging re-signs the helper, which changes its digest; 2.0.44 shipped a daemon that listed
+        // only the digest from before packaging, so the owner's restored-features switch did nothing.
+        // The local Apple Development build is the one deployed (docs/PROD_OPS.md section 0), so it
+        // must list its helper. Other builds only get a notice: their helper is signed differently,
+        // and a Developer ID signature carries a timestamp, so its digest changes with every build.
+        const daemonSource = readBoundedUtf8(app, DAEMON_ENTRY, "daemon entry", MAX_DAEMON_ENTRY_BYTES);
+        if (!daemonListsMessagesHelperDigest(daemonSource, finalMessagesHelper.sha256)) {
+            if (localAppleDevelopment) {
+                assert.fail(
+                    `the packaged daemon does not list the packaged Messages helper digest ${finalMessagesHelper.sha256}, ` +
+                        "so every restored iMessage feature would stay off. The checks above proved the helper's code " +
+                        "is the reviewed build, so add this digest to FP006_MESSAGES_HELPER_SHA256S in " +
+                        "packages/bbd/src/private-api/IMessageRestoredFeatures.ts and build again"
+                );
+            }
+            notice(
+                "restored iMessage features would stay off in this build: the packaged daemon does not list its " +
+                    `Messages helper digest ${finalMessagesHelper.sha256} (only the local Apple Development build, ` +
+                    "the one deployed, is refused for this)"
+            );
+        }
 
         return app;
     } finally {

@@ -30,6 +30,7 @@ import {
     UNSUPPORTED_NATIVE_PAYLOADS,
     appleDevelopmentDesignatedRequirementPattern,
     appleDevelopmentRequirement,
+    daemonListsMessagesHelperDigest,
     parseVerifierArguments,
     verifyPackagedApp as verifyPackagedAppImpl
 } from "./verify-packaged-app.mjs";
@@ -214,11 +215,36 @@ function signatureOnlyRun(command, args) {
 // Keep fixtures deterministic when the guard suite runs on any host. Product packages are ARM64-only.
 function verifyPackagedApp(releasesDirectory, options = {}) {
     const fakeApplication = fakeApplications.get(path.resolve(releasesDirectory));
-    if (fakeApplication) finalizeFakeAppArchive(fakeApplication);
+    if (fakeApplication) {
+        finalizeFakeAppArchive(fakeApplication);
+        listFixtureHelperInDaemon(fakeApplication);
+    }
     return verifyPackagedAppImpl(releasesDirectory, {
         hostArchitecture: "arm64",
         ...options
     });
+}
+
+// Like a real build, the fixture daemon lists the digest of the helper the fixture packaged. A test
+// that writes its own daemon source (anything without this marker) keeps it.
+const FIXTURE_DAEMON_MARKER = "// fixture daemon: lists the packaged Messages helper\n";
+
+function listFixtureHelperInDaemon(app) {
+    const daemonEntry = path.join(app, "Contents/Resources/bbd/daemon-entry.cjs");
+    const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+    let current;
+    try {
+        if (!fs.lstatSync(daemonEntry).isFile() || !fs.lstatSync(helper).isFile()) return;
+        current = fs.readFileSync(daemonEntry, "utf8");
+    } catch {
+        return;
+    }
+    if (current !== "fixture" && !current.startsWith(FIXTURE_DAEMON_MARKER)) return;
+    const digest = createHash("sha256").update(fs.readFileSync(helper)).digest("hex");
+    fs.writeFileSync(
+        daemonEntry,
+        `${FIXTURE_DAEMON_MARKER}const FP006_MESSAGES_HELPER_SHA256S = new Set(["${digest}"]);\n`
+    );
 }
 
 function fixtureAsarIntegrity(contents) {
@@ -1951,6 +1977,53 @@ test("local Apple Development verification keeps the Messages helper ad-hoc", ()
             }),
         /local packaged Messages helper must use an ad-hoc signature/
     );
+});
+
+test("local Apple Development verification refuses a daemon that does not list the packaged helper digest", () => {
+    const { root, app } = appleDevelopmentPackage();
+    // 2.0.44's mistake: the daemon listed only the helper digest from before packaging re-signed it.
+    fs.writeFileSync(
+        path.join(app, "Contents/Resources/bbd/daemon-entry.cjs"),
+        `const FP006_MESSAGES_HELPER_SHA256S = new Set(["${MESSAGES_HELPER_SOURCE_BINARY_SHA256}"]);\n`
+    );
+    const packagedDigest = createHash("sha256")
+        .update(fs.readFileSync(path.join(app, MESSAGES_HELPER_PACKAGED_PATH)))
+        .digest("hex");
+    assert.notEqual(packagedDigest, MESSAGES_HELPER_SOURCE_BINARY_SHA256, "the fixture re-signs the helper");
+    assert.throws(
+        () => verifyPackagedApp(root, { run: appleDevelopmentRun(app), ...APPLE_DEVELOPMENT_OPTIONS }),
+        new RegExp(`packaged daemon does not list the packaged Messages helper digest ${packagedDigest}`)
+    );
+});
+
+test("other builds only get a notice when the daemon does not list the packaged helper digest", () => {
+    const { root, app } = fakePackage();
+    fs.writeFileSync(
+        path.join(app, "Contents/Resources/bbd/daemon-entry.cjs"),
+        "const FP006_MESSAGES_HELPER_SHA256S = new Set([]);\n"
+    );
+    const notices = [];
+    assert.equal(verifyPackagedApp(root, { run: successfulRun(app), notice: message => notices.push(message) }), app);
+    assert.equal(
+        notices.filter(message => /restored iMessage features would stay off in this build/.test(message)).length,
+        1
+    );
+});
+
+test("the daemon digest check matches only the whole digest", () => {
+    const packaged = "f8eb892bfa290988742f03a323a8c91723df8b6afac5008f9279009033058e3e";
+    const listing = digests =>
+        `const FP006_MESSAGES_HELPER_SHA256S = new Set([${digests.map(d => `"${d}"`).join(", ")}]);`;
+    assert.equal(
+        daemonListsMessagesHelperDigest(listing([MESSAGES_HELPER_SOURCE_BINARY_SHA256, packaged]), packaged),
+        true
+    );
+    assert.equal(daemonListsMessagesHelperDigest(listing([MESSAGES_HELPER_SOURCE_BINARY_SHA256]), packaged), false);
+    assert.equal(daemonListsMessagesHelperDigest(listing([`a${packaged}`]), packaged), false);
+    assert.equal(daemonListsMessagesHelperDigest(listing([`${packaged}F`]), packaged), false);
+    assert.throws(() => daemonListsMessagesHelperDigest("", packaged.toUpperCase()), /not a lowercase SHA-256/);
+    assert.throws(() => daemonListsMessagesHelperDigest("", packaged.slice(1)), /not a lowercase SHA-256/);
+    assert.throws(() => daemonListsMessagesHelperDigest(undefined, packaged), /must be text/);
 });
 
 test("local Apple Development verification binds the sealed helper record to the actual certificate", () => {
