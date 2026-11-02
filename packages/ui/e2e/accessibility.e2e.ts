@@ -126,6 +126,7 @@ const ROUTE_KEYBOARD_TARGETS = {
         "input:Start Minimized",
         "input:Hide Dock Icon",
         "switch:Automatically back up messages and attachments",
+        "input:Restored iMessage features",
         "button:Refresh macOS permissions",
         "button:Open Full Disk Access settings",
         "button:Open Accessibility settings",
