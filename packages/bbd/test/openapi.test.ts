@@ -347,7 +347,7 @@ test("update-config OpenAPI publishes exactly the finite top-level patch-key con
     const doc = generateOpenApi(new OperationRegistry().register(operation), info) as Record<string, any>;
     const schema = doc.paths["/api/v1/config"].post.requestBody.content["application/json"].schema;
 
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
     assert.ok(Array.isArray(schema.allOf), "the raw guard and finite object remain conjunctive");
     const strictConjuncts = schema.allOf.filter(
         (candidate: Record<string, unknown>) =>
@@ -504,7 +504,7 @@ test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
         version: "1.0.0"
     });
     const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
-    assert.equal(digest, "798339692539ecb4ab96b712f01a50638b3163fd4a0a4998c19d7c859e904651");
+    assert.equal(digest, "992f4ff50f6fd5a289094cb07ab5a2c10a70a02d14f21ac2a9b194974ff977d7");
 });
 
 test("the complete production OpenAPI document has a reviewed deterministic snapshot", async () => {
@@ -526,7 +526,7 @@ test("the complete production OpenAPI document has a reviewed deterministic snap
         const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
         assert.equal(
             digest,
-            "fd43ad3e7ea54d1d0f565fdee4ee94e5495f969331a9f1aa2ee6bb48999aa7ba",
+            "0156a2bca562086e35a329085655abb2167eb90e888a50435ee46dd6c4641cf6",
             `the published API document changed (digest ${digest}); review a BBD_OPENAPI_DUMP diff before updating it`
         );
     } finally {

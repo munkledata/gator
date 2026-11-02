@@ -7251,7 +7251,7 @@ test("RCS ping cadence admits exactly 1..239 and caps only persisted canonical o
 test("a persisted load drops any malformed optional field, except the two Zrok enablement spellings", () => {
     // Optional fields are the accepted config keys that the fully defaulted config leaves unset.
     const optionalKeys = ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !Object.hasOwn(DEFAULT_CONFIG, key));
-    assert.equal(optionalKeys.length, 57, "the schema's optional fields; update this count when adding one");
+    assert.equal(optionalKeys.length, 58, "the schema's optional fields; update this count when adding one");
 
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
     const expected = migrateConfigPayload(base, "persisted");

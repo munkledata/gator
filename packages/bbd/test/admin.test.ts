@@ -1233,7 +1233,7 @@ test("admin-update-config publishes one strict, checked sanitized-config example
         false,
         "the shared update input rejects arbitrary future keys"
     );
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
     for (const [name, input] of [
         ["current canonical", { socketPort: 4321 }],
         ["reviewed legacy alias", { socket_port: 4321 }],
