@@ -314,6 +314,22 @@ compares. Run the recipe with the pinned Go itself first on `PATH`: its build st
 until Go 1.28 is released (expected February 2027), and `govulncheck` runs on both retained Go modules
 at every weekly review.
 
+### `golang.org/x/net` 0.62.0 — GO-2026-6860 and GO-2026-6866 (2026-11-02)
+
+On 2026-10-28 `govulncheck` v1.6.0 reported [GO-2026-6860](https://pkg.go.dev/vuln/GO-2026-6860) and
+[GO-2026-6866](https://pkg.go.dev/vuln/GO-2026-6866) in `golang.org/x/net/html` as present in both RCS
+modules but not called by them. Both are fixed in `golang.org/x/net` 0.62.0. The owner approved the update
+for the release after 2.0.43.
+
+Both modules now require `golang.org/x/net` **0.62.0**. `go get` raised the companions that release needs:
+`golang.org/x/crypto` 0.57.0 → 0.58.0, `golang.org/x/sys` 0.48.0 → 0.49.0 and `golang.org/x/text`
+0.42.0 → 0.43.0. `go.mau.fi/mautrix-gmessages` stays at 0.2605.0. `go vet` and `go test` pass for the
+sidecar, and the spike vets and builds.
+
+gator-rcs was rebuilt with the manifest's recipe and the pinned Go 1.26.10 first on `PATH`. The same
+recipe first reproduced the previous binary (`5b158861…`) byte for byte, and two builds of the new source
+are identical (sha256 `57bb7de4…`, 16,980,354 bytes).
+
 ### Electron 44 upgrade (2026-10-11)
 
 Electron 42 reaches end of support on 2026-10-20. Gator moved from 42.11.10 straight to **Electron
@@ -598,8 +614,8 @@ packer emits multiple identical files at one deduplicated offset.
 | `github.com/google/uuid`      | 1.6.0 in both modules    | Current; keep.                                                                                                                                                                         |
 | `github.com/rs/zerolog`       | 1.35.1 in both modules   | Current; its Go floor is satisfied by the declared Go 1.26 baseline.                                                                                                                   |
 | `go.mau.fi/mautrix-gmessages` | 0.2605.0 in both modules | Supported pre-1.0 hold. Upstream requires reaching 0.2608 before later upgrades; move both modules together with RCS send, receive, media, avatar, and session compatibility evidence. |
-| `golang.org/x/sys`            | 0.48.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
-| `x/text`, `x/net`, `x/crypto` | 0.42.0 / 0.60.0 / 0.57.0 | Both module graphs use the coordinated releases required by `x/net` 0.60.0 (GO-MAINT-01); GO-2026-6303 no longer applies to the retained module version.                               |
+| `golang.org/x/sys`            | 0.49.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
+| `x/text`, `x/net`, `x/crypto` | 0.43.0 / 0.62.0 / 0.58.0 | Both module graphs use the coordinated releases required by `x/net` 0.62.0 (GO-2026-6860, GO-2026-6866); GO-2026-6303 no longer applies to the retained module version.                |
 
 ### Explicit support holds
 
