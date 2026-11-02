@@ -11,6 +11,7 @@ import { StartMinimizedField } from '../../../components/fields/StartMinimizedFi
 import { OpenFindMyOnStartupField } from 'app/components/fields/OpenFindMyOnStartupField';
 import { FindMyKeysField } from 'app/components/fields/FindMyKeysField';
 import { MessageBackupField } from 'app/components/fields/MessageBackupField';
+import { IMessageRestoredFeaturesField } from 'app/components/fields/IMessageRestoredFeaturesField';
 import { SectionTitle } from '../../../components/PageHeading';
 
 
@@ -34,6 +35,8 @@ export const FeatureSettings = (): React.JSX.Element => {
                 <HideDockIconField />
                 <Box style={{ flex: 1 }} />
                 <MessageBackupField />
+                <Box style={{ flex: 1 }} />
+                <IMessageRestoredFeaturesField />
             </Stack>
         </section>
     );

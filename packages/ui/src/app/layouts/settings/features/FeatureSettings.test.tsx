@@ -22,6 +22,9 @@ vi.mock("app/components/fields/FindMyKeysField", () => ({
 vi.mock("app/components/fields/MessageBackupField", () => ({
     MessageBackupField: () => <div>Message Backup field</div>
 }));
+vi.mock("app/components/fields/IMessageRestoredFeaturesField", () => ({
+    IMessageRestoredFeaturesField: () => <div>Restored iMessage features field</div>
+}));
 
 import { FeatureSettings } from "./FeatureSettings";
 
@@ -39,7 +42,8 @@ describe("FeatureSettings", () => {
             "Auto Start Method field",
             "Start Minimized field",
             "Dock Icon field",
-            "Message Backup field"
+            "Message Backup field",
+            "Restored iMessage features field"
         ]) {
             expect(screen.getByText(field)).toBeInTheDocument();
         }
