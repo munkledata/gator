@@ -123,10 +123,14 @@ const unknown: TransportResponse = { error: "send outcome unknown", extra: { dis
 // Gate and defaults
 // ---------------------------------------------------------------------------------------------
 
-test("FP-006 switches all default to false: only the signed FP-006 helper build is listed", () => {
+test("FP-006 switches all default to false: only the FP-006 helper build is listed, signed and as packaged", () => {
     assert.deepEqual(
         [...FP006_MESSAGES_HELPER_SHA256S],
-        ["7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938"]
+        [
+            "7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938",
+            // The same build after Gator.app's local-adhoc-resign-v1 packaging: the digest bbd receives.
+            "f8eb892bfa290988742f03a323a8c91723df8b6afac5008f9279009033058e3e"
+        ]
     );
     const pinnedHelper = createIMessageRestoredFeatureGate({
         // The currently pinned 49514a1 helper's digest is not listed.
@@ -140,6 +144,18 @@ test("FP-006 switches all default to false: only the signed FP-006 helper build 
     }
     assert.equal(pinnedHelper.acceptsAnyGroupPrefix(), false);
     assert.equal(parseConfig({}).imessageRestoredFeaturesEnabled, false);
+});
+
+test("FP-006 gate opens for the helper digest Gator.app ships (packaged), using the default list", () => {
+    // Production 2.0.44 receives the packaged digest, not the Apple Development-signed one, so the
+    // default list must admit it or every restored switch silently stays off.
+    const packaged = createIMessageRestoredFeatureGate({
+        helperSha256: "f8eb892bfa290988742f03a323a8c91723df8b6afac5008f9279009033058e3e",
+        ownerEnabled: () => true,
+        helperConnected: () => true
+    });
+    for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(packaged.isEnabled(feature), true, feature);
+    assert.equal(packaged.acceptsAnyGroupPrefix(), true);
 });
 
 test("FP-006 gate needs a listed build AND the owner setting AND a connected helper", () => {
