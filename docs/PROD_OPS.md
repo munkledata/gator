@@ -7,9 +7,9 @@
 > containment, log-handling, and release boundaries.
 
 Operational notes for the production Gator host. Section 0 is this host's current deploy routine
-for local builds. The other notes cover the reopen watchdog, Caddy access logging, and the
-public landing page. These live **on the prod Mac**, not in the app build, so they survive app
-reinstalls and are managed here.
+for local builds. The other notes cover the reopen watchdog, Caddy access logging, the public
+landing page, and the Firefox restart job. These live **on the prod Mac**, not in the app build,
+so they survive app reinstalls and are managed here.
 
 **Prod host:** `bubbles@192.168.1.11` (home LAN) or `bubbles@100.88.163.43` (Tailscale —
 tailnet name `bubbless-macbook-pro`, reachable from anywhere). Use the Tailscale address when
@@ -1100,6 +1100,196 @@ open /Applications/Gator.app
 > **Never delete the `__bbd_secrets_data_key__` Keychain item.** Every envelope is encrypted under
 > it. Losing it does not destroy the secrets — the daemon reports them unavailable and leaves the
 > ciphertext untouched — but they are unreadable until the key is restored.
+
+---
+
+## 6. Firefox restart job
+
+> **Status on this host (2026-11-01):** the job is not installed yet. Its Firefox settings file
+> (`user.js`) was installed on 2026-11-01 and met Firefox's real update from 158.0.1 to 159.0: the
+> What's New page stayed closed. A one-time Mozilla promo page ("friends") still opened that time;
+> the line that cancels such pages was added right after, and no promo has tested it yet.
+> `shasum -a 256` of the installed `user.js`:
+> `809d874922c7890325482d4106f08b5fd3752f4af5e9c42ebb12f8499e67e60d`.
+
+**Why it exists:** Gator's RCS works only while the Firefox window on this Mac shows Google Messages:
+Firefox renews Google's sign-in cookies there, and Gator copies them every 5 minutes (see the
+[RCS runbook](RCS_RUNBOOK.md#automated-refresh-optional-production-host-job)). Firefox ran for days
+without a restart, so updates for Firefox and for Messages sat waiting, and after a Firefox update a
+Mozilla page could open in front of Messages. This job restarts Firefox about once an hour, and
+opens it again if it ever closes.
+
+**What it does.** launchd runs it at login and every 5 minutes. Each run does at most one of these:
+
+1. **Firefox is not running:** it opens Firefox. Its home page, Messages, is the only page that
+   opens.
+2. **A restart is due** (the last one began an hour ago or more) **and nobody has used the Mac's
+   keyboard or mouse for 10 minutes:** it asks Firefox to quit, as choosing Quit from its menu does,
+   waits up to 60 s for every Firefox process to close, and opens Firefox again. A waiting update
+   installs itself during that restart.
+3. **After every open** it checks for up to 90 s that the front window's title has "messages" in
+   it. If another page is in front, it restarts once more, because Firefox shows such pages only
+   once. The title is compared, never logged.
+
+It never forces Firefox to quit and never reads or changes Firefox's profile. If Firefox does not
+close within 60 s, it leaves it running and tries again an hour later. After 3 failed restarts in a
+row it stops restarting (`needs-a-person`), but it still opens a Firefox that has closed. Gator's
+RCS keeps working during a restart; only the cookie renewal pauses for those seconds.
+
+| Piece                 | Repository file                                                                                 | On the production Mac                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Script                | [docs/ops/firefox/gator-firefox-restart.sh](ops/firefox/gator-firefox-restart.sh)               | `~/bin/gator-firefox-restart.sh` (0600; launchd runs it with `/bin/bash`)                     |
+| LaunchAgent           | [docs/ops/firefox/com.gator.firefox-restart.plist](ops/firefox/com.gator.firefox-restart.plist) | `~/Library/LaunchAgents/com.gator.firefox-restart.plist` (label `com.gator.firefox-restart`)  |
+| Firefox settings      | [docs/ops/firefox/user.js](ops/firefox/user.js)                                                 | `user.js` in `~/Library/Application Support/Firefox/Profiles/x5jjgup9.default-release` (0600) |
+| Log, fixed lines only |                                                                                                 | `~/Library/Logs/gator-firefox-restart.log` (0600)                                             |
+| Counts                |                                                                                                 | `~/Library/Application Support/gator-firefox-restart/state` (0600, folder 0700)               |
+
+Firefox reads `user.js` each time it starts, after its own saved settings, so `user.js` wins. It
+turns off the What's New page and Mozilla's one-time promo pages, opens only the home page (no
+restored tabs, and no "Restore Session" page after a crash), and turns off the "Quit Firefox?" and
+"Leave page?" boxes that would block a quit. The profile folder is the one that Firefox's
+`installs.ini` names for this copy of Firefox. Firefox's own settings file from before `user.js`
+was added is kept beside it as `prefs.js.gator-bak-2026-11-01`.
+
+**Install (once).** On the build Mac, in the repository at the commit that has these files:
+
+```bash
+PROD=bubbles@192.168.1.11
+ssh "$PROD" "mkdir -m 700 ~/.gator-firefox-install"
+scp docs/ops/firefox/gator-firefox-restart.sh docs/ops/firefox/com.gator.firefox-restart.plist docs/ops/firefox/user.js "$PROD:.gator-firefox-install/"
+shasum -a 256 docs/ops/firefox/gator-firefox-restart.sh docs/ops/firefox/com.gator.firefox-restart.plist docs/ops/firefox/user.js
+```
+
+On the production Mac (`ssh bubbles@192.168.1.11`, then `bash`):
+
+```bash
+cd ~/.gator-firefox-install
+shasum -a 256 gator-firefox-restart.sh com.gator.firefox-restart.plist user.js
+shasum -a 256 "$HOME/Library/Application Support/Firefox/Profiles/x5jjgup9.default-release/user.js"
+id -u
+install -m 600 gator-firefox-restart.sh ~/bin/gator-firefox-restart.sh
+install -m 600 com.gator.firefox-restart.plist ~/Library/LaunchAgents/com.gator.firefox-restart.plist
+plutil -lint ~/Library/LaunchAgents/com.gator.firefox-restart.plist
+bash -n ~/bin/gator-firefox-restart.sh && echo "script parses"
+```
+
+Want: the same three sums as on the build Mac; the installed `user.js` with the same sum as the
+copy (if not, copy it with `install -m 600 user.js` to that folder; Firefox uses it from its next
+start); `501`; `OK` from `plutil`; and `script parses`.
+
+The first restart needs one macOS permission, so start the job while someone watches the Mac's
+screen, in person or over Chrome Remote Desktop. Ask for a restart, then load the job:
+
+```bash
+mkdir -p -m 700 "$HOME/Library/Application Support/gator-firefox-restart"
+touch "$HOME/Library/Application Support/gator-firefox-restart/restart-now"
+launchctl enable gui/$(id -u)/com.gator.firefox-restart
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.firefox-restart.plist
+```
+
+macOS asks whether **"bash" may control "Firefox"** (it may name `osascript` instead of `bash`):
+click **Allow**. If the box was missed, or the log says `quit-failed; reason=not-allowed` or
+`reason=error`, turn the switch on under **System Settings → Privacy & Security → Automation →
+bash (or osascript) → Firefox**, then ask again:
+
+```bash
+touch "$HOME/Library/Application Support/gator-firefox-restart/restart-now"
+launchctl kickstart gui/$(id -u)/com.gator.firefox-restart
+```
+
+About 2 minutes later, check:
+
+```bash
+launchctl print gui/$(id -u)/com.gator.firefox-restart | grep -E 'state|run interval|runs|last exit code'
+tail -n 5 ~/Library/Logs/gator-firefox-restart.log
+tail -n 2 ~/Library/Logs/gator-rcs-refresh.log
+```
+
+Want `run interval = 300 seconds`, `last exit code = 0`, the log line
+`… gator-firefox-restart: restarted; reason=restart-now; front=messages`, only Messages on the
+screen, and within 5 minutes a cookie refresh line `refresh result=applied stale=false`. macOS may
+show a "Background Items Added" notice (the item may be called `bash`): that is this job; leave it
+allowed in **System Settings → General → Login Items & Extensions**.
+
+**Check it.**
+
+```bash
+launchctl print gui/$(id -u)/com.gator.firefox-restart | grep -E 'state|runs|last exit code'
+echo "last check $(( $(date +%s) - $(stat -f %m "$HOME/Library/Application Support/gator-firefox-restart/state") )) s ago"
+tail -n 20 ~/Library/Logs/gator-firefox-restart.log
+```
+
+Want `last exit code = 0` and `last check` under 450 s: every run saves the state file as it ends,
+and a run that restarts Firefox takes up to 2 minutes. Expect about one `restarted` line an hour
+while nobody uses the Mac.
+
+Log lines (UTC). `front=` says what the front window showed after the open: `messages`, `other`
+(another page) or `unknown` (no title within 90 s; `title-check=` says why).
+
+| Line                                            | Meaning                                                                    | What to do                                                                              |
+| ----------------------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `opened; reason=not-running; front=…`           | Firefox was not running, so it opened it                                   | nothing, unless it repeats: then find out why Firefox keeps closing                     |
+| `restarted; reason=hourly; front=messages`      | the hourly restart worked                                                  | nothing                                                                                 |
+| `restarted; reason=restart-now; front=…`        | a restart that someone asked for                                           | nothing                                                                                 |
+| `restarted; reason=front-not-messages; front=…` | another page was in front, so it restarted once more                       | nothing if `front=messages`; if it says `front=other`, look at what Firefox opens       |
+| `…; front=unknown; title-check=not-allowed`     | it may not ask Firefox for its window's title                              | turn on **bash → Firefox** under Automation (see **Install**)                           |
+| `…; front=unknown; title-check=…`, other words  | no title within 90 s                                                       | if it repeats, look at the screen                                                       |
+| `quit-failed; reason=not-allowed`               | macOS did not let it control Firefox; Firefox kept running                 | turn on **bash → Firefox** under Automation                                             |
+| `quit-failed; reason=…`, other words            | Firefox did not take the quit; it kept running                             | if it repeats, look at the screen                                                       |
+| `quit-timeout; firefox-processes-left`          | part of Firefox was still running 60 s after the quit                      | nothing once; if only leftovers stayed, the next run opens Firefox; if it repeats, look |
+| `open-failed; open-exit=N`                      | `open` failed                                                              | check that `/Applications/Firefox.app` is there; the next run tries again               |
+| `skipped; reason=mac-in-use`                    | a restart is due, but someone used the Mac in the last 10 minutes          | nothing; it restarts once the Mac has been idle for 10 minutes                          |
+| `skipped; reason=idle-unknown`                  | it could not read how long the Mac has been idle                           | if it repeats, look into it: no hourly restarts happen meanwhile                        |
+| `waiting; reason=firefox-still-exiting`         | Firefox's main program is gone, but part of it (or its updater) still runs | nothing for a few minutes; if it stays, look at the screen                              |
+| `waiting; reason=more-than-one-firefox`         | two Firefox main programs                                                  | quit both; the next run opens one                                                       |
+| `needs-a-person; reason=too-many-failures`      | 3 failed restarts in a row                                                 | fix the cause (see the lines before it), then **Reset its counts**                      |
+| `check-failed; reason=process-list`             | `ps` failed                                                                | if it repeats, look into it                                                             |
+
+**Restart Firefox now**, for example after changing `user.js`:
+
+```bash
+touch "$HOME/Library/Application Support/gator-firefox-restart/restart-now"
+launchctl kickstart gui/$(id -u)/com.gator.firefox-restart
+```
+
+**Pause it** whenever Firefox must stay closed or must not restart, for example while you use that
+Firefox window yourself for a while (quitting Firefox on purpose without a pause gets it reopened
+within 5 minutes). A pause lasts until you turn the job back on, or until the next login:
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.firefox-restart
+```
+
+Turn it back on:
+
+```bash
+launchctl enable gui/$(id -u)/com.gator.firefox-restart
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.firefox-restart.plist
+```
+
+**Reset its counts** after fixing whatever made it stop. Pause it first, because a run that is
+going on would write the old counts back:
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.firefox-restart
+rm "$HOME/Library/Application Support/gator-firefox-restart/state"
+launchctl enable gui/$(id -u)/com.gator.firefox-restart
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.firefox-restart.plist
+```
+
+**Uninstall.**
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.firefox-restart
+rm ~/Library/LaunchAgents/com.gator.firefox-restart.plist ~/bin/gator-firefox-restart.sh
+rm -r "$HOME/Library/Application Support/gator-firefox-restart" ~/Library/Logs/gator-firefox-restart.log
+```
+
+That leaves `user.js`, which is harmless on its own. To remove it too, delete it from the profile
+folder. The settings it made stay in Firefox until you reset them on its `about:config` page; they
+are harmless too. Do not put `prefs.js.gator-bak-2026-11-01` back for this: it would also undo every
+other settings change since 2026-11-01 and bring back the old update marker and the queued promo
+page.
 
 ---
 

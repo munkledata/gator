@@ -117,6 +117,11 @@ cookies are unchanged does not contact Google, so the shorter interval adds no G
 If such errors come back, compare their times with the runs in
 `~/Library/Logs/gator-rcs-refresh.log` before changing anything else.
 
+On the production Mac, a second job looks after that Firefox window itself: it opens Firefox when
+it has closed and restarts it about once an hour, so that waiting Firefox and Messages updates
+install, and its settings file keeps Mozilla's update and promo pages from opening in front of
+Messages. See [PROD_OPS section 6](PROD_OPS.md#6-firefox-restart-job).
+
 The script, plist, migration order, permission checks, and hermetic tests live under
 [`packages/rcs-sidecar/ops/`](../packages/rcs-sidecar/ops/). They are not installed by an
 application build: deploy/reload and live-host verification remain explicit operator work.
