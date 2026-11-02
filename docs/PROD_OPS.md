@@ -1105,12 +1105,20 @@ open /Applications/Gator.app
 
 ## 6. Firefox restart job
 
-> **Status on this host (2026-11-01):** the job is not installed yet. Its Firefox settings file
-> (`user.js`) was installed on 2026-11-01 and met Firefox's real update from 158.0.1 to 159.0: the
+> **Status on this host (2026-11-01):** installed on 2026-11-01 at 19:10 MST, with Firefox 159.0
+> and macOS 27.2. The first run, asked for with `restart-now` while the owner watched over Chrome
+> Remote Desktop, restarted Firefox in 15 s and logged `restarted; reason=restart-now;
+> front=messages`; the screen showed only Messages. macOS asked once whether "bash" may control
+> "Firefox", and the owner clicked Allow. The next cookie refresh (19:14) applied Firefox's new
+> cookies, and the job's next run (19:15) left Firefox alone, as it should within the hour.
+> `shasum -a 256`:
+> `fa599c7f8cc8a3a160fc2835d57e05dfb0cd716b33293a6d97a0a866bbf930be` for
+> `gator-firefox-restart.sh`, `a5611bface9b92a4508e9adfbe409b61fae12aa31dbbb0b4860589eeb0e0b13a`
+> for `com.gator.firefox-restart.plist` and
+> `809d874922c7890325482d4106f08b5fd3752f4af5e9c42ebb12f8499e67e60d` for `user.js`. That `user.js`
+> was installed earlier the same day and met Firefox's real update from 158.0.1 to 159.0: the
 > What's New page stayed closed. A one-time Mozilla promo page ("friends") still opened that time;
 > the line that cancels such pages was added right after, and no promo has tested it yet.
-> `shasum -a 256` of the installed `user.js`:
-> `809d874922c7890325482d4106f08b5fd3752f4af5e9c42ebb12f8499e67e60d`.
 
 **Why it exists:** Gator's RCS works only while the Firefox window on this Mac shows Google Messages:
 Firefox renews Google's sign-in cookies there, and Gator copies them every 5 minutes (see the
@@ -1187,10 +1195,9 @@ launchctl enable gui/$(id -u)/com.gator.firefox-restart
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.firefox-restart.plist
 ```
 
-macOS asks whether **"bash" may control "Firefox"** (it may name `osascript` instead of `bash`):
-click **Allow**. If the box was missed, or the log says `quit-failed; reason=not-allowed` or
-`reason=error`, turn the switch on under **System Settings → Privacy & Security → Automation →
-bash (or osascript) → Firefox**, then ask again:
+macOS asks whether **"bash" may control "Firefox"**: click **Allow**. If the box was missed, or the
+log says `quit-failed; reason=not-allowed` or `reason=error`, turn the switch on under **System
+Settings → Privacy & Security → Automation → bash → Firefox**, then ask again:
 
 ```bash
 touch "$HOME/Library/Application Support/gator-firefox-restart/restart-now"
