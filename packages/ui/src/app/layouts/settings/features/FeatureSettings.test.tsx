@@ -25,6 +25,9 @@ vi.mock("app/components/fields/MessageBackupField", () => ({
 vi.mock("app/components/fields/IMessageRestoredFeaturesField", () => ({
     IMessageRestoredFeaturesField: () => <div>Restored iMessage features field</div>
 }));
+vi.mock("app/components/fields/AppleScreeningField", () => ({
+    AppleScreeningField: () => <div>Apple spam screening field</div>
+}));
 
 import { FeatureSettings } from "./FeatureSettings";
 
@@ -43,7 +46,8 @@ describe("FeatureSettings", () => {
             "Start Minimized field",
             "Dock Icon field",
             "Message Backup field",
-            "Restored iMessage features field"
+            "Restored iMessage features field",
+            "Apple spam screening field"
         ]) {
             expect(screen.getByText(field)).toBeInTheDocument();
         }

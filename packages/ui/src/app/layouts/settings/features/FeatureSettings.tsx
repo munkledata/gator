@@ -12,6 +12,7 @@ import { OpenFindMyOnStartupField } from 'app/components/fields/OpenFindMyOnStar
 import { FindMyKeysField } from 'app/components/fields/FindMyKeysField';
 import { MessageBackupField } from 'app/components/fields/MessageBackupField';
 import { IMessageRestoredFeaturesField } from 'app/components/fields/IMessageRestoredFeaturesField';
+import { AppleScreeningField } from 'app/components/fields/AppleScreeningField';
 import { SectionTitle } from '../../../components/PageHeading';
 
 
@@ -37,6 +38,8 @@ export const FeatureSettings = (): React.JSX.Element => {
                 <MessageBackupField />
                 <Box style={{ flex: 1 }} />
                 <IMessageRestoredFeaturesField />
+                <Box style={{ flex: 1 }} />
+                <AppleScreeningField />
             </Stack>
         </section>
     );
