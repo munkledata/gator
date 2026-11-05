@@ -174,6 +174,11 @@ export interface BackendOptions {
     verifiedFaceTimeNarrowHelper?: import("./private-api/composePrivateApiRuntime").VerifiedFaceTimeNarrowHelper;
     /** Path to the bundled zrok v2 binary (the shell passes the stable packaged location). */
     zrokBinPath?: string;
+    /**
+     * Path to the bundled gator-video-poster program, which the Electron shell checked against its
+     * native manifest. Absent means no video previews.
+     */
+    videoPosterBinPath?: string;
     /** Resolve the LAN address used by the explicit LAN transition; injectable for tests/E2E. */
     getLanIpv4?: () => string | null;
     /** Read bounded Find My key presence/validity without exposing key bytes or paths. */
@@ -316,6 +321,7 @@ async function composeAndStartBackend(
             messagesDirectory: messagesDir,
             userDataDirectory: userDataPath,
             privateTemporaryDirectory,
+            videoPosterBinPath: options.videoPosterBinPath,
             logger,
             registerEagerResource: resource => compositionGuard.register(resource),
             // Live read: toggling the setting changes the next query, no restart.

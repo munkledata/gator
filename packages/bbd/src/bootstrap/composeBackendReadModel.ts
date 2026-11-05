@@ -21,6 +21,8 @@ export interface BackendReadModelOptions {
     messagesDirectory: string;
     userDataDirectory: string;
     privateTemporaryDirectory: string;
+    /** The shell-checked gator-video-poster program; absent means no video previews. */
+    videoPosterBinPath?: string;
     logger: Logger;
     registerEagerResource: (resource: BackendCompositionResource) => void;
     /** Live read of the `exposeAppleScreening` setting; omitted means always off. */
@@ -71,6 +73,7 @@ export function composeBackendReadModel(
         attachmentRoot: path.join(options.messagesDirectory, "Attachments"),
         privateTemporaryDirectory: options.privateTemporaryDirectory,
         audioCacheDirectory: path.join(options.userDataDirectory, "cache", "voice-audio"),
+        videoPosterBinPath: options.videoPosterBinPath,
         logger: options.logger
     });
     const chatBackgrounds = composeChatBackgrounds({

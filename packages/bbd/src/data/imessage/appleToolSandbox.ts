@@ -4,29 +4,45 @@ import { promisify } from "node:util";
 import { minimalChildProcessEnv } from "../../core/childProcessEnv";
 
 /**
- * The only place that starts Apple's `sips`, `aa` and `afconvert` tools.
+ * The only place that starts Apple's `sips`, `aa` and `afconvert` tools, and Gator's own
+ * `gator-video-poster` (packages/video-poster), which reads videos with Apple's AVFoundation.
  *
- * sips (Apple's ImageIO), aa (AppleArchive) and afconvert (AudioToolbox) parse images, archives and
- * audio that strangers can send: photo attachments, synced chat backgrounds and voice messages. So
- * every run starts inside a deny-by-default macOS sandbox (`/usr/bin/sandbox-exec`) that allows only
- * that one input file, one output folder and sips' own temp files. With no network, no other files
- * and no other programs, a bug in Apple's parser cannot reach chat.db, Gator's state or the RCS
- * session, even though Gator itself has Full Disk Access.
+ * These tools parse files that strangers can send:
+ * - sips (Apple's ImageIO): photo attachments and synced chat backgrounds;
+ * - aa (AppleArchive): archives;
+ * - afconvert (AudioToolbox): voice messages;
+ * - gator-video-poster (AVFoundation): video attachments.
+ * So every run starts inside a deny-by-default macOS sandbox (`/usr/bin/sandbox-exec`). It allows
+ * only that one input file, one output folder and sips' own temp files. With no network, no other
+ * files and no other programs, a bug in Apple's parser cannot reach chat.db, Gator's state or the
+ * RCS session, even though Gator itself has Full Disk Access.
  *
  * If the sandbox cannot start, the run fails with code ESANDBOX and callers fall back (no image
- * size, the original file served, no chat background). The tools never run unsandboxed.
+ * size, the original file served, no chat background, no video preview). The tools never run
+ * unsandboxed.
  *
- * Checked on macOS 27 with synthetic files: sizes for PNG, JPEG, GIF, TIFF and HEIC; conversions
- * to JPEG, PNG and GIF, from HEIC too and with resize; and aa list/extract all work. Decoding HEIC
- * needs the IOSurface graphics driver, so sips conversions may open that one driver as well.
- * afconvert finds its audio codecs through Apple's audio component registry, so afconvert runs may
- * look up that one system service; without it every codec, AAC included, is "unknown".
+ * Checked on macOS 27 with synthetic files:
+ * - sizes for PNG, JPEG, GIF, TIFF and HEIC;
+ * - conversions to JPEG, PNG and GIF, from HEIC too and with resize;
+ * - aa list and extract;
+ * - posters from H.264 and HEVC videos, including a rotated one.
+ * Two tools need one extra permission each:
+ * - Decoding HEIC and video frames needs the IOSurface graphics driver, so sips conversions and
+ *   gator-video-poster may open that one driver.
+ * - afconvert finds its audio codecs through Apple's audio component registry, so afconvert runs
+ *   may look up that one system service. Without it every codec, AAC included, is "unknown".
  */
 
 const execFileAsync = promisify(execFile);
 
 export interface AppleToolRun {
-    tool: "/usr/bin/sips" | "/usr/bin/aa" | "/usr/bin/afconvert";
+    /** Apple's tools by their fixed path, or Gator's bundled frame grabber by name. */
+    tool: "/usr/bin/sips" | "/usr/bin/aa" | "/usr/bin/afconvert" | "gator-video-poster";
+    /**
+     * For gator-video-poster only: the bundled program, at the path the Electron shell checked
+     * against its native manifest (BBD_VIDEO_POSTER_BIN).
+     */
+    toolPath?: string;
     args: readonly string[];
     /** The one file the tool may read. */
     inputPath: string;
@@ -60,8 +76,11 @@ export function appleToolSandboxProfile(tool: AppleToolRun["tool"], hasOutput: b
         lines.push(
             '(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/\\.?[0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+(-[A-Za-z0-9]+)?$"))'
         );
-        // Decoding HEIC needs the IOSurface graphics driver, which Apple's App Sandbox lets every
-        // sandboxed app open. Without it sips still exits 0 but writes an empty or all-black picture.
+    }
+    if (hasOutput && (tool === "/usr/bin/sips" || tool === "gator-video-poster")) {
+        // Decoding HEIC photos and video frames needs the IOSurface graphics driver, which Apple's
+        // App Sandbox lets every sandboxed app open. Without it, sips still exits 0 but writes an
+        // empty or all-black picture, and gator-video-poster reports "Cannot Decode".
         lines.push('(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))');
     }
     if (tool === "/usr/bin/afconvert") {
@@ -73,31 +92,45 @@ export function appleToolSandboxProfile(tool: AppleToolRun["tool"], hasOutput: b
     return lines.join("\n");
 }
 
-/** The sandbox-exec arguments: the rules, the paths as -D values, then the tool and its arguments. */
-export function appleToolSandboxArguments(run: AppleToolRun, realInput: string, realOutput?: string): string[] {
+/**
+ * The sandbox-exec arguments: the rules, the paths as -D values, then the tool and its arguments.
+ * `realTool` is the program that runs, which is the tool's own fixed path unless one is given
+ * (gator-video-poster's checked bundled path).
+ */
+export function appleToolSandboxArguments(
+    run: AppleToolRun,
+    realInput: string,
+    realOutput?: string,
+    realTool: string = run.tool
+): string[] {
     return [
         "-p",
         appleToolSandboxProfile(run.tool, realOutput !== undefined),
         "-D",
-        `TOOL=${run.tool}`,
+        `TOOL=${realTool}`,
         "-D",
         `INPUT=${realInput}`,
         ...(realOutput !== undefined ? ["-D", `OUTPUT=${realOutput}`] : []),
-        run.tool,
+        realTool,
         ...run.args
     ];
 }
 
-/** Run sips, aa or afconvert inside its sandbox and return what it printed. */
+/** Run sips, aa, afconvert or gator-video-poster inside its sandbox and return what it printed. */
 export async function runAppleToolInSandbox(run: AppleToolRun): Promise<string> {
     // The sandbox matches real paths only (a /tmp path given for a /private/tmp file is denied).
     const realInput = await fs.promises.realpath(run.inputPath);
     const realOutput =
         run.outputDirectory === undefined ? undefined : await fs.promises.realpath(run.outputDirectory);
+    let realTool: string = run.tool;
+    if (run.tool === "gator-video-poster") {
+        if (!run.toolPath) throw new Error("gator-video-poster needs the bundled program's path");
+        realTool = await fs.promises.realpath(run.toolPath);
+    }
     try {
         const { stdout } = await execFileAsync(
             "/usr/bin/sandbox-exec",
-            appleToolSandboxArguments(run, realInput, realOutput),
+            appleToolSandboxArguments(run, realInput, realOutput, realTool),
             {
                 env: minimalChildProcessEnv(),
                 shell: false,

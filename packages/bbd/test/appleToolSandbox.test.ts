@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
     appleToolSandboxArguments,
     appleToolSandboxProfile,
@@ -395,6 +396,115 @@ test(
             } finally {
                 fs.closeSync(fd);
             }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    }
+);
+
+// Gator's own frame grabber (packages/video-poster), as shipped in Gator.app, and its test videos.
+const BUNDLED_VIDEO_POSTER = fileURLToPath(
+    new URL("../../server/appResources/macos/tools/gator-video-poster/arm64/gator-video-poster", import.meta.url)
+);
+const VIDEO_FIXTURES = fileURLToPath(new URL("../../video-poster/test-fixtures/", import.meta.url));
+
+/** True when the bundled program is a real Mach-O file (not a Git LFS pointer) and can run here. */
+function bundledVideoPosterRuns(): boolean {
+    if (!canSandbox || process.arch !== "arm64") return false;
+    try {
+        const magic = fs.readFileSync(BUNDLED_VIDEO_POSTER).subarray(0, 4);
+        return magic.equals(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
+    } catch {
+        return false;
+    }
+}
+
+test("gator-video-poster gets only the base rules, its output folder and the IOSurface driver", () => {
+    assert.deepEqual(appleToolSandboxProfile("gator-video-poster", true).split("\n"), [
+        "(version 1)",
+        "(deny default)",
+        '(import "system.sb")',
+        '(allow process-exec (literal (param "TOOL")))',
+        '(allow file-read* (literal (param "TOOL")) (literal (param "INPUT")))',
+        "(allow file-read-metadata)",
+        '(allow file-read* file-write* (subpath (param "OUTPUT")))',
+        '(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))'
+    ]);
+});
+
+test("gator-video-poster runs the checked bundled path, named only through -D values", () => {
+    const posterRun: AppleToolRun = {
+        tool: "gator-video-poster",
+        toolPath: "/Applications/Gator.app/Contents/Resources/appResources/tool",
+        args: ["/private/tmp/in.mov", "/private/tmp/out/poster.jpg", "512"],
+        inputPath: "/private/tmp/in.mov",
+        outputDirectory: "/private/tmp/out",
+        timeoutMs: 1000,
+        maxBuffer: 1024
+    };
+    const realTool = "/Applications/Gator.app/Contents/Resources/appResources/real-tool";
+    assert.deepEqual(appleToolSandboxArguments(posterRun, "/private/tmp/in.mov", "/private/tmp/out", realTool), [
+        "-p",
+        appleToolSandboxProfile("gator-video-poster", true),
+        "-D",
+        `TOOL=${realTool}`,
+        "-D",
+        "INPUT=/private/tmp/in.mov",
+        "-D",
+        "OUTPUT=/private/tmp/out",
+        realTool,
+        ...posterRun.args
+    ]);
+});
+
+test("gator-video-poster never starts without the bundled program's path", async () => {
+    await assert.rejects(
+        runAppleToolInSandbox({
+            tool: "gator-video-poster",
+            args: [],
+            inputPath: VIDEO_FIXTURES,
+            timeoutMs: 1000,
+            maxBuffer: 1024
+        }),
+        /needs the bundled program's path/
+    );
+});
+
+test(
+    "the bundled gator-video-poster makes a poster inside the sandbox but cannot read or write anything else",
+    { skip: bundledVideoPosterRuns() ? false : "needs macOS, sandbox-exec, Apple Silicon and the bundled program" },
+    async () => {
+        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bbd-video-poster-sandbox-")));
+        const poster = (input: string, args: string[], output: string) =>
+            runAppleToolInSandbox({
+                tool: "gator-video-poster",
+                toolPath: BUNDLED_VIDEO_POSTER,
+                args,
+                inputPath: input,
+                outputDirectory: output,
+                timeoutMs: 30_000,
+                maxBuffer: 64 * 1024
+            });
+        try {
+            const video = path.join(VIDEO_FIXTURES, "portrait-rotated-hevc.mov");
+            const output = makeDirectory(root, "output");
+            const made = path.join(output, "poster.jpg");
+            assert.equal(await poster(video, [video, made, "512"], output), "ok 90x160\n");
+            assert.deepEqual([...fs.readFileSync(made).subarray(0, 3)], [0xff, 0xd8, 0xff]);
+
+            // A video other than INPUT cannot be read: the program reports it as unreadable (65).
+            const other = path.join(VIDEO_FIXTURES, "landscape-h264.mp4");
+            await assert.rejects(poster(video, [other, path.join(output, "other.jpg"), "512"], output), {
+                code: 65
+            });
+            assert.equal(fs.existsSync(path.join(output, "other.jpg")), false);
+
+            // Writing outside OUTPUT fails (73) and leaves nothing behind.
+            const elsewhere = makeDirectory(root, "elsewhere");
+            await assert.rejects(poster(video, [video, path.join(elsewhere, "x.jpg"), "512"], output), {
+                code: 73
+            });
+            assert.deepEqual(fs.readdirSync(elsewhere), []);
         } finally {
             fs.rmSync(root, { recursive: true, force: true });
         }

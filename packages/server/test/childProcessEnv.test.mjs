@@ -184,6 +184,15 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
         /if \(!hasElectronParent\) return undefined;/,
         "standalone/headless runs must not trust helper path/hash environment handoffs"
     );
+    assert.match(
+        daemonEntrySource,
+        /videoPosterBinPath:\s*verifiedVideoPosterFromEnvironment\(parentPort !== undefined\)/
+    );
+    assert.match(
+        daemonEntrySource,
+        /const toolPath = process\.env\.BBD_VIDEO_POSTER_BIN;\s*if \(!hasElectronParent \|\| !toolPath\) return undefined;/,
+        "standalone/headless runs must not trust the video-preview program's path"
+    );
     assert.doesNotMatch(daemonEntrySource, /private-bootstrap-accepted/);
     assert.ok(
         daemonEntrySource.indexOf("await receiveDaemonPrivateBootstrap(parentPort)") <

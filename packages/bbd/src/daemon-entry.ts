@@ -60,6 +60,18 @@ const verifiedFaceTimeNarrowHelperFromEnvironment = (
         process.env.BBD_FACETIME_NARROW_HELPER_SHA256
     );
 
+/**
+ * The bundled video-preview program (BBD_VIDEO_POSTER_BIN), which the Electron shell passes only
+ * after checking it against its native manifest. A standalone or headless run never trusts the
+ * variable, so it cannot be pointed at another program, and has no video previews.
+ */
+const verifiedVideoPosterFromEnvironment = (hasElectronParent: boolean): string | undefined => {
+    const toolPath = process.env.BBD_VIDEO_POSTER_BIN;
+    if (!hasElectronParent || !toolPath) return undefined;
+    if (!path.isAbsolute(toolPath) || path.resolve(toolPath) !== toolPath) return undefined;
+    return toolPath;
+};
+
 // Tee log lines into the bounded buffer used by durable logging, local clearing, and the closed
 // Electron child/preload live-log bridge (this same buffer is handed to the backend below). Without
 // this, the backend would receive an empty buffer because it uses THIS logger, not its own default.
@@ -123,6 +135,7 @@ async function runDaemonEntry(): Promise<void> {
         bindAll: process.env.BBD_BIND_ALL === "1",
         verifiedMessagesHelper: verifiedMessagesHelperFromEnvironment(parentPort !== undefined),
         verifiedFaceTimeNarrowHelper: verifiedFaceTimeNarrowHelperFromEnvironment(parentPort !== undefined),
+        videoPosterBinPath: verifiedVideoPosterFromEnvironment(parentPort !== undefined),
         zrokBinPath: process.env.BBD_ZROK_BIN || undefined,
         serveUiFrom: process.env.BBD_UI_DIR,
         // Where the rolling log file goes — the folder "Open Log Location" opens.

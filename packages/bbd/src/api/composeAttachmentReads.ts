@@ -5,6 +5,7 @@ import { AttachmentDimensionService } from "../data/imessage/attachmentDimension
 import { AttachmentStreamer } from "../data/imessage/AttachmentStreamer";
 import { CafAudioConverter } from "../data/imessage/cafAudioConversion";
 import { ImageProcessor } from "../data/imessage/imageProcessing";
+import { VideoPosterMaker } from "../data/imessage/videoPoster";
 import { mountAttachmentRoutes } from "./attachmentRoutes";
 import type { AuthConfig } from "./execute";
 
@@ -17,11 +18,15 @@ export interface AttachmentReadCompositionOptions {
     privateTemporaryDirectory: string;
     /** Owner-only cache of voice messages converted from CAF to .m4a, under userData/cache. */
     audioCacheDirectory: string;
+    /** The shell-checked gator-video-poster program; absent means no video previews. */
+    videoPosterBinPath?: string;
     logger: Logger;
 }
 
 export interface AttachmentReadComposition {
     dimensions: AttachmentDimensionService;
+    /** Makes video previews, or undefined when this run has no checked gator-video-poster. */
+    videoPosters: VideoPosterMaker | undefined;
     mountRoutes(app: FastifyInstance, auth: AuthConfig): void;
 }
 
@@ -31,9 +36,13 @@ export function composeAttachmentReads(options: AttachmentReadCompositionOptions
     const imageProcessor = new ImageProcessor(options.logger, options.privateTemporaryDirectory);
     const dimensions = new AttachmentDimensionService(streamer, imageProcessor);
     const audioConverter = new CafAudioConverter(options.logger, options.audioCacheDirectory);
+    const videoPosters = options.videoPosterBinPath
+        ? new VideoPosterMaker(options.logger, options.privateTemporaryDirectory, options.videoPosterBinPath)
+        : undefined;
 
     return {
         dimensions,
+        videoPosters,
         mountRoutes: (app, auth) => mountAttachmentRoutes(app, { streamer, imageProcessor, audioConverter, auth })
     };
 }
