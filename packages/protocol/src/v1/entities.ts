@@ -423,6 +423,15 @@ export interface ServerInfoV1 {
      */
     supports_url_preview_proxy?: boolean;
     /**
+     * Additive: `GET /api/v1/attachment/:guid/poster?width=N` returns a small JPEG of one frame of
+     * an iMessage video attachment (longest side at most N, 64 to 1024, default 512). It never
+     * returns the video itself:
+     * - 404 means there is no poster for this attachment;
+     * - 503 means busy, so try again later.
+     * Old servers omit this field, which clients must treat as false.
+     */
+    supports_video_poster?: boolean;
+    /**
      * Additive: the streamed upload route can send one RCS media attachment and its text in one
      * transport mutation. Old servers omit this field, which clients must treat as false.
      */

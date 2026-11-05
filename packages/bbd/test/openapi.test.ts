@@ -504,7 +504,7 @@ test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
         version: "1.0.0"
     });
     const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
-    assert.equal(digest, "992f4ff50f6fd5a289094cb07ab5a2c10a70a02d14f21ac2a9b194974ff977d7");
+    assert.equal(digest, "a9ca06d8c7fb07d1dd97946a29c7b3bd8e3ef91e20c2f59c50a4070c20b65dc8");
 });
 
 test("the complete production OpenAPI document has a reviewed deterministic snapshot", async () => {
@@ -526,7 +526,7 @@ test("the complete production OpenAPI document has a reviewed deterministic snap
         const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
         assert.equal(
             digest,
-            "0156a2bca562086e35a329085655abb2167eb90e888a50435ee46dd6c4641cf6",
+            "858e33d96292cc6bd3e6e4735f251f6d96268649a3038872a1d3418de10a4ca7",
             `the published API document changed (digest ${digest}); review a BBD_OPENAPI_DUMP diff before updating it`
         );
     } finally {

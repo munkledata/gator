@@ -43,6 +43,7 @@ export function composeAttachmentReads(options: AttachmentReadCompositionOptions
     return {
         dimensions,
         videoPosters,
-        mountRoutes: (app, auth) => mountAttachmentRoutes(app, { streamer, imageProcessor, audioConverter, auth })
+        mountRoutes: (app, auth) =>
+            mountAttachmentRoutes(app, { streamer, imageProcessor, audioConverter, videoPosters, auth })
     };
 }

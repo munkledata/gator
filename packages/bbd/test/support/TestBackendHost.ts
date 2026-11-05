@@ -85,6 +85,8 @@ export interface TestBackendHostOptions {
     webPushTestAdapter?: BackendOptions["webPushTestAdapter"];
     /** Test-owned preview proxy; omission fails closed. */
     urlPreviewProxy?: UrlPreviewProxy;
+    /** The video-preview program the shell would pass; omission means no video previews. */
+    videoPosterBinPath?: string;
     /** Test-owned DDNS/public-IP transport; omission fails closed. */
     cloudflareDdnsFetch?: BackendOptions["cloudflareDdnsFetch"];
     /** Test-owned logger; omission keeps the real host quiet below fatal severity. */
@@ -171,6 +173,7 @@ export class TestBackendHost {
     readonly #firebaseSetupFetch: NonNullable<BackendOptions["firebaseSetupFetch"]>;
     readonly #webPushTestAdapter: NonNullable<BackendOptions["webPushTestAdapter"]>;
     readonly #urlPreviewProxy: UrlPreviewProxy;
+    readonly #videoPosterBinPath: string | undefined;
     readonly #cloudflareDdnsFetch: NonNullable<BackendOptions["cloudflareDdnsFetch"]>;
     readonly #logger: NonNullable<BackendOptions["logger"]>;
     #running: RunningBackend | null = null;
@@ -196,6 +199,7 @@ export class TestBackendHost {
             resolver: webPushTestAdapter.resolver
         };
         this.#urlPreviewProxy = options.urlPreviewProxy ?? FAIL_CLOSED_URL_PREVIEW_PROXY;
+        this.#videoPosterBinPath = options.videoPosterBinPath;
         this.#cloudflareDdnsFetch = options.cloudflareDdnsFetch ?? FAIL_CLOSED_DDNS_FETCH;
         this.#logger = options.logger ?? silentLogger;
         this.#rootPath = TestBackendHost.#makeRoot();
@@ -333,6 +337,7 @@ export class TestBackendHost {
             firebaseSetupFetch: this.#firebaseSetupFetch,
             webPushTestAdapter: this.#webPushTestAdapter,
             urlPreviewProxy: this.#urlPreviewProxy,
+            videoPosterBinPath: this.#videoPosterBinPath,
             cloudflareDdnsFetch: this.#cloudflareDdnsFetch,
             appleScriptRunner: FAIL_CLOSED_APPLE_SCRIPT_RUNNER,
             findMyRunner: FAIL_CLOSED_FIND_MY_RUNNER,

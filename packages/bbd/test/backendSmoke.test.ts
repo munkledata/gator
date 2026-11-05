@@ -1663,19 +1663,20 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             ["/api/v1/admin/device-credentials", "get", "admin-list-device-credentials"],
             ["/api/v1/admin/device-credentials/issue", "post", "admin-issue-device-credential"],
             ["/api/v1/admin/device-credentials/revoke", "post", "admin-revoke-device-credential"],
-            ["/api/v1/rcs/chat/find-or-create", "post", "find-or-create-rcs-chat"]
+            ["/api/v1/rcs/chat/find-or-create", "post", "find-or-create-rcs-chat"],
+            ["/api/v1/attachment/{guid}/poster", "get", "read-attachment-video-poster"]
         ] as const) {
             assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
         }
-        assert.equal(Object.keys(openApi.paths).length, 137, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 138, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 151, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 152, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
-        assert.equal(manualOperationIds.size, 12, "the manual-route inventory remains exact");
+        assert.equal(manualOperationIds.size, 13, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
             139,

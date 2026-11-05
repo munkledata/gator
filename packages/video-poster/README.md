@@ -4,6 +4,14 @@ A tiny macOS program that writes one JPEG still (a "poster frame") from a video.
 Media grid shows that picture on a video's tile instead of a bare play mark, without downloading
 the whole video first.
 
+The server serves posters at `GET /api/v1/attachment/:guid/poster?width=N`, for iMessage video
+attachments only, and says so with `supports_video_poster: true` in `/api/v1/server/info`.
+- 200: a JPEG with Content-Length; the longest side is at most N, from 64 to 1024, default 512.
+- 404: there is no poster (not found, not a video, previews off, or a video it can't read).
+- 503: busy, so try again later.
+
+The route never returns the video itself.
+
 ```
 gator-video-poster <input video> <output .jpg> <longest side in pixels, 16-2048>
 ```

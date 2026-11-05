@@ -4,6 +4,13 @@ import { failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { AttachmentStreamer, OpenAttachmentLocation } from "../data/imessage/AttachmentStreamer";
 import type { ImageProcessor, TransformResult } from "../data/imessage/imageProcessing";
 import { isConversionFailure, type CafAudioConverter } from "../data/imessage/cafAudioConversion";
+import {
+    isVideoPosterFailure,
+    videoPosterSide,
+    type VideoPoster,
+    type VideoPosterFailure,
+    type VideoPosterMaker
+} from "../data/imessage/videoPoster";
 import { CONVERTED_CAF_MIME_TYPE, convertedCafTransferName, isCafAudio } from "../data/imessage/cafAudio";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
 import type { AuthConfig } from "./execute";
@@ -22,6 +29,11 @@ export interface AttachmentRoutesDeps {
      * as stored). On by default for CAF only; `?original=true` asks for the stored file.
      */
     audioConverter?: Pick<CafAudioConverter, "convert" | "cached">;
+    /**
+     * Makes video previews with the bundled gator-video-poster, inside its sandbox (optional;
+     * absent → the poster route answers 404, like a missing attachment).
+     */
+    videoPosters?: Pick<VideoPosterMaker, "make">;
     auth: AuthConfig;
 }
 
@@ -205,6 +217,68 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
                 closeAttachment(location.fd);
             }
         }
+    );
+
+    // Video preview ("poster"): a small JPEG of one frame for the app's Shared Media grid, made by
+    // the bundled gator-video-poster inside its sandbox. It is never the video itself:
+    // - 404 means there is no poster: not found, not a video, previews off, or a video that no
+    //   poster can be made from. Asking again will not help.
+    // - 503 means busy or a passing failure, so try again later.
+    // HEAD is not offered, because answering it would mean making the poster.
+    app.get(
+        "/api/v1/attachment/:guid/poster",
+        {
+            exposeHeadRoute: false,
+            onSend: async (_request, reply, payload) => {
+                reply.header("Content-Security-Policy", ATTACHMENT_CONTENT_SECURITY_POLICY);
+                return payload;
+            }
+        },
+        async (request, reply) => {
+            applyAttachmentResponseHeaders(reply);
+
+            const location = await authorizeAndOpen(request, reply);
+            if (!location) return reply;
+
+            let result: VideoPoster | VideoPosterFailure | null = null;
+            try {
+                const isVideo = (location.mimeType ?? "").toLowerCase().startsWith("video/");
+                if (deps.videoPosters && isVideo) {
+                    const query = request.query as Record<string, unknown>;
+                    result = await deps.videoPosters.make(location.path, videoPosterSide(toInt(query.width)));
+                }
+            } finally {
+                // The maker reads the video by its checked path, so this descriptor is not needed.
+                closeAttachment(location.fd);
+            }
+
+            if (result === null || (isVideoPosterFailure(result) && result.failure === "unreadable")) {
+                return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
+            }
+            if (isVideoPosterFailure(result)) return sendPosterUnavailable(reply);
+            try {
+                applyAttachmentContentPolicy(reply, result.mimeType, "poster.jpg", readAttachmentSignature(result.fd));
+                // A plain, complete answer with its size, which the app's downloader expects.
+                reply.header("Content-Length", String(fs.fstatSync(result.fd).size));
+                return reply.send(result.stream);
+            } catch {
+                await destroyReadStream(result.stream);
+                return sendPosterUnavailable(reply);
+            }
+        }
+    );
+}
+
+/** Error type for a video preview that cannot be made right now (503, retryable). */
+export const VIDEO_POSTER_UNAVAILABLE_ERROR = "video_poster_unavailable";
+
+function sendPosterUnavailable(reply: FastifyReply): FastifyReply {
+    return reply.status(503).send(
+        failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+            type: VIDEO_POSTER_UNAVAILABLE_ERROR,
+            message: "A preview of this video could not be made right now; try again later.",
+            retryable: true
+        })
     );
 }
 

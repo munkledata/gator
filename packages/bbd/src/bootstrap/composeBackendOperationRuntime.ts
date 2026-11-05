@@ -269,6 +269,8 @@ export function composeBackendOperationRuntime(
             // Reflect the live database capability rather than a static advertised flag.
             supportsMessageDeleted: readModel.deletedMessageReader.enabled,
             supportsMessageSearch: readModel.messageReader.supportsTextSearch,
+            // True only when the shell passed a checked gator-video-poster to this run.
+            supportsVideoPoster: readModel.attachmentReads.videoPosters !== undefined,
             messageStateProviderEpoch: () => options.messageState.available() ? options.messageState.providerEpoch() : null,
             supportsIMessageAvailability: () => privateApi.imessageAvailability.isConnected(),
             supportsIMessageAccountStatus: privateApi.supportsIMessageAccountStatus,

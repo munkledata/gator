@@ -61,6 +61,7 @@ const ServerInfoResultSchema = z
         supports_socket_auth: z.boolean(),
         supports_download_grants: z.boolean(),
         supports_url_preview_proxy: z.boolean(),
+        supports_video_poster: z.boolean(),
         supports_rcs_text_with_attachment: z.boolean(),
         supports_imessage_text_with_attachment: z.boolean(),
         supports_imessage_availability: z.boolean(),
@@ -500,6 +501,11 @@ export interface CoreOperationDeps {
     messageStateProviderEpoch?: () => string | null;
     /** Whether the live chat.db schema can return routable bounded message text hits. */
     supportsMessageSearch?: boolean;
+    /**
+     * Whether this run can make video previews (GET /api/v1/attachment/:guid/poster): the Electron
+     * shell checked the bundled gator-video-poster and passed it to the daemon. Defaults to false.
+     */
+    supportsVideoPoster?: boolean;
     /** True only while the exact read-only Messages helper is authenticated. */
     supportsIMessageAvailability?: () => boolean;
     /** True only while the separately admitted read-only account helper command is live. */
@@ -644,6 +650,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_socket_auth: true,
                         supports_download_grants: true,
                         supports_url_preview_proxy: true,
+                        supports_video_poster: false,
                         supports_rcs_text_with_attachment: true,
                         supports_imessage_text_with_attachment: false,
                         supports_imessage_availability: false,
@@ -718,6 +725,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // The authenticated REST operation fetches only through the pinned outbound
                     // transport and returns image bytes inline instead of exposing remote URLs.
                     supports_url_preview_proxy: true,
+                    // Video previews come from the bundled gator-video-poster, which runs sandboxed. The
+                    // app asks for /attachment/:guid/poster only when this is true.
+                    supports_video_poster: deps.supportsVideoPoster ?? false,
                     // The reviewed RCS sidecar's single /send-media mutation carries one media part
                     // plus optional text. Clients must also require the live `rcs` capability.
                     supports_rcs_text_with_attachment: true,

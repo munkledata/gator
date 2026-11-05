@@ -295,6 +295,13 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_url_preview_proxy must be a boolean when present
         const wrongPreviewProxyType: Pick<ServerInfoV1, "supports_url_preview_proxy"> = { supports_url_preview_proxy: "yes" };
         void wrongPreviewProxyType;
+        const videoPoster: Pick<ServerInfoV1, "supports_video_poster"> = { supports_video_poster: true };
+        void videoPoster;
+        const oldServerWithoutVideoPoster: Pick<ServerInfoV1, "supports_video_poster"> = {};
+        void oldServerWithoutVideoPoster;
+        // @ts-expect-error supports_video_poster must be a boolean when present
+        const wrongVideoPosterType: Pick<ServerInfoV1, "supports_video_poster"> = { supports_video_poster: "yes" };
+        void wrongVideoPosterType;
         const messageSearch: Pick<ServerInfoV1, "supports_message_search"> = { supports_message_search: true };
         void messageSearch;
         // @ts-expect-error supports_message_search must be a boolean, not a string

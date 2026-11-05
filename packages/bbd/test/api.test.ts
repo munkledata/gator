@@ -2739,6 +2739,26 @@ test("server-info advertises supports_message_deleted when the reader is enabled
     await app.close();
 });
 
+test("server-info advertises video previews only when this run has the checked program", async () => {
+    const store = new InMemoryConfigStore();
+    for (const [supportsVideoPoster, expected] of [
+        [true, true],
+        [false, false],
+        [undefined, false]
+    ] as const) {
+        const ops = buildTestCoreOperations({ configStore: store, version: "9.9.9", supportsVideoPoster });
+        const app = fastifyApp(new OperationRegistry().registerAll(ops));
+        const response = await app.inject({
+            method: "GET",
+            url: "/api/v1/server/info",
+            headers: { authorization: `Bearer ${PASSWORD}` }
+        });
+        assert.equal(response.statusCode, 200);
+        assert.equal(response.json().data.supports_video_poster, expected, String(supportsVideoPoster));
+        await app.close();
+    }
+});
+
 test("server-info advertises message search only when the live reader supports it", async () => {
     const store = new InMemoryConfigStore();
     const operation = (supported: boolean) =>

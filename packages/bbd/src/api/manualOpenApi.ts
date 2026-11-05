@@ -340,6 +340,32 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         ]
     },
     {
+        operationId: "read-attachment-video-poster",
+        method: "GET",
+        path: "/api/v1/attachment/:guid/poster",
+        summary: "Read a video attachment's preview picture",
+        description:
+            "Returns a JPEG of one frame about a second into an iMessage video attachment, turned upright, with its longest side at most width pixels (64 to 1024, default 512). It is made by the bundled gator-video-poster program inside a deny-by-default sandbox and is never the video itself. 404 means there is no poster: no such attachment, not a video, video previews off, or a video no poster can be made from. 503 means busy or a passing failure (error.type video_poster_unavailable); retry later. Offered only while server info reports supports_video_poster. HEAD is not offered.",
+        security: "authenticated",
+        networkScope: "all-api-listeners",
+        parameters: [
+            attachmentGuidParameter(),
+            { name: "width", in: "query", required: false, schema: z.string(), example: "512" }
+        ],
+        responses: [
+            {
+                status: 200,
+                description: "The preview picture, with Content-Length.",
+                content: [{ mediaType: "image/jpeg", rawSchema: BinarySchema }]
+            },
+            ...concealedReadErrors,
+            standardJsonError(
+                503,
+                "A preview could not be made right now (busy or a passing failure); retry later (error.type video_poster_unavailable)."
+            )
+        ]
+    },
+    {
         operationId: "upload-message-attachment",
         method: "POST",
         path: "/api/v1/message/attachment/upload",
