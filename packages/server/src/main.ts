@@ -59,6 +59,7 @@ import {
     buildGatorPrivacyEraseExternalLaunch,
     commitGatorPrivacyErase,
     hasCommittedGatorPrivacyErase,
+    hasPrivacyEraseMarkerCandidate,
     preflightGatorPrivacyErase,
     prepareCommittedGatorPrivacyEraseForExternalCompletion,
     PrivacyEraseError,
@@ -607,6 +608,21 @@ function startBackend(): Promise<number> {
 }
 
 /**
+ * Deny every web permission the dashboard could ask for. Electron grants permission requests by
+ * default when no handler is set; the dashboard needs no camera, microphone, clipboard read,
+ * notifications, or any other web permission.
+ */
+function installRendererPermissionPolicy(): void {
+    session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+    session.defaultSession.setPermissionCheckHandler(() => false);
+}
+
+/** The app offers only the standard app, edit, and window menus: no View menu, so no DevTools or Reload. */
+function buildApplicationMenu(): Menu {
+    return Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, { role: "windowMenu" }]);
+}
+
+/**
  * Install the one network-boundary credential hook used by the renderer. Every
  * request first loses any renderer-supplied x-bbd-ui-session value. The genuine
  * main frame then receives the unprivileged token only for the current daemon's API
@@ -698,6 +714,8 @@ function createWindow(port: number): void {
             // The renderer loads a network HTTP origin, so the OS-level sandbox is a
             // load-bearing control — make it explicit, not an Electron default (audit S15).
             sandbox: true,
+            // DevTools stay available only in development builds; the packaged app has no View menu.
+            devTools: !app.isPackaged,
             preload: path.join(__dirname, "preload.js")
         }
     });
@@ -960,6 +978,10 @@ async function performNativeConfirmedPrivacyErase(authority: BackendAuthoritySna
 /** Resume only a durable erase that already crossed the native-confirmation commit point. */
 async function resumeCommittedPrivacyEraseAtStartup(): Promise<boolean> {
     const plan = getGatorPrivacyErasePlan();
+    // No marker and no staged marker means no erase was ever committed, which is every ordinary
+    // launch. Only when one exists is a failing identity check below meaningful; without this, a
+    // relocated or re-owned ~/Library made every launch claim an erase was pending and exit.
+    if (!(await hasPrivacyEraseMarkerCandidate(plan))) return false;
     let committed: boolean;
     try {
         committed = await hasCommittedGatorPrivacyErase(plan);
@@ -1398,6 +1420,8 @@ if (!app.requestSingleInstanceLock()) {
             getGatorPrivacyErasePlan();
             if (await resumeCommittedPrivacyEraseAtStartup()) return;
             installRendererSessionBoundary();
+            installRendererPermissionPolicy();
+            Menu.setApplicationMenu(buildApplicationMenu());
             registerRendererBridgeHandlers();
             const port = await startBackend();
             // Apply the shell-only settings the daemon reported (from config.db).

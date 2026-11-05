@@ -69,6 +69,7 @@ const {
     commitGatorPrivacyErase,
     executeCommittedGatorPrivacyErase,
     hasCommittedGatorPrivacyErase,
+    hasPrivacyEraseMarkerCandidate,
     prepareCommittedGatorPrivacyEraseForExternalCompletion,
     preflightGatorPrivacyErase
 } = await import(moduleUrl);
@@ -565,4 +566,31 @@ test("the detached eraser preserves recreated originals and tombstones behind a 
     assert.equal(readFileSync(recreatedCanary, "utf8"), "fresh");
     assert.equal(readFileSync(stagedCacheCanary, "utf8"), "staged");
     assert.equal(existsSync(f.plan.markerPath), true);
+});
+
+test("the startup fence sees no marker candidate on an ordinary install", async t => {
+    const f = fixture();
+    t.after(f.cleanup);
+    assert.equal(await hasPrivacyEraseMarkerCandidate(f.plan), false);
+});
+
+test("a marker or a staged marker is a candidate even before any identity check", async t => {
+    const f = fixture();
+    t.after(f.cleanup);
+    writeFileSync(f.plan.markerPath, "x");
+    assert.equal(await hasPrivacyEraseMarkerCandidate(f.plan), true);
+    rmSync(f.plan.markerPath);
+    writeFileSync(path.join(f.appDataPath, MARKER_STAGING_NAME), "x");
+    assert.equal(await hasPrivacyEraseMarkerCandidate(f.plan), true);
+});
+
+test("a relocated Application Support folder with no marker does not look like a pending erase", async t => {
+    const f = fixture();
+    t.after(f.cleanup);
+    // Replace the real appData directory with a symlink to a copy elsewhere: the strict chain check
+    // refuses the symlink, but there is still no marker anywhere, so startup must not be fenced.
+    const relocated = path.join(f.root, "relocated-app-data");
+    renameSync(f.appDataPath, relocated);
+    symlinkSync(relocated, f.appDataPath);
+    assert.equal(await hasPrivacyEraseMarkerCandidate(f.plan), false);
 });

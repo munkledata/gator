@@ -680,6 +680,25 @@ export async function hasCommittedGatorPrivacyErase(plan: GatorPrivacyErasePlan)
     return true;
 }
 
+/**
+ * Cheap presence check that runs before the strict marker verification: true when the marker or
+ * its staged copy exists in any form, or when their presence cannot be determined. A missing
+ * marker is the normal state of every install and must never fence startup.
+ */
+export async function hasPrivacyEraseMarkerCandidate(plan: GatorPrivacyErasePlan): Promise<boolean> {
+    const stagingPath = path.join(path.dirname(plan.markerPath), PRIVACY_ERASE_MARKER_STAGING_NAME);
+    for (const candidate of [plan.markerPath, stagingPath]) {
+        try {
+            await fs.lstat(candidate);
+            return true;
+        } catch (error) {
+            if (hasCode(error, "ENOENT") || hasCode(error, "ENOTDIR")) continue;
+            return true;
+        }
+    }
+    return false;
+}
+
 async function unlinkLeaf(
     target: string,
     expected: PathIdentity,

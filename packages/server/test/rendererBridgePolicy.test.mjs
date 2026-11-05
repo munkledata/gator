@@ -415,13 +415,14 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
     assert.ok(zrok);
     assert.match(zrok.detail, /JSON API and Socket\.IO endpoint public/);
     assert.match(zrok.detail, /admin dashboard and OAuth callback stay local/);
-    assert.ok(
-        policy.nativeConfirmationFor({
-            kind: "admin-route",
-            method: "POST",
-            path: "/api/v1/admin/network/lan/activate"
-        })
-    );
+    const lan = policy.nativeConfirmationFor({
+        kind: "admin-route",
+        method: "POST",
+        path: "/api/v1/admin/network/lan/activate"
+    });
+    assert.ok(lan);
+    assert.match(lan.detail, /reachable by every device on your local network/);
+    assert.equal(lan.confirmLabel, "Enable LAN mode");
     assert.ok(
         policy.nativeConfirmationFor({
             kind: "admin-route",

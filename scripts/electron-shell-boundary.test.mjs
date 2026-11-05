@@ -376,6 +376,32 @@ test("Electron main keeps the network renderer isolated behind the reviewed prel
         compact(assignedProperty(webPreferences, "preload").initializer.getText(mainFile)),
         'path.join(__dirname, "preload.js")'
     );
+    assert.equal(
+        compact(assignedProperty(webPreferences, "devTools").initializer.getText(mainFile)),
+        "!app.isPackaged",
+        "DevTools stay off in the packaged renderer"
+    );
+    const sessionPolicyCalls = collect(
+        mainFile,
+        node =>
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            compact(node.expression.expression.getText(mainFile)) === "session.defaultSession" &&
+            ["setPermissionRequestHandler", "setPermissionCheckHandler"].includes(node.expression.name.text)
+    ).map(node => node.expression.name.text);
+    assert.deepEqual(
+        [...sessionPolicyCalls].sort(),
+        ["setPermissionCheckHandler", "setPermissionRequestHandler"],
+        "the dashboard session denies every web permission request and check"
+    );
+    const applicationMenuCalls = collect(
+        mainFile,
+        node =>
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            compact(node.expression.getText(mainFile)) === "Menu.setApplicationMenu"
+    );
+    assert.equal(applicationMenuCalls.length, 1, "the shell installs one reviewed application menu without a View menu");
     const registrationMethods = new Set(["handle", "handleOnce", "on", "once", "addListener", "prependListener"]);
     const ipcRegistrations = collect(
         mainFile,

@@ -626,6 +626,16 @@ const ZROK_START_CONFIRMATION: NativeConfirmation = {
     confirmLabel: "Start public share"
 };
 
+const LAN_ACTIVATE_CONFIRMATION: NativeConfirmation = {
+    title: "Expose the API on the local network?",
+    message: "Switch the server to LAN mode?",
+    detail:
+        "LAN mode makes this server's JSON API and Socket.IO endpoint reachable by every device on your local " +
+        "network, behind the server password, from the next daemon start. The admin dashboard stays local. " +
+        "Continue only if you intended to expose the API on the network.",
+    confirmLabel: "Enable LAN mode"
+};
+
 const FIND_MY_IMPORT_CONFIRMATION: NativeConfirmation = {
     title: "Import Find My decryption keys?",
     message: "Read and import keys from the selected extractor folder?",
@@ -681,6 +691,13 @@ export function nativeConfirmationFor(call: PrivilegedCall): NativeConfirmation 
         call.path === "/api/v1/admin/network/zrok/start"
     ) {
         return ZROK_START_CONFIRMATION;
+    }
+    if (
+        call.kind === "admin-route" &&
+        call.method === "POST" &&
+        call.path === "/api/v1/admin/network/lan/activate"
+    ) {
+        return LAN_ACTIVATE_CONFIRMATION;
     }
     if (
         call.kind === "admin-route" &&
