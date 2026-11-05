@@ -179,10 +179,28 @@ func shortStatus(s gmproto.MessageStatusType) string {
 	return "sent"
 }
 
-func normalizeConversation(c *gmproto.Conversation) NormConversation {
-	var participants []string
+// conversationParticipants lists the members other than me, by name, else number, else id.
+//
+// Google adds hidden ("fake") members to some chats; one-to-one business chats can carry a hidden
+// copy of the owner, so the owner's own name showed in their titles. mautrix-gmessages leaves hidden
+// members out ("Ignoring fake participant", pkg/connector/chatinfo.go). So do we, but only while at
+// least one visible member other than me remains: a chat whose other members are all hidden keeps
+// them, so its title never goes blank.
+func conversationParticipants(c *gmproto.Conversation) []string {
+	var others []*gmproto.Participant
+	hasVisibleOther := false
 	for _, p := range c.GetParticipants() {
 		if p.GetIsMe() {
+			continue
+		}
+		others = append(others, p)
+		if p.GetIsVisible() {
+			hasVisibleOther = true
+		}
+	}
+	participants := []string{}
+	for _, p := range others {
+		if hasVisibleOther && !p.GetIsVisible() {
 			continue
 		}
 		if name := p.GetFullName(); name != "" {
@@ -195,9 +213,11 @@ func normalizeConversation(c *gmproto.Conversation) NormConversation {
 		}
 		participants = append(participants, p.GetID().GetParticipantID())
 	}
-	if participants == nil {
-		participants = []string{}
-	}
+	return participants
+}
+
+func normalizeConversation(c *gmproto.Conversation) NormConversation {
+	participants := conversationParticipants(c)
 	return NormConversation{
 		ConversationID:         c.GetConversationID(),
 		Type:                   convTypeLabel(c.GetType()),

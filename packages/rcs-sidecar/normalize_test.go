@@ -116,3 +116,62 @@ func TestAttachmentsCarryTheirPartID(t *testing.T) {
 		t.Errorf("an attachment without a part id must omit partID: %s", encoded)
 	}
 }
+
+// TestNormalizeConversationHiddenMembers pins the hidden-member rule: Google's hidden ("fake")
+// members are left out while a visible member other than me remains (a one-to-one business chat
+// otherwise showed the owner's own name), and kept when every other member is hidden, so such a
+// chat never ends up with no members.
+func TestNormalizeConversationHiddenMembers(t *testing.T) {
+	member := func(id, name, number string, visible bool) *gmproto.Participant {
+		return &gmproto.Participant{
+			ID:              &gmproto.SmallInfo{ParticipantID: id},
+			FullName:        name,
+			FormattedNumber: number,
+			IsVisible:       visible,
+		}
+	}
+	me := &gmproto.Participant{ID: &gmproto.SmallInfo{ParticipantID: "1"}, FullName: "Owner", IsMe: true, IsVisible: true}
+	cases := []struct {
+		name    string
+		members []*gmproto.Participant
+		want    []string
+	}{
+		{
+			name:    "business chat drops the hidden owner copy",
+			members: []*gmproto.Participant{me, member("2", "Hidden Owner Copy", "+1 555-0100", false), member("3", "Example Business", "", true)},
+			want:    []string{"Example Business"},
+		},
+		{
+			name:    "only hidden others are kept",
+			members: []*gmproto.Participant{me, member("2", "", "+1 555-0101", false)},
+			want:    []string{"+1 555-0101"},
+		},
+		{
+			name: "group drops hidden members and keeps name, number, id order",
+			members: []*gmproto.Participant{
+				me,
+				member("2", "Alpha", "+1 555-0102", true),
+				member("3", "", "+1 555-0103", true),
+				member("4", "Hidden Member", "+1 555-0104", false),
+				member("5", "", "", true),
+			},
+			want: []string{"Alpha", "+1 555-0103", "5"},
+		},
+		{
+			name:    "no members other than me",
+			members: []*gmproto.Participant{me},
+			want:    []string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeConversation(&gmproto.Conversation{ConversationID: "c-1", Participants: tc.members})
+			if got.Participants == nil {
+				t.Fatal("Participants must be an empty list, never nil (it encodes as [] for bbd)")
+			}
+			if strings.Join(got.Participants, "|") != strings.Join(tc.want, "|") || len(got.Participants) != len(tc.want) {
+				t.Errorf("Participants: got %q, want %q", got.Participants, tc.want)
+			}
+		})
+	}
+}

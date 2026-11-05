@@ -98,6 +98,10 @@ Conversation:
  "isGroup":false,"lastMessageSnippet","lastMessageTimestampMs":0,"unread":false}
 ```
 
+`participants` lists the members other than the owner, each by name, else number, else participant
+id. Google's hidden members are left out while at least one visible member remains (see
+`docs/RCS_RUNBOOK.md`, "Hidden members and Google's notices").
+
 Message:
 
 ```json
