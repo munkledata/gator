@@ -230,6 +230,29 @@ describe("ScheduledMessagesLayout", () => {
         await waitFor(() => expect(edit).toHaveFocus());
     });
 
+    test("deleting one scheduled message asks for confirmation first", async () => {
+        renderWithProviders(<ScheduledMessagesLayout />);
+        await screen.findByText("Pending hello");
+        const deletePattern = /^Delete scheduled message .*Pending hello/;
+        await userEvent.click(screen.getByRole("button", { name: deletePattern }));
+        const dialog = await screen.findByRole("dialog", { name: "Delete scheduled message?" });
+        expect(requestMock.mock.calls.some(([method]) => method === "DELETE")).toBe(false);
+        await userEvent.click(screen.getByRole("button", { name: "No" }));
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        expect(screen.getByText("Pending hello")).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole("button", { name: deletePattern }));
+        await screen.findByRole("dialog", { name: "Delete scheduled message?" });
+        await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+        await waitFor(() => expect(screen.queryByText("Pending hello")).not.toBeInTheDocument());
+        expect(
+            requestMock.mock.calls.some(
+                ([method, requestPath]) =>
+                    method === "DELETE" && requestPath === `/api/v1/scheduled-message/${UUID_ONE}`
+            )
+        ).toBe(true);
+    });
+
     test("returns focus to Manage after cancelling Delete All from its removed menu item", async () => {
         renderWithProviders(<ScheduledMessagesLayout />);
         await screen.findByText("Pending hello");
@@ -654,6 +677,8 @@ describe("ScheduledMessagesLayout", () => {
         await screen.findByText("Pending hello");
 
         await userEvent.click(screen.getByRole("button", { name: "Delete scheduled message Pending hello" }));
+        await screen.findByRole("dialog", { name: "Delete scheduled message?" });
+        await userEvent.click(screen.getByRole("button", { name: "Delete" }));
 
         await waitFor(() => expect(screen.queryByText("Pending hello")).not.toBeInTheDocument());
         expect(requestMock).toHaveBeenCalledWith("DELETE", `/api/v1/scheduled-message/${UUID_ONE}`);
@@ -689,6 +714,8 @@ describe("ScheduledMessagesLayout", () => {
         vi.mocked(showSuccessToast).mockClear();
 
         await userEvent.click(screen.getByRole("button", { name: "Delete scheduled message Pending hello" }));
+        await screen.findByRole("dialog", { name: "Delete scheduled message?" });
+        await userEvent.click(screen.getByRole("button", { name: "Delete" }));
 
         await waitFor(() => expect(showErrorToast).toHaveBeenCalled());
         expect(screen.getByText("Pending hello")).toBeInTheDocument();

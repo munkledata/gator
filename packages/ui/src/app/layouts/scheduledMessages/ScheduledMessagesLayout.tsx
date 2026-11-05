@@ -74,10 +74,13 @@ export const ScheduledMessagesLayout = (): React.JSX.Element => {
     const [currentPage, setCurrentPage] = useState(1);
     const [editingMessage, setEditingMessage] = useState<ScheduledMessage | null>(null);
     const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
+    const [pendingDelete, setPendingDelete] = useState<ScheduledMessage | null>(null);
+    const deleteConfirmRef = useRef<HTMLElement | null>(null);
     const mountedRef = useRef(true);
     const deleteOwnerRef = useRef<DeleteOwner | null>(null);
     const dialogFocus = useFocusReturn(manageButtonRef);
     const confirmationFocus = useFocusReturn(manageButtonRef);
+    const deleteFocus = useFocusReturn(manageButtonRef);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -118,6 +121,20 @@ export const ScheduledMessagesLayout = (): React.JSX.Element => {
 
     const closeDeleteAllConfirmation = (): void => {
         confirm(null);
+    };
+
+    // One row's Delete asks first, like Delete All and the webhook delete do: a mis-click must not
+    // silently drop a message that was meant to go out later.
+    const openDeleteConfirmation = (messageId: string): void => {
+        if (deleteOwnerRef.current !== null) return;
+        const message = messages.find(candidate => candidate.id === messageId);
+        if (!message) return;
+        deleteFocus.captureFocus();
+        setPendingDelete(message);
+    };
+
+    const closeDeleteConfirmation = (): void => {
+        setPendingDelete(null);
     };
 
     const commitConfirmedMessages = useCallback((
@@ -422,7 +439,7 @@ export const ScheduledMessagesLayout = (): React.JSX.Element => {
                                 openMessageDialog(message);
                             }
                             : undefined}
-                        onDelete={deletingMessageId === null ? onDelete : undefined}
+                        onDelete={deletingMessageId === null ? openDeleteConfirmation : undefined}
                     />
                 ) : null}
                 {pagesCount > 1 ? (
@@ -442,6 +459,18 @@ export const ScheduledMessagesLayout = (): React.JSX.Element => {
                 acceptError={DELETE_ALL_ERROR}
                 onAccept={requiresConfirmation === 'clearScheduledMessages' ? clearScheduledMessages : undefined}
                 isOpen={requiresConfirmation !== null}
+            />
+
+            <ConfirmationDialog
+                modalRef={deleteConfirmRef}
+                title="Delete scheduled message?"
+                body="Delete this scheduled message? It will not be sent."
+                acceptText="Delete"
+                acceptError={DELETE_ERROR}
+                isOpen={pendingDelete !== null}
+                onClose={closeDeleteConfirmation}
+                onAccept={pendingDelete ? () => onDelete(pendingDelete.id) : undefined}
+                onExitTransitionEnd={deleteFocus.restoreFocus}
             />
 
             <ScheduledMessageDialog

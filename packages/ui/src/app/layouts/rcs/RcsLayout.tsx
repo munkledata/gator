@@ -373,10 +373,16 @@ export const RcsLayout = (): React.JSX.Element => {
     };
 
     const header = (
-        <Flex direction="row" align="center" gap={10}>
-            <FaGoogle size={22} />
-            <PageTitle>Google Messages (RCS)</PageTitle>
-        </Flex>
+        <Stack gap={4}>
+            <Flex direction="row" align="center" gap={10}>
+                <FaGoogle size={22} />
+                <PageTitle>Google Messages (RCS)</PageTitle>
+            </Flex>
+            <Text size="sm" c="dimmed">
+                The RCS bridge (gator-rcs) is free software under the AGPL-3.0-or-later license; its complete
+                source archive ships beside every Gator release.
+            </Text>
+        </Stack>
     );
 
     const isPairing = Boolean(

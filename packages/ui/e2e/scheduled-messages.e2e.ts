@@ -191,6 +191,10 @@ test("scheduled message can be created, refreshed, reloaded, edited, and deleted
     const deleteMessage = page.getByRole("button", { name: `Delete scheduled message ${editedMessage}` });
     await tabUntilFocused(page, deleteMessage);
     await page.keyboard.press("Space");
+    // A single delete asks first; confirm it from the dialog.
+    const deleteDialog = page.getByRole("dialog", { name: "Delete scheduled message?" });
+    await expect(deleteDialog).toBeVisible();
+    await deleteDialog.getByRole("button", { name: "Delete" }).click();
     await expect(page.getByText("Scheduled Messages (0)")).toBeVisible();
     await expect(page.getByText("You have not scheduled any messages")).toBeVisible();
     await expect(manage).toBeFocused();
