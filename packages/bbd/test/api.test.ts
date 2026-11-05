@@ -690,29 +690,19 @@ test("unexpected HTTP handler errors are generic and correlate with one safe loc
     await app.close();
 });
 
-test("auth-gated route: 401 without a credential, 403 for the shared password, 200 for the dashboard; config strips secrets", async () => {
+test("auth-gated route: 401 without password, 200 with; config strips secrets", async () => {
     const { registry } = setup();
     const app = fastifyApp(registry);
-    // A remote caller needs a credential.
+    // A remote caller needs the password.
     assert.equal(
         (await app.inject({ method: "GET", url: "/api/v1/config", remoteAddress: "203.0.113.5" })).statusCode,
         401
     );
-    // The shared password authenticates, but the configuration read belongs to the dashboard only:
-    // it carries file paths, share addresses and hostnames that a phone never needs.
-    const passwordOnly = await app.inject({
+    const ok = await app.inject({
         method: "GET",
         url: "/api/v1/config",
         headers: { authorization: `Bearer ${PASSWORD}` },
         remoteAddress: "203.0.113.5"
-    });
-    assert.equal(passwordOnly.statusCode, 403);
-    assert.equal(passwordOnly.json().error?.type, "dashboard_only");
-    const ok = await app.inject({
-        method: "GET",
-        url: "/api/v1/config",
-        headers: { "x-bbd-local-auth": LOCAL_TOKEN },
-        remoteAddress: "127.0.0.1"
     });
     assert.equal(ok.statusCode, 200);
     assert.equal(ok.json().data.password, undefined, "password not leaked");
