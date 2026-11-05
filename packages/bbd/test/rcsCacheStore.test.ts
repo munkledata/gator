@@ -1512,6 +1512,38 @@ test("listMessages returns the most-recent N oldest→newest", () => {
     });
 });
 
+test("listMessages leaves hidden statuses out before the limit and keeps a row without a raw status", () => {
+    withStorePath((store, dbPath) => {
+        const hidden = ["TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"];
+        store.upsertMessage(msg({ messageID: "m1", timestampMs: 100 }));
+        store.upsertMessage(msg({ messageID: "m2", timestampMs: 200 }));
+        store.upsertMessage(
+            msg({
+                messageID: "notice",
+                timestampMs: 300,
+                text: "Texting with Example (SMS/MMS)",
+                status: "received",
+                statusRaw: "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+            })
+        );
+        store.upsertMessage(msg({ messageID: "m4", timestampMs: 400 }));
+        const ids = (list: readonly RcsSidecarMessage[]) => list.map(m => m.messageID);
+
+        assert.deepEqual(ids(store.listMessages("conv1")), ["m1", "m2", "notice", "m4"], "the notice is still stored");
+        assert.deepEqual(ids(store.listMessages("conv1", 3, hidden)), ["m1", "m2", "m4"], "the limit counts shown rows");
+        assert.deepEqual(ids(store.listMessages("conv1", 1, hidden)), ["m4"]);
+        assert.deepEqual(ids(store.listMessages("conv1", 4, [])), ["m1", "m2", "notice", "m4"], "an empty list hides none");
+
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare("UPDATE rcs_messages SET status_raw = NULL WHERE id = 'm2'").run();
+        } finally {
+            raw.close();
+        }
+        assert.deepEqual(ids(store.listMessages("conv1", undefined, hidden)), ["m1", "m2", "m4"], "NULL raw status is kept");
+    });
+});
+
 // ---- message-first conversations (the "visible in Google Messages, missing in the app" bug) ----
 //
 // `get-chats` serves from listConversations(), so a thread whose conversation row was never

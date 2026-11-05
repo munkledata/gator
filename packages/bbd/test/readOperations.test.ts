@@ -960,14 +960,19 @@ function rcsMsg(
     };
 }
 
-/** A fake cache mirroring RcsCacheStore's read semantics (conversations most-recent-first; listMessages oldest→newest, most-recent `limit`). */
+/**
+ * A fake cache mirroring RcsCacheStore's read semantics (conversations most-recent-first; listMessages
+ * oldest→newest, most-recent `limit`, `hiddenStatuses` left out before the limit).
+ */
 function fakeRcsStore(convs: RcsSidecarConversation[], msgs: Record<string, CachedRcsSidecarMessage[]>): RcsReadStore {
     const sortedConvs = convs.slice().sort((a, b) => b.lastMessageTimestampMs - a.lastMessageTimestampMs);
     return {
         listConversations: () => sortedConvs,
         getConversation: id => sortedConvs.find(c => c.conversationID === id),
-        listMessages: (convId, limit) => {
-            const all = (msgs[convId] ?? []).slice().sort((a, b) => a.timestampMs - b.timestampMs); // oldest→newest
+        listMessages: (convId, limit, hiddenStatuses = []) => {
+            const all = (msgs[convId] ?? [])
+                .filter(m => !hiddenStatuses.includes(m.statusRaw))
+                .sort((a, b) => a.timestampMs - b.timestampMs); // oldest→newest
             return typeof limit === "number" ? all.slice(Math.max(0, all.length - limit)) : all;
         }
     };
@@ -1091,6 +1096,90 @@ test("get-chats WITH participants/lastMessage hydrates RCS chats too", async () 
     assert.equal(rcs.lastMessage!.tempGuid, "temp-query");
     assert.equal(rcs.lastMessage!.attemptGuid, "11111111-1111-4111-8111-111111111111");
     assert.equal(rcs.lastMessage!.clientAttemptGeneration, 6);
+});
+
+test("get-chats and get-chat never use one of Google's protocol notices as the RCS preview", async () => {
+    const store = fakeRcsStore(
+        [rcsConv({ conversationID: "conv-a", participants: ["+1888"], lastMessageTimestampMs: 9000 })],
+        {
+            "conv-a": [
+                rcsMsg({ messageID: "m-real", conversationID: "conv-a", text: "hello", timestampMs: 8000 }),
+                rcsMsg({
+                    messageID: "m-notice",
+                    conversationID: "conv-a",
+                    text: "Texting with Example (SMS/MMS)",
+                    timestampMs: 9000,
+                    senderIsMe: true,
+                    statusRaw: "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+                })
+            ]
+        }
+    );
+    const by = opsRcs(seed(), store);
+    const guid = rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH);
+    const list = await executeOperation(
+        by("get-chats"),
+        { input: { with: ["lastMessage"] }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(list.status, 200);
+    const chats = (list.data as { chats: { guid: string; lastMessage?: { guid: string } | null }[] }).chats;
+    assert.equal(chats.find(c => c.guid === guid)!.lastMessage!.guid, rcsMessageGuid("m-real", RCS_PROVIDER_EPOCH));
+
+    const one = await executeOperation(
+        by("get-chat"),
+        { input: { guid, with: ["lastmessage"] }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(one.status, 200);
+    const chat = (one.data as { chat: { lastMessage?: { guid: string } | null } }).chat;
+    assert.equal(chat.lastMessage!.guid, rcsMessageGuid("m-real", RCS_PROVIDER_EPOCH));
+});
+
+test("get-chat-messages leaves Google's protocol notices out of RCS pages, by mautrix's one-to-one and group rules", async () => {
+    const notice = (messageID: string, conversationID: string, timestampMs: number, statusRaw: string) =>
+        rcsMsg({ messageID, conversationID, text: "notice", timestampMs, senderIsMe: true, statusRaw });
+    const store = fakeRcsStore(
+        [
+            rcsConv({ conversationID: "conv-dm", lastMessageTimestampMs: 5000 }),
+            rcsConv({ conversationID: "conv-group", isGroup: true, lastMessageTimestampMs: 4000 })
+        ],
+        {
+            "conv-dm": [
+                rcsMsg({ messageID: "d1", conversationID: "conv-dm", text: "one", timestampMs: 1000 }),
+                notice("d-switch", "conv-dm", 2000, "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"),
+                rcsMsg({ messageID: "d3", conversationID: "conv-dm", text: "three", timestampMs: 3000 }),
+                notice("d-created", "conv-dm", 4000, "TOMBSTONE_ONE_ON_ONE_RCS_CREATED")
+            ],
+            "conv-group": [
+                rcsMsg({ messageID: "g1", conversationID: "conv-group", text: "one", timestampMs: 1000 }),
+                notice("g-switch", "conv-group", 2000, "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"),
+                notice("g-created", "conv-group", 3000, "TOMBSTONE_RCS_GROUP_CREATED")
+            ]
+        }
+    );
+    const by = opsRcs(seed(), store);
+    const page = async (conversationID: string, input: { limit?: number; offset?: number } = {}) => {
+        const r = await executeOperation(
+            by("get-chat-messages"),
+            { input: { guid: rcsChatGuid(conversationID, RCS_PROVIDER_EPOCH), ...input }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(r.status, 200);
+        return (r.data as { messages: { guid: string }[] }).messages.map(m => m.guid);
+    };
+    const g = (id: string) => rcsMessageGuid(id, RCS_PROVIDER_EPOCH);
+
+    assert.deepEqual(await page("conv-dm"), [g("d3"), g("d1")], "a one-to-one chat hides both notices");
+    assert.deepEqual(await page("conv-dm", { limit: 1, offset: 1 }), [g("d1")], "offset and limit count shown messages");
+    assert.deepEqual(
+        await page("conv-group"),
+        [g("g-switch"), g("g1")],
+        "a group hides only the every-chat notices, as mautrix does"
+    );
 });
 
 test("get-chats contains malformed hydrated output without logging chat data", async () => {

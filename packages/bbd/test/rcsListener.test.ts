@@ -851,6 +851,93 @@ test("RcsListener: the /events request is released when the stream ends with an 
     }
 });
 
+test("RcsListener stores Google's protocol notices but never sends them to the app live, by mautrix's chat rules", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-hidden-notice-live-"));
+    const notice = (messageID: string, conversationID: string, timestampMs: number, statusRaw: string) =>
+        msgLine({ messageID, conversationID, timestampMs, statusRaw, senderIsMe: true, text: "Texting with Example (SMS/MMS)" });
+    const h = runFixture(
+        [
+            notice("dm-switch", "conv1", 1000, "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"),
+            notice("group-switch", "conv-group", 1100, "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"),
+            notice("group-created", "conv-group", 1200, "TOMBSTONE_RCS_GROUP_CREATED"),
+            msgLine({ messageID: "after", conversationID: "conv1", timestampMs: 2000 })
+        ],
+        dir,
+        silent,
+        cache =>
+            cache.upsertConversation({
+                conversationID: "conv-group",
+                type: "RCS",
+                name: "Example Group",
+                participants: ["+15550100", "+15550101"],
+                isGroup: true,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 1,
+                unread: false
+            })
+    );
+    try {
+        await waitFor(() =>
+            h.emitted.some(e => (e.data as { guid?: string }).guid === rcsMessageGuid("after", PROVIDER_EPOCH))
+        );
+        const sent = h.emitted
+            .filter(e => e.event === "new-message" || e.event === "updated-message")
+            .map(e => (e.data as { guid: string }).guid);
+        assert.deepEqual(
+            sent,
+            [rcsMessageGuid("group-switch", PROVIDER_EPOCH), rcsMessageGuid("after", PROVIDER_EPOCH)],
+            "the one-to-one switch and the group-created notice are not sent; a group's protocol switch is, as in mautrix"
+        );
+        assert.deepEqual(h.notifyCalls, ["new-message", "new-message"], "no push for a hidden notice");
+        for (const id of ["dm-switch", "group-switch", "group-created", "after"]) {
+            assert.ok(h.cache.getMessage(id), `${id} is stored`);
+        }
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener never sends a recovered protocol notice to the app", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-hidden-notice-recovered-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {}
+        },
+        logger: silent
+    });
+    try {
+        listener.fanoutRecovered(
+            JSON.parse(
+                msgLine({
+                    messageID: "recovered-switch",
+                    senderIsMe: true,
+                    text: "Texting with Example (SMS/MMS)",
+                    statusRaw: "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+                })
+            ),
+            true
+        );
+        listener.fanoutRecovered(JSON.parse(msgLine({ messageID: "recovered-text" })), true);
+        assert.deepEqual(
+            emitted.map(e => e.data.guid),
+            [rcsMessageGuid("recovered-text", PROVIDER_EPOCH)]
+        );
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener: a failed conversation lookup still delivers a stored message", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-lookup-failure-"));
     let conversationUpserts = 0;

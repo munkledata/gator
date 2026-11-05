@@ -224,6 +224,26 @@ were, so that the helper binary stayed byte-identical:
 - RCS rides the frozen v1 API with `RCS;-;<id>` chat guids and `service:"RCS"`, so the RN
   app serves/sends RCS through its existing pipeline; `query-messages` stays iMessage-only.
 
+### Hidden members and Google's notices (from the release after 2.0.47)
+
+- **Hidden members.** Google adds hidden ("fake") members to some chats. One-to-one business
+  chats can carry a hidden copy of the owner, so the owner's own name showed in their titles.
+  - The sidecar leaves hidden members out of `participants`, as mautrix-gmessages does. It does so
+    only while at least one visible member other than the owner remains, so a chat whose other
+    members are all hidden keeps them.
+  - Each conversation refresh (about every 5 minutes) replaces a chat's saved member list, so
+    existing chats correct themselves after the next refresh.
+  - A one-to-one chat's `chatIdentifier` is its first member, so it can change too; its guid does not.
+- **Google's notices.** Google sends protocol and setup notices as messages, for example "Texting
+  with X (SMS/MMS)" when a one-to-one chat moves to SMS. The app showed them as texts the owner had
+  sent.
+  - bbd still stores them, because the catch-up sweep stops where it finds messages it already holds.
+  - bbd never sends them to the app: not as a chat preview, not in a chat's message pages, and not
+    as a live or recovered message event or push.
+  - The list is mautrix-gmessages' `shouldIgnoreStatus`: 11 statuses hidden in one-to-one chats only,
+    and 9 hidden in every chat. It lives in `packages/bbd/src/rcs/rcsHiddenNotices.ts`.
+  - The server does not remove copies a phone stored before this release.
+
 ## Send reliability (2026-07-22 hardening)
 
 The full design lives in the app repo (`bluebubbles-rn/docs/RCS_SEND_RELIABILITY.md`); this is

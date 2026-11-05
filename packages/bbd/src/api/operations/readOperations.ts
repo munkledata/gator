@@ -43,6 +43,7 @@ import {
     rcsHandle
 } from "../../rcs/rcsMapping";
 import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
+import { hiddenRcsNoticeStatuses } from "../../rcs/rcsHiddenNotices";
 import { MessageStateError } from "../../data/config-db/MessageStateStore";
 import { MESSAGE_STATE_PRESENCE_LIMIT } from "@bluebubbles/protocol";
 import { MESSAGE_STATE_ERRORS, MessageStateIdentity, MessageStateSequence } from "./messageStateOperations";
@@ -264,7 +265,8 @@ const BoundedSearchMessagePageResult = z
 export interface RcsReadStore {
     listConversations(): RcsSidecarConversation[];
     getConversation(id: string): RcsSidecarConversation | undefined;
-    listMessages(convId: string, limit?: number): RcsSidecarMessage[];
+    /** `hiddenStatuses`: raw statuses left out before the limit (see rcsHiddenNotices). */
+    listMessages(convId: string, limit?: number, hiddenStatuses?: readonly string[]): RcsSidecarMessage[];
 }
 
 export interface ReadOperationDeps {
@@ -364,7 +366,8 @@ function serializeRcsChat(
 ): ChatV1 {
     const chat = mapRcsConversationToChat(conv, providerEpoch, { withParticipants: wantParticipants });
     if (wantLastMessage) {
-        const recent = store.listMessages(conv.conversationID, 1); // oldest→newest, so the newest is last
+        // oldest→newest, so the newest is last; Google's protocol notices are never the preview
+        const recent = store.listMessages(conv.conversationID, 1, hiddenRcsNoticeStatuses(conv.isGroup));
         const last = recent.length > 0 ? recent[recent.length - 1] : undefined;
         chat.lastMessage = last ? mapRcsMessageToMessageV1(last, providerEpoch) : null;
     }
@@ -693,7 +696,14 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                     const effectiveLimit = input.limit ?? DEFAULT_CHAT_MESSAGE_PAGE_LIMIT;
                     if (!hasSafePaginationWindow({ limit: effectiveLimit, offset: off })) return { messages: [] };
                     const window = off + effectiveLimit;
-                    const rows = rcsTarget.store.listMessages(rcsTarget.conversationId, window);
+                    // Google's protocol notices are left out (see rcsHiddenNotices); a chat missing from
+                    // the cache counts as one-to-one.
+                    const isGroup = rcsTarget.store.getConversation(rcsTarget.conversationId)?.isGroup === true;
+                    const rows = rcsTarget.store.listMessages(
+                        rcsTarget.conversationId,
+                        window,
+                        hiddenRcsNoticeStatuses(isGroup)
+                    );
                     const newestFirst = rows.slice().reverse();
                     return {
                         messages: newestFirst

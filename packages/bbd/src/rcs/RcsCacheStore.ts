@@ -5,7 +5,7 @@ import { types as utilTypes } from "node:util";
 import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
 import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
-import { eq, and, desc, getTableColumns, sql } from "drizzle-orm";
+import { eq, and, desc, getTableColumns, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { HealthStatus } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
 import {
@@ -1598,15 +1598,27 @@ export class RcsCacheStore {
      * Messages for a conversation, oldest→newest. When `limit` is given, the MOST RECENT
      * `limit` are returned (still oldest→newest within that window) — the shape Prompt 6
      * pages for `get-chat-messages`.
+     *
+     * Rows whose `statusRaw` is in `hiddenStatuses` (see rcsHiddenNotices) are left out before the
+     * limit, so a page still holds `limit` messages the app can show. A row without a raw status is
+     * kept.
      */
-    listMessages(convId: string, limit?: number): CachedRcsSidecarMessage[] {
+    listMessages(convId: string, limit?: number, hiddenStatuses: readonly string[] = []): CachedRcsSidecarMessage[] {
         const admittedConvId = sourceIdOrUndefined(convId);
         if (!admittedConvId) return [];
         const admittedLimit = limit == null ? undefined : nonnegativeSafeInteger(limit, "limit");
         const q = this.#db
             .select()
             .from(rcsMessagesTable)
-            .where(and(eq(rcsMessagesTable.convId, admittedConvId), ...ADMITTED_RCS_MESSAGE_ROW_CHECKS))
+            .where(
+                and(
+                    eq(rcsMessagesTable.convId, admittedConvId),
+                    ...ADMITTED_RCS_MESSAGE_ROW_CHECKS,
+                    hiddenStatuses.length > 0
+                        ? or(isNull(rcsMessagesTable.statusRaw), notInArray(rcsMessagesTable.statusRaw, [...hiddenStatuses]))
+                        : undefined
+                )
+            )
             .orderBy(desc(rcsMessagesTable.tsMs));
         const rows = (admittedLimit === undefined ? q.all() : q.limit(admittedLimit).all()).reverse();
         const messages: CachedRcsSidecarMessage[] = [];

@@ -27,6 +27,7 @@ import {
 } from "./rcsMapping";
 import { diffReactions, inboundRcsReaction } from "./rcsReactions";
 import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
+import { isHiddenRcsNotice } from "./rcsHiddenNotices";
 
 /** The subset of {@link RcsSidecarService} the listener needs (narrow, so it's fakeable in tests). */
 export interface RcsEventSource {
@@ -1124,6 +1125,8 @@ export class RcsListener implements Service {
         // A failed read must not stop delivery of a message we already stored, and must not
         // overwrite the saved conversation, so its stand-in is used for this fanout only.
         const conv = conversation ?? this.#syntheticConv(msg, !lookupFailed);
+        // Google's protocol notices stay stored but are never sent to the app (see rcsHiddenNotices).
+        if (isHiddenRcsNotice(msg.statusRaw, conv.isGroup)) return;
         const chat = mapRcsConversationToChat(conv, providerEpoch);
         const dto = {
             ...mapRcsMessageToMessageV1(this.#cachedMessageForFanout(msg), providerEpoch, chat),
@@ -1188,6 +1191,7 @@ export class RcsListener implements Service {
                 return;
             }
             const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
+            if (isHiddenRcsNotice(msg.statusRaw, conv.isGroup)) return;
             const chat = mapRcsConversationToChat(conv, providerEpoch);
             const mappedMessage =
                 recoveredAttempt && !cachedMessage.outboundAttempt
