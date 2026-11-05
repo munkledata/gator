@@ -3264,9 +3264,9 @@ test(
         assert.equal(vaulted.getConfig().rcs_discovery_minutes, 1);
         assert.equal(inner.getConfig().rcsDiscoveryMinutes, 5);
         assert.equal(inner.getConfig().rcs_discovery_minutes, 1);
-        assert.equal(vaulted.getConfig().rcsReconcileEnabled, false);
+        assert.equal(vaulted.getConfig().rcsReconcileEnabled, true);
         assert.equal(vaulted.getConfig().rcs_reconcile_enabled, true);
-        assert.equal(inner.getConfig().rcsReconcileEnabled, false);
+        assert.equal(inner.getConfig().rcsReconcileEnabled, true);
         assert.equal(inner.getConfig().rcs_reconcile_enabled, true);
         assert.equal(vaulted.getConfig().openFindmyOnStartup, false);
         assert.equal(vaulted.getConfig().open_findmy_on_startup, true);
@@ -3385,7 +3385,7 @@ test(
         assert.equal(Object.hasOwn(updated, "cloudflare_ddns_interval_seconds"), false);
         assert.equal(updated.rcsDiscoveryMinutes, 5);
         assert.equal(Object.hasOwn(updated, "rcs_discovery_minutes"), false);
-        assert.equal(updated.rcsReconcileEnabled, false);
+        assert.equal(updated.rcsReconcileEnabled, true);
         assert.equal(Object.hasOwn(updated, "rcs_reconcile_enabled"), false);
         assert.equal(updated.openFindmyOnStartup, false);
         assert.equal(Object.hasOwn(updated, "open_findmy_on_startup"), false);
@@ -3452,7 +3452,7 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "cloudflare_ddns_interval_seconds"), false);
         assert.equal(inner.getConfig().rcsDiscoveryMinutes, 5);
         assert.equal(Object.hasOwn(inner.getConfig(), "rcs_discovery_minutes"), false);
-        assert.equal(inner.getConfig().rcsReconcileEnabled, false);
+        assert.equal(inner.getConfig().rcsReconcileEnabled, true);
         assert.equal(Object.hasOwn(inner.getConfig(), "rcs_reconcile_enabled"), false);
         assert.equal(inner.getConfig().openFindmyOnStartup, false);
         assert.equal(Object.hasOwn(inner.getConfig(), "open_findmy_on_startup"), false);
@@ -3533,7 +3533,7 @@ test(
         assert.equal(Object.hasOwn(durable, "cloudflare_ddns_interval_seconds"), false);
         assert.equal(durable.rcsDiscoveryMinutes, 5);
         assert.equal(Object.hasOwn(durable, "rcs_discovery_minutes"), false);
-        assert.equal(durable.rcsReconcileEnabled, false);
+        assert.equal(durable.rcsReconcileEnabled, true);
         assert.equal(Object.hasOwn(durable, "rcs_reconcile_enabled"), false);
         assert.equal(durable.openFindmyOnStartup, false);
         assert.equal(Object.hasOwn(durable, "open_findmy_on_startup"), false);
@@ -3608,7 +3608,7 @@ test(
         assert.equal(Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_interval_seconds"), false);
         assert.equal(restarted.getConfig().rcsDiscoveryMinutes, 5);
         assert.equal(Object.hasOwn(restarted.getConfig(), "rcs_discovery_minutes"), false);
-        assert.equal(restarted.getConfig().rcsReconcileEnabled, false);
+        assert.equal(restarted.getConfig().rcsReconcileEnabled, true);
         assert.equal(Object.hasOwn(restarted.getConfig(), "rcs_reconcile_enabled"), false);
         assert.equal(restarted.getConfig().openFindmyOnStartup, false);
         assert.equal(Object.hasOwn(restarted.getConfig(), "open_findmy_on_startup"), false);

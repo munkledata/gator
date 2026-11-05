@@ -3430,7 +3430,7 @@ test("persisted RCS discovery alias preserves positive integers and repairs malf
             assert.equal(repaired.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
             assert.equal(repaired.setupState, "complete", `${fixture.name}: setup state survives`);
             assert.equal(repaired.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-            assert.equal(repaired.rcsReconcileEnabled, false, `${fixture.name}: repair does not wake reconciliation`);
+            assert.equal(repaired.rcsReconcileEnabled, true, `${fixture.name}: repair keeps reconciliation at its default (on)`);
             assert.equal(repaired.rcsDiscoveryMinutes, fixture.expectedCanonical, `${fixture.name}: canonical cadence`);
             assert.equal(
                 Object.hasOwn(repaired, "rcs_discovery_minutes"),
@@ -3497,13 +3497,13 @@ test("persisted RCS reconciliation alias preserves booleans and repairs malforme
             {
                 name: "healthy alias-only enabled",
                 patch: { rcs_reconcile_enabled: true },
-                expectedCanonical: false,
+                expectedCanonical: true,
                 expectedAlias: true
             },
             {
                 name: "healthy alias-only disabled",
                 patch: { rcs_reconcile_enabled: false },
-                expectedCanonical: false,
+                expectedCanonical: true,
                 expectedAlias: false
             },
             {
@@ -3521,17 +3521,17 @@ test("persisted RCS reconciliation alias preserves booleans and repairs malforme
             {
                 name: "malformed alias-only string",
                 patch: { rcs_reconcile_enabled: "true" },
-                expectedCanonical: false
+                expectedCanonical: true
             },
             {
                 name: "malformed alias-only number",
                 patch: { rcs_reconcile_enabled: 1 },
-                expectedCanonical: false
+                expectedCanonical: true
             },
             {
                 name: "malformed alias-only object",
                 patch: { rcs_reconcile_enabled: { marker: canary } },
-                expectedCanonical: false
+                expectedCanonical: true
             },
             {
                 name: "healthy canonical survives malformed alias array",

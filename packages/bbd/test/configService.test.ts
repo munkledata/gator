@@ -52,6 +52,9 @@ test("update broadcasts only the changed keys on the bus", async () => {
         cloudflareDdnsZone: "canonical-before.example.test",
         cloudflare_ddns_zone: "legacy-before.example.test",
         rcs_discovery_minutes: Number.MAX_VALUE,
+        // The canonical gate starts off (its default has been on since Nov 2026); the enabled alias
+        // row beside it must not turn it on, and the later save of `true` is then a real change.
+        rcsReconcileEnabled: false,
         rcs_reconcile_enabled: true,
         auto_start: true,
         auto_start_method: "launch-agent",
@@ -59,7 +62,7 @@ test("update broadcasts only the changed keys on the bus", async () => {
     }), bus, silent);
     assert.equal(svc.get().rcsDiscoveryMinutes, 5, "an alias-only cadence leaves the canonical runtime default intact");
     assert.equal(svc.get().rcs_discovery_minutes, Number.MAX_VALUE, "the unbounded alias remains exact");
-    assert.equal(svc.get().rcsReconcileEnabled, false, "an alias-only flag leaves the canonical runtime default off");
+    assert.equal(svc.get().rcsReconcileEnabled, false, "an enabled alias row cannot turn the canonical gate on");
     assert.equal(svc.get().rcs_reconcile_enabled, true, "the independent compatibility flag remains exact");
     assert.equal(svc.get().autoStart, false, "an alias-only auto-start toggle leaves the canonical default off");
     assert.equal(svc.get().autoStartMethod, "unset", "the current auto-start method remains authoritative");
