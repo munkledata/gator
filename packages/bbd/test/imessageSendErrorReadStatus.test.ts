@@ -312,7 +312,7 @@ test("an unread tapback or group event does not hold back the read event", async
     );
 });
 
-test("the fanout delivers chat-read-status-changed to the socket and webhooks, not push (for now)", async () => {
+test("the fanout delivers chat-read-status-changed to the socket, webhooks and push", async () => {
     const bus = new EventBus<DomainEvents>();
     const emitted: [string, unknown][] = [];
     const webhooks: [string, unknown][] = [];
@@ -332,7 +332,49 @@ test("the fanout delivers chat-read-status-changed to the socket and webhooks, n
     const expected: [string, unknown][] = [["chat-read-status-changed", payload]];
     assert.deepEqual(emitted, expected);
     assert.deepEqual(webhooks, expected);
-    assert.deepEqual(pushes, [], "released apps would mark the whole chat read from a delayed push");
+    // The push carries the read-through point, so an app clears only up to that message.
+    assert.deepEqual(pushes, expected);
+});
+
+test("a failing read push or webhook does not stop the other sink", async () => {
+    const errors: string[] = [];
+    const logger = { ...silent, error: (line: string) => void errors.push(line) };
+    for (const failing of ["webhook", "push"] as const) {
+        errors.length = 0;
+        const bus = new EventBus<DomainEvents>();
+        const delivered: string[] = [];
+        wireMessageFanout(bus, {
+            emit: () => delivered.push("socket"),
+            webhook: async () => {
+                if (failing === "webhook") throw new Error("planted webhook failure");
+                delivered.push("webhook");
+            },
+            notify: async () => {
+                if (failing === "push") throw new Error("planted push failure");
+                delivered.push("push");
+            },
+            logger
+        });
+        bus.emit("chat-read-status-changed", {
+            chatGuid: CHAT_ONE,
+            read: true,
+            readThroughGuid: "in-2",
+            dateRead: NOW
+        });
+        await bus.drain({ timeoutMs: 1_000 });
+        assert.deepEqual(
+            delivered,
+            failing === "webhook" ? ["socket", "push"] : ["socket", "webhook"],
+            `${failing} failure`
+        );
+        assert.equal(errors.length, 1, `${failing} failure is logged once`);
+        assert.match(
+            errors[0]!,
+            failing === "webhook"
+                ? /^webhook fanout \(chat-read-status-changed\) failed;/
+                : /^push fanout \(chat-read-status-changed\) failed;/
+        );
+    }
 });
 
 test("a V3 read push is normal priority, lives 2 minutes and names no message", async () => {

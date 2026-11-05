@@ -125,11 +125,11 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     bus.on("updated-message", handler("updated-message"));
 
     // Remote read (IMessageListener): `{ chatGuid, read: true, readThroughGuid, dateRead }`, which
-    // the app's ReadStatusPayload accepts, to the socket and webhooks only. NOT pushed for now:
-    // released apps mark the WHOLE chat read on this event, so a delayed FCM copy could mark a
-    // newer message read. Turn the push on (call deps.notify here, as for the message events;
-    // composeNotifications already gives it normal priority and a 2-minute V3 lifetime) once an
-    // app that honors readThroughGuid has shipped.
+    // the app's ReadStatusPayload accepts, to the same three sinks as the message events. The push
+    // lets a phone that is not connected clear what was read on the Mac or another Apple device.
+    // It is safe because the payload names its read-through message, and every app since 0.1.70
+    // clears only up to that message, so a delayed copy cannot clear a newer one.
+    // composeNotifications sends it at normal priority with a 2-minute V3 lifetime.
     bus.on("chat-read-status-changed", (raw: DomainEvents["chat-read-status-changed"]) => {
         const dto = {
             chatGuid: raw.chatGuid,
@@ -138,10 +138,28 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
             dateRead: raw.dateRead
         };
         deps.emit("chat-read-status-changed", dto);
-        return settleSink(
-            () => deps.webhook("chat-read-status-changed", dto),
-            e => deps.logger?.error(`webhook fanout (chat-read-status-changed) failed; ${formatSafeErrorMetadata(e)}`)
-        );
+        const pending = [
+            settleSink(
+                () => deps.webhook("chat-read-status-changed", dto),
+                e =>
+                    deps.logger?.error(
+                        `webhook fanout (chat-read-status-changed) failed; ${formatSafeErrorMetadata(e)}`
+                    )
+            )
+        ];
+        const notify = deps.notify;
+        if (notify) {
+            pending.push(
+                settleSink(
+                    () => notify("chat-read-status-changed", dto),
+                    e =>
+                        deps.logger?.error(
+                            `push fanout (chat-read-status-changed) failed; ${formatSafeErrorMetadata(e)}`
+                        )
+                )
+            );
+        }
+        return Promise.all(pending).then(() => undefined);
     });
 
     // Deletion fanout (schema-gaps P6): IMessageListener emits `message-deleted` with a
