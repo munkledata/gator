@@ -12,13 +12,15 @@ import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import { RcsReconciler, type RcsReconcilerSource } from "./RcsReconciler";
 import { RcsRefreshIpcService } from "./RcsRefreshIpcService";
 import type { RcsSender } from "./RcsSender";
-import { readFirefoxGoogleCookies } from "./firefoxCookies";
+import type { RcsSidecarStatus } from "./RcsSidecarService";
+import { readFirefoxGoogleCookies, sweepOrphanedFirefoxCookieSnapshots } from "./firefoxCookies";
 
 export interface RcsControlRuntimeOptions {
     sidecar: RcsSidecarHandle &
         RcsEventSource &
         RcsReconcilerSource & {
             onRequestAuthorityInvalidated(listener: () => void): () => void;
+            onStatusObserved(listener: (status: RcsSidecarStatus) => void): () => void;
         };
     enabled: () => boolean;
     configEvents: Pick<EventBus<ConfigEvents>, "on">;
@@ -69,6 +71,13 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
             options.cache.clearForProviderEpoch(phoneId, providerEpoch)
         );
     };
+
+    // A crash between copying Firefox's cookie jar and deleting the copy leaves the whole jar on
+    // disk. Nothing else knows the prefix, so sweep leftovers once per daemon start.
+    const sweptCookieSnapshots = sweepOrphanedFirefoxCookieSnapshots(options.privateTemporaryDirectory);
+    if (sweptCookieSnapshots > 0) {
+        options.logger.info(`rcs: removed orphaned Firefox cookie snapshots; count=${sweptCookieSnapshots}`);
+    }
 
     const listener = new RcsListener({
         source: options.sidecar,
@@ -162,6 +171,15 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
     listener.setReconcilerHooks({
         hintDiscovery: () => reconciler.hintDiscovery(),
         setThrottled: on => reconciler.setThrottled(on)
+    });
+
+    // A sidecar that just (re)started answers /status long before the reconciler's next tick. While
+    // the phone gate is closed the listener does not even open the event stream, so every text that
+    // arrives in that window would be lost. Run one pass now; it reopens the gate from that answer.
+    options.sidecar.onStatusObserved(status => {
+        if (!status.paired || options.phoneEpochGate.isReady()) return;
+        // tick() never rejects; the returned promise exists for tests that await one pass.
+        void reconciler.wake();
     });
 
     options.sidecar.onRequestAuthorityInvalidated(() => {

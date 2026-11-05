@@ -447,6 +447,17 @@ export class RcsReconciler implements Service {
     }
 
     /**
+     * Run one pass now instead of waiting for the next timer tick. Used when the sidecar has just
+     * answered `/status` after a (re)start, so the phone gate reopens within a second rather than
+     * after up to a full tick; messages that arrive in that window would otherwise be lost. A
+     * no-op before start() or after stop(); overlapping passes are already refused by tick().
+     */
+    wake(): Promise<void> {
+        if (!this.#timer) return Promise.resolve();
+        return this.tick();
+    }
+
+    /**
      * Verify the paired-phone namespace once during ordered startup, before RCS producers start.
      * This deliberately returns false instead of failing the whole daemon when the optional
      * sidecar is unavailable; the process-local data gate remains closed and periodic ticks retry.

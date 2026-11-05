@@ -19,6 +19,12 @@ import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 const DEFAULT_PORT = 8099;
 /** How often we poll the sidecar's `GET /status` to confirm liveness. */
 const HEALTH_POLL_MS = 15_000;
+/**
+ * Consecutive status probes that must go unanswered (a thrown or timed-out probe, not an answer
+ * that merely fails validation) before the child is treated as alive-but-wedged and restarted
+ * through the ordinary crash path.
+ */
+const MAX_CONSECUTIVE_PROBE_FAILURES = 4;
 /** Leave headroom before the next normal poll while bounding a stalled fetch/body read. */
 const DEFAULT_STATUS_PROBE_TIMEOUT_MS = 10_000;
 const MAX_STATUS_PROBE_TIMEOUT_MS = HEALTH_POLL_MS - 1;
@@ -271,6 +277,10 @@ interface ActiveRun {
     nextStatusRevision: number;
     appliedStatusRevision: number;
     statusProbe: ActiveStatusProbe | null;
+    /** Unanswered status probes in a row; a validated answer resets it. */
+    probeFailures: number;
+    /** Set once this run is being terminated for not answering, so the stop is issued only once. */
+    unresponsiveStop: boolean;
 }
 
 interface ActiveStatusProbe {
@@ -538,6 +548,7 @@ export class RcsSidecarService implements Service {
     #run: ActiveRun | null = null;
     #generation = 0;
     readonly #requestAuthorityInvalidationListeners = new Set<() => void>();
+    readonly #statusListeners = new Set<(status: RcsSidecarStatus) => void>();
     /** Shared by every concurrent stop/refresh/start admission for the current run. */
     #stopPromise: Promise<void> | null = null;
     /** Logical precedence: a later stop invalidates every older start/restart continuation. */
@@ -706,6 +717,26 @@ export class RcsSidecarService implements Service {
         return () => this.#requestAuthorityInvalidationListeners.delete(listener);
     }
 
+    /**
+     * Observe every validated `/status` answer from the current child. The RCS control runtime uses
+     * the first answer after a (re)start to reopen the phone gate at once instead of waiting for the
+     * reconciler's next tick.
+     */
+    onStatusObserved(listener: (status: RcsSidecarStatus) => void): () => void {
+        this.#statusListeners.add(listener);
+        return () => this.#statusListeners.delete(listener);
+    }
+
+    #notifyStatusObserved(status: RcsSidecarStatus): void {
+        for (const listener of [...this.#statusListeners]) {
+            try {
+                listener(status);
+            } catch (error) {
+                this.#logSafely("debug", () => `rcs sidecar status listener failed; ${formatSafeErrorMetadata(error)}`);
+            }
+        }
+    }
+
     #invalidateRequestAuthority(): void {
         for (const listener of [...this.#requestAuthorityInvalidationListeners]) {
             try {
@@ -871,7 +902,9 @@ export class RcsSidecarService implements Service {
             errorMetadata: null,
             nextStatusRevision: 0,
             appliedStatusRevision: 0,
-            statusProbe: null
+            statusProbe: null,
+            probeFailures: 0,
+            unresponsiveStop: false
         };
     }
 
@@ -1045,7 +1078,9 @@ export class RcsSidecarService implements Service {
     /**
      * Poll `GET /status` on an interval to confirm the child is answering. A 200 (paired or not)
      * means alive → reset the restart backoff. `connected:false` is NOT a fault (expired cookies
-     * still answer 200). A failed probe is logged but does NOT restart — only a dead child does.
+     * still answer 200). A probe that gets no answer at all is counted; after
+     * {@link MAX_CONSECUTIVE_PROBE_FAILURES} in a row the child is treated as wedged and terminated,
+     * which takes the ordinary crash-restart path with its backoff budget.
      */
     #startHealthPoll(): void {
         if (!this.#healthTimer) {
@@ -1069,6 +1104,7 @@ export class RcsSidecarService implements Service {
             if (run.statusProbe !== lease) return;
             if (this.#ownsRun(run) && !run.intentionalStop && !this.#stopped) {
                 this.#lastStatusResponsive = false;
+                this.#recordProbeFailure(run);
             }
             lease.controller.abort();
         }, finiteStatusProbeDeadline(this.#deps.statusProbeTimeoutMs));
@@ -1111,6 +1147,8 @@ export class RcsSidecarService implements Service {
             run.appliedStatusRevision = statusRevision;
             this.#lastStatus = status;
             this.#lastStatusResponsive = true;
+            run.probeFailures = 0;
+            this.#notifyStatusObserved(status);
             // A live /status means the child is genuinely up — clear the rolling window
             // AND the slow ladder, so the next unrelated crash gets a full fast burst.
             if (this.#restartTimes.length || this.#slowAttempts || this.#onSlowLadder) {
@@ -1137,6 +1175,7 @@ export class RcsSidecarService implements Service {
             }
             this.#lastStatusResponsive = false;
             this.#logSafely("debug", () => `rcs sidecar /status poll failed; ${formatSafeErrorMetadata(error)}`);
+            this.#recordProbeFailure(run);
         } finally {
             if (lease.deadline) clearTimeout(lease.deadline);
             lease.deadline = null;
@@ -1150,6 +1189,25 @@ export class RcsSidecarService implements Service {
         if (lease.deadline) clearTimeout(lease.deadline);
         lease.deadline = null;
         lease.controller.abort();
+    }
+
+    /**
+     * Count one unanswered probe. A child that stays silent for {@link MAX_CONSECUTIVE_PROBE_FAILURES}
+     * probes is alive but wedged (the July 2026 outage shape): terminate it without marking the stop
+     * intentional, so its exit takes the ordinary restart path and the crash budget still applies.
+     */
+    #recordProbeFailure(run: ActiveRun): void {
+        if (!this.#ownsRun(run) || run.intentionalStop || this.#stopped || run.unresponsiveStop) return;
+        run.probeFailures += 1;
+        if (run.probeFailures < MAX_CONSECUTIVE_PROBE_FAILURES) return;
+        run.unresponsiveStop = true;
+        this.#logSafely(
+            "warn",
+            () => `rcs sidecar unresponsive; probe_failures=${run.probeFailures}; result=terminate_and_restart`
+        );
+        void this.#stopRun(run).catch(error =>
+            this.#logSafely("warn", () => `rcs sidecar unresponsive stop failed; ${formatSafeErrorMetadata(error)}`)
+        );
     }
 
     /**

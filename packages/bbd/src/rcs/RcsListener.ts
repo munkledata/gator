@@ -109,6 +109,8 @@ const RCS_DELIVERY_FAILED_CODE = 1;
 const RCS_OWNED_TASK_DRAIN_TIMEOUT_MS = 5_000;
 const RCS_INGESTION_PAUSE_TIMEOUT_MS = 5_000;
 const RCS_EVENT_FRAME_MAX_BYTES = 16 * 1024 * 1024;
+/** A silent stream is reopened after this long; the sidecar heartbeats every 20 seconds. */
+const RCS_STREAM_IDLE_TIMEOUT_MS = 60_000;
 const RCS_BACKFILL_PAGE_MAX_BYTES = 16 * 1024 * 1024;
 /** Upper bound for diagnostic counts retained in logs. */
 const RCS_RETAINED_LOG_COUNT_MAX = 10_000;
@@ -378,6 +380,11 @@ export interface RcsListenerDeps {
     ownedTaskDrainTimeoutMs?: number;
     /** Test-only lower NDJSON frame cap. Production remains fixed at 16 MiB. */
     eventFrameMaxBytes?: number;
+    /**
+     * Reopen the stream when no line (heartbeats included) arrives for this long. The sidecar sends
+     * a heartbeat every 20 seconds, so the 60-second default means three missed in a row.
+     */
+    streamIdleTimeoutMs?: number;
     /** Test-only lower backfill response cap. Production remains fixed at 16 MiB. */
     backfillPageMaxBytes?: number;
     /**
@@ -449,6 +456,7 @@ export class RcsListener implements Service {
     readonly #pageTimeoutMs: number;
     readonly #ownedTaskDrainTimeoutMs: number;
     readonly #eventFrameMaxBytes: number;
+    readonly #streamIdleMs: number;
     readonly #backfillPageMaxBytes: number;
     readonly #ownedTasks: EventBus<RcsOwnedTaskEvents>;
     #reconciler: RcsReconcilerHooks | null = null;
@@ -494,6 +502,10 @@ export class RcsListener implements Service {
         this.#sendLinkingAtWindowStart = this.#sendLinkingCounts();
         this.#fetch = deps.fetchImpl ?? globalThis.fetch;
         this.#reconnectMs = deps.reconnectDelayMs ?? 5000;
+        this.#streamIdleMs = positiveSafeInteger(
+            deps.streamIdleTimeoutMs ?? RCS_STREAM_IDLE_TIMEOUT_MS,
+            "RCS stream idle timeout"
+        );
         this.#backfillPerConv = deps.backfillPerConversation ?? BACKFILL_MSGS_PER_CONV;
         this.#pageTimeoutMs = deps.backfillPageTimeoutMs ?? BACKFILL_PAGE_TIMEOUT_MS;
         this.#ownedTaskDrainTimeoutMs = deps.ownedTaskDrainTimeoutMs ?? RCS_OWNED_TASK_DRAIN_TIMEOUT_MS;
@@ -831,8 +843,30 @@ export class RcsListener implements Service {
         this.#deps.logger.debug("rcs-listener: stream opened; event=events");
 
         const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+        // The sidecar heartbeats every 20 s, so a stream with no line for #streamIdleMs is wedged (a
+        // stuck child or a half-open socket). Abort it; the reconnect loop then opens a fresh one.
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearIdle = (): void => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = undefined;
+        };
+        const armIdle = (): void => {
+            clearIdle();
+            idleTimer = setTimeout(() => {
+                idleTimer = undefined;
+                this.#deps.logger.warn("rcs-listener: stream idle; classification=no-frames; result=reconnect");
+                try {
+                    void reader.cancel().catch(() => undefined);
+                } catch {
+                    // The exact fetch is also aborted below; cancellation diagnostics remain value-free.
+                }
+                abort.abort();
+            }, this.#streamIdleMs);
+            idleTimer.unref?.();
+        };
         try {
             const decoder = new TextDecoder();
+            armIdle();
             let pending = new Uint8Array(Math.min(this.#eventFrameMaxBytes, 4096));
             let pendingBytes = 0;
             const append = (bytes: Uint8Array): boolean => {
@@ -860,6 +894,7 @@ export class RcsListener implements Service {
             let frameFailureLogged = false;
             for (;;) {
                 const { value, done } = await reader.read();
+                armIdle();
                 if (done) break;
                 if (!value || value.length === 0) continue;
                 let start = 0;
@@ -894,6 +929,7 @@ export class RcsListener implements Service {
                 }
             }
         } finally {
+            clearIdle();
             // Whatever ended this read (end of stream, a network error, a stop or an oversized frame),
             // release the request so the sidecar drops this subscriber instead of filling it for ever.
             try {

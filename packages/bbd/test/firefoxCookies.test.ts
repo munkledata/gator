@@ -15,6 +15,8 @@ import {
     REQUIRED_COOKIES,
     ROTATING_COOKIE,
     STALE_AFTER_MS,
+    FIREFOX_COOKIE_SNAPSHOT_PREFIX,
+    sweepOrphanedFirefoxCookieSnapshots,
     type CookieRow
 } from "../src/rcs/firefoxCookies";
 
@@ -450,6 +452,24 @@ test("Firefox snapshots are owner-only and cleaned after corrupt and successful 
     } finally {
         Object.defineProperty(fs, "rmSync", originalRmDescriptor);
         if (healthyDb.open) healthyDb.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("sweepOrphanedFirefoxCookieSnapshots removes only leftover snapshot copies", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-ffcookie-sweep-"));
+    try {
+        const orphan = fs.mkdtempSync(path.join(root, FIREFOX_COOKIE_SNAPSHOT_PREFIX));
+        fs.writeFileSync(path.join(orphan, "cookies.sqlite"), "x");
+        const unrelated = path.join(root, "other-private-temp");
+        fs.mkdirSync(unrelated);
+        fs.writeFileSync(path.join(root, `${FIREFOX_COOKIE_SNAPSHOT_PREFIX}stray-file`), "x");
+        assert.equal(sweepOrphanedFirefoxCookieSnapshots(root), 2);
+        assert.equal(fs.existsSync(orphan), false, "the orphaned copy is gone");
+        assert.equal(fs.existsSync(unrelated), true, "other private temp entries are untouched");
+        assert.equal(sweepOrphanedFirefoxCookieSnapshots(root), 0, "a second sweep finds nothing");
+        assert.equal(sweepOrphanedFirefoxCookieSnapshots(path.join(root, "missing")), 0, "a missing root is not an error");
+    } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
 });

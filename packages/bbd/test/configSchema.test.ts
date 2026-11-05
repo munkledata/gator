@@ -4151,7 +4151,11 @@ test("persisted RCS discovery alias repair is clone-first, leaf-local, and idemp
         assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
         assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
         assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.rcsReconcileEnabled, false, `${fixture.name}: repair does not wake reconciliation`);
+        assert.equal(
+            migrated.rcsReconcileEnabled,
+            DEFAULT_CONFIG.rcsReconcileEnabled,
+            `${fixture.name}: repair keeps the configured reconciliation value`
+        );
         assert.equal(migrated.rcsDiscoveryMinutes, fixture.expectedCanonical, `${fixture.name}: canonical cadence`);
         assert.equal(
             Object.hasOwn(migrated, "rcs_discovery_minutes"),
@@ -5593,7 +5597,7 @@ test("RCS reconciliation gate spellings share the strict boolean policy", () => 
         { name: "object", value: { enabled: true } }
     ];
 
-    assert.equal(absent.rcsReconcileEnabled, false, "recovered-history reconciliation stays disabled by default");
+    assert.equal(absent.rcsReconcileEnabled, true, "recovered-history reconciliation is on by default");
     assert.equal(Object.hasOwn(absent, "rcs_reconcile_enabled"), false, "no alias default is synthesized");
     for (const value of [true, false] as const) {
         const canonicalOnly = parseConfig({ rcsReconcileEnabled: value }) as Record<string, unknown>;
@@ -5606,7 +5610,7 @@ test("RCS reconciliation gate spellings share the strict boolean policy", () => 
             `${value}: canonical input does not synthesize the alias`
         );
         assert.equal(aliasOnly.rcs_reconcile_enabled, value, `${value}: alias gate round-trips exactly`);
-        assert.equal(aliasOnly.rcsReconcileEnabled, false, `${value}: alias-only input is not promoted into runtime`);
+        assert.equal(aliasOnly.rcsReconcileEnabled, true, `${value}: alias-only input leaves the canonical default in place`);
     }
 
     for (const fixture of [
@@ -5666,13 +5670,13 @@ test("persisted RCS reconciliation alias repair is clone-first, leaf-local, and 
         {
             name: "healthy alias-only enabled",
             patch: { rcs_reconcile_enabled: true },
-            expectedCanonical: false,
+            expectedCanonical: true,
             expectedAlias: true
         },
         {
             name: "healthy alias-only disabled",
             patch: { rcs_reconcile_enabled: false },
-            expectedCanonical: false,
+            expectedCanonical: true,
             expectedAlias: false
         },
         {
@@ -5690,12 +5694,12 @@ test("persisted RCS reconciliation alias repair is clone-first, leaf-local, and 
         {
             name: "malformed alias-only string",
             patch: { rcs_reconcile_enabled: "true" },
-            expectedCanonical: false
+            expectedCanonical: true
         },
         {
             name: "malformed alias-only number",
             patch: { rcs_reconcile_enabled: 1 },
-            expectedCanonical: false
+            expectedCanonical: true
         },
         {
             name: "healthy canonical survives malformed alias object",

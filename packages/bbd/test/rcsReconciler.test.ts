@@ -343,9 +343,12 @@ test("RCS discovery saves update the next tick without resetting the active time
 test("RCS reconcile gate saves control the next tick without resetting the active timer", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-config-gate-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    // The canonical gate starts off (its default has been on since Nov 2026, so seed it explicitly);
+    // the enabled alias row beside it must not turn the runtime gate on.
     const store = new InMemoryConfigStore({
         rcsEnabled: true,
         rcsDiscoveryMinutes: 1,
+        rcsReconcileEnabled: false,
         rcs_reconcile_enabled: true
     });
     const bus = new EventBus<ConfigEvents>();
@@ -411,7 +414,7 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
     }) as typeof globalThis.clearInterval;
 
     try {
-        assert.equal(configService.get().rcsReconcileEnabled, false, "an alias-only row leaves the runtime gate off");
+        assert.equal(configService.get().rcsReconcileEnabled, false, "an enabled alias row cannot turn the canonical gate on");
         assert.equal(configService.get().rcs_reconcile_enabled, true, "the healthy legacy projection remains exact");
 
         reconciler.start();
@@ -2826,6 +2829,26 @@ test("RcsReconciler relays a recent swept reaction after its message and saves a
         assert.deepEqual(h.store.getReactions("1"), heart);
         assert.deepEqual(h.store.getReactions("4"), heart);
         assert.equal(h.store.getSyncState("c1")?.outcome, "clean", "a failed relay does not fail the sweep");
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("wake() runs one pass at once after start() and does nothing before start() or after stop()", async () => {
+    const h = harness({ routes: { "/status": { paired: true, phoneID: "p1" } }, reconcileEnabled: false });
+    try {
+        await h.rec.wake();
+        assert.deepEqual(h.calls, [], "before start() a wake does nothing");
+
+        h.rec.start();
+        await h.rec.wake();
+        assert.deepEqual(h.calls, ["/status"], "a wake after start() runs one identity pass immediately");
+        assert.equal(h.phoneEpochGate.isReady(), true, "the pass reopened the phone gate");
+
+        await h.rec.stop();
+        const settled = h.calls.length;
+        await h.rec.wake();
+        assert.equal(h.calls.length, settled, "after stop() a wake does nothing");
     } finally {
         h.cleanup();
     }

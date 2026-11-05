@@ -5148,3 +5148,42 @@ test("RcsListener: a swept reaction the owner made elsewhere reaches connected d
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("RcsListener: a stream with no frames for the idle timeout is abandoned and reopened", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-stream-idle-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const eventSignals: AbortSignal[] = [];
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventSignals.push(opts!.signal!);
+        return { ok: true, body: pendingStream(opts?.signal) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const capture = makeRcsLogCapture();
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        streamIdleTimeoutMs: 20
+    });
+    try {
+        listener.start();
+        await waitFor(() => eventSignals.length === 2);
+        assert.equal(eventSignals[0]!.aborted, true, "the silent stream was abandoned");
+        assert.ok(
+            capture.entries.some(
+                entry =>
+                    entry.level === "warn" &&
+                    entry.message === "rcs-listener: stream idle; classification=no-frames; result=reconnect"
+            ),
+            "the idle reconnect is logged"
+        );
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

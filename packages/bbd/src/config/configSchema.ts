@@ -433,10 +433,10 @@ const ConfigSchemaCore = z
         rcs_ping_minutes: ProductIndependentAliasSchemas.rcs_ping_minutes.optional(),
         // The forward reconciler (rcs/RcsReconciler.ts) — the periodic "what does the phone have
         // that I don't?" sweep. DEFAULT FALSE ON PURPOSE: it is the first RCS component that
-        // WRITES recovered history rather than only recording facts, so it ships dark and is
-        // enabled by flipping this key. Turning it off again needs no redeploy and no restart of
-        // anything else, which is the entire rollback plan for that phase.
-        rcsReconcileEnabled: RcsReconcileEnabledSchema.default(false),
+        // WRITES recovered history rather than only recording facts. It shipped dark at first; since
+        // the Nov 2026 review it is on by default, because the live stream alone loses any text that
+        // arrives while the sidecar restarts. Turning it off needs no redeploy and no restart.
+        rcsReconcileEnabled: RcsReconcileEnabledSchema.default(true),
         rcs_reconcile_enabled: RcsReconcileEnabledSchema.optional(),
         // FP-006: the owner's switch for the restored iMessage features (group tapbacks, replies,
         // edits, effects, read state, cards, multi-file attachments, subjects). DEFAULT FALSE. Each

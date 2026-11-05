@@ -57,6 +57,9 @@ export const ROTATING_COOKIE = "__Secure-1PSIDTS";
  */
 export const STALE_AFTER_MS = 45 * 60_000;
 
+/** Prefix of the private per-read copies of Firefox's cookie database. */
+export const FIREFOX_COOKIE_SNAPSHOT_PREFIX = "gator-ffcookies-";
+
 export interface CookieRow {
     name: string;
     value: string;
@@ -237,7 +240,7 @@ export function readFirefoxGoogleCookies(opts: {
         // the live DB open with WAL, and opening it in place can block or read a torn state. The
         // -wal/-shm siblings must come along or recent writes are invisible.
         const temporaryRoot = ensureOwnerOnlyDirectory(privateTemporaryDirectory);
-        const tmp = fs.mkdtempSync(path.join(temporaryRoot.path, "gator-ffcookies-"));
+        const tmp = fs.mkdtempSync(path.join(temporaryRoot.path, FIREFOX_COOKIE_SNAPSHOT_PREFIX));
         let cleanupPath = tmp;
         let candidate: ScoredCookieJar | null = null;
         try {
@@ -341,4 +344,29 @@ export function readFirefoxGoogleCookies(opts: {
     }
 
     return best ? assessJar(best.rows, nowMs, best.profile) : assessJar([], nowMs, null);
+}
+
+/**
+ * Delete copies of Firefox's cookie jar that an earlier crash left under the private temporary
+ * directory. Only entries with the exact prefix are touched. Returns how many were removed; every
+ * failure is swallowed because a sweep must never stop the daemon from starting.
+ */
+export function sweepOrphanedFirefoxCookieSnapshots(privateTemporaryDirectory: string): number {
+    let entries: fs.Dirent[];
+    try {
+        entries = fs.readdirSync(privateTemporaryDirectory, { withFileTypes: true });
+    } catch {
+        return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+        if (!entry.name.startsWith(FIREFOX_COOKIE_SNAPSHOT_PREFIX)) continue;
+        try {
+            fs.rmSync(path.join(privateTemporaryDirectory, entry.name), { recursive: true, force: true });
+            removed += 1;
+        } catch {
+            // A busy or vanished entry is left for the next start.
+        }
+    }
+    return removed;
 }

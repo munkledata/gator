@@ -8,7 +8,8 @@ import {
     type ChildHandle,
     type RcsSettings,
     type RcsSidecarFault,
-    type RcsSidecarStatus
+    type RcsSidecarStatus,
+    type StatusProbe
 } from "../src/rcs/RcsSidecarService";
 import { createConsoleLogger } from "../src/core/logger";
 
@@ -103,7 +104,8 @@ function makeService(
     settings: RcsSettings,
     status: RcsSidecarStatus | null = null,
     restartDelayMs: (attempt: number) => number = () => 0, // default: fire the restart on the next macrotask
-    faults: RcsSidecarFault[] = []
+    faults: RcsSidecarFault[] = [],
+    statusProbe?: StatusProbe
 ) {
     const fc = fakeChild();
     let spawns = 0;
@@ -123,7 +125,7 @@ function makeService(
             fc.state.stdio = opts.stdio;
             return fc.child;
         },
-        statusProbe: async () => status,
+        statusProbe: statusProbe ?? (async () => status),
         healthPollMs: 1, // drive the health poll quickly in tests
         restartDelayMs
     });
@@ -1786,4 +1788,61 @@ test("every forwarded sidecar sentence is a fixed Msg() sentence in the Go bridg
             assert.ok(other === sentence || !other.startsWith(`${sentence} `), `"${other}" starts with "${sentence}"`);
         }
     }
+});
+
+// ---- a child that is alive but no longer answers is restarted ----
+
+test("four consecutive unanswered status probes terminate and restart a wedged child", async () => {
+    let probes = 0;
+    const t = makeService({ enabled: true, pingMinutes: 20 }, null, () => 0, [], async () => {
+        probes += 1;
+        throw new Error("no answer");
+    });
+    await t.svc.start();
+    await new Promise(r => setTimeout(r, 60));
+    assert.ok(probes >= 4, `probes ran (${probes})`);
+    assert.ok(t.fc.state.signals.includes("SIGTERM"), "the wedged child is terminated");
+    assert.ok(t.spawns() >= 2, `a replacement child is spawned through the normal restart path (${t.spawns()})`);
+    await t.svc.stop();
+});
+
+test("an answer before the fourth unanswered probe resets the wedge count", async () => {
+    let probes = 0;
+    const live: RcsSidecarStatus = { paired: false, connected: false, state: "awaiting_cookies" };
+    const t = makeService({ enabled: true, pingMinutes: 20 }, null, () => 0, [], async () => {
+        probes += 1;
+        if (probes % 4 === 0) return live;
+        throw new Error("no answer");
+    });
+    await t.svc.start();
+    await new Promise(r => setTimeout(r, 60));
+    assert.ok(probes >= 8, `probes ran (${probes})`);
+    assert.equal(t.spawns(), 1, "three failures followed by an answer never restart");
+    assert.deepEqual(t.fc.state.signals, [], "the child is never signalled");
+    await t.svc.stop();
+});
+
+test("an answer that fails validation is not an unanswered probe", async () => {
+    // The default makeService probe returns `status` as given; null never validates.
+    const t = makeService({ enabled: true, pingMinutes: 20 }, null);
+    await t.svc.start();
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(t.spawns(), 1, "a child that answers, however badly, is alive");
+    await t.svc.stop();
+});
+
+test("onStatusObserved reports each validated status answer and honours unsubscribe", async () => {
+    const status: RcsSidecarStatus = { paired: true, connected: true, state: "paired" };
+    const t = makeService({ enabled: true, pingMinutes: 20 }, status);
+    const observed: RcsSidecarStatus[] = [];
+    const unsubscribe = t.svc.onStatusObserved(s => observed.push(s));
+    await t.svc.start();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(observed.length >= 1, "the first probe answer is reported");
+    assert.equal(observed[0]!.paired, true);
+    unsubscribe();
+    const seen = observed.length;
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(observed.length, seen, "an unsubscribed listener is not called again");
+    await t.svc.stop();
 });
