@@ -428,12 +428,26 @@ export async function executeOperation<I, O>(
     if (!parsed.success) {
         const declared = declaredInputValidationResponse(op);
         if (declared) return declared;
-        // Zod's own text repeats request keys, expected types, enum values and patterns. Publish a
-        // fixed sentence plus the issue codes; an operation's declared contract owns richer prose.
+        // Zod's generated text repeats request keys, expected types, enum values and patterns, so it
+        // is never published. An operation's own refinement messages (`code: "custom"`) are fixed,
+        // reviewed sentences written in code, and those are kept; everything else is summarized by
+        // issue code. A declared validation contract (above) still owns richer prose when present.
+        const customMessages = [
+            ...new Set(
+                parsed.error.issues
+                    .filter(issue => issue.code === "custom" && typeof issue.message === "string" && issue.message.length > 0)
+                    .map(issue => issue.message)
+            )
+        ];
         const codes = [...new Set(parsed.error.issues.map(issue => issue.code))].sort().join(",");
         return failure(400, ResponseMessage.BAD_REQUEST, {
             type: "validation",
-            message: codes ? `request validation failed; codes=${codes}` : "request validation failed"
+            message:
+                customMessages.length > 0
+                    ? customMessages.join("; ")
+                    : codes
+                      ? `request validation failed; codes=${codes}`
+                      : "request validation failed"
         });
     }
 
