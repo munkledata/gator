@@ -10,7 +10,6 @@ import {
 import { mountFastify } from "../src/api/fastifyAdapter";
 import {
     ALERT_HISTORY_MAX,
-    ALERT_REPEAT_WINDOW_MS,
     buildAlertOperations,
     InMemoryAlertStore
 } from "../src/api/operations/alertOperations";
@@ -196,25 +195,20 @@ test("add() records an unread alert with its own id and time and returns a copy"
     assert.equal(store.markRead(["alert-1"]), 1, "dashboard controls work on added alerts");
 });
 
-test("add() skips the same alert within an hour and keeps different ones", () => {
-    let now = 0;
+test("add() records every alert, the same text again included", () => {
+    // The sources decide when to raise. A problem that comes back right after it cleared must be
+    // recorded after the alert that said it cleared, or the newest alert would be wrong.
     let id = 0;
-    const store = new InMemoryAlertStore([], { now: () => now, newId: () => `alert-${++id}` });
-
-    assert.ok(store.add("warn", "helper down"));
-    now = ALERT_REPEAT_WINDOW_MS - 1;
-    assert.equal(store.add("warn", "helper down"), null, "a repeat inside the hour is skipped");
-    assert.ok(store.add("info", "helper down"), "another type is another alert");
-    assert.ok(store.add("warn", "chat.db quiet"), "another text is another alert");
-    now = ALERT_REPEAT_WINDOW_MS;
-    assert.ok(store.add("warn", "helper down"), "an hour later it is recorded again");
+    const store = new InMemoryAlertStore([], { now: () => 1, newId: () => `alert-${++id}` });
+    store.add("warn", "helper down");
+    store.add("info", "helper back");
+    store.add("warn", "helper down");
     assert.deepEqual(
-        store.list().map(alert => [alert.type, alert.value]),
+        store.list().map(alert => [alert.id, alert.type, alert.value]),
         [
-            ["warn", "helper down"],
-            ["info", "helper down"],
-            ["warn", "chat.db quiet"],
-            ["warn", "helper down"]
+            ["alert-1", "warn", "helper down"],
+            ["alert-2", "info", "helper back"],
+            ["alert-3", "warn", "helper down"]
         ]
     );
 });

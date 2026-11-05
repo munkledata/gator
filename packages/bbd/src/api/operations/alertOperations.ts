@@ -26,8 +26,6 @@ export type AlertSeverity = "error" | "warn" | "info";
 
 /** The store keeps only the newest alerts; the dashboard shows the newest 25 of them. */
 export const ALERT_HISTORY_MAX = 200;
-/** The same alert (same type and text) raised again within this window is skipped. */
-export const ALERT_REPEAT_WINDOW_MS = 60 * 60 * 1_000;
 
 export interface InMemoryAlertStoreOptions {
     now?: () => number;
@@ -54,17 +52,12 @@ export class InMemoryAlertStore implements AlertStore {
     }
 
     /**
-     * Record a new unread alert and return a copy of it, or null when the same type and text was
-     * already recorded within the last hour (a flapping condition then adds one alert, not dozens).
-     * Only the newest ALERT_HISTORY_MAX alerts are kept.
+     * Record a new unread alert and return a copy of it. Only the newest ALERT_HISTORY_MAX alerts are
+     * kept. The store never skips one: each source decides when to raise (see AlertCondition), so a
+     * problem that comes back is always recorded after the alert that said it cleared.
      */
-    add(type: AlertSeverity, value: string): AdminAlert | null {
-        const created = this.now();
-        const repeat = this.alerts.some(
-            alert => alert.type === type && alert.value === value && created - alert.created < ALERT_REPEAT_WINDOW_MS
-        );
-        if (repeat) return null;
-        const alert = AdminAlertSchema.parse({ id: this.newId(), type, value, created, isRead: false });
+    add(type: AlertSeverity, value: string): AdminAlert {
+        const alert = AdminAlertSchema.parse({ id: this.newId(), type, value, created: this.now(), isRead: false });
         this.alerts.push(alert);
         if (this.alerts.length > ALERT_HISTORY_MAX) this.alerts.splice(0, this.alerts.length - ALERT_HISTORY_MAX);
         return { ...alert };

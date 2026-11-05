@@ -116,6 +116,15 @@ test("a helper that stays disconnected for 5 minutes raises one warning, and one
     h.setStatus({ artifactAvailable: true, connected: true });
     h.advance(MINUTE, tick);
     assert.equal(h.raised.length, 2);
+
+    // A long drop soon after it came back raises the warning again, so the newest alert is right.
+    // The minute check first sees the drop a minute in, so the warning comes 5 to 6 minutes after it.
+    h.setStatus({ artifactAvailable: true, connected: false });
+    h.advance(5 * MINUTE, tick);
+    assert.equal(h.raised.length, 2, "5 minutes after the drop, only 4 have been seen");
+    h.advance(MINUTE, tick);
+    assert.equal(h.raised.length, 3);
+    assert.deepEqual(h.raised.at(-1), [HELPER_DISCONNECTED_ALERT.type, HELPER_DISCONNECTED_ALERT.value]);
     h.monitor.service.stop?.();
 });
 
@@ -168,7 +177,7 @@ test("a stopped monitor checks nothing, and a failing check is logged without st
     monitor.service.start();
     t.mock.timers.tick(MINUTE);
     assert.equal(checks, 2, "the start check and one tick");
-    assert.equal(lines.filter(line => line.startsWith("[warn] alerts: monitor check failed;")).length, 2);
+    assert.equal(lines.filter(line => line.startsWith("[warn] alerts: monitor check failed; check=helper;")).length, 2);
     failing = false;
     t.mock.timers.tick(MINUTE);
     assert.equal(checks, 3, "the timer survived the failures");
@@ -177,12 +186,34 @@ test("a stopped monitor checks nothing, and a failing check is logged without st
     assert.equal(checks, 3, "no checks after stop");
 });
 
-test("a raised alert is stored and sent to an open dashboard; a repeat is neither", () => {
+test("a failing helper check does not stop the chat.db quiet check", t => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    let now = 0;
+    const raised: Raised[] = [];
+    const monitor = composeAlertMonitor({
+        raise: (type, value) => void raised.push([type, value]),
+        messagesHelperStatus: () => {
+            throw new Error("planted status failure");
+        },
+        logger: silent,
+        now: () => now,
+        intervalMs: MINUTE
+    });
+    monitor.service.start();
+    for (let minute = 0; minute < 24 * 60; minute += 1) {
+        now += MINUTE;
+        t.mock.timers.tick(MINUTE);
+    }
+    assert.deepEqual(raised, [[CHAT_DB_QUIET_ALERT.type, CHAT_DB_QUIET_ALERT.value]]);
+    monitor.service.stop?.();
+});
+
+test("every raised alert is stored and sent to an open dashboard", () => {
     const emitted: [string, unknown][] = [];
     const alerts = composeAlerts({ emitToDashboard: (event, data) => void emitted.push([event, data]), now: () => 5 });
     alerts.raise("warn", "helper down");
     alerts.raise("warn", "helper down");
-    assert.equal(emitted.length, 1);
+    assert.equal(emitted.length, 2, "the sources decide when to raise; the store keeps every alert");
     const [event, alert] = emitted[0]!;
     assert.equal(event, AdminDashboardEvents.newAlert.name);
     assert.deepEqual({ ...(alert as object), id: "id" }, {
@@ -308,6 +339,59 @@ test("removed aliases reach the phones, the push and the dashboard, and the log 
     assert.match(raised[0]![1], /^Apple deregistered \+15551234567, someone@example\.com from iMessage/);
     assert.deepEqual(lines, ["[warn] imessage: Apple deregistered iMessage addresses on this Mac; count=2"]);
     assert.ok(lines.every(line => !line.includes("5551234567") && !line.includes("example.com")));
+});
+
+test("the same removed list again within an hour is skipped, a different one is not", async () => {
+    const socket = helperSocket();
+    let now = 0;
+    const phoneEvents: unknown[] = [];
+    const pushes: (readonly string[])[] = [];
+    const raised: Raised[] = [];
+    composeAliasEventRelay({
+        aliasEvents: new IMessageAliasEventSource(socket.transport, true),
+        emitToPhones: (_event, data) => void phoneEvents.push(data),
+        pushAliasesRemoved: async aliases => {
+            pushes.push(aliases);
+        },
+        raiseAlert: (type, value) => void raised.push([type, value]),
+        logger: silent,
+        now: () => now
+    });
+    const send = (aliases: string[]) =>
+        Promise.all(socket.send("aliases-removed", { [IMESSAGE_ALIASES_REMOVED_KEY]: aliases }));
+    await send(["+15551234567", "someone@example.com"]);
+    now = 59 * MINUTE;
+    await send(["someone@example.com", "+15551234567"]);
+    assert.equal(raised.length, 1, "Messages repeating the same change, in any order, is skipped");
+    await send(["+15551234567"]);
+    assert.equal(raised.length, 2, "a different list goes through");
+    now = 2 * HOUR;
+    await send(["+15551234567"]);
+    assert.equal(raised.length, 3, "an hour later the same list goes through again");
+    assert.equal(phoneEvents.length, 3);
+    assert.equal(pushes.length, 3);
+});
+
+test("a failed phone event is logged and the alert and push still happen", async () => {
+    const socket = helperSocket();
+    const { logger, lines } = capturingLogger();
+    const pushes: (readonly string[])[] = [];
+    const raised: Raised[] = [];
+    composeAliasEventRelay({
+        aliasEvents: new IMessageAliasEventSource(socket.transport, true),
+        emitToPhones: () => {
+            throw new Error("planted socket failure");
+        },
+        pushAliasesRemoved: async aliases => {
+            pushes.push(aliases);
+        },
+        raiseAlert: (type, value) => void raised.push([type, value]),
+        logger
+    });
+    await Promise.all(socket.send("aliases-removed", { [IMESSAGE_ALIASES_REMOVED_KEY]: ["+15551234567"] }));
+    assert.equal(raised.length, 1);
+    assert.deepEqual(pushes, [["+15551234567"]]);
+    assert.equal(lines.filter(line => line.startsWith("[error] imessage: alias relay step failed; step=phones;")).length, 1);
 });
 
 test("a failed alias push is logged once and the other two still happen", async () => {

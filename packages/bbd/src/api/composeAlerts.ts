@@ -8,12 +8,13 @@ import { buildAlertOperations, InMemoryAlertStore } from "./operations/alertOper
 export const PUSH_CREDENTIALS_REFUSED_ALERT: AlertText = {
     type: "error",
     value:
-        "Google refused this server's push credentials, so phones are not getting push notifications. " +
-        "Check the Firebase setup on the Notifications page."
+        "Google is refusing this server's push notifications, so phones are not getting them. Check the " +
+        "Firebase setup on the Notifications page: the service account, and that it belongs to the same " +
+        "Firebase project as the phone app."
 };
 export const PUSH_CREDENTIALS_ACCEPTED_ALERT: AlertText = {
     type: "info",
-    value: "Google accepted this server's push credentials again; push notifications are being delivered."
+    value: "Google is accepting this server's push notifications again."
 };
 
 export interface AlertsCompositionOptions {
@@ -25,11 +26,12 @@ export interface AlertsCompositionOptions {
 
 export interface AlertsComposition {
     operations: Operation[];
-    /** Record one alert and show it on an open dashboard; the same alert within an hour is skipped. */
+    /** Record one alert and show it on an open dashboard. */
     raise: RaiseAlert;
     /**
-     * Report what Google said about the FCM credentials on a push: true when it refused them, false
-     * when it accepted them. One alert when refusals start, one when a push gets through again.
+     * Report what Google said about this server's pushes: true when it refused them for a setup
+     * reason (see isFcmCredentialRefusal), false when one got through. One alert when refusals start,
+     * one when a push gets through again.
      */
     reportPushCredentials(refused: boolean): void;
 }
@@ -40,7 +42,7 @@ export function composeAlerts(options: AlertsCompositionOptions = {}): AlertsCom
 
     const raise: RaiseAlert = (type, value) => {
         const alert = store.add(type, value);
-        if (!alert || !options.emitToDashboard) return;
+        if (!options.emitToDashboard) return;
         try {
             options.emitToDashboard(AdminDashboardEvents.newAlert.name, alert);
         } catch (error) {

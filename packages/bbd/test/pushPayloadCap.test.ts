@@ -221,6 +221,30 @@ test("an update with many photos leaves out the list and keeps its short text an
     assert.equal(out.textTruncated, true);
 });
 
+test("an update with a few photos and a long text keeps its list and empties the text", () => {
+    // A finished transfer, say: the attachment details are what this update brings.
+    const dto: Record<string, unknown> = { ...photoMessageDto(3, "z".repeat(1200)), dateEdited: 2 };
+    assert.ok(bytes(dto) > 2500, "control: over the budget");
+    const out = capMessagePushPayload(dto, 2500, "drop");
+
+    assert.ok(bytes(out) <= 2500);
+    assert.deepEqual(out.attachments, dto.attachments, "the list stays");
+    assert.equal(out.text, "", "the phone keeps its stored text");
+    assert.equal(out.dateEdited, undefined, "no edit date without the edited text");
+    assert.equal(out.textTruncated, true);
+});
+
+test("an update with many photos and a long text loses both and still fits", () => {
+    const dto: Record<string, unknown> = { ...photoMessageDto(12, "z".repeat(2000)), dateEdited: 2 };
+    const out = capMessagePushPayload(dto, 2500, "drop");
+
+    assert.ok(bytes(out) <= 2500);
+    assert.equal("attachments" in out, false);
+    assert.equal(out.text, "");
+    assert.equal(out.dateEdited, undefined);
+    assert.equal(out.guid, dto.guid, "the routing fields still arrive");
+});
+
 test("a long caption loses the attachment list first and is then shortened", () => {
     const dto = photoMessageDto(1, "y".repeat(6000));
     const out = capMessagePushPayload(dto);

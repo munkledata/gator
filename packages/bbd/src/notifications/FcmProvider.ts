@@ -174,8 +174,10 @@ class SafeFcmError extends Error {}
 class FcmTokenRefusedError extends SafeFcmError {}
 
 /**
- * Did Google refuse this server's push credentials, rather than the network or one device failing?
- * True for a refused OAuth token request, and for a send refused with HTTP 401 or 403.
+ * Did Google refuse this server's pushes for a setup reason, rather than the network or a dead
+ * device token failing? True for a refused OAuth token request, and for a send refused with HTTP
+ * 401 or 403 (bad credentials, or a token from another Firebase project). The caller decides what a
+ * single device's refusal means.
  */
 export function isFcmCredentialRefusal(error: unknown): boolean {
     return (

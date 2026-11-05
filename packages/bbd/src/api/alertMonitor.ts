@@ -3,7 +3,7 @@ import { formatSafeErrorMetadata } from "../core/safeError";
 import type { Service } from "../core/lifecycle";
 import type { AlertSeverity } from "./operations/alertOperations";
 
-/** Record one dashboard alert; a repeat of the same alert within an hour is skipped. */
+/** Record one dashboard alert and show it on an open dashboard. */
 export type RaiseAlert = (type: AlertSeverity, value: string) => void;
 
 export interface AlertText {
@@ -110,15 +110,21 @@ export function composeAlertMonitor(options: AlertMonitorOptions): AlertMonitorC
         if (at - helperDownSince >= HELPER_DISCONNECTED_ALERT_AFTER_MS) helper.set(true);
     };
 
-    const check = (): void => {
+    // Each check runs on its own: one that fails skips only itself for that minute, and never stops
+    // the timer, the other check or the daemon.
+    const guarded = (name: string, run: () => void): void => {
         try {
-            const at = now();
-            checkHelper(at);
-            if (at - lastChatDbMessageAt >= CHAT_DB_QUIET_ALERT_AFTER_MS) quiet.set(true);
+            run();
         } catch (error) {
-            // A failed check skips one minute; it must never stop the timer or the daemon.
-            options.logger.warn(`alerts: monitor check failed; ${formatSafeErrorMetadata(error)}`);
+            options.logger.warn(`alerts: monitor check failed; check=${name}; ${formatSafeErrorMetadata(error)}`);
         }
+    };
+    const check = (): void => {
+        const at = now();
+        guarded("helper", () => checkHelper(at));
+        guarded("chat-db", () => {
+            if (at - lastChatDbMessageAt >= CHAT_DB_QUIET_ALERT_AFTER_MS) quiet.set(true);
+        });
     };
 
     return {

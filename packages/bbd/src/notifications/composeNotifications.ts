@@ -102,9 +102,9 @@ export interface NotificationsCompositionOptions {
     webPushTestFetch?: TestOnlyWebPushFetch;
     webPushTestResolver?: OutboundResolver;
     /**
-     * Told after each push what Google said about the FCM credentials: true when it refused them on
-     * every FCM device it answered for, false when any FCM delivery got through. Network failures
-     * and dead device tokens report nothing.
+     * Told after each push what Google said about this server's FCM setup: true when it refused the
+     * push for a setup reason on every FCM device it answered for, false when any FCM delivery got
+     * through. Network failures and dead device tokens report nothing.
      */
     reportPushCredentials?: (refused: boolean) => void;
     /** Bulk scoped authority; a read failure suppresses the complete fanout rather than leaking. */
@@ -713,6 +713,25 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         }
     };
 
+    // Every push goes through here, so each one reports what Google said about the FCM setup.
+    const dispatch = async (
+        devices: Parameters<NotificationRegistry["dispatch"]>[0],
+        payload: NotificationPayload
+    ): Promise<DeliveryResult[]> => {
+        const results = await registry.dispatch(devices, payload);
+        reportPushCredentials(results);
+        return results;
+    };
+    const warnIfIncomplete = (event: string, results: readonly DeliveryResult[]): void => {
+        const failed = results.filter(result => !result.result.ok).length;
+        if (failed === 0) return;
+        options.logger.warn(
+            `backend: push fanout incomplete; event=${event}; ` +
+                `failedCount=${retainedNotificationLogCount(failed)}; ` +
+                `totalCount=${retainedNotificationLogCount(results.length)}`
+        );
+    };
+
     const testPush = async (): Promise<TestPushResult> => {
         const liveNotifications = options.configStore.getConfig().notifications;
         const configured =
@@ -728,13 +747,12 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
 
         const devices = await listAuthorizedDevices(["push:self"]);
         const data = { title: "Gator", body: "Test notification from your Gator server 🐊" };
-        const results = await registry.dispatch(devices, {
+        const results = await dispatch(devices, {
             type: "test-notification",
             data,
             priority: "high",
             fcmV3Identity: fcmV3IdentityForEvent("test-notification", data, now, randomUuid)
         });
-        reportPushCredentials(results);
         const sent = results.filter(result => result.result.ok).length;
         const failed = results.length - sent;
         return {
@@ -764,21 +782,13 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
                       type === "updated-message" ? "drop" : "shorten"
                   )
                 : dto;
-        const results = await registry.dispatch(devices, {
+        const results = await dispatch(devices, {
             type,
             data,
             priority,
             fcmV3Identity: fcmV3IdentityForEvent(type, data, now, randomUuid)
         });
-        reportPushCredentials(results);
-        const failed = results.filter(result => !result.result.ok).length;
-        if (failed > 0) {
-            options.logger.warn(
-                `backend: push fanout incomplete; event=${PUSH_MESSAGE_EVENT_LOG_LABELS[type]}; ` +
-                    `failedCount=${retainedNotificationLogCount(failed)}; ` +
-                    `totalCount=${retainedNotificationLogCount(results.length)}`
-            );
-        }
+        warnIfIncomplete(PUSH_MESSAGE_EVENT_LOG_LABELS[type], results);
     };
 
     const pushBridgeAlert = async (info: {
@@ -795,34 +805,25 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             reason: info.alertType,
             providerEpoch: info.providerEpoch
         };
-        const results = await registry.dispatch(devices, {
+        await dispatch(devices, {
             type: "rcs-bridge-down",
             data,
             priority: "high",
             fcmV3Identity: fcmV3IdentityForEvent("rcs-bridge-down", data, now, randomUuid)
         });
-        reportPushCredentials(results);
     };
 
     const pushAliasesRemoved = async (aliases: readonly string[]): Promise<void> => {
         const devices = await listAuthorizedDevices(["server:read"]);
         if (devices.length === 0) return;
         const data = { aliases: [...aliases] };
-        const results = await registry.dispatch(devices, {
+        const results = await dispatch(devices, {
             type: "imessage-aliases-removed",
             data,
             priority: "high",
             fcmV3Identity: fcmV3IdentityForEvent("imessage-aliases-removed", data, now, randomUuid)
         });
-        reportPushCredentials(results);
-        const failed = results.filter(result => !result.result.ok).length;
-        if (failed > 0) {
-            options.logger.warn(
-                `backend: push fanout incomplete; event=imessage-aliases-removed; ` +
-                    `failedCount=${retainedNotificationLogCount(failed)}; ` +
-                    `totalCount=${retainedNotificationLogCount(results.length)}`
-            );
-        }
+        warnIfIncomplete("imessage-aliases-removed", results);
     };
 
     const pushNewServer = async (url: string): Promise<void> => {
@@ -834,12 +835,11 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         );
         if (devices.length === 0) return;
         const data = { server_address: url };
-        const results = await registry.dispatch(devices, {
+        await dispatch(devices, {
             type: "new-server",
             data,
             priority: "high"
         });
-        reportPushCredentials(results);
     };
 
     return {
