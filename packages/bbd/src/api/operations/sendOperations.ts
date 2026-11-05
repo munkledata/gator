@@ -60,6 +60,7 @@ import {
     ATTACHMENT_DISPATCH_ERRORS,
     IMESSAGE_CONTACT_ERRORS,
     IMESSAGE_REPLY_ERRORS,
+    IMESSAGE_TEXT_NOT_SENT_ERRORS,
     IMESSAGE_REACTION_ERRORS,
     IMESSAGE_LOCATION_ERRORS,
     IMESSAGE_RESTORED_SEND_ERRORS,
@@ -254,7 +255,11 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     }
                 }),
             outputSchema: RcsAttemptAwareSendResultSchema,
-            errors: actionOperationErrors("send-message", [...IMESSAGE_REPLY_ERRORS, ...IMESSAGE_RESTORED_SEND_ERRORS]),
+            errors: actionOperationErrors("send-message", [
+                ...IMESSAGE_REPLY_ERRORS,
+                ...IMESSAGE_RESTORED_SEND_ERRORS,
+                ...IMESSAGE_TEXT_NOT_SENT_ERRORS
+            ]),
             examples: [
                 {
                     name: "sent-text",

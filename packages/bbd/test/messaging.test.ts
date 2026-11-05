@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MessageSender } from "../src/messaging/MessageSender";
+import {
+    MessageDispatchError,
+    MessageNotDispatchedError,
+    MessageSender,
+    messageDispatchMayHaveOccurred
+} from "../src/messaging/MessageSender";
+import { OsascriptError, classifyOsascriptFailure } from "../src/messaging/OsascriptRunner";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import {
     PrivateApiTransportError,
@@ -734,4 +740,97 @@ test("serializeMessage identifies Send-Later rows and normalizes their pending s
 
     // Absent column (older macOS) → key omitted.
     assert.equal("isScheduled" in serializeMessage({ guid: "g" }), false);
+});
+
+class ThrowingRunner implements AppleScriptRunner {
+    calls = 0;
+    constructor(private readonly failure: Error) {}
+    async run(): Promise<string> {
+        this.calls += 1;
+        throw this.failure;
+    }
+}
+
+test("classifyOsascriptFailure tells a killed or timed-out run from a script error or a failed start", () => {
+    assert.deepEqual(classifyOsascriptFailure({ killed: true, signal: "SIGTERM", code: null }, ""), {
+        kind: "timeout",
+        exitCode: null
+    });
+    assert.deepEqual(classifyOsascriptFailure({ killed: false, code: 1 }, "execution error: AppleEvent timed out. (-1712)"), {
+        kind: "timeout",
+        exitCode: 1
+    });
+    assert.deepEqual(classifyOsascriptFailure({ killed: false, code: 1 }, "execution error: Can't get chat id (-1728)"), {
+        kind: "script_error",
+        exitCode: 1
+    });
+    assert.deepEqual(classifyOsascriptFailure({ code: "ENOENT" }, ""), { kind: "spawn_error", exitCode: null });
+    assert.deepEqual(classifyOsascriptFailure({}, ""), { kind: "spawn_error", exitCode: null });
+});
+
+test("sendText fallback: a script error proves nothing was sent, so the request may be retried", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const runner = new ThrowingRunner(
+        new OsascriptError("script_error", 1, "execution error: Messages got an error: Can't get chat id (-1728)")
+    );
+    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), silent);
+    await assert.rejects(
+        () => sender.sendText({ chatGuid: "iMessage;-;gone", text: "hi" }),
+        (error: unknown) => {
+            assert.ok(error instanceof MessageNotDispatchedError);
+            assert.equal(messageDispatchMayHaveOccurred(error), false, "a proven non-send never retains the key");
+            assert.equal(error.status, 503);
+            assert.equal(error.type, "imessage_text_not_sent");
+            assert.equal(error.retryable, true);
+            return true;
+        }
+    );
+    assert.equal(runner.calls, 1);
+});
+
+test("sendText fallback: a failed start also proves nothing was sent", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const sender = new MessageSender(
+        t,
+        new AppleScriptFallback(new ThrowingRunner(new OsascriptError("spawn_error", null, "spawn ENOENT")), silent),
+        silent
+    );
+    await assert.rejects(
+        () => sender.sendText({ chatGuid: "c", text: "hi" }),
+        (error: unknown) => error instanceof MessageNotDispatchedError
+    );
+});
+
+test("sendText fallback: a timeout keeps the uncertain-outcome classification", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const sender = new MessageSender(
+        t,
+        new AppleScriptFallback(new ThrowingRunner(new OsascriptError("timeout", null, "killed at the deadline")), silent),
+        silent
+    );
+    await assert.rejects(
+        () => sender.sendText({ chatGuid: "c", text: "hi" }),
+        (error: unknown) => {
+            assert.ok(error instanceof MessageDispatchError);
+            assert.equal(messageDispatchMayHaveOccurred(error), true, "a timeout may already have sent");
+            return true;
+        }
+    );
+});
+
+test("sendText fallback: an unclassified runner failure stays uncertain", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const sender = new MessageSender(
+        t,
+        new AppleScriptFallback(new ThrowingRunner(new Error("something else")), silent),
+        silent
+    );
+    await assert.rejects(
+        () => sender.sendText({ chatGuid: "c", text: "hi" }),
+        (error: unknown) => error instanceof MessageDispatchError && messageDispatchMayHaveOccurred(error)
+    );
 });

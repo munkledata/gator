@@ -9,6 +9,7 @@ import {
     type TransportResponse
 } from "../private-api/PrivateApiTransport";
 import type { AppleScriptFallback } from "./appleScriptFallback";
+import { OsascriptError } from "./OsascriptRunner";
 import { IMessageNewChatUnavailableError, type IMessageNewChatCreator } from "../private-api/IMessageNewChatCreator";
 import type { IMessageAttachmentUploader } from "../private-api/IMessageAttachmentUploader";
 import type { IMessageVoiceUploader } from "../private-api/IMessageVoiceUploader";
@@ -32,6 +33,23 @@ export class MessageDispatchError extends Error {
     constructor(message: string, cause?: unknown) {
         super(message, { cause });
         this.name = "MessageDispatchError";
+    }
+}
+
+/**
+ * A fallback send that provably never reached Messages: osascript exited on its own with an error
+ * before any send command ran, or could not be started at all. Nothing was sent, so the same
+ * request (and its tempGuid) may be retried. The executor publishes it as a retryable 503 through
+ * the send-message operation's declared `imessage_text_not_sent` contract.
+ */
+export class MessageNotDispatchedError extends Error {
+    readonly status = 503;
+    readonly type = "imessage_text_not_sent";
+    readonly retryable = true;
+
+    constructor(message: string, cause?: unknown) {
+        super(message, { cause });
+        this.name = "MessageNotDispatchedError";
     }
 }
 
@@ -283,8 +301,12 @@ export class MessageSender {
         try {
             await this.#fallback.sendText({ chatGuid: input.chatGuid, text: input.text });
         } catch (error) {
-            // osascript does not expose a stage-aware acknowledgement. Once launched, a failure
-            // cannot prove that Messages did not perform the send.
+            // osascript's exit status tells a script that failed before Messages acted (nothing was
+            // sent) from a timeout after the send command was issued (the send may have happened).
+            // Only the timeout, or an unclassified failure, keeps the uncertain-outcome rule.
+            if (error instanceof OsascriptError && error.kind !== "timeout") {
+                throw new MessageNotDispatchedError(error.message, error);
+            }
             throw unknownDispatchError(error);
         }
         return { viaPrivateApi: false };

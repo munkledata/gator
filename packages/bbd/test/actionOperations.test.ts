@@ -15,6 +15,7 @@ import { generateOpenApi } from "../src/api/openapi";
 import { OperationRegistry } from "../src/api/registry";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { MessageSender } from "../src/messaging/MessageSender";
+import { OsascriptError } from "../src/messaging/OsascriptRunner";
 import { RcsSendError } from "../src/rcs/RcsSender";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
@@ -3581,4 +3582,67 @@ test("find-or-create-rcs-chat never caches a group or a result that outlived its
     });
     const refusedResponse = await refused.call({ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH });
     assert.equal(refusedResponse.status, 500);
+});
+
+class ScriptFailureRunner implements AppleScriptRunner {
+    calls = 0;
+    constructor(private readonly failure: Error) {}
+    async run(): Promise<string> {
+        this.calls += 1;
+        throw this.failure;
+    }
+}
+
+test("send-message: an AppleScript script error answers a retryable 503 and leaves the tempGuid reusable", async () => {
+    const transport = new FakeTransport();
+    transport.connected = false;
+    const runner = new ScriptFailureRunner(
+        new OsascriptError("script_error", 1, "execution error: Messages got an error: Can't get chat id (-1728)")
+    );
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(runner, silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        idempotency: new IdempotencyCache<SendResult>()
+    });
+    const operation = operations.find(candidate => candidate.name === "send-message")!;
+    const input = { chatGuid: fakeOneToOneGuid, text: "hello", tempGuid: "retry-after-script-error" };
+    for (const attempt of [1, 2]) {
+        const response = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+        assert.equal(response.status, 503, `attempt ${attempt} reports that nothing was sent`);
+        assert.equal(response.error?.type, "imessage_text_not_sent");
+        assert.equal(response.error?.retryable, true);
+        assert.equal(JSON.stringify(response).includes("-1728"), false, "osascript prose stays local");
+    }
+    assert.equal(runner.calls, 2, "the second attempt runs again instead of replaying an unknown outcome");
+});
+
+test("send-message: an AppleScript timeout keeps the uncertain outcome and refuses a blind replay", async () => {
+    const transport = new FakeTransport();
+    transport.connected = false;
+    const runner = new ScriptFailureRunner(new OsascriptError("timeout", null, "killed at the deadline"));
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(runner, silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        idempotency: new IdempotencyCache<SendResult>()
+    });
+    const operation = operations.find(candidate => candidate.name === "send-message")!;
+    const input = { chatGuid: fakeOneToOneGuid, text: "hello", tempGuid: "timed-out-send" };
+    const first = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+    assert.equal(first.status, 500);
+    const replay = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+    assert.equal(replay.status, 500);
+    assert.equal(replay.error?.type, "idempotency_outcome_unknown");
+    assert.equal(runner.calls, 1, "a send that may have happened is never run again under the same tempGuid");
 });

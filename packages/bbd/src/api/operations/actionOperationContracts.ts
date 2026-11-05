@@ -880,6 +880,17 @@ const IMESSAGE_CONTACT_ERRORS = [
     }
 ] as const satisfies readonly OperationErrorContract[];
 
+/** The AppleScript text path proved that Messages did nothing, so the same request may be retried. */
+const IMESSAGE_TEXT_NOT_SENT_ERRORS = [
+    {
+        status: 503,
+        type: "imessage_text_not_sent",
+        retryable: true,
+        description:
+            "osascript exited with an error before Messages performed the send, or could not start at all. Nothing was sent; the same request and tempGuid may be retried.",
+        fallbackMessage: "Messages did not send this text; nothing was sent, so the request may be retried"
+    }
+] as const satisfies readonly OperationErrorContract[];
 const IMESSAGE_REPLY_ERRORS = [
     {
         status: 400,
@@ -1074,6 +1085,7 @@ export {
     ATTACHMENT_DISPATCH_ERRORS,
     IMESSAGE_CONTACT_ERRORS,
     IMESSAGE_REPLY_ERRORS,
+    IMESSAGE_TEXT_NOT_SENT_ERRORS,
     IMESSAGE_REACTION_ERRORS,
     IMESSAGE_LOCATION_ERRORS,
     IMESSAGE_RESTORED_SEND_ERRORS,
