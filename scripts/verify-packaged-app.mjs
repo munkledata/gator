@@ -174,10 +174,14 @@ const MESSAGES_HELPER_SOURCE_SIZE = 658480;
 const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
 const MESSAGES_HELPER_LOCAL_TRANSFORM_KIND = "local-adhoc-resign-v1";
 export const REQUIRED_PRIVATE_API_FILES = ["macos11/BlueBubblesHelper.dylib"];
+// Gator's own sandboxed frame grabber for video previews (packages/video-poster).
+export const VIDEO_POSTER_PAYLOAD = "macos/tools/gator-video-poster/arm64/gator-video-poster";
+const VIDEO_POSTER_PACKAGED_PATH = `Contents/Resources/appResources/${VIDEO_POSTER_PAYLOAD}`;
 export const REQUIRED_NATIVE_PAYLOADS = [
     "macos/daemons/gator-rcs/arm64/gator-rcs",
     "macos/daemons/zrok/arm64/zrok",
-    MESSAGES_HELPER_PAYLOAD
+    MESSAGES_HELPER_PAYLOAD,
+    VIDEO_POSTER_PAYLOAD
 ];
 
 export const PACKAGED_MAC_NATIVE_ADDONS = [
@@ -213,6 +217,12 @@ export const NATIVE_LICENSE_POLICIES = {
         spdx: "Apache-2.0",
         sourceFile: "packages/server/appResources/licenses/bluebubbles-helper-Apache-2.0.txt",
         packagedPath: "licenses/bluebubbles-helper-Apache-2.0.txt",
+        sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    "gator-video-poster": {
+        spdx: "Apache-2.0",
+        sourceFile: "LICENSE",
+        packagedPath: "licenses/gator-video-poster-Apache-2.0.txt",
         sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     }
 };
@@ -275,7 +285,8 @@ const EXECUTABLE_FILES = [
     "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt",
     "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
     "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok",
-    `Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`
+    `Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`,
+    VIDEO_POSTER_PACKAGED_PATH
 ];
 
 /** Thin native payloads selected by the shell for each runtime architecture. */
@@ -286,7 +297,8 @@ export const ARCHITECTURE_SPECIFIC_FILES = {
         `${APP_UNPACKED}/node_modules/better-sqlite3/prebuilds/darwin-arm64.node`,
         "Contents/Resources/bbd/node_modules/better-sqlite3/prebuilds/darwin-arm64.node",
         "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
-        "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok"
+        "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok",
+        VIDEO_POSTER_PACKAGED_PATH
     ]
 };
 
@@ -308,7 +320,8 @@ export const ARCHITECTURE_SPECIFIC_RESOURCES = {
 export const REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES = {
     "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs": ["arm64"],
     "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok": ["arm64"],
-    [`Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`]: ["arm64e"]
+    [`Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`]: ["arm64e"],
+    [VIDEO_POSTER_PACKAGED_PATH]: ["arm64"]
 };
 
 export const REQUIRED_FRAMEWORK_SYMLINKS = {
@@ -444,7 +457,8 @@ const EXPECTED_NESTED_ENTITLEMENT_POLICIES = [
     ],
     ["Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs", EXPECTED_NO_ENTITLEMENTS],
     ["Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok", EXPECTED_NO_ENTITLEMENTS],
-    [`Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`, EXPECTED_NO_ENTITLEMENTS]
+    [`Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`, EXPECTED_NO_ENTITLEMENTS],
+    [VIDEO_POSTER_PACKAGED_PATH, EXPECTED_NO_ENTITLEMENTS]
 ];
 const HARDENED_ELECTRON_HELPERS = [
     "Contents/Frameworks/Gator Helper.app",

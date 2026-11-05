@@ -252,9 +252,24 @@ const rcsBinPath = (verification: NativeBinaryVerificationGeneration, resourcesR
     );
 };
 
+/** Resolve the bundled ARM64 video-preview tool (packages/video-poster). Other architectures get
+ * no path. The daemon runs it only inside its deny-by-default sandbox (appleToolSandbox.ts). */
+const videoPosterBinPath = (
+    verification: NativeBinaryVerificationGeneration,
+    resourcesRoot: string
+): string | undefined => {
+    if (process.arch !== "arm64") return undefined;
+    return verifiedBundledBinary(
+        verification,
+        resourcesRoot,
+        path.join("macos", "tools", "gator-video-poster", "arm64", "gator-video-poster")
+    );
+};
+
 interface VerifiedBundledNativeResources {
     zrokBinary?: string;
     rcsBinary?: string;
+    videoPosterBinary?: string;
     messagesHelper?: {
         path: string;
         sha256: string;
@@ -340,6 +355,7 @@ const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
     return {
         zrokBinary: zrokBinPath(verification, resourcesRoot),
         rcsBinary: rcsBinPath(verification, resourcesRoot),
+        videoPosterBinary: videoPosterBinPath(verification, resourcesRoot),
         messagesHelper: messagesHelperResource(verification, resourcesRoot),
         // There is deliberately no generic-native fallback here. This handoff remains absent until
         // a separate link-only FaceTime artifact profile is fully pinned and packaged.
@@ -369,7 +385,8 @@ function forkBackend(): Promise<number> {
         backendAuthorityGeneration += 1;
         localAuthToken = randomBytes(32).toString("hex");
         uiSessionToken = randomBytes(32).toString("hex");
-        const { zrokBinary, rcsBinary, messagesHelper, faceTimeNarrowHelper } = verifiedBundledNativeResources();
+        const { zrokBinary, rcsBinary, videoPosterBinary, messagesHelper, faceTimeNarrowHelper } =
+            verifiedBundledNativeResources();
         const requestAbortController = new AbortController();
         const child = utilityProcess.fork(entry, [], {
             stdio: "inherit",
@@ -386,6 +403,7 @@ function forkBackend(): Promise<number> {
                 ...(app.isPackaged ? { BBD_APP_EXE: app.getPath("exe") } : {}),
                 ...(zrokBinary ? { BBD_ZROK_BIN: zrokBinary } : {}),
                 ...(rcsBinary ? { BBD_RCS_BIN: rcsBinary } : {}),
+                ...(videoPosterBinary ? { BBD_VIDEO_POSTER_BIN: videoPosterBinary } : {}),
                 ...(messagesHelper
                     ? {
                           BBD_MESSAGES_HELPER_PATH: messagesHelper.path,

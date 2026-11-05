@@ -33,6 +33,12 @@ const expectedLicenses = {
         sourceFile: "packages/server/appResources/licenses/bluebubbles-helper-Apache-2.0.txt",
         packagedPath: "licenses/bluebubbles-helper-Apache-2.0.txt",
         sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    "gator-video-poster": {
+        spdx: "Apache-2.0",
+        sourceFile: "LICENSE",
+        packagedPath: "licenses/gator-video-poster-Apache-2.0.txt",
+        sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     }
 };
 const expectedBundledLicenses = {
@@ -363,6 +369,64 @@ function manifestViolations(document, { hash = sha256 } = {}) {
             } else if (hash(absolute) !== entry.provenance.sourceBinarySha256) {
                 violations.push(`${label}: same-commit source binary SHA-256 mismatch`);
             }
+        } else if (status === "same-commit-swift-source") {
+            // Gator's own Swift tool (packages/video-poster). Every source file's hash is pinned, so
+            // changing the source without rebuilding and re-pinning the bundled program fails here.
+            for (const key of ["sourceDirectory", "sourceRevision", "sourceBinarySha256", "buildCommand"]) {
+                if (typeof entry.provenance[key] !== "string" || entry.provenance[key].length === 0) {
+                    violations.push(`${label}: incomplete Swift same-commit provenance (${key})`);
+                }
+            }
+            if (entry.provenance.sourceRevision !== "same-commit") {
+                violations.push(`${label}: invalid same-commit source revision`);
+            }
+            if (!/^[0-9a-f]{64}$/.test(entry.provenance.sourceBinarySha256 ?? "")) {
+                violations.push(`${label}: invalid same-commit source binary SHA-256`);
+            } else if (hash(absolute) !== entry.provenance.sourceBinarySha256) {
+                violations.push(`${label}: same-commit source binary SHA-256 mismatch`);
+            }
+            const sourceDirectory = entry.provenance.sourceDirectory;
+            const sourceFiles = entry.provenance.sourceFiles;
+            if (
+                typeof sourceDirectory !== "string" ||
+                path.posix.normalize(sourceDirectory) !== sourceDirectory ||
+                path.posix.isAbsolute(sourceDirectory) ||
+                sourceDirectory === ".." ||
+                sourceDirectory.startsWith("../")
+            ) {
+                violations.push(`${label}: unsafe same-commit source directory`);
+            } else if (entry.provenance.buildCommand !== `bash ${sourceDirectory}/build.sh <output>`) {
+                violations.push(`${label}: Swift build command must be the package's build.sh`);
+            }
+            if (!sourceFiles || typeof sourceFiles !== "object" || Array.isArray(sourceFiles)) {
+                violations.push(`${label}: missing Swift source file hashes`);
+            } else if (typeof sourceDirectory === "string") {
+                const sourceRoot = path.join(repositoryRoot, ...sourceDirectory.split("/"));
+                const onDisk = fs.existsSync(sourceRoot)
+                    ? fs
+                          .readdirSync(sourceRoot)
+                          .filter(name => name.endsWith(".swift") || name === "build.sh")
+                          .sort()
+                    : [];
+                if (JSON.stringify(Object.keys(sourceFiles).sort()) !== JSON.stringify(onDisk)) {
+                    violations.push(`${label}: Swift source file list does not match ${sourceDirectory}`);
+                }
+                for (const [name, declaredHash] of Object.entries(sourceFiles)) {
+                    const sourceFile = path.join(sourceRoot, name);
+                    if (name.includes("/") || !fs.existsSync(sourceFile) || !fs.lstatSync(sourceFile).isFile()) {
+                        violations.push(`${label}: Swift source file ${name} is missing`);
+                    } else if (sha256(sourceFile) !== declaredHash) {
+                        violations.push(`${label}: Swift source file ${name} SHA-256 mismatch`);
+                    }
+                }
+            }
+            const environment = entry.provenance.buildEnvironment;
+            if (typeof environment?.xcode !== "string" || typeof environment?.swift !== "string") {
+                violations.push(`${label}: missing Swift build environment`);
+            }
+            if (entry.securityReview?.status !== "source-reviewed") {
+                violations.push(`${label}: Swift same-commit payload must be source-reviewed`);
+            }
         } else if (status === "verified-upstream-release") {
             for (const key of ["sourceRepository", "sourceRevision", "releaseUrl", "archiveUrl", "archiveSha256"]) {
                 if (typeof entry.provenance[key] !== "string" || entry.provenance[key].length === 0) {
@@ -641,6 +705,76 @@ test("same-commit provenance rejects a stale Go toolchain command", () => {
     entry.provenance.buildCommand = entry.provenance.buildCommand.replace(/GOTOOLCHAIN=go\S+/, "GOTOOLCHAIN=go0.0.0");
     assert.ok(manifestViolations(fixture).some(violation => violation.includes("build command does not match go.mod")));
 });
+
+test("Swift same-commit provenance rejects a changed source, an unpinned source and a stale binary", () => {
+    const posterEntry = document => document.files.find(entry => entry.product === "gator-video-poster");
+
+    const changedSource = structuredClone(manifest);
+    posterEntry(changedSource).provenance.sourceFiles["main.swift"] = "0".repeat(64);
+    assert.ok(manifestViolations(changedSource).some(violation => violation.includes("main.swift SHA-256 mismatch")));
+
+    const unpinnedSource = structuredClone(manifest);
+    delete posterEntry(unpinnedSource).provenance.sourceFiles["build.sh"];
+    assert.ok(
+        manifestViolations(unpinnedSource).some(violation =>
+            violation.includes("Swift source file list does not match")
+        )
+    );
+
+    const staleBinary = structuredClone(manifest);
+    posterEntry(staleBinary).provenance.sourceBinarySha256 = "0".repeat(64);
+    assert.ok(manifestViolations(staleBinary).some(violation => violation.includes("source binary SHA-256 mismatch")));
+
+    const otherCommand = structuredClone(manifest);
+    posterEntry(otherCommand).provenance.buildCommand = "swiftc main.swift";
+    assert.ok(manifestViolations(otherCommand).some(violation => violation.includes("must be the package's build.sh")));
+});
+
+// The exact Xcode recorded in the manifest, when this Mac has it. Checked with xcode-select first,
+// because on a Mac without developer tools a bare xcrun opens an install window instead of failing.
+function recordedXcodeIsInstalled(environment) {
+    if (process.platform !== "darwin") return false;
+    if (spawnSync("xcode-select", ["-p"], { stdio: "ignore" }).status !== 0) return false;
+    const xcode = spawnSync("xcodebuild", ["-version"], { encoding: "utf8" });
+    const swift = spawnSync("xcrun", ["swiftc", "--version"], { encoding: "utf8" });
+    const version = /^Xcode (\S+)\s+Build version (\S+)/.exec(xcode.stdout ?? "");
+    return (
+        xcode.status === 0 &&
+        swift.status === 0 &&
+        version !== null &&
+        `${version[1]} (${version[2]})` === environment?.xcode &&
+        `${swift.stdout}${swift.stderr}`.includes(environment?.swift)
+    );
+}
+
+const videoPosterEntry = manifest.files.find(entry => entry?.product === "gator-video-poster");
+
+test(
+    "the bundled video poster rebuilds byte-for-byte from its source with the recorded Xcode",
+    {
+        skip: recordedXcodeIsInstalled(videoPosterEntry?.provenance?.buildEnvironment)
+            ? false
+            : `needs Xcode ${videoPosterEntry?.provenance?.buildEnvironment?.xcode} to reproduce the bundled bytes`
+    },
+    () => {
+        const output = fs.mkdtempSync(path.join(os.tmpdir(), "gator-video-poster-rebuild-"));
+        try {
+            const build = spawnSync(
+                "bash",
+                [path.join(repositoryRoot, videoPosterEntry.provenance.sourceDirectory, "build.sh"), output],
+                { encoding: "utf8" }
+            );
+            assert.equal(build.status, 0, build.stderr);
+            assert.equal(
+                sha256(path.join(output, "gator-video-poster")),
+                videoPosterEntry.provenance.sourceBinarySha256,
+                "rebuild the bundled copy with build.sh and update the manifest"
+            );
+        } finally {
+            fs.rmSync(output, { recursive: true, force: true });
+        }
+    }
+);
 
 test("native license metadata rejects missing, changed, and unsafe evidence", () => {
     const missing = structuredClone(manifest);

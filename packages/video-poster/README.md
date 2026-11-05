@@ -55,6 +55,25 @@ same Xcode version always gives the same bytes in any folder, because:
 - the output is always named `gator-video-poster`, because the linker's built-in signature records
   the file name.
 
+## The copy inside Gator.app
+
+Gator ships a prebuilt copy at
+`packages/server/appResources/macos/tools/gator-video-poster/arm64/gator-video-poster`, stored in
+Git LFS like the other bundled programs. Its fingerprint is pinned in
+`packages/server/appResources/native-binary-manifest.json`, and at startup Gator passes the program
+to the server only if its size and SHA-256 match (`packages/server/src/main.ts`).
+
+The manifest also pins the SHA-256 of `main.swift` and `build.sh`, so `npm run test:root` fails if
+the source changes and the copy doesn't. To update the copy after changing the source:
+
+1. Run `bash packages/video-poster/build.sh packages/server/appResources/macos/tools/gator-video-poster/arm64`.
+2. In the manifest entry, update `size`, `sha256`, `provenance.sourceBinarySha256`,
+   `provenance.sourceFiles` and, if Xcode changed, `provenance.buildEnvironment`.
+
+With the Xcode recorded there, `scripts/native-binary-manifest.test.mjs` also rebuilds the program
+and checks the result is byte-for-byte the bundled copy. With another Xcode version that check is
+skipped, because a different compiler produces different bytes.
+
 ## Tests
 
 `scripts/video-poster.test.mjs` builds the program and runs it on the videos in `test-fixtures/`.

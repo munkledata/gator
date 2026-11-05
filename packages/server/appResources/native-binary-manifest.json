@@ -149,6 +149,42 @@
         "status": "source-reviewed",
         "note": "Protocol-v3 Messages FP-006 helper built from 1881a5650d091b3e1fadfb3b9bbd4f119a32b66b; the pinned checkpoint 7b5d0e16d784f88d3af0807e21fb5ef50234482f adds only a contract document. It keeps every reviewed Messages command and adds the FP-006 restore commands; reviewed group commands now also accept any;+; addresses through a stricter exact-group proof. The helper validator passed 320 checks, and all 129 checked selectors resolved on macOS 27.2. Source review, Messages-only build, and Apple Development signature verification passed. No live check has run against these bytes, so every FP-006 server capability stays off by default. Earlier device evidence remains bound to its prior artifact. Generic mutations and every FaceTime transport remain disabled and unadvertised."
       }
+    },
+    {
+      "path": "packages/server/appResources/macos/tools/gator-video-poster/arm64/gator-video-poster",
+      "product": "gator-video-poster",
+      "version": "same-commit",
+      "size": 92816,
+      "sha256": "3a157e578a81b2df1b6d2df1d78430919daa87297d9f481b6a46fa2177b428b4",
+      "architectures": ["arm64"],
+      "sourceSignature": {
+        "kind": "linker-signed-adhoc"
+      },
+      "license": {
+        "spdx": "Apache-2.0",
+        "sourceFile": "LICENSE",
+        "packagedPath": "licenses/gator-video-poster-Apache-2.0.txt",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "provenance": {
+        "status": "same-commit-swift-source",
+        "sourceDirectory": "packages/video-poster",
+        "sourceRevision": "same-commit",
+        "sourceBinarySha256": "3a157e578a81b2df1b6d2df1d78430919daa87297d9f481b6a46fa2177b428b4",
+        "sourceFiles": {
+          "build.sh": "739a76e9bbf21341a6279a40d37de9f10a1ed12c8905a3b9e3f7908c62f6efde",
+          "main.swift": "a8f59192a1b6402b210ae4adc10c45e8722b13cc7fa5ae0b449d7dae059c4b9e"
+        },
+        "buildCommand": "bash packages/video-poster/build.sh <output>",
+        "buildEnvironment": {
+          "xcode": "27.1 (27A9275)",
+          "swift": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)"
+        }
+      },
+      "securityReview": {
+        "status": "source-reviewed",
+        "note": "A 68-line Swift program that uses only Apple's AVFoundation and ImageIO to write one JPEG from a video. Gator starts it only inside the deny-by-default appleToolSandbox, which allows the one input file, one output folder and the IOSurface driver. Videos are untrusted input, so it never runs unsandboxed."
+      }
     }
   ]
 }

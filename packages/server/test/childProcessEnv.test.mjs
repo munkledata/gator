@@ -162,6 +162,7 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
         "BBD_RCS_BIN",
         "BBD_UI_DIR",
         "BBD_USER_DATA",
+        "BBD_VIDEO_POSTER_BIN",
         "BBD_ZROK_BIN"
     ]);
     assert.doesNotMatch(source, /BBD_LOCAL_AUTH|BBD_UI_SESSION/);

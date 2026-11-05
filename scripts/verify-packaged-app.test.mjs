@@ -132,7 +132,7 @@ const APPLE_DEVELOPMENT_DESIGNATED_REQUIREMENT =
 const REQUIREMENT_FAILURE = "test-requirement: code failed to satisfy specified code requirement(s)";
 const REQUIREMENT_FAILURE_PATTERN = escapeRegExp(REQUIREMENT_FAILURE);
 const GATOR_RCS = "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs";
-// The 20 signed parts besides the app itself and the Messages helper, in the order they are checked.
+// The 21 signed parts besides the app itself and the Messages helper, in the order they are checked.
 const SIGNED_PARTS_EXCEPT_MESSAGES_HELPER = [
     "Contents/Frameworks/Gator Helper.app",
     "Contents/Frameworks/Gator Helper (Renderer).app",
@@ -153,7 +153,8 @@ const SIGNED_PARTS_EXCEPT_MESSAGES_HELPER = [
     "Contents/Resources/bbd/node_modules/node-mac-contacts/build/Release/contacts.node",
     "Contents/Resources/bbd/node_modules/node-mac-permissions/build/Release/permissions.node",
     GATOR_RCS,
-    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok"
+    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok",
+    "Contents/Resources/appResources/macos/tools/gator-video-poster/arm64/gator-video-poster"
 ];
 // How one part of a fake package is signed. An identity without a certificate is ad-hoc.
 const APPLE_DEVELOPMENT_IDENTITY = {

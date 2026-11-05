@@ -150,6 +150,11 @@ module.exports = {
             "from": "../rcs-sidecar/LICENSE",
             "to": "appResources/licenses/gator-rcs-AGPL-3.0-or-later.txt"
         },
+        // The video-preview tool (packages/video-poster) is Gator's own code, under Gator's license.
+        {
+            "from": "../../LICENSE",
+            "to": "appResources/licenses/gator-video-poster-Apache-2.0.txt"
+        },
         { "from": "../bbd/dist/daemon-entry.cjs", "to": "bbd/daemon-entry.cjs" },
         {
             "from": "../../node_modules/better-sqlite3",

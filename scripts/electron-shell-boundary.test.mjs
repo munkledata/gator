@@ -302,7 +302,8 @@ function assertArm64BundledRuntimeSelection(source) {
     const sourceFile = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     for (const [resolverName, pathParts, label] of [
         ["zrokBinPath", ["macos", "daemons", "zrok", "arm64", "zrok"], "zrok"],
-        ["rcsBinPath", ["macos", "daemons", "gator-rcs", "arm64", "gator-rcs"], "RCS"]
+        ["rcsBinPath", ["macos", "daemons", "gator-rcs", "arm64", "gator-rcs"], "RCS"],
+        ["videoPosterBinPath", ["macos", "tools", "gator-video-poster", "arm64", "gator-video-poster"], "video poster"]
     ]) {
         const resolver = variableInitializer(sourceFile, resolverName);
         assert.ok(resolver && ts.isArrowFunction(resolver) && ts.isBlock(resolver.body));
@@ -586,7 +587,7 @@ test("Electron admits only the verified Messages helper and keeps narrow FaceTim
         [{ identifier: "resourcesRoot" }, { literal: "native-binary-manifest.json" }],
         "the generation must load only the bundled native manifest"
     );
-    for (const resolverName of ["zrokBinPath", "rcsBinPath"]) {
+    for (const resolverName of ["zrokBinPath", "rcsBinPath", "videoPosterBinPath"]) {
         const resolverCalls = collect(
             generation.body,
             node => ts.isCallExpression(node) && node.expression.getText(mainFile) === resolverName
@@ -634,12 +635,13 @@ test("Electron admits only the verified Messages helper and keeps narrow FaceTim
     assertMessagesHelperRuntimeSelection(mainSource);
     assertConditionalNativeEnv("BBD_ZROK_BIN", "zrokBinary");
     assertConditionalNativeEnv("BBD_RCS_BIN", "rcsBinary");
+    assertConditionalNativeEnv("BBD_VIDEO_POSTER_BIN", "videoPosterBinary");
     assertPairedMessagesHelperEnv(mainFile);
     assertPairedFaceTimeHelperEnv(mainFile);
     assert.doesNotMatch(mainSource, /BBD_RESOURCES_DIR|privateApiResources/);
     assert.doesNotMatch(
         mainSource,
-        /BBD_(?:ZROK|RCS)_BIN:\s*[^,}]*!|BBD_MESSAGES_HELPER_(?:PATH|SHA256):\s*[^,}]*!|BBD_FACETIME_NARROW_HELPER_(?:PATH|SHA256):\s*[^,}]*!/,
+        /BBD_(?:ZROK|RCS|VIDEO_POSTER)_BIN:\s*[^,}]*!|BBD_MESSAGES_HELPER_(?:PATH|SHA256):\s*[^,}]*!|BBD_FACETIME_NARROW_HELPER_(?:PATH|SHA256):\s*[^,}]*!/,
         "unverified non-null assertions must not bypass the gate"
     );
 });

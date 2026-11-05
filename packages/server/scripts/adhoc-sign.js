@@ -94,7 +94,7 @@ function refreshNativeBinaryManifest(appResourcesDir, { messagesHelperTransform 
             throw new Error("native binary manifest contains an unsafe or duplicate path");
         }
         if (
-            entry.provenance?.status === "same-commit-source" &&
+            ["same-commit-source", "same-commit-swift-source"].includes(entry.provenance?.status) &&
             !/^[0-9a-f]{64}$/.test(entry.provenance.sourceBinarySha256 ?? "")
         ) {
             throw new Error("same-commit native provenance is missing its pre-sign binary hash");

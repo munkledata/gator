@@ -1,6 +1,7 @@
 # Store future revisions of the exact approved native payloads and source bundle in Git LFS.
 packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs filter=lfs diff=lfs merge=lfs -text
 packages/server/appResources/macos/daemons/zrok/arm64/zrok filter=lfs diff=lfs merge=lfs -text
+packages/server/appResources/macos/tools/gator-video-poster/arm64/gator-video-poster filter=lfs diff=lfs merge=lfs -text
 packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib filter=lfs diff=lfs merge=lfs -text
 provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle filter=lfs diff=lfs merge=lfs -text
 provenance/bluebubbles-helper/bluebubbles-helper-a0b83cc051b91e2a9b5e749c564868f3ab2b4dd0.bundle filter=lfs diff=lfs merge=lfs -text
