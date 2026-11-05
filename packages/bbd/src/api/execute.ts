@@ -102,6 +102,8 @@ const HANDLER_STATUS_MESSAGE: Partial<Record<ValidStatus, ResponseMessage>> = {
 
 /** Public prose for an unexpected handler failure. Private error details stay in local diagnostics. */
 const INTERNAL_ERROR_MESSAGE = "an internal server error occurred";
+/** Public prose when the shared-password authority is mid-derivation for another candidate. */
+const AUTH_UNAVAILABLE_MESSAGE = "authentication is temporarily busy; retry shortly";
 
 /** Fixed public detail for each reviewed class branch. Never publish the thrown object's message. */
 const NOT_FOUND_MESSAGE = "requested resource was not found";
@@ -149,6 +151,16 @@ const IDEMPOTENCY_ERROR_RESPONSES: Readonly<
 /** Operation names are code-owned identifiers; reject everything outside that narrow shape. */
 function operationLogLabel(name: string): string {
     return /^[a-z][a-z0-9]*(?:-[a-z0-9]+){0,7}$/.test(name) && name.length <= 64 ? name : "unknown";
+}
+
+/** Top-level input key names for the admin audit line: the reviewed shape only, never values. */
+function auditInputKeys(input: unknown): string {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return "none";
+    const keys = Object.keys(input)
+        .filter(key => /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key))
+        .sort();
+    if (keys.length === 0) return "none";
+    return keys.slice(0, 32).join(",") + (keys.length > 32 ? ",…" : "");
 }
 
 type SafeInstanceConstructor = abstract new (...args: never[]) => unknown;
@@ -365,6 +377,12 @@ export async function executeOperation<I, O>(
                 type: "rate_limit",
                 message: "too many failed attempts"
             });
+        } else if (decision.result === "unavailable") {
+            return failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                type: "auth_unavailable",
+                retryable: true,
+                message: AUTH_UNAVAILABLE_MESSAGE
+            });
         } else {
             return failure(401, ResponseMessage.UNAUTHORIZED);
         }
@@ -410,7 +428,13 @@ export async function executeOperation<I, O>(
     if (!parsed.success) {
         const declared = declaredInputValidationResponse(op);
         if (declared) return declared;
-        return failure(400, ResponseMessage.BAD_REQUEST, { type: "validation", message: parsed.error.message });
+        // Zod's own text repeats request keys, expected types, enum values and patterns. Publish a
+        // fixed sentence plus the issue codes; an operation's declared contract owns richer prose.
+        const codes = [...new Set(parsed.error.issues.map(issue => issue.code))].sort().join(",");
+        return failure(400, ResponseMessage.BAD_REQUEST, {
+            type: "validation",
+            message: codes ? `request validation failed; codes=${codes}` : "request validation failed"
+        });
     }
 
     // 3. Handle. Forward the authenticated trust bit and adapter-computed source key so handlers
@@ -470,6 +494,17 @@ export async function executeOperation<I, O>(
             });
         }
         completeRepairSnapshotPage?.();
+        if (op.adminOnly && req.trusted) {
+            // The only record of who changed what: one fixed line per successful local-admin action,
+            // naming the operation and the top-level input keys (never their values).
+            try {
+                ctx.logger.info(
+                    `admin operation succeeded; operation=${operationLogLabel(op.name)}; inputKeys=${auditInputKeys(parsed.data)}`
+                );
+            } catch {
+                // Diagnostics never change the response.
+            }
+        }
         return success(responseData);
     } catch (e) {
         const classified = classifiedErrorResponse(e);

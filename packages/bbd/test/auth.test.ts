@@ -365,3 +365,21 @@ test("oversized source identifiers share overflow rather than consuming retained
     assert.equal(rl.isLocked("C".repeat(1_000)), true);
     assert.equal(rl.isLocked("ordinary-key"), true, "untracked normal keys see the same active overflow lockout");
 });
+
+test("checkApiCredentialAsync reports a busy authority as unavailable without recording a failure", async () => {
+    const limiter = new RateLimiter(1);
+    const busy = await checkApiCredentialAsync("candidate", "", "1.2.3.4", limiter, undefined, false, async () => "busy");
+    assert.deepEqual(busy, { result: "unavailable" });
+    assert.equal(limiter.isLocked("1.2.3.4"), false, "an unchecked candidate costs the caller nothing");
+    const denied = await checkApiCredentialAsync(
+        "candidate",
+        "",
+        "1.2.3.4",
+        limiter,
+        undefined,
+        false,
+        async () => "unauthorized"
+    );
+    assert.deepEqual(denied, { result: "unauthorized" });
+    assert.equal(limiter.isLocked("1.2.3.4"), true, "a checked wrong candidate still counts");
+});

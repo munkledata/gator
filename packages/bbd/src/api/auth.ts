@@ -233,7 +233,7 @@ export type PasswordAuthResult = "ok" | "unauthorized" | "locked";
 
 export type ApiCredentialAuthResult =
     | { result: "ok"; principal: Extract<AuthPrincipal, { kind: "shared-password" | "device" }> }
-    | { result: "unauthorized" | "locked" };
+    | { result: "unauthorized" | "locked" | "unavailable" };
 
 /**
  * The single shared password-auth + lockout decision, so EVERY password surface enforces the
@@ -347,8 +347,11 @@ export async function checkApiCredentialAsync(
         rateLimiter?.reset(key);
         return { result: "ok", principal: { kind: "shared-password" } };
     }
-    // `busy` deliberately fails closed and consumes one guess. It cannot become a way to spray
-    // distinct candidates around the authority's single in-flight KDF.
+    // `busy` means another candidate's slow derivation is still running: this caller's password was
+    // never checked, so it is neither a failure nor a success. Report it as temporarily unavailable
+    // without charging this caller's guess budget; the caller whose derivation is in flight already
+    // paid for it under its own key, and a retry a moment later is checked normally.
+    if (verification === "busy") return { result: "unavailable" };
     rateLimiter?.recordFailure(key);
     return { result: "unauthorized" };
 }

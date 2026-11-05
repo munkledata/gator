@@ -224,7 +224,7 @@ function concealsUnauthorized(request: FastifyRequest): boolean {
 const REQUEST_AUTH_STATE = Symbol("bbd.fastify-auth-state");
 
 export interface FastifyRequestAuthState {
-    result: PasswordAuthResult;
+    result: PasswordAuthResult | "unavailable";
     trusted: boolean;
     credential?: string;
     credentialSource: FastifyCredentialSource;
@@ -350,6 +350,18 @@ export function rejectFastifyAuth(
         reply
             .status(403)
             .send(failure(403, ResponseMessage.FORBIDDEN, { type: "rate_limit", message: "too many failed attempts" }));
+        return true;
+    }
+    if (state.result === "unavailable") {
+        // The shared-password authority is deriving another candidate; this one was never checked.
+        reply.header("Retry-After", "1");
+        reply.status(503).send(
+            failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                type: "auth_unavailable",
+                retryable: true,
+                message: "authentication is temporarily busy; retry shortly"
+            })
+        );
         return true;
     }
     if (options.concealUnauthorized) {

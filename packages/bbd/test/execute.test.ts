@@ -497,3 +497,50 @@ test("a handler throwing BridgeUnavailableError maps to a fixed 503 without refl
     assert.equal(r.error?.message, "the RCS bridge is restarting — retry shortly");
     assert.equal(JSON.stringify(r).includes(privateCanary), false);
 });
+
+test("invalid input publishes a fixed sentence with issue codes, never Zod's prose", async () => {
+    const r = await executeOperation(echo, { input: { msg: 123 }, credential: "pw" }, ctx, { password: "pw" });
+    assert.equal(r.status, 400);
+    assert.deepEqual(r.error, { type: "validation", message: "request validation failed; codes=invalid_type" });
+    assert.equal(JSON.stringify(r).includes("msg"), false, "request keys are not reflected");
+});
+
+test("a trusted admin-only success writes one audit line naming the operation and its input keys", async () => {
+    const calls: string[] = [];
+    let logger!: Logger;
+    const record = (message: string): void => {
+        calls.push(message);
+    };
+    logger = { trace: record, debug: record, info: record, warn: record, error: record, fatal: record, child: () => logger };
+    const op = defineOperation({
+        name: "admin-audit-probe",
+        method: "POST",
+        path: "/api/v1/admin/audit-probe",
+        auth: true,
+        adminOnly: true,
+        input: z.object({ zeta: z.string(), alpha: z.number() }),
+        outputSchema: z.object({ ok: z.boolean() }).strict(),
+        handler: () => ({ ok: true })
+    });
+    const trusted = await executeOperation(
+        op,
+        { input: { zeta: "SECRET_VALUE_CANARY_41", alpha: 1 }, trusted: true },
+        { logger },
+        { password: "pw" }
+    );
+    assert.equal(trusted.status, 200);
+    assert.deepEqual(
+        calls.filter(line => line.startsWith("admin operation succeeded;")),
+        ["admin operation succeeded; operation=admin-audit-probe; inputKeys=alpha,zeta"]
+    );
+    assert.equal(calls.join("\n").includes("SECRET_VALUE_CANARY_41"), false, "values never reach the audit line");
+
+    const untrusted = await executeOperation(
+        op,
+        { input: { zeta: "x", alpha: 1 }, credential: "pw" },
+        { logger },
+        { password: "pw" }
+    );
+    assert.equal(untrusted.status, 403);
+    assert.equal(calls.filter(line => line.startsWith("admin operation succeeded;")).length, 1);
+});

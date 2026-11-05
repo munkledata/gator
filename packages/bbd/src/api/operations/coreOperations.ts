@@ -23,7 +23,12 @@ import {
     SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE,
     WEBPUSH_STATUS_CONFIGURED_FIXTURE
 } from "@bluebubbles/admin-contract";
-import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
+import {
+    defineContractOperation,
+    type Operation,
+    type OperationContext,
+    type OperationErrorContract
+} from "../Operation";
 import { SECRET_STORAGE_UNAVAILABLE_ERROR } from "../operationErrors";
 import { exactUrl } from "./exactUrl";
 import type { ConfigStore } from "../../data/config-db/ConfigStore";
@@ -208,6 +213,32 @@ const GetConfigSnapshotExampleOutput = ConfigSnapshotResultSchema.parse({
     },
     config: GetConfigExampleOutput
 });
+
+const DASHBOARD_ONLY_MESSAGE = "this configuration read is available only to the local dashboard";
+const DASHBOARD_ONLY_ERROR = {
+    status: 403,
+    description:
+        "The shared server password authenticates, but the configuration read carries file paths, share addresses and hostnames that only the dashboard needs. Phones use scoped device credentials; the dashboard uses its local session.",
+    type: "dashboard_only",
+    retryable: false,
+    exampleMessage: DASHBOARD_ONLY_MESSAGE,
+    fallbackMessage: DASHBOARD_ONLY_MESSAGE
+} as const satisfies OperationErrorContract;
+
+class DashboardOnlyError extends Error {
+    readonly status = 403;
+    readonly type = "dashboard_only";
+
+    constructor() {
+        super(DASHBOARD_ONLY_MESSAGE);
+        this.name = "DashboardOnlyError";
+    }
+}
+
+/** The shared password may authenticate, but these answers belong to the local dashboard session or Electron main. */
+function rejectSharedPasswordPrincipal(ctx: OperationContext): void {
+    if (ctx.principal?.kind === "shared-password") throw new DashboardOnlyError();
+}
 
 const MAX_REGISTERED_DEVICES = 256;
 const DEVICE_REGISTRATION_LIMIT_MESSAGE =
@@ -1130,20 +1161,26 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
         defineContractOperation({
             ...AdminDashboardOperations.getConfig,
             auth: true,
+            errors: [DASHBOARD_ONLY_ERROR],
             input: AdminDashboardOperations.getConfig.inputSchema,
             outputSchema: AdminDashboardOperations.getConfig.outputSchema,
             examples: [{ name: "default-config", input: {}, output: GetConfigExampleOutput }],
             summary: "Current configuration (secrets stripped)",
-            handler: () => sanitizeConfig(deps.configStore.getConfig()) as z.input<typeof SanitizedConfigResultSchema>
+            handler: ctx => {
+                rejectSharedPasswordPrincipal(ctx);
+                return sanitizeConfig(deps.configStore.getConfig()) as z.input<typeof SanitizedConfigResultSchema>;
+            }
         }),
         defineContractOperation({
             ...AdminDashboardOperations.getConfigSnapshot,
             auth: true,
+            errors: [DASHBOARD_ONLY_ERROR],
             input: NoInput,
             outputSchema: AdminDashboardOperations.getConfigSnapshot.outputSchema,
             examples: [{ name: "initial-config", input: {}, output: GetConfigSnapshotExampleOutput }],
             summary: "Current configuration with boot-scoped commit authority (secrets stripped)",
-            handler: () => {
+            handler: ctx => {
+                rejectSharedPasswordPrincipal(ctx);
                 const snapshot = deps.configService.snapshot();
                 return {
                     authority: snapshot.authority,

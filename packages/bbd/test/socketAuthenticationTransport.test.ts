@@ -180,8 +180,8 @@ for (const listener of ["primary", "tls", "tunnel"] as const) {
                 assert.equal((busy.data as { code?: string }).code, "AUTH_UNAVAILABLE");
                 assert.equal(
                     rateLimiter.isLocked("127.0.0.1"),
-                    true,
-                    "busy verification still consumes the guess budget"
+                    false,
+                    "a busy authority never checked this candidate, so it costs no guess"
                 );
 
                 rateLimiter.reset("127.0.0.1");

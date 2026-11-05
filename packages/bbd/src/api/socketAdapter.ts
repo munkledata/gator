@@ -323,7 +323,6 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                 return;
             }
             let decision: Awaited<ReturnType<typeof checkApiCredentialAsync>>;
-            let passwordAuthorityBusy = false;
             const verifySharedPassword = deps.auth.verifySharedPassword;
             try {
                 decision = verifySharedPassword
@@ -334,11 +333,7 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                           deps.auth.rateLimiter,
                           deps.auth.deviceCredentials,
                           false,
-                          async presented => {
-                              const result = await verifySharedPassword(presented);
-                              passwordAuthorityBusy = result === "busy";
-                              return result;
-                          }
+                          verifySharedPassword
                       )
                     : checkApiCredential(
                           credential.value,
@@ -356,14 +351,22 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                 return;
             }
             if (decision.result !== "ok") {
-                const locked = decision.result === "locked";
-                const logResult = locked ? "locked" : "unauthorized";
+                const logResult =
+                    decision.result === "locked"
+                        ? "locked"
+                        : decision.result === "unavailable"
+                          ? "unavailable"
+                          : "unauthorized";
                 deps.logger.debug(`socket authentication rejected; result=${logResult}`);
-                // Busy verification still consumed the shared guess budget above. Distinguishing
-                // temporary capacity from a bad credential does not reopen the password oracle.
+                // A busy password authority never checked this candidate, so it is reported as
+                // temporarily unavailable without spending this client's guess budget.
                 rejectConnection(
                     next,
-                    locked ? "AUTH_RATE_LIMITED" : passwordAuthorityBusy ? "AUTH_UNAVAILABLE" : "AUTH_REQUIRED"
+                    decision.result === "locked"
+                        ? "AUTH_RATE_LIMITED"
+                        : decision.result === "unavailable"
+                          ? "AUTH_UNAVAILABLE"
+                          : "AUTH_REQUIRED"
                 );
                 return;
             }
