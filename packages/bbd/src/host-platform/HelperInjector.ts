@@ -388,6 +388,12 @@ export function helperChildProcessEnv(
     });
 }
 
+/**
+ * Bound for the two utility commands (`killall`, the cosmetic `osascript` hide). A System Events
+ * Apple Event can block on a TCC prompt for minutes; a stuck one must not hold the strict shutdown.
+ */
+const HELPER_UTILITY_TIMEOUT_MS = 10_000;
+
 /** The real macOS runner used in production. */
 const HELPER_PROCESS_EXIT_MESSAGE = "injected helper process exited unsuccessfully";
 
@@ -487,7 +493,12 @@ export class MacHelperProcessRunner implements HelperProcessRunner {
 
     #run(cmd: string, args: string[]): Promise<void> {
         return new Promise<void>((resolve, reject) => {
-            const c = spawn(cmd, args, { env: helperChildProcessEnv(), stdio: "ignore" });
+            const c = spawn(cmd, args, {
+                env: helperChildProcessEnv(),
+                stdio: "ignore",
+                timeout: HELPER_UTILITY_TIMEOUT_MS,
+                killSignal: "SIGKILL"
+            });
             let settled = false;
             const finish = (error: unknown | null): void => {
                 if (settled) return;
