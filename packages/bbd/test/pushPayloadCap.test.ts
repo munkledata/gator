@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { capMessagePushPayload } from "../src/serialize/pushPayloadCap";
+import { photoMessageDto } from "./fixtures/photoMessage";
 
 test("leaves a normal-sized message untouched (same object reference)", () => {
     const dto = { guid: "g1", chatGuid: "c1", text: "hey, are we still on for dinner?" };
@@ -171,9 +172,9 @@ test("an unsent message keeps its summary and text even when it stays over budge
     assert.equal(out.textTruncated, true);
 });
 
-test("dropping the content copies keeps chats, the handle and the attachments", () => {
+test("dropping the content copies keeps chats, the handle and the attachments when that is enough", () => {
     const dto = {
-        ...formattedMessage(3000),
+        ...formattedMessage(1200),
         chats: [{ guid: "iMessage;-;+15551234567", participants: [{ address: "+15551234567" }] }],
         handle: { address: "+15551234567" },
         attachments: [{ guid: "a1", transferName: "photo.jpg" }],
@@ -185,7 +186,64 @@ test("dropping the content copies keeps chats, the handle and the attachments", 
     assert.deepEqual(out.chats, dto.chats);
     assert.deepEqual(out.handle, dto.handle);
     assert.deepEqual(out.attachments, dto.attachments);
+    assert.equal(out.text, dto.text, "the text is not cut");
     assert.ok(bytes(out) <= 2500);
+});
+
+for (const count of [10, 30]) {
+    for (const caption of ["Photos from the weekend 🌲", null]) {
+        test(`a message with ${count} photos ${caption ? "and a caption " : ""}fits by leaving out its attachment list`, () => {
+            const dto = photoMessageDto(count, caption);
+            assert.ok(bytes(dto) > 2500, `control: ${count} photos alone are over the budget (${bytes(dto)} bytes)`);
+            const out = capMessagePushPayload(dto);
+
+            assert.ok(bytes(out) <= 2500, `fits the budget (${bytes(out)} bytes)`);
+            assert.equal("attachments" in out, false, "the key is left out, never sent as an empty list");
+            assert.equal(out.text, dto["text"], "the text and caption are kept whole");
+            assert.equal(out.textTruncated, true, "the phone fetches the full message");
+            assert.equal(out.guid, dto["guid"]);
+            assert.equal(out.chatGuid, dto["chatGuid"]);
+            assert.deepEqual(out.chats, dto["chats"]);
+            assert.deepEqual(out.handle, dto["handle"]);
+            assert.equal((dto["attachments"] as unknown[]).length, count, "the input keeps its list");
+        });
+    }
+}
+
+test("an update with many photos leaves out the list and keeps its short text and edit date", () => {
+    const dto: Record<string, unknown> = { ...photoMessageDto(12, "fixed the caption"), dateEdited: 2 };
+    const out = capMessagePushPayload(dto, 2500, "drop");
+
+    assert.ok(bytes(out) <= 2500);
+    assert.equal("attachments" in out, false, "the phone keeps its stored list");
+    assert.equal(out.text, dto.text, "the edited text survives");
+    assert.equal(out.dateEdited, 2, "the edit date stays with its text");
+    assert.equal(out.textTruncated, true);
+});
+
+test("a long caption loses the attachment list first and is then shortened", () => {
+    const dto = photoMessageDto(1, "y".repeat(6000));
+    const out = capMessagePushPayload(dto);
+
+    assert.ok(bytes(out) <= 2500);
+    assert.equal("attachments" in out, false);
+    assert.ok(typeof out.text === "string" && out.text.endsWith("…"), "the notification keeps a preview");
+    // Had the list stayed, the text could only have used what was left beside it.
+    const besideList = 2500 - bytes({ ...dto, text: "", textTruncated: true });
+    assert.ok((out.text as string).length - 1 > besideList, "the space the list used goes to the preview");
+});
+
+test("an unsent message with many photos keeps its attachment list", () => {
+    const dto: Record<string, unknown> = {
+        ...photoMessageDto(12, null),
+        dateRetracted: 5,
+        messageSummaryInfo: { retractedParts: [0] }
+    };
+    const out = capMessagePushPayload(dto);
+
+    assert.deepEqual(out.attachments, dto.attachments, "the phone needs the list to show what was unsent");
+    assert.deepEqual(out.messageSummaryInfo, dto.messageSummaryInfo);
+    assert.equal(out.textTruncated, true);
 });
 
 test("handles an over-budget DTO whose text is missing / non-string without throwing", () => {

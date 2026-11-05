@@ -12,6 +12,7 @@ import {
 import { FcmProvider, type FcmFetch, type FcmResponse } from "../src/notifications/FcmProvider";
 import { parseServiceAccount, type FcmServiceAccount } from "../src/notifications/fcm/serviceAccount";
 import { decryptFcmPayload } from "../src/notifications/fcm/fcmPayloadCrypto";
+import { photoMessageDto } from "./fixtures/photoMessage";
 import { NotificationRegistry } from "../src/notifications/NotificationRegistry";
 import { buildNotificationRegistry } from "../src/notifications/buildNotificationRegistry";
 import { composeNotifications } from "../src/notifications/composeNotifications";
@@ -2788,6 +2789,100 @@ test("long new and updated message pushes stay under FCM's 4,096-byte data limit
     assert.ok(sentMessage.text.length > 0 && sentMessage.text.endsWith("…"), "the notification keeps a preview");
     assert.equal(sentMessage.textTruncated, true, "the phone fetches the full message");
     assert.equal(sentMessage.attributedBody, undefined);
+    await notifications.beginStop();
+});
+
+test("a new message with many photos stays under FCM's 4,096-byte data limit on V2 and V3", async () => {
+    const key = Buffer.alloc(32, 0x44).toString("base64url");
+    const v2Id = "40000000-0000-4000-8000-000000000004";
+    const v3Id = "50000000-0000-4000-8000-000000000005";
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+    await store.setConfig({ notifications: notificationsConfig });
+    await store.upsertDevice({
+        ...fcmDevice,
+        id: v2Id,
+        token: "v2-token",
+        pushEncryptionKey: key,
+        pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE
+    });
+    await store.upsertDevice({
+        ...fcmDevice,
+        id: v3Id,
+        token: "v3-token",
+        pushEncryptionKey: key,
+        pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3
+    });
+    const transport = fakeTransport();
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger: silent,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG",
+        readServerInstallationId: () => "10000000-0000-4000-8000-000000000001",
+        readPushDeviceAuthority: () => ({
+            managedDeviceIds: new Set([v2Id, v3Id]),
+            authorizedDeviceIds: new Set([v2Id, v3Id]),
+            authorizedPrincipalIdsByDeviceId: new Map([
+                [v2Id, "70000000-0000-4000-8000-000000000007"],
+                [v3Id, "70000000-0000-4000-8000-000000000008"]
+            ])
+        })
+    });
+    // FCM counts every key and value of the data map.
+    const dataMapBytes = (data: Record<string, string>): number =>
+        Object.entries(data).reduce(
+            (total, [name, value]) => total + Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8"),
+            0
+        );
+    // V3 frame: version, a 2-byte identity length, the identity (the AAD), a 12-byte IV, a 16-byte tag.
+    const decryptV3 = (b64: string): string => {
+        const frame = Buffer.from(b64, "base64");
+        const aadEnd = 3 + frame.readUInt16BE(1);
+        const decipher = createDecipheriv(
+            "aes-256-gcm",
+            Buffer.from(key, "base64url"),
+            frame.subarray(aadEnd, aadEnd + 12),
+            { authTagLength: 16 }
+        );
+        decipher.setAAD(frame.subarray(3, aadEnd));
+        decipher.setAuthTag(frame.subarray(aadEnd + 12, aadEnd + 28));
+        return Buffer.concat([decipher.update(frame.subarray(aadEnd + 28)), decipher.final()]).toString("utf8");
+    };
+
+    for (const [count, caption] of [
+        [10, null],
+        [30, "Photos from the weekend 🌲"]
+    ] as const) {
+        transport.calls.length = 0;
+        const dto = photoMessageDto(count, caption);
+        // Control: base64 alone makes the uncapped payload bigger than FCM accepts.
+        assert.ok((Buffer.byteLength(JSON.stringify(dto), "utf8") * 4) / 3 > 4096, `${count} photos uncapped`);
+        await notifications.pushMessage("new-message", dto);
+        const sends = fcmSends(transport);
+        assert.deepEqual(
+            sends.map(send => send.token).sort(),
+            ["v2-token", "v3-token"],
+            `${count} photos: both phones get the push`
+        );
+        for (const send of sends) {
+            const size = dataMapBytes(send.data);
+            assert.ok(size <= 4096, `${count} photos to ${send.token}: data map is ${size} bytes`);
+            const sent = JSON.parse(
+                send.data.encryptionType === FCM_PUSH_ENCRYPTION_TYPE_V3
+                    ? decryptV3(send.data.data!)
+                    : decryptFcmPayload(send.data.data!, key, "new-message")
+            );
+            assert.equal("attachments" in sent, false, `${send.token}: the list is left for the chat sync`);
+            assert.equal(sent.text, dto["text"], `${send.token}: the caption arrives whole`);
+            assert.equal(sent.textTruncated, true);
+            assert.equal(sent.guid, dto["guid"]);
+        }
+    }
     await notifications.beginStop();
 });
 

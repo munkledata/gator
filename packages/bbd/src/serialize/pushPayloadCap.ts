@@ -9,18 +9,27 @@
  *
  * Over budget, the push first drops what the phone can fetch later: the formatted copy of the
  * text (attributedBody), link previews (payloadData) and edit history (messageSummaryInfo).
- * chats[], the handle, guids, attachments and dates stay, so the phone can place the message
- * (only "drop", below, also leaves out dateEdited). The summary of an unsent message stays too:
- * the phone reads its retractedParts.
+ * chats[], the handle, guids and dates always stay, so the phone can place the message (only
+ * "drop", below, also leaves out dateEdited). The summary of an unsent message stays too: the
+ * phone reads its retractedParts.
+ *
+ * If that is not enough, the attachment list goes next. Each attachment adds about 220 bytes and
+ * the rest of a message about 1,000, so a message with 7 or more photos stayed over the budget on
+ * its own, and its push was refused. The `attachments` KEY is left out, never sent as an empty
+ * list: an empty list would say the message has no attachments. The phone adds or removes no
+ * attachment for a missing list. For a new message, the chat sync that textTruncated starts
+ * brings the full list; an update leaves the stored list as it is. An unsent message keeps its
+ * list.
  *
  * `textTruncated: true` tells the phone to fetch the full message. It runs a chat sync for a
  * new-message with textTruncated. The phone keeps its stored copy of any of those fields that an
  * update leaves out.
  *
- * The text is changed last, only when the message is still too big without those fields. A
- * new-message shortens it ("shorten"), so the notification keeps a preview. An update's text is
- * emptied, not cut ("drop"): the phone keeps its stored text when an update's text is empty, but
- * would store a cut text as the whole message. The text of an unsent message is never touched.
+ * The text is changed last, only when the message is still too big without those fields, so a
+ * photo caption survives. A new-message shortens it ("shorten"), so the notification keeps a
+ * preview. An update's text is emptied, not cut ("drop"): the phone keeps its stored text when an
+ * update's text is empty, but would store a cut text as the whole message. The text of an unsent
+ * message is never touched.
  *
  * "drop" also leaves out dateEdited. The phone clears an old formatted copy only when an edit
  * arrives with its text and a newer dateEdited, so storing the date alone would keep showing the
@@ -40,9 +49,9 @@ type CappedPushPayload<T> = T & { textTruncated?: boolean };
 
 /**
  * Return `dto` unchanged when it already fits. Otherwise return a copy without the fields the
- * phone can fetch later, marked `textTruncated: true`; if that is still too big, its text is
- * shortened ("shorten") or emptied along with its edit date ("drop"). Pure — never mutates the
- * input.
+ * phone can fetch later, marked `textTruncated: true`; if that is still too big, without its
+ * attachment list too; and if even that is too big, its text is shortened ("shorten") or emptied
+ * along with its edit date ("drop"). Pure — never mutates the input.
  */
 export function capMessagePushPayload<T extends Record<string, unknown>>(
     dto: T,
@@ -63,6 +72,9 @@ export function capMessagePushPayload<T extends Record<string, unknown>>(
     delete lean["payloadData"];
     if (!retracted) delete lean["messageSummaryInfo"];
     if (retracted || utf8Len(JSON.stringify(lean)) <= maxBytes) return lean as CappedPushPayload<T>;
+    // The key itself, not an empty list (see the header).
+    delete lean["attachments"];
+    if (utf8Len(JSON.stringify(lean)) <= maxBytes) return lean as CappedPushPayload<T>;
     if (longText === "drop") {
         lean["text"] = "";
         // The phone must never record an edit date without the edited text; it keeps its stored
