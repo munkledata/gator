@@ -14,10 +14,12 @@ type LabeledOption<Value extends string> = { label: string; value: Value };
 //     RCS listener (bbd rcs/RcsListener.ts);
 //   message-deleted: the chat.db Recently Deleted watcher (bbd serialize/messageFanout.ts);
 //   message-send-error: failed RCS sends (bbd rcs/composeRcsOutbound.ts);
+//   chat-read-status-changed: a chat read on the Mac or another Apple device (bbd
+//     data/imessage/IMessageListener.ts through serialize/messageFanout.ts);
 //   typing-indicator: Messages helper and RCS typing (bbd private-api/composeHelperEventRelay.ts);
 //   theme-/settings-backup-created/-updated/-deleted: backup saves and deletes
 //     (bbd api/operations/backupOperations.ts).
-// Group, participant, read-status and FaceTime events were removed because nothing sends them, and
+// Group, participant and FaceTime events were removed because nothing sends them, and
 // new-server because it reaches connected apps and phone push only, never webhooks. KNOWN_DEAD in
 // constants.test.ts lists every removed value. To bring one back, wire its producer in bbd first,
 // then re-add its entry here and move it to that test's live list.
@@ -41,6 +43,10 @@ export const webhookEventOptions = [
     {
         label: 'Message Send Errors',
         value: 'message-send-error'
+    },
+    {
+        label: 'Read Status Changes',
+        value: 'chat-read-status-changed'
     },
     {
         label: 'Typing Indicators',

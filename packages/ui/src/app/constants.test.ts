@@ -21,6 +21,7 @@ describe("webhookEventOptions", () => {
         "updated-message", // chat.db watcher (serialize/messageFanout.ts) and RCS listener
         "message-deleted", // Recently Deleted watcher (serialize/messageFanout.ts)
         "message-send-error", // failed RCS sends (rcs/composeRcsOutbound.ts)
+        "chat-read-status-changed", // read on another device (data/imessage/IMessageListener.ts, serialize/messageFanout.ts)
         "typing-indicator", // Messages helper and RCS typing (private-api/composeHelperEventRelay.ts)
         "theme-backup-created", // backup save (api/operations/backupOperations.ts)
         "theme-backup-updated", // backup save
@@ -45,7 +46,6 @@ describe("webhookEventOptions", () => {
         "participant-added",
         "participant-removed",
         "participant-left",
-        "chat-read-status-changed",
         // bbd relays no FaceTime helper events.
         "incoming-facetime",
         "ft-call-status-changed",
@@ -66,6 +66,10 @@ describe("webhookEventOptions", () => {
         expect(values).toContain("message-deleted"); // Recently Deleted watcher
         expect(webhookEventOptions).toContainEqual({ label: "Message Deletions", value: "message-deleted" });
         expect(values).toContain("message-send-error"); // failed RCS sends
+        expect(webhookEventOptions).toContainEqual({
+            label: "Read Status Changes",
+            value: "chat-read-status-changed"
+        }); // read on another device
         expect(values).toContain("typing-indicator"); // Messages helper and RCS typing
         expect(values).toContain("theme-backup-created"); // backup save
         expect(values).toContain("settings-backup-deleted"); // backup delete
