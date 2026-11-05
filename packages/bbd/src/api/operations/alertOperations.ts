@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
     ADMIN_ALERT_FIXTURE,
@@ -20,19 +21,53 @@ export interface AlertStore {
     markRead(ids: readonly string[]): number;
 }
 
+/** An alert's `type` is its severity; the dashboard shows these three with their own icon. */
+export type AlertSeverity = "error" | "warn" | "info";
+
+/** The store keeps only the newest alerts; the dashboard shows the newest 25 of them. */
+export const ALERT_HISTORY_MAX = 200;
+/** The same alert (same type and text) raised again within this window is skipped. */
+export const ALERT_REPEAT_WINDOW_MS = 60 * 60 * 1_000;
+
+export interface InMemoryAlertStoreOptions {
+    now?: () => number;
+    newId?: () => string;
+}
+
 /**
- * Alerts were historically process-local. This store preserves that behavior while making its
- * ownership explicit; no producer is invented here, so production starts with an empty list.
+ * Alerts are process-local: they live in memory, so a restart empties the list. The server's own
+ * monitors add them (see composeAlerts and alertMonitor); the dashboard lists, marks and clears them.
  */
 export class InMemoryAlertStore implements AlertStore {
     private readonly alerts: AdminAlert[];
+    private readonly now: () => number;
+    private readonly newId: () => string;
 
-    constructor(initial: readonly AdminAlert[] = []) {
+    constructor(initial: readonly AdminAlert[] = [], options: InMemoryAlertStoreOptions = {}) {
         this.alerts = initial.map(alert => AdminAlertSchema.parse(alert));
+        this.now = options.now ?? Date.now;
+        this.newId = options.newId ?? randomUUID;
     }
 
     list(): AdminAlert[] {
         return this.alerts.map(alert => ({ ...alert }));
+    }
+
+    /**
+     * Record a new unread alert and return a copy of it, or null when the same type and text was
+     * already recorded within the last hour (a flapping condition then adds one alert, not dozens).
+     * Only the newest ALERT_HISTORY_MAX alerts are kept.
+     */
+    add(type: AlertSeverity, value: string): AdminAlert | null {
+        const created = this.now();
+        const repeat = this.alerts.some(
+            alert => alert.type === type && alert.value === value && created - alert.created < ALERT_REPEAT_WINDOW_MS
+        );
+        if (repeat) return null;
+        const alert = AdminAlertSchema.parse({ id: this.newId(), type, value, created, isRead: false });
+        this.alerts.push(alert);
+        if (this.alerts.length > ALERT_HISTORY_MAX) this.alerts.splice(0, this.alerts.length - ALERT_HISTORY_MAX);
+        return { ...alert };
     }
 
     clear(): number {

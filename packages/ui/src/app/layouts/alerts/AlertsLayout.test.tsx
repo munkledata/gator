@@ -93,9 +93,9 @@ describe("AlertsLayout", () => {
         renderWithProviders(<AlertsLayout />);
 
         expect(screen.getByRole("status")).toHaveTextContent(
-            "This server does not currently generate server-side alert history"
+            "No alerts. The server adds one when the Messages helper stays disconnected"
         );
-        expect(screen.getByText(/Use Logs for current diagnostic details/)).toBeInTheDocument();
+        expect(screen.getByText(/restarting Gator clears them\. Use Logs for other diagnostic details/)).toBeInTheDocument();
 
         await userEvent.click(screen.getByRole("button", { name: "Manage" }));
         expect(await screen.findByRole("menuitem", { name: "Clear Alerts" })).toBeDisabled();
@@ -171,7 +171,7 @@ describe("AlertsLayout", () => {
         await waitFor(() => expect(manage).toHaveFocus());
         expect(store.getState().notificationStore.notifications).toEqual([]);
         expect(screen.queryByText("Connection recovered")).not.toBeInTheDocument();
-        expect(screen.getByRole("status")).toHaveTextContent("normally be empty");
+        expect(screen.getByRole("status")).toHaveTextContent("No alerts.");
         expect(clearAlertsRequest).toHaveBeenCalledTimes(1);
     });
 

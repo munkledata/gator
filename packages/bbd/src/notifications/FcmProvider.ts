@@ -166,6 +166,24 @@ function snapshotCredentials(creds: FcmServiceAccount): FcmServiceAccount {
 /** Marker for reviewed failure text that is safe to return to callers. */
 class SafeFcmError extends Error {}
 
+/**
+ * Google's OAuth token endpoint refused the service account itself (HTTP 400, 401 or 403): for
+ * example a deleted key, a disabled account or a clock far off. Not a push target error, so it is
+ * never a reason to prune a device.
+ */
+class FcmTokenRefusedError extends SafeFcmError {}
+
+/**
+ * Did Google refuse this server's push credentials, rather than the network or one device failing?
+ * True for a refused OAuth token request, and for a send refused with HTTP 401 or 403.
+ */
+export function isFcmCredentialRefusal(error: unknown): boolean {
+    return (
+        error instanceof FcmTokenRefusedError ||
+        (error instanceof PushHttpError && (error.status === 401 || error.status === 403))
+    );
+}
+
 function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
     if (value === undefined || !Number.isFinite(value)) return fallback;
     return Math.max(min, Math.min(max, Math.trunc(value)));
@@ -498,7 +516,11 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
                     if (!res.ok) {
                         const status = safeHttpStatus(res.status);
                         await discardOutboundResponse(res);
-                        throw new SafeFcmError(`Google OAuth token request failed; http_status=${status}`);
+                        const message = `Google OAuth token request failed; http_status=${status}`;
+                        if (res.status === 400 || res.status === 401 || res.status === 403) {
+                            throw new FcmTokenRefusedError(message);
+                        }
+                        throw new SafeFcmError(message);
                     }
                     return readBoundedResponseText(res, this.#maxResponseBytes());
                 },

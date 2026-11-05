@@ -930,6 +930,16 @@ test("with the production helper wiring, each narrow iMessage capability is on e
             runtime.imessageTypingEvents.onEvent((event, data) => {
                 typingEvents.push({ event, data });
             });
+            // Apple deregistering an iMessage address, which the backend relays to the app and the dashboard.
+            const removedAliases: string[][] = [];
+            runtime.imessageAliasEvents.onAliasesRemoved(aliases => {
+                removedAliases.push(aliases);
+            });
+            // The helper sends the account notification's whole userInfo; only the removed list is read.
+            const aliasFrame = encodeFrame({
+                event: "aliases-removed",
+                data: { __kIMAccountAliasesRemovedKey: ["+15550001111"], __kIMAccountRegistrationStatusKey: 5 }
+            });
             // The real backend's supervised order for the helper services.
             const supervisor = new Supervisor(
                 [
@@ -1015,6 +1025,10 @@ test("with the production helper wiring, each narrow iMessage capability is on e
                 helper.write(encodeFrame({ event: "typing-indicator", data: typingEvent }));
                 await waitFor(() => typingEvents.length > 0, "the helper's typing event was not delivered");
                 assert.deepEqual(typingEvents, [{ event: "typing-indicator", data: typingEvent }]);
+                helper.write(aliasFrame);
+                await waitFor(() => removedAliases.length > 0, "the helper's aliases-removed event was not delivered");
+                assert.deepEqual(removedAliases, [["+15550001111"]]);
+                assert.equal(typingEvents.length, 1, "the alias event is not a typing event");
 
                 helper.destroy();
                 helper = undefined;
@@ -1028,7 +1042,9 @@ test("with the production helper wiring, each narrow iMessage capability is on e
                     socket.on("error", reject);
                 });
                 unauthenticated.write(encodeFrame({ event: "typing-indicator", data: typingEvent }));
+                unauthenticated.write(aliasFrame);
                 await new Promise(resolve => setTimeout(resolve, 100));
+                assert.deepEqual(removedAliases, [["+15550001111"]], "nor an alias event from that socket");
                 assert.deepEqual(
                     typingEvents,
                     [{ event: "typing-indicator", data: typingEvent }],

@@ -42,6 +42,7 @@ import type { JwtSigner } from "./notifications/fcm/sign";
 import type { OutboundResolver } from "./networking/outboundRequest";
 import { buildAdminCapabilityMatrix } from "./api/capabilityMatrix";
 import { composeAuthenticatedSocketHub } from "./api/composeAuthenticatedSocketHub";
+import { composeBackendAlerts } from "./bootstrap/composeBackendAlerts";
 import { stopBackendExternalAdmission } from "./bootstrap/stopBackendExternalAdmission";
 import type { UrlPreviewProxy } from "./networking/urlPreviewProxy";
 import type { AppleScriptRunner } from "./messaging/appleScriptFallback";
@@ -470,6 +471,7 @@ async function composeAndStartBackend(
         });
         const {
             registry,
+            alerts,
             notifications,
             webhooks,
             rcsCacheRuntime,
@@ -520,6 +522,17 @@ async function composeAndStartBackend(
             imessageTypingEvents: privateApi.imessageTypingEvents
         });
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
+
+        // Dashboard alerts for silent failures (the Messages helper staying disconnected, chat.db
+        // getting no new message for a day) and for Apple deregistering an iMessage address.
+        const backendAlerts = composeBackendAlerts({
+            alerts,
+            privateApi,
+            domainBus,
+            emitToDeviceScopes,
+            notifications,
+            logger
+        });
 
         progress.part = "runtime-setup";
         // Own the dedicated loopback target, Zrok control plane, and its admin operations in their
@@ -728,6 +741,8 @@ async function composeAndStartBackend(
                 // drained before the earlier HTTP/socket and persistence-dependent services close.
                 messageFanout.drainService,
                 readPath.service,
+                // A timer over in-memory state only; it stops before everything it reads.
+                backendAlerts.monitorService,
                 ddns.service,
                 findMy.service,
                 zrok.service,

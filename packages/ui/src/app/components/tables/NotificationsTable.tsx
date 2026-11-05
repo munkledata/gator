@@ -34,6 +34,7 @@ export const NotificationsTable = ({ notifications }: { notifications: Array<Not
                 <Table.Caption>
                     Alerts record warnings, errors, and recovery information from the server.
                     Review them when troubleshooting; recurring or unresolved errors may need attention.
+                    They are kept in memory, so restarting Gator clears them.
                 </Table.Caption>
                 <Table.Thead>
                     <Table.Tr>

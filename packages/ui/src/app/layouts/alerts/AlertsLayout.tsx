@@ -97,8 +97,10 @@ export const AlertsLayout = (): React.JSX.Element => {
             >
                 {notifications.length === 0 ? (
                     <Text role='status' c='dimmed' mb='md'>
-                        This server does not currently generate server-side alert history, so this page will
-                        normally be empty. Use Logs for current diagnostic details.
+                        No alerts. The server adds one when the Messages helper stays disconnected, chat.db
+                        gets no new messages for a day, Apple deregisters an iMessage address, or Google
+                        refuses the push credentials, and again when each problem clears. Alerts are kept
+                        in memory, so restarting Gator clears them. Use Logs for other diagnostic details.
                     </Text>
                 ) : null}
                 {markReadPending ? (

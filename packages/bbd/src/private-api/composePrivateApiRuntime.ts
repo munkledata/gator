@@ -28,6 +28,7 @@ import { HelperIMessageAccountStatusReader, type IMessageAccountStatusReader } f
 import { HelperIMessageAliasChanger, type IMessageAliasChanger } from "./IMessageAliasChanger";
 import { HelperIMessageReadStateSender, type IMessageReadStateSender } from "./IMessageReadStateSender";
 import { HelperIMessageTypingSender, type IMessageTypingSender } from "./IMessageTypingSender";
+import { IMessageAliasEventSource } from "./IMessageAliasEventSource";
 import { IMessageTypingEventSource } from "./IMessageTypingEventSource";
 import { HelperIMessageEditSender, type IMessageEditSender } from "./IMessageEditSender";
 import { HelperIMessageUnsendSender, type IMessageUnsendSender } from "./IMessageUnsendSender";
@@ -168,6 +169,8 @@ export interface PrivateApiRuntimeComposition {
     imessageTypingSender: IMessageTypingSender;
     /** Only the normalized, gated typing event; not the raw availability transport. */
     imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
+    /** The helper's report that Apple deregistered iMessage addresses on this Mac. */
+    imessageAliasEvents: Pick<IMessageAliasEventSource, "onAliasesRemoved">;
     imessageAvailabilityStatus(): IMessageAvailabilityRuntimeStatus;
     supportsIMessageAccountStatus(): boolean;
     supportsIMessageAliasChange(): boolean;
@@ -667,6 +670,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     );
     const imessageTypingSender = new HelperIMessageTypingSender(availabilityTransport, artifactAvailable);
     const imessageTypingEvents = new IMessageTypingEventSource(availabilityTransport, artifactAvailable);
+    const imessageAliasEvents = new IMessageAliasEventSource(availabilityTransport, artifactAvailable);
     const newChatCreator = artifactAvailable ? new HelperIMessageNewChatCreator(availabilityTransport) : undefined;
     const stagingDirectory = options.attachmentStagingDirectory;
     // Attachment, voice, contact and location sends all need the staging folder as an exact
@@ -813,6 +817,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         faceTimeCallLeaver,
         imessageTypingSender,
         imessageTypingEvents,
+        imessageAliasEvents,
         imessageAvailabilityStatus,
         supportsIMessageAccountStatus: () => imessageAccountStatus.isConnected(),
         supportsIMessageAliasChange: () => imessageAliasChanger.isConnected(),

@@ -10,7 +10,7 @@ import { composeCloudflareDdns, type CloudflareDdnsComposition } from "../networ
 import { composeRcsCache, type RcsCacheComposition } from "../rcs/composeRcsCache";
 import { composeRcsOutbound, type RcsOutboundComposition } from "../rcs/composeRcsOutbound";
 import { RcsPhoneEpochGate } from "../rcs/RcsPhoneEpochGate";
-import { composeAlerts } from "../api/composeAlerts";
+import { composeAlerts, type AlertsComposition } from "../api/composeAlerts";
 import { composeErrorReports, type ErrorReportsComposition } from "../errors/composeErrorReports";
 import type { BackendAccessComposition } from "./composeBackendAccess";
 import type { BackendCompositionResource } from "./composeBackendCompositionGuard";
@@ -89,6 +89,8 @@ export interface BackendOperationRuntimeOptions {
 
 export interface BackendOperationRuntimeComposition {
     registry: OperationRegistry;
+    /** Process-local dashboard alerts; later compositions raise them. */
+    alerts: AlertsComposition;
     notifications: NotificationsComposition;
     webhooks: WebhookComposition;
     rcsCacheRuntime: RcsCacheComposition;
@@ -108,7 +110,7 @@ export interface BackendOperationRuntimeComposition {
 
 /**
  * Compose, in this order: the password-change listener for the authenticated socket hub, runtime
- * logging, Notifications, Webhooks, the rcs.db cache, error reports and alerts, RCS sending, DDNS,
+ * logging, alerts, Notifications, Webhooks, the rcs.db cache, error reports, RCS sending, DDNS,
  * FaceTime, the device-credential operations, the repair fence, the URL preview proxy, and finally
  * the initial operation registry.
  */
@@ -129,6 +131,10 @@ export function composeBackendOperationRuntime(
     // its next start), and every line also goes to the onRendererLog callback, if set.
     options.backendLogging.activateRuntime(options.persistAllLogs);
 
+    // The intentionally process-local dashboard alerts come before Notifications, which reports
+    // refused push credentials to them.
+    const alerts = composeAlerts({ emitToDashboard: emitToAuthed, logger: options.logger });
+
     const notifications = composeNotifications({
         configStore: options.configStore,
         configService: options.configService,
@@ -141,6 +147,7 @@ export function composeBackendOperationRuntime(
         fcmFetch: options.fcmFetch,
         fcmSign: options.fcmSign,
         readServerInstallationId: () => options.access.deviceCredentials.serverInstallationId(),
+        reportPushCredentials: refused => alerts.reportPushCredentials(refused),
         webPushTestFetch: options.webPushTestFetch,
         webPushTestResolver: options.webPushTestResolver,
         readPushDeviceAuthority: scopes => options.access.deviceCredentials.pushDeviceAuthority(scopes)
@@ -163,14 +170,13 @@ export function composeBackendOperationRuntime(
         close: rcsCacheRuntime.close
     });
 
-    // Categorized error-report diagnostics, then the intentionally process-local alerts.
+    // Categorized error-report diagnostics.
     const errorReports = composeErrorReports({
         directory: path.join(options.userDataDirectory, "error-reports"),
         logBuffer: options.logBuffer,
         fileLogSink: options.fileLogSink,
         isIngestionEnabled: () => Boolean(options.configStore.getConfig().errorLogIngestionEnabled)
     });
-    const alerts = composeAlerts();
 
     // Keep this as a live gate: stored opt-in is re-read for every read/send/runtime decision.
     const rcsEnabled = (): boolean => Boolean(options.configStore.getConfig().rcsEnabled);
@@ -362,6 +368,7 @@ export function composeBackendOperationRuntime(
 
     return {
         registry,
+        alerts,
         notifications,
         webhooks,
         rcsCacheRuntime,

@@ -2886,6 +2886,122 @@ test("a new message with many photos stays under FCM's 4,096-byte data limit on 
     await notifications.beginStop();
 });
 
+test("push results tell the alerts when Google refuses or accepts the FCM credentials", async () => {
+    const json = (status: number, body: unknown): FcmResponse => ({
+        ok: status < 400,
+        status,
+        text: async () => JSON.stringify(body),
+        json: async () => body
+    });
+    // Each case: the token endpoint's answer, then one send answer per device token.
+    const reportsFor = async (
+        token: number | "network",
+        sends: Record<string, number>
+    ): Promise<boolean[]> => {
+        const store = new InMemoryConfigStore();
+        const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+        await store.setConfig({ notifications: notificationsConfig });
+        for (const deviceToken of Object.keys(sends)) {
+            await store.upsertDevice({ ...fcmDevice, id: `device-${deviceToken}`, token: deviceToken });
+        }
+        const fetch: FcmFetch = async (url, init) => {
+            if (url.includes("oauth2.googleapis.com/token")) {
+                if (token === "network") throw new Error("planted network failure");
+                return json(token, token < 400 ? { access_token: "access", expires_in: 3600 } : { error: "invalid_grant" });
+            }
+            const sentTo = (JSON.parse(init.body) as { message: { token: string } }).message.token;
+            return json(sends[sentTo] ?? 500, {});
+        };
+        const reports: boolean[] = [];
+        const notifications = composeNotifications({
+            configStore: store,
+            configService: {} as ConfigService,
+            initialConfig: notificationsConfig,
+            redirectUri: "http://127.0.0.1/oauth/callback",
+            emitToAuthed: () => {},
+            logger: silent,
+            fcmFetch: fetch,
+            fcmSign: () => "SIG",
+            reportPushCredentials: refused => void reports.push(refused)
+        });
+        await notifications.pushMessage("new-message", { guid: "credential-check", text: "hello" });
+        await notifications.beginStop();
+        return reports;
+    };
+
+    assert.deepEqual(await reportsFor(200, { "phone-a": 200 }), [false], "a delivery proves the credentials");
+    assert.deepEqual(await reportsFor(400, { "phone-a": 200 }), [true], "the token request was refused (invalid_grant)");
+    assert.deepEqual(await reportsFor(403, { "phone-a": 200 }), [true], "the token request was forbidden");
+    assert.deepEqual(await reportsFor(200, { "phone-a": 401, "phone-b": 403 }), [true], "every send was refused");
+    assert.deepEqual(
+        await reportsFor(200, { "phone-a": 403, "phone-b": 200 }),
+        [false],
+        "one device's 403 is that device's problem"
+    );
+    assert.deepEqual(await reportsFor("network", { "phone-a": 200 }), [], "no network says nothing about credentials");
+    assert.deepEqual(await reportsFor(200, { "phone-a": 404 }), [], "a dead token says nothing about credentials");
+});
+
+test("an iMessage address deregistration is a high-priority V3 push that lives 6 hours", async () => {
+    const key = Buffer.alloc(32, 0x44).toString("base64url");
+    const deviceId = "60000000-0000-4000-8000-000000000006";
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+    await store.setConfig({ notifications: notificationsConfig });
+    await store.upsertDevice({
+        ...fcmDevice,
+        id: deviceId,
+        token: "v3-token",
+        pushEncryptionKey: key,
+        pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3
+    });
+    const transport = fakeTransport();
+    const scopes: string[][] = [];
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger: silent,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG",
+        now: () => 1_000_000,
+        readServerInstallationId: () => "10000000-0000-4000-8000-000000000001",
+        readPushDeviceAuthority: requiredScopes => {
+            scopes.push([...requiredScopes]);
+            return {
+                managedDeviceIds: new Set([deviceId]),
+                authorizedDeviceIds: new Set([deviceId]),
+                authorizedPrincipalIdsByDeviceId: new Map([[deviceId, "70000000-0000-4000-8000-000000000009"]])
+            };
+        }
+    });
+    await notifications.pushAliasesRemoved(["+15551234567"]);
+    const [sent] = fcmSends(transport);
+    assert.ok(sent, "the phone got the push");
+    const body = JSON.parse(transport.calls.find(call => call.url.includes(":send"))!.body) as {
+        message: { android: { priority: string } };
+    };
+    assert.equal(body.message.android.priority, "high");
+    assert.equal(sent.data.type, "imessage-aliases-removed");
+    assert.deepEqual(scopes, [["server:read", "push:self"]], "the account-health scope, like the RCS bridge alert");
+    const frame = Buffer.from(sent.data.data!, "base64");
+    const aadEnd = 3 + frame.readUInt16BE(1);
+    const identity = decodeFcmPushEnvelopeIdentityV3(frame.subarray(3, aadEnd));
+    assert.equal(identity.eventType, "imessage-aliases-removed");
+    assert.equal(identity.expiresAt - identity.issuedAt, 6 * 60 * 60 * 1_000, "the app drops it after 6 hours anyway");
+    assert.equal(identity.messageId, undefined);
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64url"), frame.subarray(aadEnd, aadEnd + 12), {
+        authTagLength: 16
+    });
+    decipher.setAAD(frame.subarray(3, aadEnd));
+    decipher.setAuthTag(frame.subarray(aadEnd + 12, aadEnd + 28));
+    const plaintext = Buffer.concat([decipher.update(frame.subarray(aadEnd + 28)), decipher.final()]).toString("utf8");
+    assert.deepEqual(JSON.parse(plaintext), { aliases: ["+15551234567"] });
+    await notifications.beginStop();
+});
+
 test("buildNotificationRegistry: FCM is the default and is registered", () => {
     const config = NotificationsConfigSchema.parse({});
     assert.equal(config.defaultProvider, "fcm");

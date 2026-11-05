@@ -24,8 +24,8 @@ import type { OutboundResolver } from "../networking/outboundRequest";
 import type { MessageFanoutEvent } from "../serialize/messageFanout";
 import { capMessagePushPayload } from "../serialize/pushPayloadCap";
 import { buildNotificationRegistry } from "./buildNotificationRegistry";
-import type { FcmFetch } from "./FcmProvider";
-import type { NotificationRegistry } from "./NotificationRegistry";
+import { isFcmCredentialRefusal, type FcmFetch } from "./FcmProvider";
+import type { DeliveryResult, NotificationRegistry } from "./NotificationRegistry";
 import type { NotificationPayload } from "./types";
 import { FirebaseSetupService } from "./fcm/FirebaseSetupService";
 import {
@@ -56,7 +56,9 @@ const FCM_V3_EVENT_TTL_MS = {
     // names its read-through message and a current app marks read only up to it.
     "chat-read-status-changed": 2 * 60 * 1_000,
     "test-notification": 5 * 60 * 1_000,
-    "rcs-bridge-down": 60 * 60 * 1_000
+    "rcs-bridge-down": 60 * 60 * 1_000,
+    // Apple deregistered an iMessage address. The app drops this event once it is 6 hours old.
+    "imessage-aliases-removed": 6 * 60 * 60 * 1_000
 } as const;
 type FcmV3EventType = keyof typeof FCM_V3_EVENT_TTL_MS;
 
@@ -99,6 +101,12 @@ export interface NotificationsCompositionOptions {
     randomUuid?: () => string;
     webPushTestFetch?: TestOnlyWebPushFetch;
     webPushTestResolver?: OutboundResolver;
+    /**
+     * Told after each push what Google said about the FCM credentials: true when it refused them on
+     * every FCM device it answered for, false when any FCM delivery got through. Network failures
+     * and dead device tokens report nothing.
+     */
+    reportPushCredentials?: (refused: boolean) => void;
     /** Bulk scoped authority; a read failure suppresses the complete fanout rather than leaking. */
     readPushDeviceAuthority?: (requiredScopes: readonly DeviceCredentialScope[]) => {
         managedDeviceIds: ReadonlySet<string>;
@@ -120,6 +128,8 @@ export interface NotificationsComposition {
         providerEpoch: string | null;
     }) => Promise<void>;
     pushNewServer: (url: string) => Promise<void>;
+    /** Apple deregistered these iMessage addresses on this Mac: a high-priority notice for the phones. */
+    pushAliasesRemoved: (aliases: readonly string[]) => Promise<void>;
     beginStop: () => Promise<void>;
     services: {
         warmup: Service;
@@ -683,6 +693,26 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         health: () => classifyWebPushTransportHealth(options.configStore, webPushTransport)
     };
 
+    // Tell the alerts what Google said about the FCM credentials. Any FCM delivery proves them; a
+    // refusal counts only when no FCM device got the push (one device's 403 is that device's problem).
+    const reportPushCredentials = (results: readonly DeliveryResult[]): void => {
+        const report = options.reportPushCredentials;
+        if (!report) return;
+        let delivered = false;
+        let refused = false;
+        for (const { device, result } of results) {
+            if (device.provider !== "fcm") continue;
+            if (result.ok) delivered = true;
+            else if (isFcmCredentialRefusal(result.error)) refused = true;
+        }
+        try {
+            if (delivered) report(false);
+            else if (refused) report(true);
+        } catch (error) {
+            options.logger.warn(`push: credential alert failed; ${formatSafeErrorMetadata(error)}`);
+        }
+    };
+
     const testPush = async (): Promise<TestPushResult> => {
         const liveNotifications = options.configStore.getConfig().notifications;
         const configured =
@@ -704,6 +734,7 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             priority: "high",
             fcmV3Identity: fcmV3IdentityForEvent("test-notification", data, now, randomUuid)
         });
+        reportPushCredentials(results);
         const sent = results.filter(result => result.result.ok).length;
         const failed = results.length - sent;
         return {
@@ -739,6 +770,7 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             priority,
             fcmV3Identity: fcmV3IdentityForEvent(type, data, now, randomUuid)
         });
+        reportPushCredentials(results);
         const failed = results.filter(result => !result.result.ok).length;
         if (failed > 0) {
             options.logger.warn(
@@ -763,12 +795,34 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             reason: info.alertType,
             providerEpoch: info.providerEpoch
         };
-        await registry.dispatch(devices, {
+        const results = await registry.dispatch(devices, {
             type: "rcs-bridge-down",
             data,
             priority: "high",
             fcmV3Identity: fcmV3IdentityForEvent("rcs-bridge-down", data, now, randomUuid)
         });
+        reportPushCredentials(results);
+    };
+
+    const pushAliasesRemoved = async (aliases: readonly string[]): Promise<void> => {
+        const devices = await listAuthorizedDevices(["server:read"]);
+        if (devices.length === 0) return;
+        const data = { aliases: [...aliases] };
+        const results = await registry.dispatch(devices, {
+            type: "imessage-aliases-removed",
+            data,
+            priority: "high",
+            fcmV3Identity: fcmV3IdentityForEvent("imessage-aliases-removed", data, now, randomUuid)
+        });
+        reportPushCredentials(results);
+        const failed = results.filter(result => !result.result.ok).length;
+        if (failed > 0) {
+            options.logger.warn(
+                `backend: push fanout incomplete; event=imessage-aliases-removed; ` +
+                    `failedCount=${retainedNotificationLogCount(failed)}; ` +
+                    `totalCount=${retainedNotificationLogCount(results.length)}`
+            );
+        }
     };
 
     const pushNewServer = async (url: string): Promise<void> => {
@@ -780,11 +834,12 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         );
         if (devices.length === 0) return;
         const data = { server_address: url };
-        await registry.dispatch(devices, {
+        const results = await registry.dispatch(devices, {
             type: "new-server",
             data,
             priority: "high"
         });
+        reportPushCredentials(results);
     };
 
     return {
@@ -795,6 +850,7 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         pushMessage,
         pushBridgeAlert,
         pushNewServer,
+        pushAliasesRemoved,
         beginStop,
         services: {
             warmup: warmupService,
