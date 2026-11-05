@@ -211,7 +211,8 @@ Primary records: [Engine.IO protocol confusion advisory](https://github.com/sock
 [fast-uri malformed IPv6 advisory](https://github.com/fastify/fast-uri/security/advisories/GHSA-hrr3-gc8f-f4qj),
 [fast-uri validation advisory](https://github.com/fastify/fast-uri/security/advisories/GHSA-jvvf-x445-j334),
 and [Electron 42.11.10](https://releases.electronjs.org/release/v42.11.10).
-(The move to Fastify 5.12.7 was made on 2026-10-23; see "Fastify 5.12.7" below.)
+(The move to Fastify 5.12.7 was made on 2026-10-23; see "Fastify 5.12.7" below. Fastify 5.12.8 and
+`@fastify/multipart` 10.1.7 followed on 2026-11-05; see the section of that name.)
 
 The QR replacement uses the [maintainer's documented byte-mode API](https://qr.davidje13.com/docs/)
 and pins the reviewed npm tarball integrity in the lockfile. It has no lifecycle scripts or runtime
@@ -375,6 +376,17 @@ The same eMudhra incident is GO-2026-6809 for the Go binaries (see "Go 1.26.10" 
 app-shim backport rewrote the native dialog and window code without changing ordinary windows, so the
 first deploy's check opens one native confirmation sheet and the folder picker. The framework gains
 one helper, `app_shim_loader`, which the packager signs without entitlements.
+
+### Fastify 5.12.8 and @fastify/multipart 10.1.7 (2026-11-05)
+
+Both were published on 2026-11-02 with denial-of-service fixes:
+[GHSA-3qgw-9275-xf8w](https://github.com/fastify/fastify/security/advisories/GHSA-3qgw-9275-xf8w)
+(Fastify: an uncaught exception on `handlerTimeout` with streams; the daemon never sets
+`handlerTimeout`, so it was not reachable here) and
+[GHSA-5849-5m6q-9632](https://github.com/fastify/fastify-multipart/security/advisories/GHSA-5849-5m6q-9632)
+(`@fastify/multipart`: a malformed upload could hang the server; reachable on the authenticated
+attachment upload routes). Gator pins **5.12.8 exact** and **10.1.7 exact**. `npm audit` still
+reported zero runtime findings at the time, because the registry's advisory data lags GitHub by days.
 
 ### Fastify 5.12.7 (2026-10-23)
 
