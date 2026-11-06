@@ -1,5 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs";
+import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import type DatabaseType from "better-sqlite3";
@@ -10,21 +9,16 @@ import { hasRecoverableMessageIdentity, introspectSchema, type IMessageSchema } 
 import { serializeChat } from "../serialize/chatSerializer";
 import { serializeMessage } from "../serialize/messageSerializer";
 import {
-    assertHandleMatchesPath,
-    assertOwnedPath,
-    assertPinnedDirectory,
-    assertSingleLinkFile,
-    identityOf,
+    ensureRealDirectory,
+    handleReader,
+    hashExactly,
     isMissing,
-    noFollowFlags,
-    openPinnedDirectory,
+    openForRead,
+    withFile,
+    writeComplete,
     writeFileAtomically,
     WriteOutcomeUnknownError,
-    type AtomicWriteErrors,
-    type FileHandle,
-    type OpenDirectoryErrors,
-    type PathIdentity,
-    type PinnedDirectory
+    type FileHandle
 } from "./destinationFs";
 import type { BackupManifest, ChatExportState } from "./manifest";
 
@@ -37,32 +31,9 @@ const MESSAGE_PAGE = 500;
 const EXPORT_SAVE_ERROR = "Conversation export could not be safely saved.";
 const EXPORT_OUTCOME_UNKNOWN_ERROR = "Conversation export save outcome could not be confirmed.";
 const INVALID_CHAT_STATE_ROW_ERROR = "Conversation export chat state is invalid.";
+const CONVERSATIONS_DIRECTORY_ERROR = "Conversation destination is not a real directory.";
+const CONVERSATION_FILE_ERROR = "Conversation file is not a regular file.";
 const VISIBLE_MESSAGE_ROW_IDS_DIGEST_DOMAIN = Buffer.from("gator-visible-message-rowids-v1\0", "utf8");
-
-/** The conversation files' wording for the shared checks in destinationFs.ts. */
-const CONVERSATION_FILE_ERRORS: AtomicWriteErrors = {
-    notSingleLinkFile: "Conversation file is not a regular single-link file.",
-    handleAndPathDiffer: "Conversation stage changed identity.",
-    ownedFileChanged: "Conversation file changed identity.",
-    targetChanged: "Conversation final changed identity.",
-    writeMadeNoProgress: "Conversation write did not make valid progress.",
-    stageNotEmpty: "Conversation stage was not empty."
-};
-
-/**
- * The conversation export's wording for its two pinned folders, the backup root and
- * conversations/, both when it opens them and when it checks them again.
- */
-const CONVERSATION_DIRECTORY_ERRORS: OpenDirectoryErrors = {
-    notDirectory: "Conversation destination is not a real directory.",
-    moved: "Conversation destination directory changed identity.",
-    changed: "Conversation destination directory changed identity."
-};
-
-interface ConversationDestination {
-    root: PinnedDirectory;
-    conversations: PinnedDirectory;
-}
 
 function admitChatStateRow(value: unknown): { maxMessageDate: number; messageCount: number } {
     try {
@@ -118,13 +89,13 @@ export class ConversationExporter {
         manifest: BackupManifest,
         opts: { nowMs?: number } = {}
     ): Promise<ExportResult> {
-        let destination: ConversationDestination | undefined;
+        // Chat states are applied to the manifest only once every conversation is saved, so a
+        // failed export advances none of them.
         const pendingStates = new Map<string, ChatExportState>();
         let exported = 0;
         let skipped = 0;
-        let primaryError: unknown;
         try {
-            destination = await openConversationDestination(backupRoot);
+            const conversations = await conversationsPath(backupRoot);
             for (const chatRow of this.#allChats()) {
                 const guid = typeof chatRow["guid"] === "string" ? (chatRow["guid"] as string) : null;
                 if (!guid) continue;
@@ -136,15 +107,13 @@ export class ConversationExporter {
                     : Object.hasOwn(manifest.chats, guid)
                       ? manifest.chats[guid]
                       : undefined;
-                const targetPath = path.join(destination.conversations.canonicalPath, prepared.fileName);
                 if (
                     known &&
                     known.contentSha256 === prepared.state.contentSha256 &&
                     typeof known.payloadSha256 === "string" &&
                     typeof known.payloadBytes === "number" &&
                     (await hasVerifiedConversationFile(
-                        destination,
-                        targetPath,
+                        path.join(conversations, prepared.fileName),
                         known.payloadSha256,
                         known.payloadBytes
                     ))
@@ -153,23 +122,12 @@ export class ConversationExporter {
                     continue;
                 }
 
-                await commitConversationFile(destination, prepared.fileName, prepared.payload);
+                await writeFileAtomically(conversations, prepared.fileName, stage =>
+                    writeComplete(stage, prepared.payload)
+                );
                 pendingStates.set(guid, prepared.state);
                 exported++;
             }
-        } catch (error) {
-            primaryError = error;
-        }
-
-        if (destination) {
-            try {
-                await closeConversationDestination(destination);
-            } catch (error) {
-                primaryError ??= error;
-            }
-        }
-        if (primaryError !== undefined) throw publicExportError(primaryError);
-        try {
             for (const [guid, state] of pendingStates) {
                 Object.defineProperty(manifest.chats, guid, {
                     configurable: true,
@@ -297,171 +255,40 @@ export class ConversationExporter {
     }
 }
 
-async function openConversationDestination(backupRoot: string): Promise<ConversationDestination> {
-    const requestedRoot = path.resolve(backupRoot);
-    // The backup root is created when missing, and it may be reached through a symbolic link or an
-    // alias such as /var -> /private/var. missingIsNull is false, so this never returns null.
-    const root = (await openPinnedDirectory(
-        requestedRoot,
-        { create: true, missingIsNull: false, allowAlias: true },
-        CONVERSATION_DIRECTORY_ERRORS
-    ))!;
-    let conversations: PinnedDirectory | undefined;
-    try {
-        await assertPinnedDirectory(root, CONVERSATION_DIRECTORY_ERRORS);
-        const conversationsPath = path.join(root.canonicalPath, "conversations");
-        let createdConversations = false;
-        try {
-            await fsp.mkdir(conversationsPath);
-            createdConversations = true;
-        } catch (error) {
-            if (!isAlreadyExists(error)) throw error;
-        }
-        await assertPinnedDirectory(root, CONVERSATION_DIRECTORY_ERRORS);
-        // conversations/ was made just above if it was missing. It must be a real folder directly
-        // inside the pinned root: not a symbolic link, and its path already its real path. As above,
-        // this never returns null.
-        conversations = (await openPinnedDirectory(
-            conversationsPath,
-            {
-                create: false,
-                missingIsNull: false,
-                allowAlias: false,
-                notRealPathError: "Conversation destination directory is not a real direct child."
-            },
-            CONVERSATION_DIRECTORY_ERRORS
-        ))!;
-        if (path.dirname(conversations.canonicalPath) !== root.canonicalPath) {
-            throw new Error("Conversation destination is outside the backup root.");
-        }
-        const destination = { root, conversations };
-        await assertConversationDestination(destination);
-        if (createdConversations) {
-            await root.handle.sync();
-            await assertConversationDestination(destination);
-        }
-        return destination;
-    } catch (error) {
-        if (conversations) await conversations.handle.close().catch(() => undefined);
-        await root.handle.close().catch(() => undefined);
-        throw error;
-    }
+/**
+ * The real path of `<backupRoot>/conversations`, both created when missing. The configured root may
+ * pass through links or aliases such as /var -> /private/var; conversations/ itself must be a real
+ * folder, so a link planted there cannot send the export elsewhere.
+ */
+async function conversationsPath(backupRoot: string): Promise<string> {
+    await fsp.mkdir(backupRoot, { recursive: true });
+    const conversations = path.join(await fsp.realpath(backupRoot), "conversations");
+    await ensureRealDirectory(conversations, CONVERSATIONS_DIRECTORY_ERROR);
+    return conversations;
 }
 
-async function closeConversationDestination(destination: ConversationDestination): Promise<void> {
-    let closeError: unknown;
-    try {
-        await destination.conversations.handle.close();
-    } catch (error) {
-        closeError ??= error;
-    }
-    try {
-        await destination.root.handle.close();
-    } catch (error) {
-        closeError ??= error;
-    }
-    if (closeError !== undefined) throw closeError;
-}
-
-async function assertConversationDestination(destination: ConversationDestination): Promise<void> {
-    await assertPinnedDirectory(destination.root, CONVERSATION_DIRECTORY_ERRORS);
-    await assertPinnedDirectory(destination.conversations, CONVERSATION_DIRECTORY_ERRORS);
-    if (path.dirname(destination.conversations.canonicalPath) !== destination.root.canonicalPath) {
-        throw new Error("Conversation destination left the backup root.");
-    }
-    await assertPinnedDirectory(destination.root, CONVERSATION_DIRECTORY_ERRORS);
-}
-
+/**
+ * True when the saved conversation file still has exactly the recorded size and digest. A missing
+ * file is false (it is exported again); anything other than a regular file fails the run.
+ */
 async function hasVerifiedConversationFile(
-    destination: ConversationDestination,
     targetPath: string,
     expectedDigest: string,
     expectedBytes: number
 ): Promise<boolean> {
-    await assertConversationDestination(destination);
-
     let handle: FileHandle;
     try {
-        handle = await fsp.open(targetPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
+        handle = await openForRead(targetPath);
     } catch (error) {
-        if (isMissing(error)) {
-            await assertConversationDestination(destination);
-            return false;
-        }
+        if (isMissing(error)) return false;
         throw error;
     }
-
-    let expectedIdentity: PathIdentity | undefined;
-    let expectedSize: bigint | undefined;
-    let contentMatches = false;
-    let primaryError: unknown;
-    try {
-        const openedStats = await handle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, CONVERSATION_FILE_ERRORS);
-        expectedIdentity = identityOf(openedStats);
-        expectedSize = openedStats.size;
-        await assertHandleMatchesPath(targetPath, handle, expectedIdentity, expectedSize, CONVERSATION_FILE_ERRORS);
-        if (expectedSize === BigInt(expectedBytes)) {
-            // Bound the read by the known payload size and use the held no-follow descriptor.
-            const digest = createHash("sha256");
-            const chunk = Buffer.allocUnsafe(64 * 1024);
-            let offset = 0;
-            while (offset < expectedBytes) {
-                const { bytesRead } = await handle.read(
-                    chunk,
-                    0,
-                    Math.min(chunk.length, expectedBytes - offset),
-                    offset
-                );
-                if (bytesRead === 0) break;
-                digest.update(chunk.subarray(0, bytesRead));
-                offset += bytesRead;
-            }
-            contentMatches = offset === expectedBytes && digest.digest("hex") === expectedDigest;
-        }
-        await assertConversationDestination(destination);
-        await assertHandleMatchesPath(targetPath, handle, expectedIdentity, expectedSize, CONVERSATION_FILE_ERRORS);
-    } catch (error) {
-        primaryError = error;
-    }
-
-    try {
-        await handle.close();
-    } catch (error) {
-        primaryError ??= error;
-    }
-    if (primaryError !== undefined) throw primaryError;
-    if (!expectedIdentity || expectedSize === undefined) {
-        throw new Error("Conversation export identity was not established.");
-    }
-
-    await assertOwnedPath(targetPath, expectedIdentity, expectedSize, CONVERSATION_FILE_ERRORS);
-    await assertConversationDestination(destination);
-    return contentMatches;
-}
-
-/**
- * Save one conversation file in conversations/. The conversation export makes the shared writer's
- * extra checks (extraChecks: true); the manifest writer does not.
- */
-async function commitConversationFile(
-    destination: ConversationDestination,
-    fileName: string,
-    payload: Buffer
-): Promise<void> {
-    await writeFileAtomically({
-        directory: destination.conversations,
-        assertDirectories: () => assertConversationDestination(destination),
-        targetName: fileName,
-        stageName: `.${fileName}.${process.pid}.${randomUUID()}.partial`,
-        bytes: payload,
-        errors: CONVERSATION_FILE_ERRORS,
-        extraChecks: true
+    return withFile(handle, async file => {
+        const stats = await file.stat({ bigint: true });
+        if (!stats.isFile()) throw new Error(CONVERSATION_FILE_ERROR);
+        if (stats.size !== BigInt(expectedBytes)) return false;
+        return (await hashExactly(handleReader(file), expectedBytes)) === expectedDigest;
     });
-}
-
-function isAlreadyExists(error: unknown): boolean {
-    return (error as NodeJS.ErrnoException).code === "EEXIST";
 }
 
 function publicExportError(error: unknown): Error {

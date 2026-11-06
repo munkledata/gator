@@ -1,30 +1,18 @@
 import { randomBytes } from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { TextDecoder } from "node:util";
 import { withSafeErrorCode } from "../core/safeError";
 import {
-    assertHandleMatchesPath,
-    assertOwnedPath,
-    assertPinnedDirectory,
-    assertSingleLinkFile,
-    identityAfterWrite,
-    identityForCleanup,
-    identityOf,
     isMissing,
-    noFollowFlags,
-    openPinnedDirectory,
-    removeIfOwned,
-    sameIdentity,
+    openForRead,
+    openNewFile,
+    removeQuietly,
+    withFile,
     writeComplete,
     writeFileAtomically,
     WriteOutcomeUnknownError,
-    type AtomicWriteErrors,
-    type DirectoryCheckErrors,
-    type FileHandle,
-    type OpenDirectoryErrors,
-    type PathIdentity
+    type FileHandle
 } from "./destinationFs";
 
 /**
@@ -35,9 +23,9 @@ import {
  *  - per-attachment copy state (guid -> relative path + size + source digest) for incremental copying;
  *  - per-chat export state (guid -> max message date + count) for skip-unchanged exports.
  *
- * A missing or bounded, ordinary corrupt manifest degrades to "empty" — all
- * copies/exports are idempotent overwrites, so the worst case is redundant work. Unsafe
- * filesystem objects and unverifiable I/O fail closed instead of being treated as absence.
+ * A missing or bounded, ordinary corrupt manifest degrades to "empty" — all copies/exports are
+ * idempotent overwrites, so the worst case is redundant work. A manifest that is not a regular
+ * file, or that cannot be read, fails the run instead of being treated as absence.
  */
 
 export interface ChatExportState {
@@ -77,23 +65,10 @@ export interface BackupInfoSummary {
     bytesCopied: number;
 }
 
-export interface ManifestSaveHooks {
-    /** Narrow seam for deterministic pre-rename root-identity tests. */
-    beforeRename?: (paths: ManifestSavePaths) => void | Promise<void>;
-}
-
-export interface ManifestSavePaths {
-    canonicalRoot: string;
-    temporaryPath: string;
-    targetPath: string;
-}
-
 export const MANIFEST_NAME = "attachments-manifest.json";
 export const BACKUP_INFO_NAME = "backup-info.json";
 export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 
-const READ_CHUNK_BYTES = 64 * 1024;
-const MANIFEST_FILE_MODE = 0o600;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const LOAD_ERROR = "Backup manifest could not be safely read.";
 const SAVE_ERROR = "Backup manifest could not be safely saved.";
@@ -104,324 +79,118 @@ const BACKUP_DESTINATION_PROBE_ERROR = "Backup destination could not be safely t
 const BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR = "Backup destination test outcome could not be confirmed.";
 const BACKUP_DESTINATION_PROBE_BYTES = Buffer.from("gator-backup-destination-probe", "utf8");
 
-/**
- * The manifest, backup-info and probe files' wording for the shared checks in destinationFs.ts.
- * Only writeFileAtomically uses stageNotEmpty; the probe has its own text for that check.
- */
-const MANIFEST_FILE_ERRORS: AtomicWriteErrors = {
-    notSingleLinkFile: "Manifest is not a regular single-link file.",
-    handleAndPathDiffer: "Manifest temporary file changed identity.",
-    ownedFileChanged: "Manifest file changed identity.",
-    targetChanged: "Manifest target changed identity.",
-    writeMadeNoProgress: "Manifest write did not make valid progress.",
-    stageNotEmpty: "Temporary manifest was not empty."
-};
-
-/** The manifest, backup-info and probe writers' wording when they open the backup root. */
-const BACKUP_ROOT_OPEN_ERRORS: OpenDirectoryErrors = {
-    notDirectory: "Backup root is not stable.",
-    moved: "Backup root is not stable.",
-    changed: "Backup root changed identity."
-};
-
-/** Their wording when they check the open backup root again. */
-const BACKUP_ROOT_ERRORS: DirectoryCheckErrors = {
-    notDirectory: "Backup root changed identity.",
-    changed: "Backup root changed identity."
-};
-
-class ProbeOutcomeUnknownError extends Error {}
-
 export function emptyManifest(): BackupManifest {
     return { version: 1, chats: {}, attachments: {} };
 }
 
 export async function loadManifest(backupRoot: string): Promise<BackupManifest> {
     try {
-        const bytes = await readManifestSnapshot(backupRoot);
-        if (bytes === null) return emptyManifest();
-        return parseManifest(bytes);
+        const bytes = await readManifestBytes(backupRoot);
+        return bytes === null ? emptyManifest() : parseManifest(bytes);
     } catch (error) {
         throw withSafeErrorCode(new Error(LOAD_ERROR), error);
     }
 }
 
-/**
- * Persist one bounded descriptor-backed snapshot, then atomically replace the final name.
- * A successful rename is followed by a directory sync so success also means the directory
- * entry was durably requested. If that final sync fails, the visible outcome is unknown.
- */
-export async function saveManifest(
-    backupRoot: string,
-    manifest: BackupManifest,
-    hooks: ManifestSaveHooks = {}
-): Promise<void> {
+/** Save the manifest through a partial file and a rename (destinationFs.ts), inside the backup root. */
+export async function saveManifest(backupRoot: string, manifest: BackupManifest): Promise<void> {
     try {
         const serialized = JSON.stringify(manifest);
         if (typeof serialized !== "string") throw new Error("Manifest serialization failed.");
         const bytes = Buffer.from(serialized, "utf8");
         if (bytes.byteLength > MAX_MANIFEST_BYTES) throw new Error("Manifest exceeds its size limit.");
-        await writeDestinationSnapshot(backupRoot, MANIFEST_NAME, bytes, hooks);
+        await saveInBackupRoot(backupRoot, MANIFEST_NAME, bytes);
     } catch (error) {
-        if (error instanceof WriteOutcomeUnknownError) {
-            throw withSafeErrorCode(new Error(SAVE_OUTCOME_UNKNOWN_ERROR), error);
-        }
-        throw withSafeErrorCode(new Error(SAVE_ERROR), error);
+        throw publicSaveError(error, SAVE_ERROR, SAVE_OUTCOME_UNKNOWN_ERROR);
     }
 }
 
-/** Persist the fixed eight-field human-readable backup summary beside the manifest. */
-export async function saveBackupInfo(
-    backupRoot: string,
-    summary: BackupInfoSummary,
-    hooks: ManifestSaveHooks = {}
-): Promise<void> {
+/** Save the fixed eight-field human-readable backup summary beside the manifest. */
+export async function saveBackupInfo(backupRoot: string, summary: BackupInfoSummary): Promise<void> {
     try {
         const serialized = JSON.stringify(summary, null, 2);
         if (typeof serialized !== "string") throw new Error("Backup information serialization failed.");
-        await writeDestinationSnapshot(backupRoot, BACKUP_INFO_NAME, Buffer.from(serialized, "utf8"), hooks);
+        await saveInBackupRoot(backupRoot, BACKUP_INFO_NAME, Buffer.from(serialized, "utf8"));
     } catch (error) {
-        if (error instanceof WriteOutcomeUnknownError) {
-            throw withSafeErrorCode(new Error(BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR), error);
-        }
-        throw withSafeErrorCode(new Error(BACKUP_INFO_SAVE_ERROR), error);
+        throw publicSaveError(error, BACKUP_INFO_SAVE_ERROR, BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR);
     }
 }
 
 /**
- * Prove that the backup root supports the descriptor operations used by real backup writes without
- * opening or replacing the legacy predictable probe name. The random probe is removed before this
- * resolves; any ambiguity after removal starts is reported separately from a pre-removal failure.
+ * Prove that the backup root takes the writes a real backup makes: create a random probe file,
+ * write it, fsync it and remove it again. A failure to remove it is reported separately, because
+ * the probe may then still be there.
  */
 export async function probeBackupDestination(backupRoot: string): Promise<void> {
-    try {
-        await writeBackupDestinationProbe(backupRoot);
-    } catch (error) {
-        if (error instanceof ProbeOutcomeUnknownError) {
-            throw withSafeErrorCode(new Error(BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR), error);
-        }
-        throw withSafeErrorCode(new Error(BACKUP_DESTINATION_PROBE_ERROR), error);
-    }
-}
-
-async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> {
-    // A missing backup root means there is no manifest yet. The root may be reached through a
-    // symbolic link or an alias such as /var -> /private/var.
-    const root = await openPinnedDirectory(
-        backupRoot,
-        { create: false, missingIsNull: true, allowAlias: true },
-        BACKUP_ROOT_OPEN_ERRORS
-    );
-    if (!root) return null;
-
-    const targetPath = path.join(root.canonicalPath, MANIFEST_NAME);
-    let targetHandle: FileHandle | undefined;
-    let primaryError: unknown;
-    try {
-        let pathStats: fs.BigIntStats;
-        try {
-            pathStats = await fsp.lstat(targetPath, { bigint: true });
-        } catch (error) {
-            if (isMissing(error)) {
-                await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-                return null;
-            }
-            throw error;
-        }
-        assertSingleLinkFile(pathStats, MANIFEST_FILE_ERRORS);
-        if (pathStats.size > BigInt(MAX_MANIFEST_BYTES)) throw new Error("Manifest exceeds its size limit.");
-
-        targetHandle = await fsp.open(targetPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
-        const openedStats = await targetHandle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, MANIFEST_FILE_ERRORS);
-        if (openedStats.size > BigInt(MAX_MANIFEST_BYTES)) {
-            throw new Error("Manifest exceeds its size limit.");
-        }
-        if (!sameManifestSnapshot(pathStats, openedStats)) {
-            throw new Error("Manifest changed while it was being opened.");
-        }
-
-        const size = Number(openedStats.size);
-        const bytes = await readExactManifest(targetHandle, size);
-        const betweenStats = await targetHandle.stat({ bigint: true });
-        assertSingleLinkFile(betweenStats, MANIFEST_FILE_ERRORS);
-        if (!sameManifestSnapshot(openedStats, betweenStats)) {
-            throw new Error("Manifest changed while it was being read.");
-        }
-        await confirmExactManifest(targetHandle, bytes);
-        const [finalDescriptorStats, finalPathStats] = await Promise.all([
-            targetHandle.stat({ bigint: true }),
-            fsp.lstat(targetPath, { bigint: true })
-        ]);
-        assertSingleLinkFile(finalDescriptorStats, MANIFEST_FILE_ERRORS);
-        assertSingleLinkFile(finalPathStats, MANIFEST_FILE_ERRORS);
-        if (
-            !sameManifestSnapshot(openedStats, finalDescriptorStats) ||
-            !sameManifestSnapshot(openedStats, finalPathStats)
-        ) {
-            throw new Error("Manifest changed while it was being read.");
-        }
-        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-        return bytes;
-    } catch (error) {
-        primaryError = error;
-        throw error;
-    } finally {
-        let closeError: unknown;
-        if (targetHandle) {
-            try {
-                await targetHandle.close();
-            } catch (error) {
-                closeError = error;
-            }
-        }
-        try {
-            await root.handle.close();
-        } catch (error) {
-            closeError ??= error;
-        }
-        // eslint-disable-next-line no-unsafe-finally -- A close error surfaces only when no primary read failure exists.
-        if (primaryError === undefined && closeError !== undefined) throw closeError;
-    }
-}
-
-async function writeDestinationSnapshot(
-    backupRoot: string,
-    targetName: string,
-    bytes: Buffer,
-    hooks: ManifestSaveHooks
-): Promise<void> {
-    if (path.basename(targetName) !== targetName || targetName === "." || targetName === "..") {
-        throw new Error("Backup destination name must be one direct child.");
-    }
-    // The backup root is created when missing, and it may be reached through a symbolic link or an
-    // alias such as /var -> /private/var.
-    const root = await openPinnedDirectory(
-        backupRoot,
-        { create: true, missingIsNull: false, allowAlias: true },
-        BACKUP_ROOT_OPEN_ERRORS
-    );
-    if (!root) throw new Error("Backup root was not created.");
-
-    try {
-        await writeFileAtomically({
-            directory: root,
-            assertDirectories: () => assertPinnedDirectory(root, BACKUP_ROOT_ERRORS),
-            targetName,
-            stageName: `.${targetName}.${process.pid}.${randomBytes(16).toString("hex")}.partial`,
-            bytes,
-            errors: MANIFEST_FILE_ERRORS,
-            extraChecks: false,
-            beforeRename: (stagePath, targetPath) =>
-                hooks.beforeRename?.({ canonicalRoot: root.canonicalPath, temporaryPath: stagePath, targetPath })
-        });
-    } catch (error) {
-        // The write's failure is the error the caller gets, so a failure to close the root is ignored.
-        await root.handle.close().catch(() => undefined);
-        throw error;
-    }
-    // After a successful write, a failure to close the root is reported.
-    await root.handle.close();
-}
-
-async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
-    // The same rules as writeDestinationSnapshot's.
-    const root = await openPinnedDirectory(
-        backupRoot,
-        { create: true, missingIsNull: false, allowAlias: true },
-        BACKUP_ROOT_OPEN_ERRORS
-    );
-    if (!root) throw new Error("Backup root was not created.");
-
     let probePath = "";
-    let probeHandle: FileHandle | undefined;
-    let probeIdentity: PathIdentity | undefined;
-    let removalDispatched = false;
-    let removalConfirmed = false;
-    let primaryError: unknown;
-
+    let probe: FileHandle | undefined;
+    let removing = false;
     try {
-        probePath = path.join(
-            root.canonicalPath,
-            `.gator-write-test.${process.pid}.${randomBytes(16).toString("hex")}.probe`
-        );
-        probeHandle = await fsp.open(
-            probePath,
-            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
-            MANIFEST_FILE_MODE
-        );
-        const openedStats = await probeHandle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, MANIFEST_FILE_ERRORS);
-        if (openedStats.size !== 0n) throw new Error("Backup destination probe was not empty.");
-        probeIdentity = identityOf(openedStats);
-        await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, 0n, MANIFEST_FILE_ERRORS);
-
-        await writeComplete(probeHandle, BACKUP_DESTINATION_PROBE_BYTES, MANIFEST_FILE_ERRORS);
-        probeIdentity = await identityAfterWrite(probeHandle);
-        const expectedSize = BigInt(BACKUP_DESTINATION_PROBE_BYTES.byteLength);
-        await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
-        await probeHandle.sync();
-        await assertHandleMatchesPath(probePath, probeHandle, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
-        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-
-        const completedProbeHandle = probeHandle;
-        probeHandle = undefined;
-        await completedProbeHandle.close();
-
-        await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-        await assertOwnedPath(probePath, probeIdentity, expectedSize, MANIFEST_FILE_ERRORS);
-        removalDispatched = true;
-        try {
-            await fsp.unlink(probePath);
-        } catch {
-            throw new ProbeOutcomeUnknownError();
-        }
-        try {
-            await assertPathMissing(probePath);
-            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-            await root.handle.sync();
-            await assertPathMissing(probePath);
-            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-            removalConfirmed = true;
-        } catch {
-            throw new ProbeOutcomeUnknownError();
-        }
+        const root = await backupRootPath(backupRoot);
+        probePath = path.join(root, `.gator-write-test.${process.pid}.${randomBytes(16).toString("hex")}.probe`);
+        probe = await openNewFile(probePath);
+        await writeComplete(probe, BACKUP_DESTINATION_PROBE_BYTES);
+        await probe.sync();
+        const written = probe;
+        probe = undefined;
+        await written.close();
+        removing = true;
+        await fsp.unlink(probePath);
     } catch (error) {
-        primaryError = error;
+        if (probe) await probe.close().catch(() => undefined);
+        if (probePath && !removing) await removeQuietly(probePath);
+        throw withSafeErrorCode(
+            new Error(removing ? BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR : BACKUP_DESTINATION_PROBE_ERROR),
+            error
+        );
     }
+}
 
-    if (probeHandle) {
-        const ownedProbeHandle = probeHandle;
-        // The local now owns the sole close; invalidate the outer cleanup slot first.
-        // eslint-disable-next-line no-useless-assignment
-        probeHandle = undefined;
-        if (probeIdentity) probeIdentity = await identityForCleanup(ownedProbeHandle, probeIdentity);
-        try {
-            await ownedProbeHandle.close();
-        } catch (error) {
-            primaryError ??= error;
-        }
-    }
+/**
+ * The backup root's real path, created when missing. The path the owner configured may pass
+ * through symbolic links or aliases such as /var -> /private/var; everything below it is opened
+ * without following links.
+ */
+async function backupRootPath(backupRoot: string): Promise<string> {
+    await fsp.mkdir(backupRoot, { recursive: true });
+    return fsp.realpath(backupRoot);
+}
 
-    if (!removalConfirmed && !removalDispatched && probeIdentity) {
-        try {
-            await removeIfOwned(probePath, probeIdentity);
-            await assertPathMissing(probePath);
-            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-            await root.handle.sync();
-            await assertPathMissing(probePath);
-            await assertPinnedDirectory(root, BACKUP_ROOT_ERRORS);
-        } catch (error) {
-            primaryError ??= error;
-        }
-    }
+async function saveInBackupRoot(backupRoot: string, name: string, bytes: Buffer): Promise<void> {
+    await writeFileAtomically(await backupRootPath(backupRoot), name, stage => writeComplete(stage, bytes));
+}
 
+function publicSaveError(error: unknown, saveError: string, outcomeUnknownError: string): Error {
+    const message = error instanceof WriteOutcomeUnknownError ? outcomeUnknownError : saveError;
+    return withSafeErrorCode(new Error(message), error);
+}
+
+/** The manifest's bytes, or null when there is no backup root or no manifest yet. */
+async function readManifestBytes(backupRoot: string): Promise<Buffer | null> {
+    let handle: FileHandle;
     try {
-        await root.handle.close();
+        handle = await openForRead(path.join(await fsp.realpath(backupRoot), MANIFEST_NAME));
     } catch (error) {
-        primaryError ??= error;
+        if (isMissing(error)) return null;
+        throw error;
     }
-    if (primaryError !== undefined) throw primaryError;
+    return withFile(handle, async file => {
+        const stats = await file.stat({ bigint: true });
+        if (!stats.isFile()) throw new Error("Manifest is not a regular file.");
+        if (stats.size > BigInt(MAX_MANIFEST_BYTES)) throw new Error("Manifest exceeds its size limit.");
+        return readExactly(file, Number(stats.size));
+    });
+}
+
+async function readExactly(handle: FileHandle, size: number): Promise<Buffer> {
+    const bytes = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+        const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+        if (bytesRead <= 0) throw new Error("Manifest ended before its size.");
+        offset += bytesRead;
+    }
+    return bytes;
 }
 
 function parseManifest(bytes: Buffer): BackupManifest {
@@ -506,55 +275,4 @@ function defineRecordValue<T>(record: Record<string, T>, key: string, value: T):
         writable: true,
         value
     });
-}
-
-async function readExactManifest(handle: FileHandle, size: number): Promise<Buffer> {
-    const bytes = Buffer.alloc(size);
-    let offset = 0;
-    while (offset < size) {
-        const requested = Math.min(READ_CHUNK_BYTES, size - offset);
-        const { bytesRead } = await handle.read(bytes, offset, requested, offset);
-        if (bytesRead <= 0) throw new Error("Manifest ended before its captured size.");
-        offset += bytesRead;
-    }
-    if ((await handle.read(Buffer.alloc(1), 0, 1, size)).bytesRead !== 0) {
-        throw new Error("Manifest grew while it was being read.");
-    }
-    return bytes;
-}
-
-async function confirmExactManifest(handle: FileHandle, expected: Buffer): Promise<void> {
-    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-    let offset = 0;
-    while (offset < expected.byteLength) {
-        const requested = Math.min(buffer.byteLength, expected.byteLength - offset);
-        const { bytesRead } = await handle.read(buffer, 0, requested, offset);
-        if (bytesRead <= 0) throw new Error("Manifest ended during snapshot confirmation.");
-        if (!buffer.subarray(0, bytesRead).equals(expected.subarray(offset, offset + bytesRead))) {
-            throw new Error("Manifest bytes changed during snapshot confirmation.");
-        }
-        offset += bytesRead;
-    }
-    if ((await handle.read(Buffer.alloc(1), 0, 1, expected.byteLength)).bytesRead !== 0) {
-        throw new Error("Manifest grew during snapshot confirmation.");
-    }
-}
-
-async function assertPathMissing(filePath: string): Promise<void> {
-    try {
-        await fsp.lstat(filePath, { bigint: true });
-    } catch (error) {
-        if (isMissing(error)) return;
-        throw error;
-    }
-    throw new Error("Backup destination probe still exists.");
-}
-
-function sameManifestSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
-    return (
-        sameIdentity(identityOf(left), identityOf(right)) &&
-        left.size === right.size &&
-        left.mtimeNs === right.mtimeNs &&
-        left.ctimeNs === right.ctimeNs
-    );
 }

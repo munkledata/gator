@@ -1,70 +1,43 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
 /**
- * File-safety checks shared by the message-backup writers that save files on the backup
- * destination: the manifest writer (manifest.ts), the conversation export
- * (ConversationExporter.ts), the chat.db snapshot (ChatDbSnapshotter.ts) and the attachment
- * copier (AttachmentCopier.ts). The snapshot also uses some of them on its local scratch copy of
- * chat.db, the file it copies from. The manifest writer saves the manifest and the backup
- * information, and the conversation export saves each conversation file, with
- * writeFileAtomically, at the end of this file. The writers pass their own wording for these
- * checks' failures: the manifest writer and the conversation export pass AtomicWriteErrors
- * (FileCheckErrors plus one more text) and the snapshot passes FileCheckErrors for the file
- * checks, and all four pass DirectoryCheckErrors (OpenDirectoryErrors for openPinnedDirectory)
- * for the pinned-folder checks; the conversation export also passes a notRealPathError. The
- * only error text this file sets itself is noFollowFlags' default,
- * "No-follow file opens are unavailable.", which the first three writers used before they shared
- * this file; the attachment copier passes its own text instead.
+ * File helpers shared by the message-backup writers that save files on the backup destination:
+ * the manifest writer (manifest.ts), the conversation export (ConversationExporter.ts), the chat.db
+ * snapshot (ChatDbSnapshotter.ts) and the attachment copier (AttachmentCopier.ts).
  *
- * Keep calling the filesystem through the default `fsp` import and the FileHandle it returns:
- * the backup tests inject failures by replacing properties on those objects (for example
- * fsp.unlink and a handle's write).
+ * Every writer follows the same rules. It opens files without following symbolic links, creates
+ * each new file as a random, exclusive `.<name>.<pid>.<uuid>.partial` file in the final folder with
+ * mode 0600, writes it completely, fsyncs it, closes it and renames it over the final name, which
+ * must be empty or hold a regular file. A failure before the rename leaves the final name untouched
+ * and removes the partial file. The backup runs as the owner in the owner's own folders, so nothing
+ * here re-checks a file's identity between system calls: another process of the same user is not
+ * something these writers defend against.
+ *
+ * Keep calling the filesystem through the default `fsp` import and the FileHandle it returns: the
+ * backup tests inject failures by replacing properties on those objects (for example fsp.rename
+ * and a handle's sync).
  */
 
 export type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
 
-/** A file's device and inode numbers. */
-export interface PathIdentity {
-    dev: string;
-    ino: string;
-}
-
-/** One writer's wording for each failure these checks report. */
-export interface FileCheckErrors {
-    /** assertSingleLinkFile: not a regular file with exactly one link. */
-    notSingleLinkFile: string;
-    /** assertHandleMatchesPath: the open file or its path is not the expected file with the expected size. */
-    handleAndPathDiffer: string;
-    /** assertOwnedPath: the path does not name the expected file with the expected size. */
-    ownedFileChanged: string;
-    /** assertTargetUnchanged: the final name changed since replaceableTargetIdentity looked. */
-    targetChanged: string;
-    /** writeComplete: a write made no valid progress. */
-    writeMadeNoProgress: string;
-}
-
 const MACOS_O_NOFOLLOW_ANY = 0x20000000;
+const FILE_MODE = 0o600;
+const COPY_BUFFER_BYTES = 1024 * 1024;
+const DIRECT_CHILD_ERROR = "Backup file name must be one direct child.";
+const NOT_REPLACEABLE_ERROR = "Backup destination holds something other than a regular file.";
+const NO_PROGRESS_ERROR = "Backup write did not make valid progress.";
 
 /**
- * Add the open flag that refuses symbolic links: O_NOFOLLOW_ANY on macOS (a link anywhere in
- * the path) and O_NOFOLLOW elsewhere (a link as the last part of the path). Throws
- * `unavailableError` when this platform has no O_NOFOLLOW.
+ * Add the open flag that refuses symbolic links: O_NOFOLLOW_ANY on macOS (a link anywhere in the
+ * path) and O_NOFOLLOW elsewhere (a link as the last part of the path). Throws when this platform
+ * has no O_NOFOLLOW.
  */
-export function noFollowFlags(flags: number, unavailableError = "No-follow file opens are unavailable."): number {
-    if (typeof fs.constants.O_NOFOLLOW !== "number") {
-        throw new Error(unavailableError);
-    }
+export function noFollowFlags(flags: number): number {
+    if (typeof fs.constants.O_NOFOLLOW !== "number") throw new Error("No-follow file opens are unavailable.");
     return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
-}
-
-export function identityOf(stats: { dev: bigint | number; ino: bigint | number }): PathIdentity {
-    return { dev: String(stats.dev), ino: String(stats.ino) };
-}
-
-export function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
-    return left.dev === right.dev && left.ino === right.ino;
 }
 
 /** True when a filesystem call failed because the path does not exist (ENOENT). */
@@ -72,422 +45,219 @@ export function isMissing(error: unknown): boolean {
     return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
-/** Throw unless `stats` describe a regular file, not a symbolic link, with exactly one link. */
-export function assertSingleLinkFile(stats: fs.BigIntStats, errors: FileCheckErrors): void {
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) {
-        throw new Error(errors.notSingleLinkFile);
-    }
+/** Throw unless `name` is one plain file name: no folder parts, not "." or "..". */
+export function assertDirectChildName(name: string): void {
+    if (!name || name === "." || name === ".." || path.basename(name) !== name) throw new Error(DIRECT_CHILD_ERROR);
+}
+
+/** The random, exclusive name a writer stages `targetName` under, directly inside the final folder. */
+export function partialName(targetName: string): string {
+    return `.${targetName}.${process.pid}.${randomUUID()}.partial`;
 }
 
 /**
- * Throw unless our open descriptor and `filePath` both pass assertSingleLinkFile and both name
- * the file `expected` with size `expectedSize`.
+ * Open an existing file for reading without following links. O_NONBLOCK, so that a FIFO planted
+ * at the name cannot block the open; it has no effect on a regular file.
  */
-export async function assertHandleMatchesPath(
-    filePath: string,
-    handle: FileHandle,
-    expected: PathIdentity,
-    expectedSize: bigint,
-    errors: FileCheckErrors
-): Promise<void> {
-    const [descriptorStats, pathStats] = await Promise.all([
-        handle.stat({ bigint: true }),
-        fsp.lstat(filePath, { bigint: true })
-    ]);
-    assertSingleLinkFile(descriptorStats, errors);
-    assertSingleLinkFile(pathStats, errors);
-    if (
-        !sameIdentity(expected, identityOf(descriptorStats)) ||
-        !sameIdentity(expected, identityOf(pathStats)) ||
-        descriptorStats.size !== expectedSize ||
-        pathStats.size !== expectedSize
-    ) {
-        throw new Error(errors.handleAndPathDiffer);
-    }
+export function openForRead(filePath: string): Promise<FileHandle> {
+    return fsp.open(filePath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
 }
 
-/** Throw unless `filePath` passes assertSingleLinkFile and names the file `expected` with size `expectedSize`. */
-export async function assertOwnedPath(
-    filePath: string,
-    expected: PathIdentity,
-    expectedSize: bigint,
-    errors: FileCheckErrors
-): Promise<void> {
-    const stats = await fsp.lstat(filePath, { bigint: true });
-    assertSingleLinkFile(stats, errors);
-    if (!sameIdentity(expected, identityOf(stats)) || stats.size !== expectedSize) {
-        throw new Error(errors.ownedFileChanged);
-    }
+/** Create a new file for writing: nothing may exist at the name yet, no links are followed, mode 0600. */
+export function openNewFile(filePath: string): Promise<FileHandle> {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
+    return fsp.open(filePath, noFollowFlags(flags), FILE_MODE);
+}
+
+/** Remove `filePath`, ignoring every error: cleanup after a failure that is already being reported. */
+export async function removeQuietly(filePath: string): Promise<void> {
+    await fsp.unlink(filePath).catch(() => undefined);
 }
 
 /**
- * The identity of the file at the final name before a writer replaces it, or null when nothing
- * is there. Throws when the name holds anything that fails assertSingleLinkFile, or when it
- * cannot be checked.
+ * Run `body` with an open file and close the file afterwards. A failure to close is reported only
+ * when `body` itself succeeded; otherwise `body`'s error is the one the caller gets.
  */
-export async function replaceableTargetIdentity(
-    targetPath: string,
-    errors: FileCheckErrors
-): Promise<PathIdentity | null> {
+export async function withFile<T>(handle: FileHandle, body: (handle: FileHandle) => Promise<T>): Promise<T> {
+    let result: T;
     try {
-        const stats = await fsp.lstat(targetPath, { bigint: true });
-        assertSingleLinkFile(stats, errors);
-        return identityOf(stats);
-    } catch (error) {
-        if (isMissing(error)) return null;
-        throw error;
-    }
-}
-
-/**
- * Just before the rename: throw unless the final name still holds the file that
- * replaceableTargetIdentity found, or still holds nothing when it found nothing.
- */
-export async function assertTargetUnchanged(
-    targetPath: string,
-    expected: PathIdentity | null,
-    errors: FileCheckErrors
-): Promise<void> {
-    try {
-        const stats = await fsp.lstat(targetPath, { bigint: true });
-        assertSingleLinkFile(stats, errors);
-        if (expected === null || !sameIdentity(expected, identityOf(stats))) {
-            throw new Error(errors.targetChanged);
-        }
-    } catch (error) {
-        if (isMissing(error) && expected === null) return;
-        throw error;
-    }
-}
-
-/**
- * Remove `filePath` only while it is still our file: a regular single-link file with identity
- * `expected`. Anything else at that name is left alone, and a missing file is not an error.
- */
-export async function removeIfOwned(filePath: string, expected: PathIdentity): Promise<void> {
-    try {
-        const stats = await fsp.lstat(filePath, { bigint: true });
-        if (
-            stats.isFile() &&
-            !stats.isSymbolicLink() &&
-            stats.nlink === 1n &&
-            sameIdentity(expected, identityOf(stats))
-        ) {
-            await fsp.unlink(filePath);
-        }
-    } catch (error) {
-        if (!isMissing(error)) throw error;
-    }
-}
-
-/** Write all of `bytes` from offset 0, repeating short writes until every byte is written. */
-export async function writeComplete(handle: FileHandle, bytes: Buffer, errors: FileCheckErrors): Promise<void> {
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-        const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
-        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > bytes.byteLength - offset) {
-            throw new Error(errors.writeMadeNoProgress);
-        }
-        offset += bytesWritten;
-    }
-}
-
-// exFAT and FAT give a new, empty file a placeholder inode number that changes on its first
-// write, and a write that failed part-way can change it too. So the writers take the identity
-// again from their own open descriptor after writing, and again before cleaning up after a
-// failed write. An empty file's number also changes when it is renamed, so the attachment
-// copier, which keeps its file open through the rename, takes the identity again after the
-// rename too. The path checks that follow still prove the path names that same file.
-
-/**
- * Our open file's identity after a write (the attachment copier also calls it after its rename).
- * An error reading the descriptor is thrown.
- */
-export async function identityAfterWrite(handle: FileHandle): Promise<PathIdentity> {
-    return identityOf(await handle.stat({ bigint: true }));
-}
-
-/**
- * Our open file's identity before cleanup, so removeIfOwned still finds our file. If the
- * descriptor cannot be read, the last known identity is kept.
- */
-export async function identityForCleanup(handle: FileHandle, lastKnown: PathIdentity): Promise<PathIdentity> {
-    try {
-        return identityOf(await handle.stat({ bigint: true }));
-    } catch {
-        return lastKnown;
-    }
-}
-
-// Pinned folders: every writer holds its destination folders open while it works, so that later
-// checks can prove each folder's path still names the same folder.
-
-/** A folder held open, so later checks can prove that its path still names that same folder. */
-export interface PinnedDirectory {
-    /**
-     * The path the writer asked for. Every check resolves it again and requires canonicalPath.
-     * Undefined for folders opened with openPinnedRealPath, whose checks look only at canonicalPath.
-     */
-    requestedPath: string | undefined;
-    /** The folder's real path (no symbolic links or aliases), where it was opened. */
-    canonicalPath: string;
-    identity: PathIdentity;
-    handle: FileHandle;
-}
-
-/** One writer's wording for each failure the pinned-folder checks report. */
-export interface DirectoryCheckErrors {
-    /** The open folder or the folder at canonicalPath is not a real directory. */
-    notDirectory: string;
-    /**
-     * When opening: the open folder and the folder at canonicalPath are different folders. When
-     * checking again: either one is no longer the pinned folder, or requestedPath no longer
-     * resolves to canonicalPath.
-     */
-    changed: string;
-}
-
-/** The wording for openPinnedDirectory, which reports one more failure with its own text. */
-export interface OpenDirectoryErrors extends DirectoryCheckErrors {
-    /** Once the folder is open, requestedPath no longer resolves to canonicalPath. */
-    moved: string;
-}
-
-/**
- * The rules for reaching one folder, which each writer states where it calls openPinnedDirectory.
- * - create: make the folder, and any missing folders above it, first (mkdir -p).
- * - missingIsNull: return null when the folder does not exist, instead of throwing.
- * - allowAlias true: the path may pass through symbolic links or aliases (such as
- *   /var -> /private/var), its last part included.
- * - allowAlias false: the path must already be the folder's real path and end in a real
- *   directory, not a symbolic link; notRealPathError is thrown before anything is opened when
- *   it does not.
- */
-export type PinnedDirectoryRules =
-    | { create: boolean; missingIsNull: boolean; allowAlias: true }
-    | { create: boolean; missingIsNull: boolean; allowAlias: false; notRealPathError: string };
-
-/**
- * Open the folder that requestedPath names, at its real path, and pin it. Every later check
- * (assertPinnedDirectory) resolves requestedPath again and requires the same real path.
- */
-export async function openPinnedDirectory(
-    requestedPath: string,
-    rules: PinnedDirectoryRules,
-    errors: OpenDirectoryErrors
-): Promise<PinnedDirectory | null> {
-    if (rules.create) await fsp.mkdir(requestedPath, { recursive: true });
-
-    let canonicalPath: string;
-    try {
-        canonicalPath = await fsp.realpath(requestedPath);
-    } catch (error) {
-        if (rules.missingIsNull && isMissing(error)) return null;
-        throw error;
-    }
-    if (!rules.allowAlias) {
-        const requestedStats = await fsp.lstat(requestedPath, { bigint: true });
-        if (
-            !requestedStats.isDirectory() ||
-            requestedStats.isSymbolicLink() ||
-            canonicalPath !== path.resolve(requestedPath)
-        ) {
-            throw new Error(rules.notRealPathError);
-        }
-    }
-    return openAndPin(canonicalPath, requestedPath, errors);
-}
-
-/**
- * Open the folder at canonicalPath, which is already a real path, and pin it. Later checks look
- * only at canonicalPath and never resolve a requested path again. noFollowError replaces
- * noFollowFlags' default error text.
- */
-export async function openPinnedRealPath(
-    canonicalPath: string,
-    errors: DirectoryCheckErrors,
-    noFollowError?: string
-): Promise<PinnedDirectory> {
-    return openAndPin(canonicalPath, undefined, errors, noFollowError);
-}
-
-/**
- * Throw unless the pinned folder is still a real directory at canonicalPath with the identity it
- * was opened with, and requestedPath (when there is one) still resolves to canonicalPath.
- */
-export async function assertPinnedDirectory(directory: PinnedDirectory, errors: DirectoryCheckErrors): Promise<void> {
-    const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-        directory.handle.stat({ bigint: true }),
-        fsp.lstat(directory.canonicalPath, { bigint: true }),
-        // Without a requestedPath there is nothing to resolve again.
-        directory.requestedPath === undefined ? directory.canonicalPath : fsp.realpath(directory.requestedPath)
-    ]);
-    if (!descriptorStats.isDirectory() || !pathStats.isDirectory() || pathStats.isSymbolicLink()) {
-        throw new Error(errors.notDirectory);
-    }
-    if (
-        currentCanonicalPath !== directory.canonicalPath ||
-        !sameIdentity(directory.identity, identityOf(descriptorStats)) ||
-        !sameIdentity(directory.identity, identityOf(pathStats))
-    ) {
-        throw new Error(errors.changed);
-    }
-}
-
-/**
- * Open canonicalPath without following symbolic links, then check that the open folder and the
- * folder at canonicalPath are the same real directory and, with a requestedPath, that it still
- * resolves to canonicalPath. The folder is closed again when a check fails.
- */
-async function openAndPin(
-    canonicalPath: string,
-    requestedPath: string | undefined,
-    errors: DirectoryCheckErrors & { moved?: string },
-    noFollowError?: string
-): Promise<PinnedDirectory> {
-    const handle = await fsp.open(
-        canonicalPath,
-        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY, noFollowError)
-    );
-    try {
-        const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
-            handle.stat({ bigint: true }),
-            fsp.lstat(canonicalPath, { bigint: true }),
-            // Without a requestedPath there is nothing to resolve again.
-            requestedPath === undefined ? canonicalPath : fsp.realpath(requestedPath)
-        ]);
-        if (!descriptorStats.isDirectory() || !pathStats.isDirectory() || pathStats.isSymbolicLink()) {
-            throw new Error(errors.notDirectory);
-        }
-        // Only a folder opened with a requestedPath can fail this check, and only
-        // openPinnedDirectory passes one, always with its `moved` text.
-        if (currentCanonicalPath !== canonicalPath) throw new Error(errors.moved);
-        const identity = identityOf(descriptorStats);
-        if (!sameIdentity(identity, identityOf(pathStats))) throw new Error(errors.changed);
-        return { requestedPath, canonicalPath, identity, handle };
+        result = await body(handle);
     } catch (error) {
         await handle.close().catch(() => undefined);
         throw error;
     }
-}
-
-// Saving one small file.
-
-/** One writer's wording for writeFileAtomically's failures. */
-export interface AtomicWriteErrors extends FileCheckErrors {
-    /** The newly created stage file was not empty. */
-    stageNotEmpty: string;
+    await handle.close();
+    return result;
 }
 
 /**
- * Thrown by writeFileAtomically when the rename fails, or when a check or the folder's fsync after
- * the rename fails: the new file may or may not be at its final name. It has no text of its own.
+ * Make sure `directoryPath` is a real folder, creating it when it is missing, and throw `error`
+ * when something else is there. lstat reports a symbolic link as a link, never as the folder it
+ * points to, so a link planted where a backup folder belongs is refused.
  */
+export async function ensureRealDirectory(directoryPath: string, error: string): Promise<void> {
+    try {
+        await fsp.mkdir(directoryPath);
+    } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+    }
+    if (!(await fsp.lstat(directoryPath)).isDirectory()) throw new Error(error);
+}
+
+/** Write all of `bytes` at offset 0, repeating short writes until every byte is written. */
+export function writeComplete(handle: FileHandle, bytes: Buffer): Promise<void> {
+    return writeChunk(handle, bytes, bytes.byteLength, 0);
+}
+
+/** Reads up to `length` bytes at `position` into the start of `buffer` and returns how many were read. */
+export type ChunkReader = (buffer: Buffer, length: number, position: number) => Promise<number>;
+
+/** A reader over an open file (the snapshot's local copy, a saved conversation file). */
+export function handleReader(handle: FileHandle): ChunkReader {
+    return async (buffer, length, position) => (await handle.read(buffer, 0, length, position)).bytesRead;
+}
+
+/** A reader over a raw descriptor (the attachment streamer's verified descriptor). */
+export function descriptorReader(fd: number): ChunkReader {
+    return (buffer, length, position) =>
+        new Promise((resolve, reject) => {
+            fs.read(fd, buffer, 0, length, position, (error, bytesRead) =>
+                error ? reject(error) : resolve(bytesRead)
+            );
+        });
+}
+
+/**
+ * Copy exactly `size` bytes from `read` into `destination` and return their SHA-256 digest. The
+ * source ending early throws `shortReadError`; bytes past `size` are never read.
+ */
+export async function copyExactly(
+    read: ChunkReader,
+    destination: FileHandle,
+    size: number,
+    shortReadError: string
+): Promise<string> {
+    const hash = createHash("sha256");
+    const complete = await forEachChunk(read, size, async (chunk, position) => {
+        await writeChunk(destination, chunk, chunk.byteLength, position);
+        hash.update(chunk);
+    });
+    if (!complete) throw new Error(shortReadError);
+    return hash.digest("hex");
+}
+
+/** The SHA-256 digest of exactly the first `size` bytes from `read`, or null when the file ends before that. */
+export async function hashExactly(read: ChunkReader, size: number): Promise<string | null> {
+    const hash = createHash("sha256");
+    const complete = await forEachChunk(read, size, chunk => {
+        hash.update(chunk);
+    });
+    return complete ? hash.digest("hex") : null;
+}
+
+/** Thrown by writeFileAtomically when the rename or the folder's fsync after it fails: the new file may or may not be at its final name. */
 export class WriteOutcomeUnknownError extends Error {}
 
-/** What writeFileAtomically saves, where, and the caller's rules for it. */
-export interface AtomicWrite {
-    /** The pinned folder the file is saved in. The caller opens it and closes it. */
-    directory: PinnedDirectory;
-    /** The caller's check that its pinned folders, `directory` included, are unchanged. */
-    assertDirectories: () => Promise<void>;
-    /** The final file name, directly inside `directory`. */
-    targetName: string;
-    /** The stage file's name, directly inside `directory`. The caller makes it random. */
-    stageName: string;
-    bytes: Buffer;
-    errors: AtomicWriteErrors;
+export interface AtomicWriteOptions {
     /**
-     * true adds the checks that the conversation export makes and the manifest writer does not:
-     * assertDirectories before anything else, assertDirectories again just before the stage's
-     * fsync, and, after the folder's fsync, the check that the final name still holds our file
-     * followed by assertDirectories once more.
+     * fsync the folder after the rename, so the new name survives a power loss too. On by default;
+     * the attachment copier turns it off, one folder fsync per attachment being slow on a share.
      */
-    extraChecks: boolean;
-    /** Called after the stage is closed, before the checks that come just before the rename. */
-    beforeRename?: (stagePath: string, targetPath: string) => void | Promise<void>;
+    syncDirectory?: boolean;
 }
 
-const STAGE_FILE_MODE = 0o600;
-
 /**
- * Save `bytes` under targetName: write them to a new stage file, force them to disk (fsync), and
- * rename the stage over the final name, checking at each step that the files and folders are
- * still the expected ones. When something fails before the rename, the final name is not touched,
- * the stage is closed and, once its identity is known, removed if it is still our file
- * (removeIfOwned), and the error is thrown as it is. When the rename, or a check or the folder's
- * fsync after it, fails, WriteOutcomeUnknownError is thrown.
+ * Save a file as `targetName` inside `directoryPath`, by the rules at the top of this file: `fill`
+ * writes the content into the open partial file, and its result is returned once the file is at its
+ * final name. A failure before the rename is thrown as it is; a failed rename, or a failed folder
+ * fsync after it, is thrown as WriteOutcomeUnknownError.
  */
-export async function writeFileAtomically(write: AtomicWrite): Promise<void> {
-    const { directory, assertDirectories, bytes, errors } = write;
-    const targetPath = path.join(directory.canonicalPath, write.targetName);
-    const stagePath = path.join(directory.canonicalPath, write.stageName);
-    const size = BigInt(bytes.byteLength);
-    let stageHandle: FileHandle | undefined;
-    let stageIdentity: PathIdentity | undefined;
+export async function writeFileAtomically<T>(
+    directoryPath: string,
+    targetName: string,
+    fill: (stage: FileHandle) => Promise<T>,
+    options: AtomicWriteOptions = {}
+): Promise<T> {
+    assertDirectChildName(targetName);
+    const targetPath = path.join(directoryPath, targetName);
+    const stagePath = path.join(directoryPath, partialName(targetName));
+    const directory =
+        options.syncDirectory === false
+            ? undefined
+            : await fsp.open(directoryPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY));
+    let stage: FileHandle | undefined;
     let renamed = false;
     try {
-        if (write.extraChecks) await assertDirectories();
-        const existingIdentity = await replaceableTargetIdentity(targetPath, errors);
-        stageHandle = await fsp.open(
-            stagePath,
-            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
-            STAGE_FILE_MODE
-        );
-        const openedStats = await stageHandle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, errors);
-        if (openedStats.size !== 0n) throw new Error(errors.stageNotEmpty);
-        stageIdentity = identityOf(openedStats);
-        await assertHandleMatchesPath(stagePath, stageHandle, stageIdentity, 0n, errors);
-
-        await writeComplete(stageHandle, bytes, errors);
-        stageIdentity = await identityAfterWrite(stageHandle);
-        await assertHandleMatchesPath(stagePath, stageHandle, stageIdentity, size, errors);
-        if (write.extraChecks) await assertDirectories();
-        await stageHandle.sync();
-        await assertHandleMatchesPath(stagePath, stageHandle, stageIdentity, size, errors);
-        await assertDirectories();
-
-        const completedHandle = stageHandle;
-        stageHandle = undefined;
-        await completedHandle.close();
-
-        await write.beforeRename?.(stagePath, targetPath);
-        await assertDirectories();
-        await assertOwnedPath(stagePath, stageIdentity, size, errors);
-        await assertTargetUnchanged(targetPath, existingIdentity, errors);
-
-        // Node does not expose descriptor-relative renameat(2), so the final pathname checks
-        // and rename are necessarily sequential. Random exclusive direct-child temps and
-        // post-rename identity verification keep that remaining interval narrow and detectable.
+        await assertReplaceableTarget(targetPath);
+        stage = await openNewFile(stagePath);
+        const result = await fill(stage);
+        await stage.sync();
+        const filled = stage;
+        stage = undefined;
+        await filled.close();
         try {
             await fsp.rename(stagePath, targetPath);
         } catch {
             throw new WriteOutcomeUnknownError();
         }
         renamed = true;
-
-        try {
-            await assertOwnedPath(targetPath, stageIdentity, size, errors);
-            await assertDirectories();
-            await directory.handle.sync();
-            if (write.extraChecks) {
-                await assertOwnedPath(targetPath, stageIdentity, size, errors);
-                await assertDirectories();
+        if (directory) {
+            try {
+                await directory.sync();
+            } catch {
+                throw new WriteOutcomeUnknownError();
             }
-        } catch {
-            throw new WriteOutcomeUnknownError();
         }
+        return result;
     } finally {
-        // A write that succeeded has closed and renamed its stage, so only a failed write has
-        // anything to clean up here. Its failure is the error the caller gets, so errors while
-        // cleaning up are ignored.
-        if (stageHandle) {
-            if (stageIdentity) stageIdentity = await identityForCleanup(stageHandle, stageIdentity);
-            await stageHandle.close().catch(() => undefined);
-        }
-        if (!renamed && stageIdentity) {
-            await removeIfOwned(stagePath, stageIdentity).catch(() => undefined);
-        }
+        // Only a failed write has anything to clean up, and its failure is the error the caller
+        // gets, so errors while cleaning up are ignored.
+        if (stage) await stage.close().catch(() => undefined);
+        if (!renamed) await removeQuietly(stagePath);
+        await directory?.close().catch(() => undefined);
     }
+}
+
+/** Throw unless `targetPath` is empty or holds a regular file: a link, folder or FIFO there is never replaced. */
+async function assertReplaceableTarget(targetPath: string): Promise<void> {
+    let stats: fs.Stats;
+    try {
+        stats = await fsp.lstat(targetPath);
+    } catch (error) {
+        if (isMissing(error)) return;
+        throw error;
+    }
+    if (!stats.isFile()) throw new Error(NOT_REPLACEABLE_ERROR);
+}
+
+/** Write `length` bytes of `buffer` at `position`, repeating short writes. */
+async function writeChunk(handle: FileHandle, buffer: Buffer, length: number, position: number): Promise<void> {
+    let written = 0;
+    while (written < length) {
+        const { bytesWritten } = await handle.write(buffer, written, length - written, position + written);
+        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > length - written) {
+            throw new Error(NO_PROGRESS_ERROR);
+        }
+        written += bytesWritten;
+    }
+}
+
+/**
+ * Read exactly the first `size` bytes from `read` in chunks of at most 1 MiB and hand each to
+ * `onChunk` with its position. Returns false when the file ends before `size`.
+ */
+async function forEachChunk(
+    read: ChunkReader,
+    size: number,
+    onChunk: (chunk: Buffer, position: number) => Promise<void> | void
+): Promise<boolean> {
+    const buffer = Buffer.allocUnsafe(Math.min(COPY_BUFFER_BYTES, Math.max(size, 1)));
+    let offset = 0;
+    while (offset < size) {
+        const bytesRead = await read(buffer, Math.min(buffer.byteLength, size - offset), offset);
+        if (bytesRead <= 0) return false;
+        await onChunk(buffer.subarray(0, bytesRead), offset);
+        offset += bytesRead;
+    }
+    return true;
 }

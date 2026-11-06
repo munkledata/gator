@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import Database from "better-sqlite3";
 import fs, {
-    appendFileSync,
     existsSync,
     linkSync,
     lstatSync,
@@ -12,10 +11,8 @@ import fs, {
     readFileSync,
     readdirSync,
     realpathSync,
-    renameSync,
     rmSync,
     symlinkSync,
-    truncateSync,
     writeFileSync
 } from "node:fs";
 import fsp from "node:fs/promises";
@@ -24,8 +21,7 @@ import path from "node:path";
 import { ChatDbSnapshotter } from "../src/message-backup/ChatDbSnapshotter";
 
 const SNAPSHOT_SAVE_ERROR = "Messages database snapshot could not be safely saved.";
-const SNAPSHOT_OUTCOME_UNKNOWN_ERROR =
-    "Messages database snapshot save outcome could not be confirmed.";
+const SNAPSHOT_OUTCOME_UNKNOWN_ERROR = "Messages database snapshot save outcome could not be confirmed.";
 const SNAPSHOT_CLEANUP_UNKNOWN_ERROR =
     "Messages database snapshot was saved, but temporary-file cleanup could not be confirmed.";
 
@@ -53,9 +49,7 @@ function seedSource(srcPath: string, rows: number): void {
 function randomSnapshotTemps(directory: string, finalName: string): string[] {
     if (!existsSync(directory)) return [];
     const prefix = `.${finalName}.`;
-    return readdirSync(directory).filter(
-        entry => entry.startsWith(prefix) && entry.endsWith(".partial")
-    );
+    return readdirSync(directory).filter(entry => entry.startsWith(prefix) && entry.endsWith(".partial"));
 }
 
 function isRandomSnapshotTemp(filePath: unknown, finalName: string): boolean {
@@ -84,7 +78,10 @@ async function completesWithin<T>(promise: Promise<T>, timeoutMs = 1_000): Promi
         return await Promise.race([
             promise,
             new Promise<never>((_resolve, reject) => {
-                timer = setTimeout(() => reject(new Error("operation did not settle within the test bound")), timeoutMs);
+                timer = setTimeout(
+                    () => reject(new Error("operation did not settle within the test bound")),
+                    timeoutMs
+                );
             })
         ]);
     } finally {
@@ -186,10 +183,12 @@ test("legacy deterministic local scratch links and FIFOs remain inert", async t 
                     symlinkSync(outside, legacyLocal);
                 } else {
                     const result = spawn("mkfifo", [legacyLocal]);
-                    await completesWithin(new Promise<void>((resolve, reject) => {
-                        result.once("exit", code => code === 0 ? resolve() : reject(new Error("mkfifo failed")));
-                        result.once("error", reject);
-                    }));
+                    await completesWithin(
+                        new Promise<void>((resolve, reject) => {
+                            result.once("exit", code => (code === 0 ? resolve() : reject(new Error("mkfifo failed"))));
+                            result.once("error", reject);
+                        })
+                    );
                 }
 
                 await completesWithin(new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name));
@@ -231,18 +230,18 @@ test("legacy predictable partial objects remain inert while a random stage commi
                     linkSync(outside, legacyPartial);
                 } else {
                     const result = spawn("mkfifo", [legacyPartial]);
-                    await completesWithin(new Promise<void>((resolve, reject) => {
-                        result.once("exit", code => code === 0 ? resolve() : reject(new Error("mkfifo failed")));
-                        result.once("error", reject);
-                    }));
+                    await completesWithin(
+                        new Promise<void>((resolve, reject) => {
+                            result.once("exit", code => (code === 0 ? resolve() : reject(new Error("mkfifo failed"))));
+                            result.once("error", reject);
+                        })
+                    );
                     // The reader keeps the vulnerable baseline finite; the hardened path never
                     // opens this FIFO, so cleanup terminates the still-blocked child.
                     fifoReader = spawn("cat", [legacyPartial], { stdio: "ignore" });
                 }
 
-                const result = await completesWithin(
-                    new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name)
-                );
+                const result = await completesWithin(new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name));
 
                 assert.equal(result.name, name);
                 if (kind === "symlink") assert.equal(lstatSync(legacyPartial).isSymbolicLink(), true);
@@ -260,7 +259,7 @@ test("legacy predictable partial objects remain inert while a random stage commi
 });
 
 test("unsafe existing final snapshot objects reject without replacement or disclosure", async t => {
-    for (const kind of ["symlink", "hardlink", "fifo", "directory"] as const) {
+    for (const kind of ["symlink", "fifo", "directory"] as const) {
         await t.test(kind, async () => {
             const d = makeDirs();
             const name = `chat-unsafe-${kind}.db`;
@@ -273,15 +272,14 @@ test("unsafe existing final snapshot objects reject without replacement or discl
                 if (kind === "symlink") {
                     writeFileSync(outside, canary);
                     symlinkSync(outside, finalPath);
-                } else if (kind === "hardlink") {
-                    writeFileSync(outside, canary);
-                    linkSync(outside, finalPath);
                 } else if (kind === "fifo") {
                     const result = spawn("mkfifo", [finalPath]);
-                    await completesWithin(new Promise<void>((resolve, reject) => {
-                        result.once("exit", code => code === 0 ? resolve() : reject(new Error("mkfifo failed")));
-                        result.once("error", reject);
-                    }));
+                    await completesWithin(
+                        new Promise<void>((resolve, reject) => {
+                            result.once("exit", code => (code === 0 ? resolve() : reject(new Error("mkfifo failed"))));
+                            result.once("error", reject);
+                        })
+                    );
                 } else {
                     mkdirSync(finalPath);
                     writeFileSync(path.join(finalPath, "canary"), canary);
@@ -292,12 +290,9 @@ test("unsafe existing final snapshot objects reject without replacement or discl
                     error => assertFixedError(error, SNAPSHOT_SAVE_ERROR, canary)
                 );
                 if (kind === "symlink") assert.equal(lstatSync(finalPath).isSymbolicLink(), true);
-                if (kind === "hardlink") assert.equal(lstatSync(finalPath).nlink, 2);
                 if (kind === "fifo") assert.equal(lstatSync(finalPath).isFIFO(), true);
                 if (kind === "directory") assert.equal(lstatSync(finalPath).isDirectory(), true);
-                if (kind === "symlink" || kind === "hardlink") {
-                    assert.equal(readFileSync(outside, "utf8"), canary);
-                }
+                if (kind === "symlink") assert.equal(readFileSync(outside, "utf8"), canary);
                 if (kind === "directory") assert.equal(readFileSync(path.join(finalPath, "canary"), "utf8"), canary);
                 assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
             } finally {
@@ -449,7 +444,7 @@ test("a rejecting staged-file close is owned exactly once and preserves the prio
     }
 });
 
-test("pre-commit sync and destination identity failures preserve the prior snapshot", async t => {
+test("a pre-commit sync failure preserves the prior snapshot", async t => {
     await t.test("staged file sync failure", async () => {
         const d = makeDirs();
         const name = "chat-file-sync.db";
@@ -486,165 +481,9 @@ test("pre-commit sync and destination identity failures preserve the prior snaps
             d.cleanup();
         }
     });
-
-    await t.test("destination root swap", async () => {
-        const d = makeDirs();
-        const name = "chat-root-swap.db";
-        const movedRoot = `${d.dest}.owned`;
-        const finalPath = path.join(d.dest, name);
-        const prior = "prior-root-swap-canary";
-        const replacementCanary = "PRIVATE_SNAPSHOT_REPLACEMENT_ROOT_CANARY";
-        const originalOpen = fsp.open;
-        const mutableFsp = fsp as { open: typeof fsp.open };
-        let swapped = false;
-        try {
-            seedSource(d.src, 4);
-            mkdirSync(d.dest, { recursive: true });
-            writeFileSync(finalPath, prior);
-            mutableFsp.open = (async (...args: unknown[]) => {
-                const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-                if (isRandomSnapshotTemp(args[0], name)) {
-                    const originalSync = handle.sync.bind(handle);
-                    Object.defineProperty(handle, "sync", {
-                        configurable: true,
-                        value: async () => {
-                            await originalSync();
-                            if (!swapped) {
-                                swapped = true;
-                                renameSync(d.dest, movedRoot);
-                                mkdirSync(d.dest);
-                                writeFileSync(path.join(d.dest, "canary"), replacementCanary);
-                            }
-                        }
-                    });
-                }
-                return handle;
-            }) as typeof fsp.open;
-
-            await assert.rejects(
-                () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-                error => assertFixedError(error, SNAPSHOT_SAVE_ERROR, replacementCanary)
-            );
-            assert.equal(swapped, true);
-            assert.equal(readFileSync(path.join(movedRoot, name), "utf8"), prior);
-            assert.equal(existsSync(path.join(d.dest, name)), false);
-            assert.equal(readFileSync(path.join(d.dest, "canary"), "utf8"), replacementCanary);
-            assert.equal(
-                randomSnapshotTemps(movedRoot, name).length,
-                1,
-                "without descriptor-relative unlink, the owned stage remains in the renamed root"
-            );
-        } finally {
-            mutableFsp.open = originalOpen;
-            d.cleanup();
-            rmSync(movedRoot, { recursive: true, force: true });
-        }
-    });
-
-    await t.test("same-size staged path swap", async () => {
-        const d = makeDirs();
-        const name = "chat-temp-swap.db";
-        const finalPath = path.join(d.dest, name);
-        const prior = "prior-temp-swap-canary";
-        const decoyCanary = "PRIVATE_SNAPSHOT_TEMP_SWAP_CANARY";
-        const originalOpen = fsp.open;
-        const mutableFsp = fsp as { open: typeof fsp.open };
-        let movedTemporary = "";
-        let decoyTemporary = "";
-        try {
-            seedSource(d.src, 4);
-            mkdirSync(d.dest, { recursive: true });
-            writeFileSync(finalPath, prior);
-            mutableFsp.open = (async (...args: unknown[]) => {
-                const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-                const openedPath = typeof args[0] === "string" ? args[0] : "";
-                if (isRandomSnapshotTemp(openedPath, name)) {
-                    const originalSync = handle.sync.bind(handle);
-                    Object.defineProperty(handle, "sync", {
-                        configurable: true,
-                        value: async () => {
-                            await originalSync();
-                            if (!movedTemporary) {
-                                movedTemporary = `${openedPath}.owned`;
-                                decoyTemporary = openedPath;
-                                renameSync(openedPath, movedTemporary);
-                                const originalSize = lstatSync(movedTemporary).size;
-                                const decoy = Buffer.alloc(originalSize, 0x78);
-                                decoy.write(decoyCanary, 0, "utf8");
-                                writeFileSync(decoyTemporary, decoy, { mode: 0o600 });
-                            }
-                        }
-                    });
-                }
-                return handle;
-            }) as typeof fsp.open;
-
-            await assert.rejects(
-                () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-                error => assertFixedError(error, SNAPSHOT_SAVE_ERROR, decoyCanary)
-            );
-            assert.equal(readFileSync(finalPath, "utf8"), prior);
-            assert.ok(movedTemporary && existsSync(movedTemporary), "the opened inode is not removed through another name");
-            assert.ok(readFileSync(decoyTemporary).subarray(0, decoyCanary.length).equals(Buffer.from(decoyCanary)));
-        } finally {
-            mutableFsp.open = originalOpen;
-            d.cleanup();
-        }
-    });
-
-    await t.test("same-size existing final replacement before rename", async () => {
-        const d = makeDirs();
-        const name = "chat-existing-final-swap.db";
-        const finalPath = path.join(d.dest, name);
-        const movedPrior = path.join(d.dest, `${name}.prior`);
-        const prior = "prior-existing-final-canary";
-        const decoyCanary = "PRIVATE_SNAPSHOT_EXISTING_FINAL_SWAP_CANARY";
-        const originalOpen = fsp.open;
-        const mutableFsp = fsp as { open: typeof fsp.open };
-        let swapped = false;
-        try {
-            seedSource(d.src, 4);
-            mkdirSync(d.dest, { recursive: true });
-            writeFileSync(finalPath, prior);
-            const canonicalFinalPath = path.join(realpathSync(d.dest), name);
-            const canonicalMovedPrior = path.join(realpathSync(d.dest), `${name}.prior`);
-            mutableFsp.open = (async (...args: unknown[]) => {
-                const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-                if (isRandomSnapshotTemp(args[0], name)) {
-                    const originalClose = handle.close.bind(handle);
-                    Object.defineProperty(handle, "close", {
-                        configurable: true,
-                        value: async () => {
-                            await originalClose();
-                            if (!swapped) {
-                                swapped = true;
-                                renameSync(canonicalFinalPath, canonicalMovedPrior);
-                                const decoy = Buffer.alloc(Buffer.byteLength(prior), 0x71);
-                                decoy.write(decoyCanary.slice(0, decoy.length), 0, "utf8");
-                                writeFileSync(canonicalFinalPath, decoy, { mode: 0o600 });
-                            }
-                        }
-                    });
-                }
-                return handle;
-            }) as typeof fsp.open;
-
-            await assert.rejects(
-                () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-                error => assertFixedError(error, SNAPSHOT_SAVE_ERROR, decoyCanary)
-            );
-            assert.equal(swapped, true);
-            assert.equal(readFileSync(movedPrior, "utf8"), prior);
-            assert.ok(readFileSync(finalPath).equals(Buffer.from(decoyCanary.slice(0, Buffer.byteLength(prior)).padEnd(Buffer.byteLength(prior), "q"))));
-            assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
-        } finally {
-            mutableFsp.open = originalOpen;
-            d.cleanup();
-        }
-    });
 });
 
-test("rename and post-commit verification failures report outcome-not-confirmed", async t => {
+test("rename and directory sync failures report outcome-not-confirmed", async t => {
     await t.test("rename committed then rejected", async () => {
         const d = makeDirs();
         const name = "chat-rename-unknown.db";
@@ -673,49 +512,6 @@ test("rename and post-commit verification failures report outcome-not-confirmed"
             copy.close();
             assert.equal(existsSync(committedTemporary), false);
             assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
-        } finally {
-            mutableFsp.rename = originalRename;
-            d.cleanup();
-        }
-    });
-
-    await t.test("final path swapped after rename", async () => {
-        const d = makeDirs();
-        const name = "chat-final-swap.db";
-        const finalPath = path.join(d.dest, name);
-        const committedPath = path.join(d.dest, `${name}.committed`);
-        const prior = "prior-final-swap-canary";
-        const decoyCanary = "PRIVATE_SNAPSHOT_FINAL_SWAP_CANARY";
-        const originalRename = fsp.rename;
-        const mutableFsp = fsp as { rename: typeof fsp.rename };
-        let swapped = false;
-        try {
-            seedSource(d.src, 6);
-            mkdirSync(d.dest, { recursive: true });
-            writeFileSync(finalPath, prior);
-            const canonicalFinalPath = path.join(realpathSync(d.dest), name);
-            const canonicalCommittedPath = path.join(realpathSync(d.dest), `${name}.committed`);
-            mutableFsp.rename = (async (...args: Parameters<typeof fsp.rename>) => {
-                await Reflect.apply(originalRename, fsp, args);
-                if (!swapped && String(args[1]) === canonicalFinalPath) {
-                    swapped = true;
-                    renameSync(canonicalFinalPath, canonicalCommittedPath);
-                    const size = lstatSync(canonicalCommittedPath).size;
-                    const decoy = Buffer.alloc(size, 0x79);
-                    decoy.write(decoyCanary, 0, "utf8");
-                    writeFileSync(canonicalFinalPath, decoy, { mode: 0o600 });
-                }
-            }) as typeof fsp.rename;
-
-            await assert.rejects(
-                () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-                error => assertFixedError(error, SNAPSHOT_OUTCOME_UNKNOWN_ERROR, decoyCanary)
-            );
-            assert.equal(swapped, true);
-            assert.ok(readFileSync(finalPath).subarray(0, decoyCanary.length).equals(Buffer.from(decoyCanary)));
-            const committed = new Database(committedPath, { readonly: true });
-            assert.equal((committed.prepare("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n, 6);
-            committed.close();
         } finally {
             mutableFsp.rename = originalRename;
             d.cleanup();
@@ -776,69 +572,34 @@ test("rename and post-commit verification failures report outcome-not-confirmed"
     });
 });
 
-test("confirmed destination plus uncertain exact scratch cleanup has its own truthful outcome", async () => {
+test("a saved snapshot whose local copy cannot be removed reports that on its own", async () => {
     const d = makeDirs();
     const name = "chat-cleanup-unknown.db";
-    const finalPath = path.join(d.dest, name);
     const privateCanary = "PRIVATE_SNAPSHOT_CLEANUP_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let localSnapshotPath = "";
-    let movedSnapshotPath = "";
-    let cleanupReplacement = "";
+    const originalUnlink = fsp.unlink;
+    const mutableFsp = fsp as { unlink: typeof fsp.unlink };
+    let localUnlinkCalls = 0;
     try {
         seedSource(d.src, 7);
-        mkdirSync(d.dest, { recursive: true });
-        const canonicalDestination = realpathSync(d.dest);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            const openedPath = typeof args[0] === "string" ? path.resolve(args[0]) : "";
-            if (
-                existsSync(d.tmp) &&
-                path.dirname(openedPath) === realpathSync(d.tmp) &&
-                isRandomLocalSnapshotTemp(openedPath)
-            ) {
-                localSnapshotPath = openedPath;
-            }
-            if (openedPath === canonicalDestination) {
-                const originalSync = handle.sync.bind(handle);
-                Object.defineProperty(handle, "sync", {
-                    configurable: true,
-                    value: async () => {
-                        await originalSync();
-                        assert.ok(localSnapshotPath, "the committed copy opened its local source descriptor");
-                        if (!movedSnapshotPath) {
-                            movedSnapshotPath = `${localSnapshotPath}.owned`;
-                            cleanupReplacement = localSnapshotPath;
-                            renameSync(localSnapshotPath, movedSnapshotPath);
-                            const sourceSize = lstatSync(movedSnapshotPath).size;
-                            const decoy = Buffer.alloc(sourceSize, 0x72);
-                            decoy.write(privateCanary, 0, "utf8");
-                            writeFileSync(cleanupReplacement, decoy, { mode: 0o600 });
-                        }
-                    }
-                });
-            }
-            return handle;
-        }) as typeof fsp.open;
+        mutableFsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
+            if (!isRandomLocalSnapshotTemp(String(args[0]))) return Reflect.apply(originalUnlink, fsp, args);
+            localUnlinkCalls += 1;
+            throw Object.assign(new Error(privateCanary), { code: "EACCES" });
+        }) as typeof fsp.unlink;
 
         await assert.rejects(
             () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-            error => assertFixedError(error, SNAPSHOT_CLEANUP_UNKNOWN_ERROR, privateCanary)
+            error =>
+                assertFixedError(error, SNAPSHOT_CLEANUP_UNKNOWN_ERROR, privateCanary) &&
+                (error as NodeJS.ErrnoException).code === "EACCES"
         );
-        const final = new Database(finalPath, { readonly: true });
+        assert.equal(localUnlinkCalls, 1);
+        const final = new Database(path.join(d.dest, name), { readonly: true });
         assert.equal((final.prepare("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n, 7);
         final.close();
-        assert.ok(
-            readFileSync(cleanupReplacement).subarray(0, privateCanary.length).equals(Buffer.from(privateCanary)),
-            "the cleanup replacement remains untouched"
-        );
-        const originalSnapshot = new Database(movedSnapshotPath, { readonly: true });
-        assert.equal((originalSnapshot.prepare("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n, 7);
-        originalSnapshot.close();
         assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
     } finally {
-        mutableFsp.open = originalOpen;
+        mutableFsp.unlink = originalUnlink;
         d.cleanup();
     }
 });
@@ -919,7 +680,6 @@ test("successful snapshot uses bounded descriptor I/O, exclusive staging, sync, 
         const flags = Number(temporary.flags);
         assert.equal((flags & fs.constants.O_CREAT) !== 0, true);
         assert.equal((flags & fs.constants.O_EXCL) !== 0, true);
-        assert.equal((flags & fs.constants.O_NONBLOCK) !== 0, true);
         const expectedNoFollow = process.platform === "darwin" ? 0x20000000 : fs.constants.O_NOFOLLOW;
         assert.equal((flags & expectedNoFollow) !== 0, true);
         assert.equal(temporary.mode, 0o600);
@@ -934,7 +694,10 @@ test("successful snapshot uses bounded descriptor I/O, exclusive staging, sync, 
         assert.equal(path.basename(sourceHandle!.path).includes(name), false);
         assert.ok(sourceHandle && sourceHandle.readLengths.length >= 3, "the large snapshot is read in bounded chunks");
         assert.ok(sourceHandle.readLengths.every(length => length > 0 && length <= 1024 * 1024));
-        assert.ok(opened.every(record => record.closeCalls === 1), "every opened descriptor closes exactly once");
+        assert.ok(
+            opened.every(record => record.closeCalls === 1),
+            "every opened descriptor closes exactly once"
+        );
         assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
 
         const copy = new Database(finalPath, { readonly: true });
@@ -991,145 +754,4 @@ test("an early zero-byte source read fails closed and preserves the prior snapsh
         mutableFsp.open = originalOpen;
         d.cleanup();
     }
-});
-
-test("a same-size local snapshot replacement cannot become the committed source", async () => {
-    const d = makeDirs();
-    const name = "chat-local-source-swap.db";
-    const finalPath = path.join(d.dest, name);
-    const prior = "prior-local-source-swap-canary";
-    const decoyCanary = "PRIVATE_SNAPSHOT_LOCAL_SOURCE_SWAP_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let localSnapshotPath = "";
-    let movedSnapshotPath = "";
-    let swapped = false;
-    try {
-        seedSource(d.src, 5);
-        mkdirSync(d.dest, { recursive: true });
-        writeFileSync(finalPath, prior);
-        const canonicalDestination = realpathSync(d.dest);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            const openedPath = typeof args[0] === "string" ? path.resolve(args[0]) : "";
-            if (!swapped && openedPath === canonicalDestination) {
-                swapped = true;
-                const canonicalScratch = realpathSync(d.tmp);
-                const candidates = readdirSync(canonicalScratch).filter(entry =>
-                    isRandomLocalSnapshotTemp(entry)
-                );
-                assert.equal(candidates.length, 1, "one exact random local snapshot owns the copy");
-                localSnapshotPath = path.join(canonicalScratch, candidates[0]!);
-                movedSnapshotPath = `${localSnapshotPath}.owned`;
-                renameSync(localSnapshotPath, movedSnapshotPath);
-                const sourceSize = lstatSync(movedSnapshotPath).size;
-                const decoy = Buffer.alloc(sourceSize, 0x7a);
-                decoy.write(decoyCanary, 0, "utf8");
-                writeFileSync(localSnapshotPath, decoy, { mode: 0o640 });
-                fs.chmodSync(localSnapshotPath, 0o640);
-            }
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-            error => assertFixedError(error, SNAPSHOT_SAVE_ERROR, decoyCanary)
-        );
-        assert.equal(swapped, true);
-        assert.equal(readFileSync(finalPath, "utf8"), prior);
-        assert.ok(
-            readFileSync(localSnapshotPath).subarray(0, decoyCanary.length).equals(Buffer.from(decoyCanary)),
-            "cleanup does not delete or rewrite a replacement it never owned"
-        );
-        assert.equal(
-            lstatSync(localSnapshotPath).mode & 0o777,
-            0o640,
-            "cleanup does not chmod a replacement it never owned"
-        );
-        const originalSnapshot = new Database(movedSnapshotPath, { readonly: true });
-        assert.equal((originalSnapshot.prepare("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n, 5);
-        originalSnapshot.close();
-        assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        d.cleanup();
-    }
-});
-
-/**
- * Take a snapshot while the local snapshot grows by one byte, and expect it to fail closed with
- * the prior snapshot kept. The local snapshot is checked again right after the copy and again
- * after the staged-file sync, and each case can be seen by only one of those checks: "copy" grows
- * it after the first staged write and cuts it back to its old size during the sync; "sync" grows
- * it during the sync.
- */
-async function snapshotWhileLocalSnapshotGrows(when: "copy" | "sync"): Promise<void> {
-    const d = makeDirs();
-    const name = `chat-source-grows-${when}.db`;
-    const finalPath = path.join(d.dest, name);
-    const prior = "prior-source-grows-canary";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let localSnapshotPath = "";
-    let localSnapshotSize = 0;
-    let grown = false;
-    try {
-        seedSource(d.src, 4);
-        mkdirSync(d.dest, { recursive: true });
-        writeFileSync(finalPath, prior);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            const openedPath = typeof args[0] === "string" ? args[0] : "";
-            if (isRandomLocalSnapshotTemp(openedPath)) {
-                localSnapshotPath = openedPath;
-                localSnapshotSize = lstatSync(openedPath).size;
-            }
-            if (isRandomSnapshotTemp(openedPath, name)) {
-                const originalWrite = handle.write.bind(handle);
-                const originalSync = handle.sync.bind(handle);
-                Object.defineProperties(handle, {
-                    write: {
-                        configurable: true,
-                        value: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
-                            const written = await originalWrite(buffer, offset, length, position);
-                            if (when === "copy" && !grown) {
-                                grown = true;
-                                appendFileSync(localSnapshotPath, "x");
-                            }
-                            return written;
-                        }
-                    },
-                    sync: {
-                        configurable: true,
-                        value: async () => {
-                            await originalSync();
-                            if (when === "copy") {
-                                truncateSync(localSnapshotPath, localSnapshotSize);
-                            } else if (!grown) {
-                                grown = true;
-                                appendFileSync(localSnapshotPath, "x");
-                            }
-                        }
-                    }
-                });
-            }
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => new ChatDbSnapshotter(d.src, d.tmp).snapshot(d.dest, name),
-            error => assertFixedError(error, SNAPSHOT_SAVE_ERROR)
-        );
-        assert.equal(grown, true);
-        assert.equal(readFileSync(finalPath, "utf8"), prior);
-        assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        d.cleanup();
-    }
-}
-
-test("a local snapshot that changes while it is copied fails closed and preserves the prior snapshot", async t => {
-    await t.test("grows during the copy", () => snapshotWhileLocalSnapshotGrows("copy"));
-    await t.test("grows during the sync", () => snapshotWhileLocalSnapshotGrows("sync"));
 });

@@ -341,7 +341,7 @@ test("happy path: full destination layout, success row with stats, status events
 });
 
 test("backup-info rejects unsafe final entries without touching outside canaries or reporting success", async t => {
-    for (const kind of ["symlink", "hardlink", "fifo"] as const) {
+    for (const kind of ["symlink", "fifo"] as const) {
         await t.test(kind, async () => {
             const f = makeFixture();
             const backupRoot = backupRootOf(f);
@@ -355,8 +355,6 @@ test("backup-info rejects unsafe final entries without touching outside canaries
                 writeFileSync(outside, canary, { mode: 0o600 });
                 if (kind === "symlink") {
                     symlinkSync(outside, infoPath);
-                } else if (kind === "hardlink") {
-                    linkSync(outside, infoPath);
                 } else {
                     const made = spawnSync("mkfifo", [infoPath]);
                     assert.equal(made.status, 0, made.stderr.toString());
@@ -368,7 +366,6 @@ test("backup-info rejects unsafe final entries without touching outside canaries
 
                 assert.equal(readFileSync(outside, "utf8"), canary);
                 if (kind === "symlink") assert.equal(lstatSync(infoPath).isSymbolicLink(), true);
-                if (kind === "hardlink") assert.equal(lstatSync(infoPath).nlink, 2);
                 if (kind === "fifo") assert.equal(lstatSync(infoPath).isFIFO(), true);
                 assert.deepEqual(randomBackupInfoStages(f), []);
                 await assertBackupInfoFailureTruth(runStore, events, capture, BACKUP_INFO_FAILURE_LOG, [
@@ -1522,14 +1519,8 @@ test("retention: keeps only the newest N snapshots", async () => {
         const snapshots = readdirSync(path.join(f.dest, BACKUP_DIR_NAME, "snapshots")).sort();
         assert.equal(snapshots.length, 2);
         // The oldest was pruned: the two newest timestamps survive.
-        assert.equal(
-            snapshots[0],
-            messageBackupSnapshotName(1_700_000_000_000 + 60_000, "run-2")
-        );
-        assert.equal(
-            snapshots[1],
-            messageBackupSnapshotName(1_700_000_000_000 + 120_000, "run-3")
-        );
+        assert.equal(snapshots[0], messageBackupSnapshotName(1_700_000_000_000 + 60_000, "run-2"));
+        assert.equal(snapshots[1], messageBackupSnapshotName(1_700_000_000_000 + 120_000, "run-3"));
     } finally {
         f.cleanup();
     }
@@ -1551,10 +1542,7 @@ test("two runs accepted in the same second retain distinct snapshots", async () 
         const runs = await runStore.list();
         assert.equal(snapshots.length, 2);
         assert.notEqual(snapshots[0], snapshots[1]);
-        assert.deepEqual(
-            runs.map(run => run.snapshotName).sort(),
-            snapshots
-        );
+        assert.deepEqual(runs.map(run => run.snapshotName).sort(), snapshots);
         assert.ok(snapshots.every(name => existsSync(path.join(f.dest, BACKUP_DIR_NAME, "snapshots", name))));
     } finally {
         f.cleanup();
@@ -2371,8 +2359,6 @@ test("testConnection uses one random private descriptor, completes short writes,
     let probeWriteCalls = 0;
     let probeSyncCalls = 0;
     let probeCloseCalls = 0;
-    let rootSyncCalls = 0;
-    let rootCloseCalls = 0;
     let unlinkCalls = 0;
     try {
         mkdirSync(backupRoot, { recursive: true });
@@ -2411,25 +2397,6 @@ test("testConnection uses one random private descriptor, completes short writes,
                         }
                     }
                 });
-            } else if (openedPath === canonicalRoot) {
-                const originalSync = handle.sync.bind(handle);
-                const originalClose = handle.close.bind(handle);
-                Object.defineProperties(handle, {
-                    sync: {
-                        configurable: true,
-                        value: async () => {
-                            rootSyncCalls += 1;
-                            await originalSync();
-                        }
-                    },
-                    close: {
-                        configurable: true,
-                        value: async () => {
-                            rootCloseCalls += 1;
-                            await originalClose();
-                        }
-                    }
-                });
             }
             return handle;
         }) as typeof fsp.open;
@@ -2446,7 +2413,6 @@ test("testConnection uses one random private descriptor, completes short writes,
         assert.equal((probeFlags & fs.constants.O_WRONLY) !== 0, true);
         assert.equal((probeFlags & fs.constants.O_CREAT) !== 0, true);
         assert.equal((probeFlags & fs.constants.O_EXCL) !== 0, true);
-        assert.equal((probeFlags & fs.constants.O_NONBLOCK) !== 0, true);
         const expectedNoFollow = process.platform === "darwin" ? 0x20000000 : fs.constants.O_NOFOLLOW;
         assert.equal((probeFlags & expectedNoFollow) !== 0, true);
         assert.equal(probeMode, 0o600);
@@ -2454,8 +2420,6 @@ test("testConnection uses one random private descriptor, completes short writes,
         assert.equal(probeSyncCalls, 1);
         assert.equal(probeCloseCalls, 1);
         assert.equal(unlinkCalls, 1);
-        assert.equal(rootSyncCalls, 1);
-        assert.equal(rootCloseCalls, 1);
         assert.deepEqual(randomConnectionProbes(f), []);
     } finally {
         mutableFsp.open = originalOpen;
@@ -2543,140 +2507,50 @@ test("testConnection staging failures are fixed, clean the exact random probe, a
     }
 });
 
-test("testConnection rejects a same-size random-probe path swap without deleting either inode", async () => {
+test("testConnection reports deletion outcome unknown after an acknowledged unlink is rejected", async () => {
     const f = makeFixture();
     const backupRoot = backupRootOf(f);
-    const privateCanary = "PRIVATE_PROBE_SWAP_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let probePath = "";
-    let heldPath = "";
-    let swapped = false;
-    let probeCloseCalls = 0;
+    const privateCanary = "PRIVATE_CONNECTION_PROBE_UNLINK_CANARY";
+    const originalUnlink = fsp.unlink;
+    const mutableFsp = fsp as { unlink: typeof fsp.unlink };
+    let unlinkCalls = 0;
+    let cleanupCalls = 0;
     try {
         mkdirSync(backupRoot, { recursive: true });
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            if (isRandomConnectionProbe(args[0])) {
-                probePath = String(args[0]);
-                heldPath = `${probePath}.held`;
-                const originalSync = handle.sync.bind(handle);
-                const originalClose = handle.close.bind(handle);
-                Object.defineProperties(handle, {
-                    sync: {
-                        configurable: true,
-                        value: async () => {
-                            await originalSync();
-                            if (swapped) return;
-                            swapped = true;
-                            fs.renameSync(probePath, heldPath);
-                            const size = lstatSync(heldPath).size;
-                            const decoy = Buffer.alloc(size, 0x70);
-                            decoy.write(privateCanary, 0, "utf8");
-                            writeFileSync(probePath, decoy, { mode: 0o640 });
-                        }
-                    },
-                    close: {
-                        configurable: true,
-                        value: async () => {
-                            probeCloseCalls += 1;
-                            await originalClose();
-                        }
-                    }
-                });
+        mutableFsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
+            if (!isRandomConnectionProbe(String(args[0]))) {
+                return Reflect.apply(originalUnlink, fsp, args);
             }
-            return handle;
-        }) as typeof fsp.open;
-        const { service } = makeService(f);
+            unlinkCalls += 1;
+            await Reflect.apply(originalUnlink, fsp, args);
+            throw new Error(privateCanary);
+        }) as typeof fsp.unlink;
+        const { service } = makeService(f, {
+            makeMounter: () => ({
+                prepare: async () => ({
+                    root: f.dest,
+                    cleanup: async () => {
+                        cleanupCalls += 1;
+                    }
+                })
+            })
+        });
 
         await assert.rejects(
             () => service.testConnection(),
             error =>
                 error instanceof Error &&
-                error.message === CONNECTION_PROBE_SAVE_ERROR &&
+                error.message === CONNECTION_PROBE_OUTCOME_UNKNOWN_ERROR &&
                 !error.message.includes(privateCanary)
         );
 
-        assert.equal(swapped, true);
-        assert.equal(probeCloseCalls, 1);
-        assert.equal(readFileSync(probePath).subarray(0, privateCanary.length).toString(), privateCanary);
-        assert.equal(lstatSync(probePath).mode & 0o777, 0o640);
-        assert.equal(lstatSync(heldPath).isFile(), true);
+        assert.equal(unlinkCalls, 1);
+        assert.equal(cleanupCalls, 1);
+        assert.equal((await service.status()).testing, false);
+        assert.deepEqual(randomConnectionProbes(f), []);
     } finally {
-        mutableFsp.open = originalOpen;
+        mutableFsp.unlink = originalUnlink;
         f.cleanup();
-    }
-});
-
-test("testConnection reports deletion outcome unknown after unlink acknowledgement or directory sync failure", async t => {
-    for (const kind of ["unlink-committed", "directory-sync"] as const) {
-        await t.test(kind, async () => {
-            const f = makeFixture();
-            const backupRoot = backupRootOf(f);
-            const privateCanary = `PRIVATE_CONNECTION_PROBE_${kind.toUpperCase()}_CANARY`;
-            const originalOpen = fsp.open;
-            const originalUnlink = fsp.unlink;
-            const mutableFsp = fsp as { open: typeof fsp.open; unlink: typeof fsp.unlink };
-            let unlinkCalls = 0;
-            let cleanupCalls = 0;
-            try {
-                mkdirSync(backupRoot, { recursive: true });
-                const canonicalRoot = fs.realpathSync(backupRoot);
-                if (kind === "unlink-committed") {
-                    mutableFsp.unlink = (async (...args: Parameters<typeof fsp.unlink>) => {
-                        if (!isRandomConnectionProbe(String(args[0]))) {
-                            return Reflect.apply(originalUnlink, fsp, args);
-                        }
-                        unlinkCalls += 1;
-                        await Reflect.apply(originalUnlink, fsp, args);
-                        throw new Error(privateCanary);
-                    }) as typeof fsp.unlink;
-                } else {
-                    mutableFsp.open = (async (...args: unknown[]) => {
-                        const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<
-                            ReturnType<typeof fsp.open>
-                        >;
-                        const openedPath = typeof args[0] === "string" ? path.resolve(args[0]) : "";
-                        if (openedPath === canonicalRoot) {
-                            Object.defineProperty(handle, "sync", {
-                                configurable: true,
-                                value: async () => {
-                                    throw new Error(privateCanary);
-                                }
-                            });
-                        }
-                        return handle;
-                    }) as typeof fsp.open;
-                }
-                const { service } = makeService(f, {
-                    makeMounter: () => ({
-                        prepare: async () => ({
-                            root: f.dest,
-                            cleanup: async () => {
-                                cleanupCalls += 1;
-                            }
-                        })
-                    })
-                });
-
-                await assert.rejects(
-                    () => service.testConnection(),
-                    error =>
-                        error instanceof Error &&
-                        error.message === CONNECTION_PROBE_OUTCOME_UNKNOWN_ERROR &&
-                        !error.message.includes(privateCanary)
-                );
-
-                if (kind === "unlink-committed") assert.equal(unlinkCalls, 1);
-                assert.equal(cleanupCalls, 1);
-                assert.equal((await service.status()).testing, false);
-                assert.deepEqual(randomConnectionProbes(f), []);
-            } finally {
-                mutableFsp.open = originalOpen;
-                mutableFsp.unlink = originalUnlink;
-                f.cleanup();
-            }
-        });
     }
 });
 

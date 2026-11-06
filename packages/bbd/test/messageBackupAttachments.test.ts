@@ -177,7 +177,7 @@ test("manifest: structurally-invalid but valid-JSON docs degrade to empty (wrong
 
 test("manifest: unsafe or oversized final objects reject finitely without exposing path or data", async t => {
     const fixedError = "Backup manifest could not be safely read.";
-    for (const kind of ["symlink", "hardlink", "fifo", "oversized"] as const) {
+    for (const kind of ["symlink", "fifo", "oversized"] as const) {
         await t.test(kind, async () => {
             const root = mkdtempSync(path.join(tmpdir(), `gator-manifest-load-${kind}-`));
             const target = path.join(root, MANIFEST_NAME);
@@ -188,9 +188,6 @@ test("manifest: unsafe or oversized final objects reject finitely without exposi
                 if (kind === "symlink") {
                     writeFileSync(outside, JSON.stringify({ ...emptyManifest(), canary }));
                     symlinkSync(outside, target);
-                } else if (kind === "hardlink") {
-                    writeFileSync(outside, JSON.stringify({ ...emptyManifest(), canary }));
-                    linkSync(outside, target);
                 } else if (kind === "fifo") {
                     execFileSync("mkfifo", [target]);
                     // Release the legacy blocking read so a red run remains finite. The hardened
@@ -213,7 +210,7 @@ test("manifest: unsafe or oversized final objects reject finitely without exposi
                     error => error instanceof Error && error.message === fixedError && !error.message.includes(canary)
                 );
                 assert.ok(Date.now() - startedAt < 1_000, `${kind} manifest rejection must be finite`);
-                if (kind === "symlink" || kind === "hardlink") {
+                if (kind === "symlink") {
                     assert.ok(readFileSync(outside, "utf8").includes(canary), "the external canary remains untouched");
                 }
             } finally {
@@ -256,7 +253,7 @@ test("manifest: random exclusive temps leave legacy predictable partial links un
 
 test("manifest: unsafe existing final objects are never replaced", async t => {
     const fixedError = "Backup manifest could not be safely saved.";
-    for (const kind of ["symlink", "hardlink", "fifo"] as const) {
+    for (const kind of ["symlink", "fifo"] as const) {
         await t.test(kind, async () => {
             const root = mkdtempSync(path.join(tmpdir(), `gator-manifest-save-${kind}-`));
             const target = path.join(root, MANIFEST_NAME);
@@ -266,9 +263,6 @@ test("manifest: unsafe existing final objects are never replaced", async t => {
                 if (kind === "symlink") {
                     writeFileSync(outside, canary);
                     symlinkSync(outside, target);
-                } else if (kind === "hardlink") {
-                    writeFileSync(outside, canary);
-                    linkSync(outside, target);
                 } else {
                     execFileSync("mkfifo", [target]);
                 }
@@ -278,7 +272,6 @@ test("manifest: unsafe existing final objects are never replaced", async t => {
                     error => error instanceof Error && error.message === fixedError && !error.message.includes(canary)
                 );
                 if (kind === "symlink") assert.equal(lstatSync(target).isSymbolicLink(), true);
-                if (kind === "hardlink") assert.equal(lstatSync(target).nlink, 2);
                 if (kind === "fifo") assert.equal(lstatSync(target).isFIFO(), true);
                 if (kind !== "fifo") assert.equal(readFileSync(outside, "utf8"), canary);
                 assert.deepEqual(randomManifestTemps(root), []);
@@ -423,7 +416,7 @@ test("manifest: a rejecting temporary close is attempted once and preserves the 
     }
 });
 
-test("manifest: file-sync failure and a pre-rename root swap preserve the prior manifest", async t => {
+test("manifest: a file-sync failure preserves the prior manifest", async t => {
     await t.test("file sync", async () => {
         const root = mkdtempSync(path.join(tmpdir(), "gator-manifest-file-sync-"));
         const target = path.join(root, MANIFEST_NAME);
@@ -463,35 +456,6 @@ test("manifest: file-sync failure and a pre-rename root swap preserve the prior 
         } finally {
             mutableFsp.open = originalOpen;
             rmSync(root, { recursive: true, force: true });
-        }
-    });
-
-    await t.test("root swap", async () => {
-        const root = mkdtempSync(path.join(tmpdir(), "gator-manifest-root-swap-"));
-        const movedRoot = `${root}.owned`;
-        const target = path.join(root, MANIFEST_NAME);
-        const prior = JSON.stringify({
-            version: 1,
-            chats: { prior: { maxMessageDate: 1, messageCount: 1 } },
-            attachments: {}
-        });
-        writeFileSync(target, prior);
-        try {
-            await assert.rejects(
-                () =>
-                    saveManifest(root, emptyManifest(), {
-                        beforeRename: () => {
-                            renameSync(root, movedRoot);
-                            mkdirSync(root);
-                        }
-                    }),
-                error => error instanceof Error && error.message === "Backup manifest could not be safely saved."
-            );
-            assert.equal(readFileSync(path.join(movedRoot, MANIFEST_NAME), "utf8"), prior);
-            assert.equal(existsSync(path.join(root, MANIFEST_NAME)), false);
-        } finally {
-            rmSync(root, { recursive: true, force: true });
-            rmSync(movedRoot, { recursive: true, force: true });
         }
     });
 });
@@ -625,7 +589,7 @@ test("manifest: successful round-trip closes every descriptor and leaves no rand
 
         const tempOpen = opened.find(record => path.basename(record.path).startsWith(`.${MANIFEST_NAME}.`));
         assert.equal(tempOpen?.mode, 0o600, "the exclusive random temp is requested with mode 0600");
-        assert.ok(opened.length >= 4, "save and load each pin the root and manifest descriptor");
+        assert.ok(opened.length >= 3, "save opens the folder and its stage; load opens the manifest");
         assert.ok(
             opened.every(record => record.closeCalls === 1),
             "every opened descriptor closes exactly once"
@@ -969,93 +933,7 @@ test("a destination ancestor symlink cannot redirect a backup outside its verifi
     }
 });
 
-test("a pre-commit temporary-path swap fails without deleting the replacement", async () => {
-    const f = makeFixture();
-    let temporaryPath = "";
-    let movedPath = "";
-    try {
-        const manifest = emptyManifest();
-        const copier = new AttachmentCopier(f.db, f.attRoot, {
-            beforeDestinationCommit: paths => {
-                temporaryPath = paths.temporaryPath;
-                movedPath = `${temporaryPath}.owned`;
-                renameSync(temporaryPath, movedPath);
-                writeFileSync(temporaryPath, "replacement-decoy");
-            }
-        });
-
-        await assert.rejects(
-            () => copier.copyNew(f.backupRoot, manifest),
-            /Attachment backup temporary file changed identity\./
-        );
-
-        assert.equal(readFileSync(temporaryPath, "utf8"), "replacement-decoy");
-        assert.equal(readFileSync(movedPath, "utf8"), "heic-bytes");
-        assert.equal(existsSync(path.join(f.backupRoot, "attachments", "ab", "cd", "photo.heic")), false);
-        assert.equal(manifest.attachments["g-photo"], undefined);
-    } finally {
-        f.cleanup();
-    }
-});
-
-test("a post-rename destination swap is detected before the manifest commits", async () => {
-    const f = makeFixture();
-    let destinationPath = "";
-    let movedPath = "";
-    try {
-        const manifest = emptyManifest();
-        const copier = new AttachmentCopier(f.db, f.attRoot, {
-            afterDestinationCommit: paths => {
-                destinationPath = paths.destinationPath;
-                movedPath = `${destinationPath}.owned`;
-                renameSync(destinationPath, movedPath);
-                writeFileSync(destinationPath, "replacement-decoy");
-            }
-        });
-
-        await assert.rejects(
-            () => copier.copyNew(f.backupRoot, manifest),
-            /Committed attachment backup file changed identity\./
-        );
-
-        assert.equal(readFileSync(destinationPath, "utf8"), "replacement-decoy");
-        assert.equal(readFileSync(movedPath, "utf8"), "heic-bytes");
-        assert.equal(manifest.attachments["g-photo"], undefined);
-    } finally {
-        f.cleanup();
-    }
-});
-
-test("a destination parent swap is rejected before rename", async () => {
-    const f = makeFixture();
-    let movedParent = "";
-    let temporaryName = "";
-    try {
-        const manifest = emptyManifest();
-        const copier = new AttachmentCopier(f.db, f.attRoot, {
-            beforeDestinationCommit: paths => {
-                const parent = path.dirname(paths.temporaryPath);
-                movedParent = `${parent}.owned`;
-                temporaryName = path.basename(paths.temporaryPath);
-                renameSync(parent, movedParent);
-                mkdirSync(parent);
-            }
-        });
-
-        await assert.rejects(
-            () => copier.copyNew(f.backupRoot, manifest),
-            /Attachment backup destination parent changed identity\./
-        );
-
-        assert.equal(readFileSync(path.join(movedParent, temporaryName), "utf8"), "heic-bytes");
-        assert.equal(existsSync(path.join(f.backupRoot, "attachments", "ab", "cd", "photo.heic")), false);
-        assert.equal(manifest.attachments["g-photo"], undefined);
-    } finally {
-        f.cleanup();
-    }
-});
-
-test("a source close failure removes its unchanged private temporary file", async () => {
+test("a source close failure fails the run without advancing the manifest or leaving a temporary file", async () => {
     const f = makeFixture();
     let sourceFd = -1;
     try {
@@ -1083,7 +961,9 @@ test("a source close failure removes its unchanged private temporary file", asyn
         );
 
         assert.deepEqual(randomAttachmentTemps(destinationDirectory), []);
-        assert.equal(existsSync(path.join(destinationDirectory, "photo.heic")), false);
+        // The copy itself was complete and committed before the close failed; only the manifest
+        // stays behind, so the next run verifies the archived file and skips it.
+        assert.equal(readFileSync(path.join(destinationDirectory, "photo.heic"), "utf8"), "heic-bytes");
         assert.equal(manifest.attachments["g-photo"], undefined);
         assertDescriptorClosed(sourceFd);
     } finally {
@@ -1250,13 +1130,11 @@ test("a real matching archived file is skipped and every verification descriptor
     }
 });
 
-test("unsafe archived destinations and path swaps fail closed without mutation or descriptor leaks", async t => {
-    for (const kind of ["symlink", "hardlink", "fifo", "file-swap", "ancestor-swap"] as const) {
+test("unsafe archived destinations fail closed without mutation or descriptor leaks", async t => {
+    for (const kind of ["symlink", "fifo"] as const) {
         await t.test(kind, async () => {
             const f = makeFixture();
             let sourceFd = -1;
-            let movedParent = "";
-            let movedDestination = "";
             try {
                 const sourcePath = path.join(f.attRoot, "ab", "cd", "photo.heic");
                 const relativePath = path.join("ab", "cd", "photo.heic");
@@ -1267,9 +1145,7 @@ test("unsafe archived destinations and path swaps fail closed without mutation o
                 mkdirSync(path.dirname(destination), { recursive: true });
                 writeFileSync(outside, canary);
                 if (kind === "symlink") symlinkSync(outside, destination);
-                else if (kind === "hardlink") linkSync(outside, destination);
-                else if (kind === "fifo") execFileSync("mkfifo", [destination]);
-                else writeFileSync(destination, "heic-bytes");
+                else execFileSync("mkfifo", [destination]);
 
                 const manifest = emptyManifest();
                 manifest.attachments["g-photo"] = {
@@ -1278,69 +1154,32 @@ test("unsafe archived destinations and path swaps fail closed without mutation o
                     sha256: sha256("heic-bytes")
                 };
                 const before = structuredClone(manifest);
-                let rejected: unknown;
                 const copier = new AttachmentCopier(f.db, f.attRoot, {
                     openAttachmentForRead: guid => {
                         if (guid !== "g-photo") return null;
                         const opened = openFixtureSource(sourcePath);
                         sourceFd = opened.fd;
                         return opened;
-                    },
-                    beforeDestinationSkipVerification:
-                        kind === "ancestor-swap"
-                            ? paths => {
-                                  const parent = path.dirname(paths.destinationPath);
-                                  movedParent = `${parent}.owned`;
-                                  renameSync(parent, movedParent);
-                                  mkdirSync(parent);
-                                  writeFileSync(paths.destinationPath, canary);
-                              }
-                            : kind === "file-swap"
-                              ? paths => {
-                                    movedDestination = `${paths.destinationPath}.owned`;
-                                    renameSync(paths.destinationPath, movedDestination);
-                                    writeFileSync(paths.destinationPath, canary);
-                                }
-                              : undefined
+                    }
                 });
-
-                await withTrackedDestinationHandles(destinationRoot, async () => {
-                    await assert.rejects(
+                const run = () =>
+                    assert.rejects(
                         () => copier.copyNew(f.backupRoot, manifest),
-                        error => {
-                            rejected = error;
-                            return error instanceof Error && /^Attachment backup /.test(error.message);
-                        }
+                        error =>
+                            error instanceof Error &&
+                            error.message === "Attachment backup destination could not be safely verified." &&
+                            !error.message.includes(canary)
                     );
-                });
+                // A FIFO is opened without blocking and then refused; a link is refused by the open itself.
+                if (kind === "fifo") await withTrackedDestinationHandles(destinationRoot, run);
+                else await run();
 
-                assert.equal(String(rejected).includes(canary), false, "fixed errors never reflect file contents");
-                if (kind !== "ancestor-swap") {
-                    assert.equal(
-                        (rejected as Error).message,
-                        "Attachment backup destination could not be safely verified."
-                    );
-                }
                 assert.deepEqual(manifest, before);
                 assert.deepEqual(randomAttachmentTemps(path.dirname(destination)), []);
                 assertDescriptorClosed(sourceFd);
-                if (kind === "symlink") {
-                    assert.equal(lstatSync(destination).isSymbolicLink(), true);
-                    assert.equal(readFileSync(outside, "utf8"), canary);
-                } else if (kind === "hardlink") {
-                    assert.equal(lstatSync(destination).nlink, 2);
-                    assert.equal(readFileSync(outside, "utf8"), canary);
-                } else if (kind === "fifo") {
-                    assert.equal(lstatSync(destination).isFIFO(), true);
-                    assert.equal(readFileSync(outside, "utf8"), canary);
-                } else if (kind === "file-swap") {
-                    assert.equal(readFileSync(movedDestination, "utf8"), "heic-bytes");
-                    assert.equal(readFileSync(destination, "utf8"), canary);
-                    assert.equal(readFileSync(outside, "utf8"), canary);
-                } else {
-                    assert.equal(readFileSync(path.join(movedParent, "photo.heic"), "utf8"), "heic-bytes");
-                    assert.equal(readFileSync(destination, "utf8"), canary);
-                }
+                if (kind === "symlink") assert.equal(lstatSync(destination).isSymbolicLink(), true);
+                else assert.equal(lstatSync(destination).isFIFO(), true);
+                assert.equal(readFileSync(outside, "utf8"), canary);
             } finally {
                 f.cleanup();
             }

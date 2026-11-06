@@ -12,7 +12,6 @@ import fs, {
     readFileSync,
     readdirSync,
     realpathSync,
-    renameSync,
     rmSync,
     statSync,
     symlinkSync,
@@ -412,7 +411,7 @@ test("a matching safe nonempty export is verified through one no-follow descript
 });
 
 test("matching manifest entries reject unsafe conversation exports without mutation", async t => {
-    for (const kind of ["symlink", "hardlink", "fifo", "directory"] as const) {
+    for (const kind of ["symlink", "fifo", "directory"] as const) {
         await t.test(kind, async () => {
             const db = seedSingleChat();
             const root = tmpRoot();
@@ -427,9 +426,6 @@ test("matching manifest entries reject unsafe conversation exports without mutat
                 if (kind === "symlink") {
                     writeFileSync(outside, canary, { mode: 0o600 });
                     symlinkSync(outside, finalPath);
-                } else if (kind === "hardlink") {
-                    writeFileSync(outside, canary, { mode: 0o600 });
-                    linkSync(outside, finalPath);
                 } else if (kind === "fifo") {
                     await makeFifo(finalPath);
                 } else {
@@ -443,7 +439,6 @@ test("matching manifest entries reject unsafe conversation exports without mutat
                 );
 
                 if (kind === "symlink") assert.equal(lstatSync(finalPath).isSymbolicLink(), true);
-                if (kind === "hardlink") assert.equal(lstatSync(finalPath).nlink, 2);
                 if (kind === "fifo") assert.equal(lstatSync(finalPath).isFIFO(), true);
                 if (kind === "directory") {
                     assert.equal(lstatSync(finalPath).isDirectory(), true);
@@ -458,177 +453,6 @@ test("matching manifest entries reject unsafe conversation exports without mutat
                 rmSync(root, { recursive: true, force: true });
             }
         });
-    }
-});
-
-test("a same-size final swap during unchanged verification fails closed and closes the held file once", async () => {
-    const db = seedSingleChat();
-    const root = tmpRoot();
-    const manifest = emptyManifest();
-    const finalPath = path.join(root, "conversations", aliceFileName());
-    const heldPath = `${finalPath}.held`;
-    const canary = "PRIVATE_UNCHANGED_FINAL_SWAP_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let swapped = false;
-    let finalCloseCalls = 0;
-    try {
-        const exporter = new ConversationExporter(db);
-        await exporter.exportChanged(root, manifest, { nowMs: 12345 });
-        const beforeManifest = JSON.stringify(manifest);
-        const canonicalFinal = realpathSync(finalPath);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            if (!swapped && typeof args[0] === "string" && path.resolve(args[0]) === canonicalFinal) {
-                swapped = true;
-                const originalClose = handle.close.bind(handle);
-                Object.defineProperty(handle, "close", {
-                    configurable: true,
-                    value: async () => {
-                        finalCloseCalls += 1;
-                        await originalClose();
-                    }
-                });
-                renameSync(finalPath, heldPath);
-                const decoy = Buffer.alloc(lstatSync(heldPath).size, 0x64);
-                decoy.write(canary, 0, "utf8");
-                writeFileSync(finalPath, decoy, { mode: 0o600 });
-            }
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => exporter.exportChanged(root, manifest),
-            error => assertFixedError(error, EXPORT_SAVE_ERROR, canary)
-        );
-
-        assert.equal(swapped, true);
-        assert.equal(finalCloseCalls, 1);
-        assert.equal(readFileSync(finalPath).subarray(0, canary.length).toString(), canary);
-        assert.equal(JSON.parse(readFileSync(heldPath, "utf8")).exportedAt, 12345);
-        assert.equal(JSON.stringify(manifest), beforeManifest);
-        assert.deepEqual(randomConversationStages(path.dirname(finalPath), path.basename(finalPath)), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        db.close();
-        rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a conversations-directory swap during unchanged verification fails closed", async () => {
-    const db = seedSingleChat();
-    const root = tmpRoot();
-    const conversations = path.join(root, "conversations");
-    const movedConversations = path.join(root, "conversations-held");
-    const finalPath = path.join(conversations, aliceFileName());
-    const replacementCanary = "PRIVATE_UNCHANGED_PARENT_SWAP_CANARY";
-    const manifest = emptyManifest();
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let swapped = false;
-    let finalCloseCalls = 0;
-    try {
-        const exporter = new ConversationExporter(db);
-        await exporter.exportChanged(root, manifest, { nowMs: 12345 });
-        const beforeManifest = JSON.stringify(manifest);
-        const canonicalFinal = realpathSync(finalPath);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            if (!swapped && typeof args[0] === "string" && path.resolve(args[0]) === canonicalFinal) {
-                swapped = true;
-                const originalClose = handle.close.bind(handle);
-                Object.defineProperty(handle, "close", {
-                    configurable: true,
-                    value: async () => {
-                        finalCloseCalls += 1;
-                        await originalClose();
-                    }
-                });
-                renameSync(conversations, movedConversations);
-                mkdirSync(conversations);
-                writeFileSync(path.join(conversations, "canary"), replacementCanary, { mode: 0o600 });
-            }
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => exporter.exportChanged(root, manifest),
-            error => assertFixedError(error, EXPORT_SAVE_ERROR, replacementCanary)
-        );
-
-        assert.equal(swapped, true);
-        assert.equal(finalCloseCalls, 1);
-        assert.equal(readFileSync(path.join(conversations, "canary"), "utf8"), replacementCanary);
-        assert.equal(
-            JSON.parse(readFileSync(path.join(movedConversations, aliceFileName()), "utf8")).exportedAt,
-            12345
-        );
-        assert.equal(JSON.stringify(manifest), beforeManifest);
-        assert.deepEqual(randomConversationStages(conversations, aliceFileName()), []);
-        assert.deepEqual(randomConversationStages(movedConversations, aliceFileName()), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        db.close();
-        rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a backup-root swap during unchanged verification fails closed", async () => {
-    const db = seedSingleChat();
-    const root = tmpRoot();
-    const movedRoot = `${root}-held`;
-    const conversations = path.join(root, "conversations");
-    const finalPath = path.join(conversations, aliceFileName());
-    const replacementCanary = "PRIVATE_UNCHANGED_ROOT_SWAP_CANARY";
-    const manifest = emptyManifest();
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    let swapped = false;
-    let finalCloseCalls = 0;
-    try {
-        const exporter = new ConversationExporter(db);
-        await exporter.exportChanged(root, manifest, { nowMs: 12345 });
-        const beforeManifest = JSON.stringify(manifest);
-        const canonicalFinal = realpathSync(finalPath);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            if (!swapped && typeof args[0] === "string" && path.resolve(args[0]) === canonicalFinal) {
-                swapped = true;
-                const originalClose = handle.close.bind(handle);
-                Object.defineProperty(handle, "close", {
-                    configurable: true,
-                    value: async () => {
-                        finalCloseCalls += 1;
-                        await originalClose();
-                    }
-                });
-                renameSync(root, movedRoot);
-                mkdirSync(conversations, { recursive: true });
-                writeFileSync(path.join(conversations, "canary"), replacementCanary, { mode: 0o600 });
-            }
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => exporter.exportChanged(root, manifest),
-            error => assertFixedError(error, EXPORT_SAVE_ERROR, replacementCanary)
-        );
-
-        assert.equal(swapped, true);
-        assert.equal(finalCloseCalls, 1);
-        assert.equal(readFileSync(path.join(conversations, "canary"), "utf8"), replacementCanary);
-        assert.equal(
-            JSON.parse(readFileSync(path.join(movedRoot, "conversations", aliceFileName()), "utf8")).exportedAt,
-            12345
-        );
-        assert.equal(JSON.stringify(manifest), beforeManifest);
-        assert.deepEqual(randomConversationStages(conversations, aliceFileName()), []);
-        assert.deepEqual(randomConversationStages(path.join(movedRoot, "conversations"), aliceFileName()), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        db.close();
-        rmSync(root, { recursive: true, force: true });
-        rmSync(movedRoot, { recursive: true, force: true });
     }
 });
 
@@ -1029,7 +853,7 @@ test("legacy deterministic partial links and FIFOs remain inert while a random s
 });
 
 test("unsafe existing final conversation objects reject without replacement or disclosure", async t => {
-    for (const kind of ["symlink", "hardlink", "fifo", "directory"] as const) {
+    for (const kind of ["symlink", "fifo", "directory"] as const) {
         await t.test(kind, async () => {
             const db = seedSingleChat();
             const root = tmpRoot();
@@ -1044,9 +868,6 @@ test("unsafe existing final conversation objects reject without replacement or d
                 if (kind === "symlink") {
                     writeFileSync(outside, canary);
                     symlinkSync(outside, finalPath);
-                } else if (kind === "hardlink") {
-                    writeFileSync(outside, canary);
-                    linkSync(outside, finalPath);
                 } else if (kind === "fifo") {
                     await makeFifo(finalPath);
                 } else {
@@ -1060,12 +881,9 @@ test("unsafe existing final conversation objects reject without replacement or d
                 );
 
                 if (kind === "symlink") assert.equal(lstatSync(finalPath).isSymbolicLink(), true);
-                if (kind === "hardlink") assert.equal(lstatSync(finalPath).nlink, 2);
                 if (kind === "fifo") assert.equal(lstatSync(finalPath).isFIFO(), true);
                 if (kind === "directory") assert.equal(lstatSync(finalPath).isDirectory(), true);
-                if (kind === "symlink" || kind === "hardlink") {
-                    assert.equal(readFileSync(outside, "utf8"), canary);
-                }
+                if (kind === "symlink") assert.equal(readFileSync(outside, "utf8"), canary);
                 if (kind === "directory") {
                     assert.equal(readFileSync(path.join(finalPath, "canary"), "utf8"), canary);
                 }
@@ -1174,7 +992,7 @@ test("descriptor writes complete short progress and reject zero progress before 
     });
 });
 
-test("pre-commit sync and identity failures preserve the prior conversation and manifest", async t => {
+test("a pre-commit sync failure preserves the prior conversation and manifest", async t => {
     await t.test("staged file sync failure", async () => {
         const db = seedSingleChat();
         const root = tmpRoot();
@@ -1215,200 +1033,9 @@ test("pre-commit sync and identity failures preserve the prior conversation and 
             rmSync(root, { recursive: true, force: true });
         }
     });
-
-    for (const kind of ["root", "parent"] as const) {
-        await t.test(`${kind} directory swap`, async () => {
-            const db = seedSingleChat();
-            const container = tmpRoot();
-            const backupRoot = path.join(container, "backup");
-            const movedRoot = path.join(container, "backup-owned");
-            const conversations = path.join(backupRoot, "conversations");
-            const movedConversations = path.join(backupRoot, "conversations-owned");
-            const finalName = aliceFileName();
-            const finalPath = path.join(conversations, finalName);
-            const prior = `PRIOR_EXPORT_${kind.toUpperCase()}_CANARY`;
-            const replacementCanary = `PRIVATE_EXPORT_${kind.toUpperCase()}_SWAP_CANARY`;
-            const originalOpen = fsp.open;
-            const mutableFsp = fsp as { open: typeof fsp.open };
-            const manifest = emptyManifest();
-            let swapped = false;
-            try {
-                mkdirSync(conversations, { recursive: true });
-                writeFileSync(finalPath, prior);
-                mutableFsp.open = (async (...args: unknown[]) => {
-                    const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<
-                        ReturnType<typeof fsp.open>
-                    >;
-                    if (isRandomConversationStage(args[0], finalName)) {
-                        const originalSync = handle.sync.bind(handle);
-                        Object.defineProperty(handle, "sync", {
-                            configurable: true,
-                            value: async () => {
-                                await originalSync();
-                                if (swapped) return;
-                                swapped = true;
-                                if (kind === "root") {
-                                    renameSync(backupRoot, movedRoot);
-                                    mkdirSync(path.join(backupRoot, "conversations"), { recursive: true });
-                                    writeFileSync(path.join(backupRoot, "canary"), replacementCanary);
-                                } else {
-                                    renameSync(conversations, movedConversations);
-                                    mkdirSync(conversations);
-                                    writeFileSync(path.join(conversations, "canary"), replacementCanary);
-                                }
-                            }
-                        });
-                    }
-                    return handle;
-                }) as typeof fsp.open;
-
-                await assert.rejects(
-                    () => new ConversationExporter(db).exportChanged(backupRoot, manifest),
-                    error => assertFixedError(error, EXPORT_SAVE_ERROR, replacementCanary)
-                );
-                assert.equal(swapped, true);
-                if (kind === "root") {
-                    assert.equal(readFileSync(path.join(movedRoot, "conversations", finalName), "utf8"), prior);
-                    assert.equal(readFileSync(path.join(backupRoot, "canary"), "utf8"), replacementCanary);
-                    assert.equal(existsSync(path.join(backupRoot, "conversations", finalName)), false);
-                    assert.equal(
-                        randomConversationStages(path.join(movedRoot, "conversations"), finalName).length,
-                        1,
-                        "a whole-root move can strand only the random owned stage in the moved root"
-                    );
-                } else {
-                    assert.equal(readFileSync(path.join(movedConversations, finalName), "utf8"), prior);
-                    assert.equal(readFileSync(path.join(conversations, "canary"), "utf8"), replacementCanary);
-                    assert.equal(existsSync(path.join(conversations, finalName)), false);
-                    assert.equal(
-                        randomConversationStages(movedConversations, finalName).length,
-                        1,
-                        "a whole-parent move can strand only the random owned stage in the moved directory"
-                    );
-                }
-                assert.deepEqual(manifest.chats, {});
-            } finally {
-                mutableFsp.open = originalOpen;
-                db.close();
-                rmSync(container, { recursive: true, force: true });
-            }
-        });
-    }
-
-    await t.test("same-size staged path swap", async () => {
-        const db = seedSingleChat();
-        const root = tmpRoot();
-        const conversations = path.join(root, "conversations");
-        const finalName = aliceFileName();
-        const finalPath = path.join(conversations, finalName);
-        const prior = "PRIOR_EXPORT_STAGE_SWAP_CANARY";
-        const decoyCanary = "PRIVATE_EXPORT_STAGE_SWAP_CANARY";
-        const originalOpen = fsp.open;
-        const mutableFsp = fsp as { open: typeof fsp.open };
-        const manifest = emptyManifest();
-        let movedStage = "";
-        let decoyStage = "";
-        try {
-            mkdirSync(conversations);
-            writeFileSync(finalPath, prior);
-            mutableFsp.open = (async (...args: unknown[]) => {
-                const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-                const openedPath = typeof args[0] === "string" ? args[0] : "";
-                if (isRandomConversationStage(openedPath, finalName)) {
-                    const originalSync = handle.sync.bind(handle);
-                    Object.defineProperty(handle, "sync", {
-                        configurable: true,
-                        value: async () => {
-                            await originalSync();
-                            if (movedStage) return;
-                            movedStage = `${openedPath}.owned`;
-                            decoyStage = openedPath;
-                            renameSync(openedPath, movedStage);
-                            const size = lstatSync(movedStage).size;
-                            const decoy = Buffer.alloc(size, 0x71);
-                            decoy.write(decoyCanary, 0, "utf8");
-                            writeFileSync(decoyStage, decoy, { mode: 0o640 });
-                            fs.chmodSync(decoyStage, 0o640);
-                        }
-                    });
-                }
-                return handle;
-            }) as typeof fsp.open;
-
-            await assert.rejects(
-                () => new ConversationExporter(db).exportChanged(root, manifest),
-                error => assertFixedError(error, EXPORT_SAVE_ERROR, decoyCanary)
-            );
-            assert.equal(readFileSync(finalPath, "utf8"), prior);
-            assert.ok(movedStage && existsSync(movedStage));
-            assert.ok(readFileSync(decoyStage).subarray(0, decoyCanary.length).equals(Buffer.from(decoyCanary)));
-            assert.equal(lstatSync(decoyStage).mode & 0o777, 0o640);
-            assert.deepEqual(manifest.chats, {});
-        } finally {
-            mutableFsp.open = originalOpen;
-            db.close();
-            rmSync(root, { recursive: true, force: true });
-        }
-    });
-
-    await t.test("same-size existing final replacement before rename", async () => {
-        const db = seedSingleChat();
-        const root = tmpRoot();
-        const conversations = path.join(root, "conversations");
-        const finalName = aliceFileName();
-        const finalPath = path.join(conversations, finalName);
-        const movedPrior = path.join(conversations, `${finalName}.prior`);
-        const prior = "PRIOR_EXPORT_FINAL_FENCE_CANARY";
-        const decoyCanary = "PRIVATE_EXPORT_FINAL_FENCE_CANARY";
-        const originalOpen = fsp.open;
-        const mutableFsp = fsp as { open: typeof fsp.open };
-        const manifest = emptyManifest();
-        let swapped = false;
-        try {
-            mkdirSync(conversations);
-            writeFileSync(finalPath, prior);
-            mutableFsp.open = (async (...args: unknown[]) => {
-                const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-                if (isRandomConversationStage(args[0], finalName)) {
-                    const originalClose = handle.close.bind(handle);
-                    Object.defineProperty(handle, "close", {
-                        configurable: true,
-                        value: async () => {
-                            await originalClose();
-                            if (swapped) return;
-                            swapped = true;
-                            renameSync(finalPath, movedPrior);
-                            const decoy = Buffer.alloc(Buffer.byteLength(prior), 0x72);
-                            decoy.write(decoyCanary.slice(0, decoy.length), 0, "utf8");
-                            writeFileSync(finalPath, decoy, { mode: 0o600 });
-                        }
-                    });
-                }
-                return handle;
-            }) as typeof fsp.open;
-
-            await assert.rejects(
-                () => new ConversationExporter(db).exportChanged(root, manifest),
-                error => assertFixedError(error, EXPORT_SAVE_ERROR, decoyCanary)
-            );
-            assert.equal(swapped, true);
-            assert.equal(readFileSync(movedPrior, "utf8"), prior);
-            assert.ok(
-                readFileSync(finalPath)
-                    .subarray(0, Math.min(decoyCanary.length, prior.length))
-                    .equals(Buffer.from(decoyCanary.slice(0, prior.length)))
-            );
-            assert.deepEqual(manifest.chats, {});
-            assert.deepEqual(randomConversationStages(conversations, finalName), []);
-        } finally {
-            mutableFsp.open = originalOpen;
-            db.close();
-            rmSync(root, { recursive: true, force: true });
-        }
-    });
 });
 
-test("ambiguous rename and post-commit failures do not advance the manifest", async t => {
+test("ambiguous rename and directory sync failures do not advance the manifest", async t => {
     await t.test("rename committed then rejected", async () => {
         const db = seedSingleChat();
         const root = tmpRoot();
@@ -1438,49 +1065,6 @@ test("ambiguous rename and post-commit failures do not advance the manifest", as
             assert.equal(JSON.parse(readFileSync(finalPath, "utf8")).exportedAt, 12345);
             assert.deepEqual(manifest.chats, {});
             assert.deepEqual(randomConversationStages(conversations, finalName), []);
-        } finally {
-            mutableFsp.rename = originalRename;
-            db.close();
-            rmSync(root, { recursive: true, force: true });
-        }
-    });
-
-    await t.test("final path swapped after rename", async () => {
-        const db = seedSingleChat();
-        const root = tmpRoot();
-        const conversations = path.join(root, "conversations");
-        const finalName = aliceFileName();
-        const finalPath = path.join(conversations, finalName);
-        const committedPath = path.join(conversations, `${finalName}.committed`);
-        const decoyCanary = "PRIVATE_EXPORT_POST_RENAME_SWAP_CANARY";
-        const originalRename = fsp.rename;
-        const mutableFsp = fsp as { rename: typeof fsp.rename };
-        const manifest = emptyManifest();
-        let swapped = false;
-        try {
-            mkdirSync(conversations);
-            const canonicalFinalPath = path.join(realpathSync(conversations), finalName);
-            const canonicalCommittedPath = path.join(realpathSync(conversations), `${finalName}.committed`);
-            mutableFsp.rename = (async (...args: Parameters<typeof fsp.rename>) => {
-                await Reflect.apply(originalRename, fsp, args);
-                if (String(args[1]) === canonicalFinalPath && !swapped) {
-                    swapped = true;
-                    renameSync(canonicalFinalPath, canonicalCommittedPath);
-                    const size = lstatSync(canonicalCommittedPath).size;
-                    const decoy = Buffer.alloc(size, 0x73);
-                    decoy.write(decoyCanary, 0, "utf8");
-                    writeFileSync(canonicalFinalPath, decoy, { mode: 0o600 });
-                }
-            }) as typeof fsp.rename;
-
-            await assert.rejects(
-                () => new ConversationExporter(db).exportChanged(root, manifest, { nowMs: 12345 }),
-                error => assertFixedError(error, EXPORT_OUTCOME_UNKNOWN_ERROR, decoyCanary)
-            );
-            assert.equal(swapped, true);
-            assert.ok(readFileSync(finalPath).subarray(0, decoyCanary.length).equals(Buffer.from(decoyCanary)));
-            assert.equal(JSON.parse(readFileSync(committedPath, "utf8")).exportedAt, 12345);
-            assert.deepEqual(manifest.chats, {});
         } finally {
             mutableFsp.rename = originalRename;
             db.close();
@@ -1541,154 +1125,7 @@ test("ambiguous rename and post-commit failures do not advance the manifest", as
     });
 });
 
-test("a fresh conversations directory is synced through its pinned parent before export", async () => {
-    const db = seedSingleChat();
-    const root = tmpRoot();
-    const finalName = aliceFileName();
-    const privateCanary = "PRIVATE_EXPORT_ROOT_SYNC_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    const manifest = emptyManifest();
-    let rootSyncCalls = 0;
-    let stageOpenCalls = 0;
-    try {
-        const canonicalRoot = realpathSync(root);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            const openedPath = typeof args[0] === "string" ? path.resolve(args[0]) : "";
-            if (openedPath === canonicalRoot) {
-                Object.defineProperty(handle, "sync", {
-                    configurable: true,
-                    value: async () => {
-                        rootSyncCalls += 1;
-                        throw new Error(privateCanary);
-                    }
-                });
-            }
-            if (isRandomConversationStage(openedPath, finalName)) stageOpenCalls += 1;
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => new ConversationExporter(db).exportChanged(root, manifest),
-            error => assertFixedError(error, EXPORT_SAVE_ERROR, privateCanary)
-        );
-        assert.equal(rootSyncCalls, 1);
-        assert.equal(stageOpenCalls, 0, "no stage may open before the new child is durably linked");
-        assert.deepEqual(manifest.chats, {});
-        assert.deepEqual(randomConversationStages(path.join(root, "conversations"), finalName), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        db.close();
-        rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a newly created conversations directory stays pinned across its parent sync", async () => {
-    const db = seedSingleChat();
-    const root = tmpRoot();
-    const conversations = path.join(root, "conversations");
-    const movedConversations = path.join(root, "conversations-pinned-before-sync");
-    const finalName = aliceFileName();
-    const replacementCanary = "PRIVATE_EXPORT_POST_ROOT_SYNC_SWAP_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    const manifest = emptyManifest();
-    let swapped = false;
-    let stageOpenCalls = 0;
-    try {
-        const canonicalRoot = realpathSync(root);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            const openedPath = typeof args[0] === "string" ? path.resolve(args[0]) : "";
-            if (openedPath === canonicalRoot) {
-                const originalSync = handle.sync.bind(handle);
-                Object.defineProperty(handle, "sync", {
-                    configurable: true,
-                    value: async () => {
-                        await originalSync();
-                        if (swapped) return;
-                        swapped = true;
-                        renameSync(conversations, movedConversations);
-                        mkdirSync(conversations);
-                        writeFileSync(path.join(conversations, "canary"), replacementCanary);
-                    }
-                });
-            }
-            if (isRandomConversationStage(openedPath, finalName)) stageOpenCalls += 1;
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => new ConversationExporter(db).exportChanged(root, manifest),
-            error => assertFixedError(error, EXPORT_SAVE_ERROR, replacementCanary)
-        );
-        assert.equal(swapped, true);
-        assert.equal(stageOpenCalls, 0, "the swapped namespace must be rejected before staging");
-        assert.deepEqual(readdirSync(movedConversations), []);
-        assert.equal(readFileSync(path.join(conversations, "canary"), "utf8"), replacementCanary);
-        assert.equal(existsSync(path.join(conversations, finalName)), false);
-        assert.deepEqual(manifest.chats, {});
-    } finally {
-        mutableFsp.open = originalOpen;
-        db.close();
-        rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a confirmed export does not advance the manifest until pinned handles close", async () => {
-    const db = seedSingleChat();
-    const root = tmpRoot();
-    const conversations = path.join(root, "conversations");
-    const finalName = aliceFileName();
-    const finalPath = path.join(conversations, finalName);
-    const privateCanary = "PRIVATE_EXPORT_DIRECTORY_CLOSE_CANARY";
-    const originalOpen = fsp.open;
-    const mutableFsp = fsp as { open: typeof fsp.open };
-    const manifest = emptyManifest();
-    let conversationsCloseCalls = 0;
-    let rootCloseCalls = 0;
-    try {
-        mkdirSync(conversations);
-        const canonicalRoot = realpathSync(root);
-        const canonicalConversations = realpathSync(conversations);
-        mutableFsp.open = (async (...args: unknown[]) => {
-            const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
-            const openedPath = typeof args[0] === "string" ? path.resolve(args[0]) : "";
-            if (openedPath === canonicalRoot || openedPath === canonicalConversations) {
-                const originalClose = handle.close.bind(handle);
-                Object.defineProperty(handle, "close", {
-                    configurable: true,
-                    value: async () => {
-                        await originalClose();
-                        if (openedPath === canonicalConversations) {
-                            conversationsCloseCalls += 1;
-                            throw new Error(privateCanary);
-                        }
-                        rootCloseCalls += 1;
-                    }
-                });
-            }
-            return handle;
-        }) as typeof fsp.open;
-
-        await assert.rejects(
-            () => new ConversationExporter(db).exportChanged(root, manifest, { nowMs: 12345 }),
-            error => assertFixedError(error, EXPORT_SAVE_ERROR, privateCanary)
-        );
-        assert.equal(conversationsCloseCalls, 1);
-        assert.equal(rootCloseCalls, 1);
-        assert.equal(JSON.parse(readFileSync(finalPath, "utf8")).exportedAt, 12345);
-        assert.deepEqual(manifest.chats, {});
-        assert.deepEqual(randomConversationStages(conversations, finalName), []);
-    } finally {
-        mutableFsp.open = originalOpen;
-        db.close();
-        rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("verified success uses one canonical private stage, syncs, closes, then advances the manifest", async () => {
+test("a successful export uses one random private stage, syncs it and the folder, closes everything, then advances the manifest", async () => {
     const db = seedSingleChat();
     const container = tmpRoot();
     const realRoot = path.join(container, "real-backup");
@@ -1748,7 +1185,6 @@ test("verified success uses one canonical private stage, syncs, closes, then adv
 
         const result = await new ConversationExporter(db).exportChanged(aliasRoot, manifest, { nowMs: 12345 });
 
-        const canonicalRoot = realpathSync(realRoot);
         const canonicalConversations = realpathSync(path.join(realRoot, "conversations"));
         const finalPath = path.join(canonicalConversations, finalName);
         const stages = opened.filter(record => isRandomConversationStage(record.path, finalName));
@@ -1758,7 +1194,6 @@ test("verified success uses one canonical private stage, syncs, closes, then adv
         const flags = Number(stage.flags);
         assert.equal((flags & fs.constants.O_CREAT) !== 0, true);
         assert.equal((flags & fs.constants.O_EXCL) !== 0, true);
-        assert.equal((flags & fs.constants.O_NONBLOCK) !== 0, true);
         const expectedNoFollow = process.platform === "darwin" ? 0x20000000 : fs.constants.O_NOFOLLOW;
         assert.equal((flags & expectedNoFollow) !== 0, true);
         assert.equal(stage.mode, 0o600);
@@ -1767,10 +1202,8 @@ test("verified success uses one canonical private stage, syncs, closes, then adv
         assert.equal(lstatSync(finalPath).isFile(), true);
         assert.equal(lstatSync(finalPath).nlink, 1);
 
-        const rootHandle = opened.find(record => record.path === canonicalRoot);
         const conversationsHandle = opened.find(record => record.path === canonicalConversations);
-        assert.ok(rootHandle, "the canonical backup root is pinned");
-        assert.ok(conversationsHandle, "the canonical conversations directory is pinned");
+        assert.ok(conversationsHandle, "the conversations folder is opened for its sync after the rename");
         assert.equal(conversationsHandle!.syncCalls, 1);
         assert.equal(manifestWasEmptyAtDirectorySync, true);
         assert.ok(

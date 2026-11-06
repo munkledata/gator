@@ -1,35 +1,19 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import {
-    ensureOwnerOnlyDirectory,
-    ownerOnlyFileStats,
-    removeOwnerOnlyFile
-} from "../core/ownerOnlyFs";
+import { ensureOwnerOnlyDirectory } from "../core/ownerOnlyFs";
 import { withSafeErrorCode } from "../core/safeError";
 import {
-    assertHandleMatchesPath,
-    assertOwnedPath,
-    assertPinnedDirectory,
-    assertSingleLinkFile,
-    assertTargetUnchanged,
-    identityAfterWrite,
-    identityForCleanup,
-    identityOf,
+    assertDirectChildName,
+    copyExactly,
+    handleReader,
     isMissing,
-    noFollowFlags,
-    openPinnedDirectory,
-    removeIfOwned,
-    replaceableTargetIdentity,
-    sameIdentity,
-    type DirectoryCheckErrors,
-    type FileCheckErrors,
-    type FileHandle,
-    type OpenDirectoryErrors,
-    type PathIdentity,
-    type PinnedDirectory
+    openForRead,
+    removeQuietly,
+    withFile,
+    writeFileAtomically,
+    WriteOutcomeUnknownError
 } from "./destinationFs";
 
 /**
@@ -40,8 +24,8 @@ import {
  * if Messages.app writes mid-copy, so the result is a single valid .db file with the
  * WAL merged in. A raw `cp` of a live WAL database can be torn — never do that.
  *
- * The snapshot is always written to LOCAL temp space first, then descriptor-copied into
- * a random exclusive staging file at the destination and renamed into place. SQLite never
+ * The snapshot is always written to LOCAL scratch space first, then copied into a random
+ * partial file at the destination and renamed into place (destinationFs.ts). SQLite never
  * writes pages directly over a network mount (slow, and backup restarts would amplify it),
  * and a half-copied file on the destination never looks like a valid snapshot.
  */
@@ -60,367 +44,66 @@ export class ChatDbSnapshotter {
      * Throws a friendly error when chat.db is unreadable (usually missing Full Disk Access).
      */
     async snapshot(destDir: string, name: string): Promise<{ name: string; bytes: number }> {
-        let scratch: ReturnType<typeof ensureOwnerOnlyDirectory> | undefined;
-        let temporaryName = "";
-        let localSnapshotIdentity: PathIdentity | undefined;
-        let result: { name: string; bytes: number } | undefined;
-        let primaryError: unknown;
-        let cleanupOutcomeUnknown = false;
+        let localCopy = "";
+        let bytes: number;
         try {
-            assertDirectFileName(name);
-            scratch = ensureOwnerOnlyDirectory(this.#tmpDir);
-            await fsp.mkdir(destDir, { recursive: true });
-            // Keep SQLite away from a predictable pathname: better-sqlite3.backup follows an
-            // existing symlink. A bounded random direct child needs no pre-delete gap and is
-            // independent of the public final snapshot name.
-            temporaryName = `.chat-db-snapshot.${process.pid}.${randomUUID()}.tmp`;
-            const localTmp = path.join(scratch.path, temporaryName);
-
-            let db: InstanceType<typeof Database> | null = null;
-            try {
-                try {
-                    db = new Database(this.#chatDbPath, { readonly: true, fileMustExist: true });
-                } catch {
-                    throw new SourceAccessError(
-                        "Cannot open the Messages database — is Full Disk Access granted?"
-                    );
-                }
-                await db.backup(localTmp);
-            } finally {
-                db?.close();
-            }
-            const snapshotStats = ownerOnlyFileStats(scratch, temporaryName);
-            if (snapshotStats === null) {
-                throw new Error("Messages database snapshot was not created");
-            }
-            localSnapshotIdentity = identityOf(snapshotStats);
-            const bytes = await copySnapshotFile(
-                localTmp,
-                path.join(destDir, name),
-                { identity: localSnapshotIdentity, size: snapshotStats.size }
-            );
-            result = { name, bytes };
+            assertDirectChildName(name);
+            // Keep SQLite away from a predictable pathname: better-sqlite3's backup follows an
+            // existing symbolic link. The scratch folder is the owner's alone (mode 0700).
+            const scratch = ensureOwnerOnlyDirectory(this.#tmpDir);
+            localCopy = path.join(scratch.path, `.chat-db-snapshot.${process.pid}.${randomUUID()}.tmp`);
+            await backupChatDb(this.#chatDbPath, localCopy);
+            bytes = await copySnapshotFile(localCopy, destDir, name);
         } catch (error) {
-            primaryError = error;
+            if (localCopy) await removeQuietly(localCopy);
+            throw publicSnapshotError(error);
         }
-
-        if (scratch && temporaryName && localSnapshotIdentity) {
-            try {
-                if (!removeScratchFileIfOwned(scratch, temporaryName, localSnapshotIdentity)) {
-                    cleanupOutcomeUnknown = true;
-                }
-            } catch (error) {
-                if (primaryError === undefined && result) cleanupOutcomeUnknown = true;
-                else primaryError ??= error;
-            }
+        // The snapshot is saved; a local copy that cannot be removed is reported on its own.
+        try {
+            await fsp.unlink(localCopy);
+        } catch (error) {
+            if (!isMissing(error)) throw withSafeErrorCode(new Error(SNAPSHOT_CLEANUP_OUTCOME_UNKNOWN_ERROR), error);
         }
-        if (primaryError !== undefined) throw publicSnapshotError(primaryError);
-        if (!result) throw new Error(SNAPSHOT_SAVE_ERROR);
-        if (cleanupOutcomeUnknown) throw new Error(SNAPSHOT_CLEANUP_OUTCOME_UNKNOWN_ERROR);
-        return result;
+        return { name, bytes };
     }
 }
 
-const COPY_BUFFER_BYTES = 1024 * 1024;
-const DESTINATION_FILE_MODE = 0o600;
 const SNAPSHOT_SAVE_ERROR = "Messages database snapshot could not be safely saved.";
-const SNAPSHOT_OUTCOME_UNKNOWN_ERROR =
-    "Messages database snapshot save outcome could not be confirmed.";
+const SNAPSHOT_OUTCOME_UNKNOWN_ERROR = "Messages database snapshot save outcome could not be confirmed.";
 const SNAPSHOT_CLEANUP_OUTCOME_UNKNOWN_ERROR =
     "Messages database snapshot was saved, but temporary-file cleanup could not be confirmed.";
-
-/**
- * The snapshot files' wording for the shared checks in destinationFs.ts. copyComplete below also
- * uses writeMadeNoProgress, because the snapshot copies with its own read-and-write loop instead
- * of writeComplete.
- */
-const SNAPSHOT_FILE_ERRORS: FileCheckErrors = {
-    notSingleLinkFile: "Snapshot file is not a regular single-link file.",
-    handleAndPathDiffer: "Snapshot staging file changed identity.",
-    ownedFileChanged: "Snapshot file changed identity.",
-    targetChanged: "Snapshot destination changed identity.",
-    writeMadeNoProgress: "Snapshot write did not make valid progress."
-};
-
-/**
- * The same texts for the checks on the local copy of chat.db, except that when its open file or
- * its path is no longer the expected file with the expected size (handleAndPathDiffer), the error
- * says the source changed while it was copied.
- */
-const SNAPSHOT_SOURCE_ERRORS: FileCheckErrors = {
-    ...SNAPSHOT_FILE_ERRORS,
-    handleAndPathDiffer: "Snapshot source changed while it was copied."
-};
-
-/** The snapshot's wording when it opens its destination folder (snapshots/). */
-const SNAPSHOT_ROOT_OPEN_ERRORS: OpenDirectoryErrors = {
-    notDirectory: "Snapshot destination root is not stable.",
-    moved: "Snapshot destination root is not stable.",
-    changed: "Snapshot destination root changed identity."
-};
-
-/** Its wording when it checks the open destination folder again. */
-const SNAPSHOT_ROOT_ERRORS: DirectoryCheckErrors = {
-    notDirectory: "Snapshot destination root changed identity.",
-    changed: "Snapshot destination root changed identity."
-};
-
-interface OpenSourceFile {
-    handle: FileHandle;
-    identity: PathIdentity;
-    size: bigint;
-}
-
-interface ExpectedSourceFile {
-    identity: PathIdentity;
-    size: bigint;
-}
+const SNAPSHOT_SOURCE_ENDED_ERROR = "Snapshot source ended before its size.";
 
 /** Gator could not open the Messages database, usually because Full Disk Access is missing. */
 export class SourceAccessError extends Error {}
-class SnapshotOutcomeUnknownError extends Error {}
 
-async function copySnapshotFile(
-    src: string,
-    dest: string,
-    expectedSource: ExpectedSourceFile
-): Promise<number> {
-    let root: PinnedDirectory | undefined;
-    let sourceHandle: FileHandle | undefined;
-    let temporaryHandle: FileHandle | undefined;
-    let temporaryPath = "";
-    let temporaryIdentity: PathIdentity | undefined;
-    let renamed = false;
-    let copiedBytes = 0;
-    let primaryError: unknown;
-    let closeError: unknown;
-
+async function backupChatDb(chatDbPath: string, localCopy: string): Promise<void> {
+    let db: InstanceType<typeof Database>;
     try {
-        const destinationName = path.basename(dest);
-        assertDirectFileName(destinationName);
-        const requestedRoot = path.dirname(dest);
-        // The destination folder is created when missing, and it may be reached through a symbolic
-        // link or an alias such as /var -> /private/var. missingIsNull is false, so this never
-        // returns null.
-        root = (await openPinnedDirectory(
-            requestedRoot,
-            { create: true, missingIsNull: false, allowAlias: true },
-            SNAPSHOT_ROOT_OPEN_ERRORS
-        ))!;
-        const destinationPath = path.join(root.canonicalPath, destinationName);
-        const existingIdentity = await replaceableTargetIdentity(destinationPath, SNAPSHOT_FILE_ERRORS);
-
-        const source = await openVerifiedSource(src, expectedSource);
-        sourceHandle = source.handle;
-        copiedBytes = safeFileSize(source.size);
-
-        temporaryPath = path.join(
-            root.canonicalPath,
-            `.${destinationName}.${process.pid}.${randomUUID()}.partial`
-        );
-        temporaryHandle = await fsp.open(
-            temporaryPath,
-            noFollowFlags(
-                fs.constants.O_WRONLY |
-                    fs.constants.O_CREAT |
-                    fs.constants.O_EXCL |
-                    fs.constants.O_NONBLOCK
-            ),
-            DESTINATION_FILE_MODE
-        );
-        const openedStats = await temporaryHandle.stat({ bigint: true });
-        assertSingleLinkFile(openedStats, SNAPSHOT_FILE_ERRORS);
-        if (openedStats.size !== 0n) throw new Error("Snapshot staging file was not empty.");
-        temporaryIdentity = identityOf(openedStats);
-        await assertHandleMatchesPath(temporaryPath, temporaryHandle, temporaryIdentity, 0n, SNAPSHOT_FILE_ERRORS);
-
-        await copyComplete(sourceHandle, temporaryHandle, copiedBytes);
-        await assertHandleMatchesPath(src, sourceHandle, source.identity, source.size, SNAPSHOT_SOURCE_ERRORS);
-        temporaryIdentity = await identityAfterWrite(temporaryHandle);
-        await assertHandleMatchesPath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            source.size,
-            SNAPSHOT_FILE_ERRORS
-        );
-        await temporaryHandle.sync();
-        await assertHandleMatchesPath(src, sourceHandle, source.identity, source.size, SNAPSHOT_SOURCE_ERRORS);
-        await assertHandleMatchesPath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            source.size,
-            SNAPSHOT_FILE_ERRORS
-        );
-        await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
-
-        const completedSourceHandle = sourceHandle;
-        sourceHandle = undefined;
-        await completedSourceHandle.close();
-        const completedTemporaryHandle = temporaryHandle;
-        temporaryHandle = undefined;
-        await completedTemporaryHandle.close();
-
-        await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
-        await assertOwnedPath(temporaryPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
-        await assertTargetUnchanged(destinationPath, existingIdentity, SNAPSHOT_FILE_ERRORS);
-
-        // Node has no descriptor-relative renameat(2). The identity checks immediately around
-        // this call narrow and detect pathname replacement; a rejected rename remains ambiguous
-        // because a network filesystem may have committed it before reporting failure.
-        try {
-            await fsp.rename(temporaryPath, destinationPath);
-        } catch {
-            throw new SnapshotOutcomeUnknownError();
-        }
-        renamed = true;
-
-        try {
-            await assertOwnedPath(destinationPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
-            await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
-            await root.handle.sync();
-            await assertOwnedPath(destinationPath, temporaryIdentity, source.size, SNAPSHOT_FILE_ERRORS);
-            await assertPinnedDirectory(root, SNAPSHOT_ROOT_ERRORS);
-        } catch {
-            throw new SnapshotOutcomeUnknownError();
-        }
-    } catch (error) {
-        primaryError = error;
+        db = new Database(chatDbPath, { readonly: true, fileMustExist: true });
+    } catch {
+        throw new SourceAccessError("Cannot open the Messages database — is Full Disk Access granted?");
     }
-
-    if (sourceHandle) {
-        const ownedHandle = sourceHandle;
-        // The local now owns the sole close; invalidate the outer cleanup slot first.
-        // eslint-disable-next-line no-useless-assignment
-        sourceHandle = undefined;
-        try {
-            await ownedHandle.close();
-        } catch (error) {
-            closeError ??= error;
-        }
-    }
-    if (temporaryHandle) {
-        const ownedHandle = temporaryHandle;
-        // The local now owns the sole close; invalidate the outer cleanup slot first.
-        // eslint-disable-next-line no-useless-assignment
-        temporaryHandle = undefined;
-        if (temporaryIdentity) temporaryIdentity = await identityForCleanup(ownedHandle, temporaryIdentity);
-        try {
-            await ownedHandle.close();
-        } catch (error) {
-            closeError ??= error;
-        }
-    }
-    if (!renamed && temporaryIdentity) {
-        try {
-            await removeIfOwned(temporaryPath, temporaryIdentity);
-        } catch (error) {
-            closeError ??= error;
-        }
-    }
-    if (root) {
-        try {
-            await root.handle.close();
-        } catch (error) {
-            closeError ??= error;
-        }
-    }
-
-    if (primaryError !== undefined) throw primaryError;
-    if (closeError !== undefined) {
-        if (renamed) throw new SnapshotOutcomeUnknownError();
-        throw closeError;
-    }
-    return copiedBytes;
-}
-
-async function openVerifiedSource(src: string, expected: ExpectedSourceFile): Promise<OpenSourceFile> {
-    const pathStats = await fsp.lstat(src, { bigint: true });
-    assertSingleLinkFile(pathStats, SNAPSHOT_SOURCE_ERRORS);
-    const handle = await fsp.open(
-        src,
-        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
-    );
     try {
-        const descriptorStats = await handle.stat({ bigint: true });
-        assertSingleLinkFile(descriptorStats, SNAPSHOT_SOURCE_ERRORS);
-        const identity = identityOf(descriptorStats);
-        if (
-            !sameIdentity(identity, identityOf(pathStats)) ||
-            descriptorStats.size !== pathStats.size ||
-            !sameIdentity(expected.identity, identity) ||
-            descriptorStats.size !== expected.size
-        ) {
-            throw new Error("Snapshot source changed identity.");
-        }
-        safeFileSize(descriptorStats.size);
-        return { handle, identity, size: descriptorStats.size };
-    } catch (error) {
-        await handle.close().catch(() => undefined);
-        throw error;
+        await db.backup(localCopy);
+    } finally {
+        db.close();
     }
 }
 
-async function copyComplete(source: FileHandle, destination: FileHandle, expectedSize: number): Promise<void> {
-    const buffer = Buffer.allocUnsafe(Math.min(COPY_BUFFER_BYTES, Math.max(expectedSize, 1)));
-    let offset = 0;
-    while (offset < expectedSize) {
-        const requested = Math.min(buffer.byteLength, expectedSize - offset);
-        const { bytesRead } = await source.read(buffer, 0, requested, offset);
-        if (!Number.isSafeInteger(bytesRead) || bytesRead <= 0 || bytesRead > requested) {
-            throw new Error("Snapshot read did not make valid progress.");
-        }
-
-        let chunkOffset = 0;
-        while (chunkOffset < bytesRead) {
-            const { bytesWritten } = await destination.write(
-                buffer,
-                chunkOffset,
-                bytesRead - chunkOffset,
-                offset + chunkOffset
-            );
-            if (
-                !Number.isSafeInteger(bytesWritten) ||
-                bytesWritten <= 0 ||
-                bytesWritten > bytesRead - chunkOffset
-            ) {
-                throw new Error(SNAPSHOT_FILE_ERRORS.writeMadeNoProgress);
-            }
-            chunkOffset += bytesWritten;
-        }
-        offset += bytesRead;
-    }
-}
-
-function removeScratchFileIfOwned(
-    directory: ReturnType<typeof ensureOwnerOnlyDirectory>,
-    fileName: string,
-    expected: PathIdentity
-): boolean {
-    const filePath = path.join(directory.path, fileName);
-    let pathStats: fs.BigIntStats;
-    try {
-        pathStats = fs.lstatSync(filePath, { bigint: true });
-    } catch (error) {
-        if (isMissing(error)) return false;
-        throw error;
-    }
-    if (
-        !pathStats.isFile() ||
-        pathStats.isSymbolicLink() ||
-        pathStats.nlink !== 1n ||
-        !sameIdentity(expected, identityOf(pathStats))
-    ) {
-        return false;
-    }
-    return removeOwnerOnlyFile(directory, fileName);
-}
-
-function assertDirectFileName(fileName: string): void {
-    if (!fileName || fileName === "." || fileName === ".." || path.basename(fileName) !== fileName) {
-        throw new Error("Snapshot name must be one direct path segment.");
-    }
+/** Copy the local snapshot into `destDir/name` through a partial file and return its size. */
+async function copySnapshotFile(localCopy: string, destDir: string, name: string): Promise<number> {
+    await fsp.mkdir(destDir, { recursive: true });
+    // The configured destination may pass through links or aliases such as /var -> /private/var;
+    // the files below it are opened without following links.
+    const directoryPath = await fsp.realpath(destDir);
+    return withFile(await openForRead(localCopy), async source => {
+        const size = safeFileSize((await source.stat({ bigint: true })).size);
+        await writeFileAtomically(directoryPath, name, stage =>
+            copyExactly(handleReader(source), stage, size, SNAPSHOT_SOURCE_ENDED_ERROR)
+        );
+        return size;
+    });
 }
 
 function safeFileSize(size: bigint): number {
@@ -432,7 +115,7 @@ function safeFileSize(size: bigint): number {
 
 function publicSnapshotError(error: unknown): Error {
     if (error instanceof SourceAccessError) return error;
-    if (error instanceof SnapshotOutcomeUnknownError) {
+    if (error instanceof WriteOutcomeUnknownError) {
         return withSafeErrorCode(new Error(SNAPSHOT_OUTCOME_UNKNOWN_ERROR), error);
     }
     return withSafeErrorCode(new Error(SNAPSHOT_SAVE_ERROR), error);
