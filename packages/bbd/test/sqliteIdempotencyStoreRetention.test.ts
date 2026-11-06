@@ -121,7 +121,7 @@ function seedPreviousReleaseTable(dbPath: string): void {
     }
 }
 
-test("a failed send is kept for 29 days, aged out at 30, and announced once with counts only", () => {
+test("a failed send is kept for 179 days, aged out at 180, and announced once with counts only", () => {
     const { dir, dbPath } = tempDb();
     let clock = START;
     const { lines, logger } = recordingLogger();
@@ -134,7 +134,7 @@ test("a failed send is kept for 29 days, aged out at 30, and announced once with
         assert.deepEqual(
             store.load(clock, 100).map(entry => entry.key),
             ["send-1"],
-            "a 29-day-old failure still protects its key"
+            "a 179-day-old failure still protects its key"
         );
         assert.deepEqual(lines, [], "a purge that removes nothing is silent");
 
@@ -143,12 +143,12 @@ test("a failed send is kept for 29 days, aged out at 30, and announced once with
         assert.deepEqual(
             store.load(clock, 100).map(entry => entry.key),
             ["send-2"],
-            "a 30-day-old failure is gone"
+            "a 180-day-old failure is gone"
         );
         assert.equal(lines.length, 1, "one warning per purge that removed something");
         assert.match(
             lines[0]!,
-            /^send history: send-idempotency\.db aged out 1 failed-send rows older than 30 days and 0 legacy rows older than 90 days$/
+            /^send history: send-idempotency\.db aged out 1 failed-send rows older than 180 days and 0 legacy rows older than 90 days$/
         );
         for (const secret of ["send-1", "fingerprint-1", "token-1"]) {
             assert.doesNotMatch(lines[0]!, new RegExp(secret), "the warning carries counts only");
@@ -196,13 +196,8 @@ test("legacy rows are kept for 89 days and aged out at 90, whatever their state"
         const keys = (): string[] => store.load(clock, 100).map(entry => entry.key);
         assert.deepEqual(keys(), ["old-failure", "old-success"], "migration stamps the rows with the upgrade time");
 
-        clock = START + FAILURE_ROW_RETENTION_MS;
-        assert.deepEqual(
-            keys(),
-            ["old-failure", "old-success"],
-            "the 30-day failure rule does not apply to legacy rows"
-        );
-
+        // Legacy rows age by their own 90-day rule whatever their state; the 180-day failure rule
+        // never gets a say, because the legacy-failure row below is gone long before it would apply.
         clock = START + LEGACY_ROW_RETENTION_MS - DAY_MS;
         assert.deepEqual(keys(), ["old-failure", "old-success"], "89-day-old legacy rows are kept");
         assert.deepEqual(lines, []);
@@ -210,7 +205,7 @@ test("legacy rows are kept for 89 days and aged out at 90, whatever their state"
         clock = START + LEGACY_ROW_RETENTION_MS;
         assert.deepEqual(keys(), [], "90-day-old legacy rows are gone");
         assert.equal(lines.length, 1);
-        assert.match(lines[0]!, /aged out 0 failed-send rows older than 30 days and 2 legacy rows older than 90 days$/);
+        assert.match(lines[0]!, /aged out 0 failed-send rows older than 180 days and 2 legacy rows older than 90 days$/);
         assert.doesNotMatch(lines[0]!, /old-failure|old-success|token-/);
     } finally {
         store.close();

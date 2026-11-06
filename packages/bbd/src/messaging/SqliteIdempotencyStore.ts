@@ -42,10 +42,11 @@ const REPLAY_VALUE_READ_SQL = `
 const LEGACY_UNKNOWN_FINGERPRINT = "__bbd_legacy_unknown_fingerprint_v0__";
 const DAY_MS = 24 * 60 * 60 * 1000;
 /**
- * A failure row stops a retry from sending twice after an unknown outcome. Nobody retries a send a
- * month later, so after this long the row only costs space.
+ * A failure row keeps a retry of the same send from going out twice after an unknown outcome, so it
+ * must outlive every success replay window (90 days, the longest IMESSAGE_*_REPLAY_TTL_MS). After
+ * twice that, nobody retries the send any more and the row only costs space.
  */
-export const FAILURE_ROW_RETENTION_MS = 30 * DAY_MS;
+export const FAILURE_ROW_RETENTION_MS = 180 * DAY_MS;
 /** A legacy row can never match a request again, so it only ever answers "key reused". */
 export const LEGACY_ROW_RETENTION_MS = 90 * DAY_MS;
 
@@ -336,7 +337,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
 
     /**
      * Delete rows that no longer protect anything: confirmed successes past their replay expiry (by
-     * the caller's clock, as before), failed sends older than 30 days, and legacy rows older than 90
+     * the caller's clock, as before), failed sends older than 180 days, and legacy rows older than 90
      * days. Aging uses the store's own clock because that clock stamped `updated_at`. One warning
      * per purge that aged out at least one row, with counts only.
      */
@@ -358,8 +359,9 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             .run(LEGACY_UNKNOWN_FINGERPRINT, storeNow - LEGACY_ROW_RETENTION_MS, ...keyParams).changes;
         if (failures + legacy > 0) {
             this.#logger?.warn(
-                `send history: ${this.#fileName} aged out ${failures} failed-send rows older than 30 days ` +
-                    `and ${legacy} legacy rows older than 90 days`
+                `send history: ${this.#fileName} aged out ${failures} failed-send rows older than ` +
+                    `${FAILURE_ROW_RETENTION_MS / DAY_MS} days and ${legacy} legacy rows older than ` +
+                    `${LEGACY_ROW_RETENTION_MS / DAY_MS} days`
             );
         }
     }
