@@ -379,8 +379,8 @@ export const RcsLayout = (): React.JSX.Element => {
                 <PageTitle>Google Messages (RCS)</PageTitle>
             </Flex>
             <Text size="sm" c="dimmed">
-                The RCS bridge (gator-rcs) is free software under the AGPL-3.0-or-later license; its complete
-                source archive ships beside every Gator release.
+                The RCS bridge (gator-rcs) is free software under the AGPL-3.0-or-later license. Its source is
+                in the Gator repository under packages/rcs-sidecar, at this build's commit.
             </Text>
         </Stack>
     );
