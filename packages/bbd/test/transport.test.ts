@@ -83,8 +83,7 @@ function sockPath(): string {
 }
 
 function temporaryFixtureDirectory(): Promise<string> {
-    // Keep Unix-domain socket paths below macOS's small sockaddr_un limit while still using the
-    // canonical temporary root required by PrivateApiArtifactOwnership.
+    // Keep Unix-domain socket paths below macOS's small sockaddr_un limit.
     return fs.mkdtemp(path.join(canonicalTemporaryRoot, "bt-"));
 }
 
@@ -108,9 +107,9 @@ class ObservedArtifactOwnership extends PrivateApiArtifactOwnership {
         super(options);
     }
 
-    override prepareForStart(): void {
+    override prepareForStart(): Promise<void> {
         this.onCall?.("prepareForStart");
-        super.prepareForStart();
+        return super.prepareForStart();
     }
 
     override publishSocketOwnership(): void {
@@ -250,7 +249,7 @@ test("start is single-flight while starting and ready, then permits a same-insta
         await assert.rejects(
             fs.stat(socketPath),
             error => (error as NodeJS.ErrnoException).code === "ENOENT",
-            "receipt-authorized cleanup removes the exact owned socket"
+            "the stop removes Gator's own socket"
         );
         assert.deepEqual(ownershipCalls, ["prepareForStart", "publishSocketOwnership", "removeOwnedArtifacts"]);
         admitted = transport.start();
@@ -741,8 +740,8 @@ test("a planted handshake-file symlink is never followed, written, or removed", 
         await fs.writeFile(outside, "DO-NOT-OVERWRITE");
         await fs.symlink(outside, handshakeFilePath);
 
-        // Gator no longer writes this file, and no receipt proves the link is Gator's, so the
-        // transport starts normally and leaves both the link and its target untouched.
+        // Gator no longer writes or reads this file, so the transport starts normally and leaves
+        // both the link and its target untouched.
         await transport.start();
         await transport.stop();
 

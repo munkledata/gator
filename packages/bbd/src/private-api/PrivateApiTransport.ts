@@ -86,7 +86,7 @@ export interface FramedUdsTransportOptions {
     secret: string;
     /** Exact helper role admitted on this socket. */
     expectedProcess: HelperHandshake["process"];
-    /** Exact role-scoped authority for the shared generic socket path. */
+    /** Clears a stale socket before listening and refuses to start over a live one. */
     artifactOwnership: PrivateApiArtifactOwnership;
     logger: Logger;
     defaultTimeoutMs?: number;
@@ -459,7 +459,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
         let ownershipPublishAttempted = false;
         try {
             this.#assertStartActive(command);
-            this.#artifactOwnership.prepareForStart();
+            await this.#artifactOwnership.prepareForStart();
             this.#assertStartActive(command);
             server = net.createServer(sock => this.#onConnection(sock));
             this.#server = server;
@@ -471,8 +471,8 @@ export class FramedUdsTransport implements PrivateApiTransport {
             });
             this.#assertStartActive(command);
             await fs.chmod(this.#socketPath, 0o600);
-            // Publish immediately after chmod even if cancellation arrived during that syscall.
-            // The receipt gives the unwind path exact authority to remove only this socket.
+            // Mark the listener published even if cancellation arrived during that syscall, so the
+            // unwind path clears it again.
             ownershipPublishAttempted = true;
             this.#artifactOwnership.publishSocketOwnership();
             this.#assertStartActive(command);

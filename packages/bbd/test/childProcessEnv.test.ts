@@ -373,12 +373,6 @@ test("the daemon child-process inventory cannot grow without explicit environmen
             spreadsProcessEnv: false
         },
         {
-            file: "private-api/privateApiFilesystem.ts",
-            imports: ["spawnSync"],
-            calls: [{ method: "spawnSync", environment: "minimal" }],
-            spreadsProcessEnv: false
-        },
-        {
             file: "rcs/RcsSidecarService.ts",
             imports: ["spawn"],
             calls: [{ method: "spawn", environment: "delegated" }],

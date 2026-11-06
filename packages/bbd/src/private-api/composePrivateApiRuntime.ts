@@ -97,7 +97,7 @@ export interface IMessageAvailabilityRuntimeStatus {
 export interface PrivateApiRuntimeCompositionOptions {
     messagesContainer: string;
     faceTimeContainer: string;
-    /** Gator-private root for fixed-role ownership receipts; never a shared Apple container. */
+    /** Where Gator versions before 2.0.52 kept ownership receipts; only their leftovers are removed. */
     privateApiOwnershipReceiptRoot: string;
     attachmentStager: AttachmentStager;
     attachmentStagingDirectory?: string;
@@ -344,7 +344,8 @@ function classifyFaceTimeNarrowTransportHealth(
     };
 }
 
-const LEFTOVER_HELPER_FILES_REASON = "leftover helper files have no matching Gator ownership record";
+const LEFTOVER_HELPER_FILES_REASON =
+    "the helper socket path is held by another process or by a file that is not a socket";
 const HELPER_LISTENER_FAILED_REASON = "the helper listener could not be started";
 /**
  * Waits before each retry of a helper listener that could not start, and of a helper that crashed
@@ -365,8 +366,8 @@ const LEFTOVER_HELPER_FILES_RECOVERY = {
  * One optional helper listener whose start failure never stops the whole server. On failure only
  * this helper is off: its injector target launches only while this listener is up, and health
  * reports the fixed reason. Gator then tries the start again after each retry delay, which is safe
- * because a start only inspects file metadata and never connects to or deletes a file Gator cannot
- * prove it created. Only the first failure, a recovery, and the final give-up are logged.
+ * because a start deletes only a stale socket file and connects to a live one just long enough to
+ * learn that it is live. Only the first failure, a recovery, and the final give-up are logged.
  */
 class OptionalHelperListener {
     readonly #helper: "Messages" | "FaceTime";
@@ -458,7 +459,7 @@ class OptionalHelperListener {
         this.#log("warn", () => {
             const leftoverFiles = error instanceof PrivateApiArtifactOwnershipConflictError;
             const cause = leftoverFiles
-                ? `${LEFTOVER_HELPER_FILES_REASON}, so Gator will not use or delete them`
+                ? `${LEFTOVER_HELPER_FILES_REASON}, so Gator will not use or delete it`
                 : HELPER_LISTENER_FAILED_REASON;
             const errorDetails = leftoverFiles ? "" : `; ${formatSafeErrorMetadata(error)}`;
             if (!givingUp) {
