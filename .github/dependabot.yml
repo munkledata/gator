@@ -1,0 +1,23 @@
+# Dependabot opens pull requests for dependency updates. It runs on GitHub's own service, not on
+# GitHub Actions (which stays disabled for this repository), so it costs no Actions minutes. Every
+# pull request is checked locally with `npm run check` and `npm run check:security` before it is
+# merged; the pull request itself shows no status checks.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  - package-ecosystem: gomod
+    directory: /packages/rcs-sidecar
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /packages/rcs-sidecar/spike
+    schedule:
+      interval: weekly
