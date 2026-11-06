@@ -5518,6 +5518,47 @@ test("composition-root startup logs retain no chat path, bind address, or port",
     assert.ok(lines.includes("info:backend: listener started; listener=tunnel"));
 });
 
+test("a bundled payload the shell refused before the fork is a stored dashboard alert on the real daemon", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-native-integrity-"));
+    const previousHandoff = process.env.BBD_NATIVE_INTEGRITY_REJECTED;
+    process.env.BBD_NATIVE_INTEGRITY_REJECTED = "macos/daemons/zrok/arm64/zrok (PAYLOAD_HASH_MISMATCH)";
+    let running: Awaited<ReturnType<typeof startBbdBackend>> | undefined;
+    try {
+        running = await startBbdBackend({
+            userDataPath: dir,
+            messagesDir: path.join(dir, "no-messages"),
+            port: 0,
+            password: "native-integrity-pass",
+            secretStore: new InMemorySecretStore(),
+            logger: silent
+        });
+        const response = await fetch(`http://127.0.0.1:${running.port}/api/v1/alerts`, {
+            headers: { authorization: "Bearer native-integrity-pass" }
+        });
+        assert.equal(response.status, 200);
+        const { data } = (await response.json()) as {
+            data: { alerts: { type: string; value: string; isRead: boolean }[] };
+        };
+        assert.deepEqual(
+            data.alerts.map(alert => [alert.type, alert.value, alert.isRead]),
+            [
+                [
+                    "error",
+                    "A bundled native component failed its integrity check and was not loaded: " +
+                        "macos/daemons/zrok/arm64/zrok (PAYLOAD_HASH_MISMATCH). Reinstall Gator.",
+                    false
+                ]
+            ],
+            "the daemon read the shell's handoff and stored the alert for the dashboard to list"
+        );
+    } finally {
+        if (previousHandoff === undefined) delete process.env.BBD_NATIVE_INTEGRITY_REJECTED;
+        else process.env.BBD_NATIVE_INTEGRITY_REJECTED = previousHandoff;
+        if (running) await running.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("Find My startup launch is nonblocking and concurrent stops share its abort-and-drain barrier", async () => {
     const openStarted = deferred<void>();
     const releaseAfterAbort = deferred<void>();

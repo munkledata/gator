@@ -7,7 +7,11 @@ import {
     HELPER_DISCONNECTED_ALERT
 } from "../src/api/alertMonitor";
 import { composeAlerts } from "../src/api/composeAlerts";
-import { composeBackendAlerts } from "../src/bootstrap/composeBackendAlerts";
+import {
+    composeBackendAlerts,
+    nativeIntegrityRejectedAlertText,
+    parseNativeIntegrityRejections
+} from "../src/bootstrap/composeBackendAlerts";
 import { EventBus } from "../src/core/bus";
 import { createConsoleLogger } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
@@ -46,10 +50,12 @@ test("the backend wiring turns helper, chat.db and alias events into dashboard a
                 pushes.push(aliases);
             }
         },
+        nativeIntegrityRejections: parseNativeIntegrityRejections(undefined),
         logger: silent,
         now: () => now,
         monitorIntervalMs: MINUTE
     });
+    assert.equal(dashboard.length, 0, "with no refused native payload, nothing is said at start");
     const advance = (ms: number): void => {
         for (let elapsed = 0; elapsed < ms; elapsed += MINUTE) {
             now += MINUTE;
@@ -88,4 +94,61 @@ test("the backend wiring turns helper, chat.db and alias events into dashboard a
     assert.equal(aliasAlert?.type, "error");
     assert.match(aliasAlert?.value ?? "", /^Apple deregistered \+15550001111 from iMessage on this Mac/);
     wiring.monitorService.stop?.();
+});
+
+const ZROK_REJECTED = "macos/daemons/zrok/arm64/zrok (PAYLOAD_HASH_MISMATCH)";
+const HELPER_REJECTED = "private-api/macos11/BlueBubblesHelper.dylib (PROVENANCE_UNTRUSTED)";
+
+test("the shell's refused-payload handoff parses into names; absent or blank means none", () => {
+    assert.deepEqual(parseNativeIntegrityRejections(undefined), []);
+    assert.deepEqual(parseNativeIntegrityRejections(""), []);
+    assert.deepEqual(parseNativeIntegrityRejections(" , ,"), []);
+    assert.deepEqual(parseNativeIntegrityRejections(`${ZROK_REJECTED}, ${HELPER_REJECTED}`), [
+        ZROK_REJECTED,
+        HELPER_REJECTED
+    ]);
+    assert.deepEqual(parseNativeIntegrityRejections(`${ZROK_REJECTED},${ZROK_REJECTED}`), [ZROK_REJECTED]);
+
+    // A hand-set flood is bounded so the alert text stays inside the schema's 16 KiB cap.
+    const flood = Array.from({ length: 40 }, (_, index) => `payload-${index} (${"X".repeat(400)})`).join(",");
+    const bounded = parseNativeIntegrityRejections(flood);
+    assert.equal(bounded.length, 16);
+    assert.ok(bounded.every(name => name.length === 200));
+    assert.ok(nativeIntegrityRejectedAlertText(bounded).length < 16_384);
+});
+
+test("a bundled payload the shell refused is one error alert at start, naming the payloads and the fix", () => {
+    const dashboard: AdminAlert[] = [];
+    const alerts = composeAlerts({ emitToDashboard: (_event, alert) => void dashboard.push(alert as AdminAlert) });
+    const helperHandlers: EventHandler[] = [];
+    const wiring = composeBackendAlerts({
+        alerts,
+        privateApi: {
+            imessageAvailabilityStatus: () => ({ artifactAvailable: false, listening: false, connected: false }),
+            imessageAliasEvents: new IMessageAliasEventSource(
+                { onEvent: handler => void helperHandlers.push(handler) },
+                true
+            )
+        },
+        domainBus: new EventBus<DomainEvents>(),
+        emitToDeviceScopes: () => undefined,
+        notifications: { pushAliasesRemoved: async () => undefined },
+        nativeIntegrityRejections: parseNativeIntegrityRejections(`${ZROK_REJECTED},${HELPER_REJECTED}`),
+        logger: silent
+    });
+    assert.deepEqual(
+        dashboard.map(alert => [alert.type, alert.value, alert.isRead]),
+        [
+            [
+                "error",
+                "A bundled native component failed its integrity check and was not loaded: " +
+                    "macos/daemons/zrok/arm64/zrok (PAYLOAD_HASH_MISMATCH), " +
+                    "private-api/macos11/BlueBubblesHelper.dylib (PROVENANCE_UNTRUSTED). Reinstall Gator.",
+                false
+            ]
+        ]
+    );
+    wiring.monitorService.start();
+    wiring.monitorService.stop?.();
+    assert.equal(dashboard.length, 1, "starting the monitor does not say it again");
 });

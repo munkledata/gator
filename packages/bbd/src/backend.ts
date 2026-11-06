@@ -42,7 +42,7 @@ import type { JwtSigner } from "./notifications/fcm/sign";
 import type { OutboundResolver } from "./networking/outboundRequest";
 import { buildAdminCapabilityMatrix } from "./api/capabilityMatrix";
 import { composeAuthenticatedSocketHub } from "./api/composeAuthenticatedSocketHub";
-import { composeBackendAlerts } from "./bootstrap/composeBackendAlerts";
+import { composeBackendAlerts, parseNativeIntegrityRejections } from "./bootstrap/composeBackendAlerts";
 import { stopBackendExternalAdmission } from "./bootstrap/stopBackendExternalAdmission";
 import type { UrlPreviewProxy } from "./networking/urlPreviewProxy";
 import type { AppleScriptRunner } from "./messaging/appleScriptFallback";
@@ -530,13 +530,16 @@ async function composeAndStartBackend(
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
 
         // Dashboard alerts for silent failures (the Messages helper staying disconnected, chat.db
-        // getting no new message for a day) and for Apple deregistering an iMessage address.
+        // getting no new message for a day), for Apple deregistering an iMessage address, and for a
+        // bundled native payload the Electron shell refused to hand over: BBD_NATIVE_INTEGRITY_REJECTED
+        // names it (names and codes only); without the alert, only the shell's startup log would know.
         const backendAlerts = composeBackendAlerts({
             alerts,
             privateApi,
             domainBus,
             emitToDeviceScopes,
             notifications,
+            nativeIntegrityRejections: parseNativeIntegrityRejections(process.env.BBD_NATIVE_INTEGRITY_REJECTED),
             logger
         });
 
