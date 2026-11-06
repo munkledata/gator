@@ -32,7 +32,7 @@ function liveOperation(key: string, name: string): Operation {
 }
 
 test("every dashboard route is a registered operation that checks its contract's own output schema", () => {
-    assert.equal(contracts.length, 69, "update this count when a dashboard route is added or removed");
+    assert.equal(contracts.length, 68, "update this count when a dashboard route is added or removed");
     for (const [key, contract] of contracts) {
         const operation = liveOperation(key, contract.name);
         assert.equal(`${operation.method} ${operation.path}`, `${contract.method} ${contract.path}`, key);

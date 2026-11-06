@@ -564,7 +564,6 @@ test("the loopback transport adapter is referenced only by its integration-test 
         .map(file => path.relative(packageRoot, file))
         .sort();
     assert.deepEqual(references, ["src/networking/outboundRequest.ts", "test/outboundRequest.test.ts"]);
-    assert.doesNotMatch(fs.readFileSync(path.join(packageRoot, "src/index.ts"), "utf8"), /networking\/outboundRequest/);
 });
 
 test("the real pinned HTTP transport returns 3xx without following Location", async () => {

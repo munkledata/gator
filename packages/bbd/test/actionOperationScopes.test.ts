@@ -15,7 +15,7 @@ test("every action operation keeps the messages:write device scope", async t => 
         sender: {} as MessageSender,
         chatReader: { getChatByGuid: () => undefined, getParticipants: () => new Map() }
     }).map(operation => operation.name);
-    assert.equal(actionNames.length, 25, "update this count when an action operation is added or removed");
+    assert.equal(actionNames.length, 23, "update this count when an action operation is added or removed");
 
     // The same spy contractCorpus.test.ts uses: it records each operation the daemon registers.
     const register = t.mock.method(OperationRegistry.prototype, "register");
