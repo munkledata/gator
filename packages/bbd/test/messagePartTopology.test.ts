@@ -43,6 +43,7 @@ function typedStreamString(text: string): Buffer {
     const body = Buffer.from(text, "utf8");
     assert.ok(body.length < 0x80, "fixture text must fit the one-byte typedstream length");
     return Buffer.concat([
+        Buffer.from([0x04, 0x0b]), // stream version 4, signature length 11: the bytes every real blob starts with
         Buffer.from("streamtyped", "latin1"),
         Buffer.from("NSString", "latin1"),
         Buffer.from([0x2b, body.length]),

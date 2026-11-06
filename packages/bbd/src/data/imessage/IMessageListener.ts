@@ -47,6 +47,10 @@ export interface IMessageListenerOptions {
 
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
 const IMESSAGE_POLL_OVERDUE_MS = 15_000;
+/** A message row whose processing faults this many polls in a row is skipped so the feed moves on. */
+const MESSAGE_ROW_FAULT_SKIP_THRESHOLD = 2;
+/** Bound on remembered faulting ROWIDs between cleanly processed polls; the oldest entry drops first. */
+const MESSAGE_ROW_FAULTS_MAX = 256;
 
 /**
  * Turns chat.db deltas into domain events.
@@ -86,6 +90,8 @@ export class IMessageListener {
     #messageStateReadFailed = false;
     #pollFailed = false;
     #cursorSaveFailed = false;
+    /** ROWID → consecutive processing faults, kept only until a poll processes its rows cleanly. */
+    readonly #rowFaults = new Map<number, number>();
 
     constructor(
         reader: MessageReader,
@@ -226,6 +232,19 @@ export class IMessageListener {
         }
     }
 
+    /** Count one processing fault for a row and return its consecutive fault count. Bounded. */
+    #noteRowFault(rowId: number): number {
+        const count = (this.#rowFaults.get(rowId) ?? 0) + 1;
+        this.#rowFaults.delete(rowId); // re-insert, so the least recently faulted row is first to drop
+        this.#rowFaults.set(rowId, count);
+        while (this.#rowFaults.size > MESSAGE_ROW_FAULTS_MAX) {
+            const oldest = this.#rowFaults.keys().next().value;
+            if (oldest === undefined) break;
+            this.#rowFaults.delete(oldest);
+        }
+        return count;
+    }
+
     async #pollOnce(): Promise<number> {
         const previous = this.#cursor;
         // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must degrade
@@ -254,35 +273,58 @@ export class IMessageListener {
         let emitted = 0;
         const readRowIds: number[] = [];
         for (const row of rows) {
-            // Apple "Send Later" (schema-gaps P2): a still-PENDING scheduled row was INSERTed with a
-            // FUTURE date and hasn't sent — emitting it would surface/notify a message from the future.
-            // Suppress it here (the cursor still advances past its ROWID). When it later sends,
-            // schedule_state leaves {1,2} (observed on-time transition: 2 → 3), its durably tracked
-            // ROWID is re-read on each poll until terminal, then emits once as updated-message
-            // (ROWID is below the high-water mark); the app upserts it. Raw is_sent is already 1
-            // pending and is deliberately ignored. See
-            // cursor.ts for the equal-date/restart-safe never-miss and never-re-emit proof.
-            if (isPendingScheduled(row)) {
-                suppressed++;
-                continue;
-            }
-            const isNew = asNumber(row["ROWID"]) > previous.lastRowId;
-            this.#bus.emit(isNew ? "new-message" : "updated-message", row);
-            emitted++;
-            // An incoming message whose read date moved past the old mark was read on the Mac or
-            // another Apple device; collect it so the phone can clear that chat's unread state.
-            // Note: a chat left open in a Messages window on the Mac marks each new message read
-            // the moment it arrives, so the phone then sees those messages as already read (as
-            // Apple's own devices do).
-            if (
-                row["is_from_me"] === 0 &&
-                row["is_read"] === 1 &&
-                asNumber(row["date_read"]) > previous.maxDateRead &&
-                asNumber(row["ROWID"]) > 0
-            ) {
-                readRowIds.push(asNumber(row["ROWID"]));
+            const rowId = asNumber(row["ROWID"]);
+            try {
+                // Apple "Send Later" (schema-gaps P2): a still-PENDING scheduled row was INSERTed with a
+                // FUTURE date and hasn't sent — emitting it would surface/notify a message from the
+                // future. Suppress it here (the cursor still advances past its ROWID). When it later
+                // sends, schedule_state leaves {1,2} (observed on-time transition: 2 → 3), its durably
+                // tracked ROWID is re-read on each poll until terminal, then emits once as
+                // updated-message (ROWID is below the high-water mark); the app upserts it. Raw is_sent
+                // is already 1 pending and is deliberately ignored. See cursor.ts for the
+                // equal-date/restart-safe never-miss and never-re-emit proof.
+                if (isPendingScheduled(row)) {
+                    suppressed++;
+                    continue;
+                }
+                const isNew = rowId > previous.lastRowId;
+                this.#bus.emit(isNew ? "new-message" : "updated-message", row);
+                emitted++;
+                // An incoming message whose read date moved past the old mark was read on the Mac or
+                // another Apple device; collect it so the phone can clear that chat's unread state.
+                // Note: a chat left open in a Messages window on the Mac marks each new message read
+                // the moment it arrives, so the phone then sees those messages as already read (as
+                // Apple's own devices do).
+                if (
+                    row["is_from_me"] === 0 &&
+                    row["is_read"] === 1 &&
+                    asNumber(row["date_read"]) > previous.maxDateRead &&
+                    rowId > 0
+                ) {
+                    readRowIds.push(rowId);
+                }
+            } catch (error) {
+                // The bus isolates its subscribers, so a fault here is in the listener's own work on
+                // this row. The first time, the poll fails with the message cursor unchanged and the
+                // next poll reads the same rows again; a row that faults again is skipped and the
+                // cursor moves past it, so one bad row cannot stall every later message. Only the
+                // ROWID is logged, never the row.
+                if (this.#noteRowFault(rowId) >= MESSAGE_ROW_FAULT_SKIP_THRESHOLD) {
+                    this.#logger.warn(
+                        "imessage poll skipped a message row after repeated processing faults; " +
+                            `ROWID=${rowId}; ${formatSafeErrorMetadata(error)}`
+                    );
+                    continue;
+                }
+                this.#logger.error(
+                    "imessage poll message processing failed; message cursor unchanged; retrying next poll; " +
+                        `ROWID=${rowId}; ${formatSafeErrorMetadata(error)}`
+                );
+                throw error;
             }
         }
+        // Every row was processed or deliberately skipped, so the next fault starts a fresh count.
+        this.#rowFaults.clear();
         // One `chat-read-status-changed` per chat that is now read through its newest incoming
         // message. A failed lookup only loses this live hint: the app still gets the per-message
         // updates above, and its next sync carries the read state.

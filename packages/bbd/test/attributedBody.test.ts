@@ -10,9 +10,14 @@ import {
 import {
     attributedBodyText,
     decodeAttributedBodyFormatting,
+    decodeAttributedBodyTopology,
+    hasTypedstreamMagic,
     MESSAGE_METADATA_BLOB_MAX_BYTES
 } from "../src/data/imessage/attributedBody";
 import { serializeMessage } from "../src/serialize/messageSerializer";
+
+// 04 0B "streamtyped", then the system version (1000) — the bytes every chat.db attributedBody starts with.
+const TYPEDSTREAM_HEADER = Buffer.from("040B73747265616D747970656481E803", "hex");
 
 // Synthetic Foundation NSArchiver fixture: four styles over `A😀bold`, then a zero-valued style
 // and a plain tail. Unknown, mention, and attachment attributes are deliberately present to prove
@@ -67,8 +72,9 @@ test("formatted body is omitted for plain, malformed, oversized, and retraction-
 test("formatted projection rejects unsafe ranges and decoded limits, and removes inline placeholders", t => {
     const attributes = { __kIMTextBoldAttributeName: 1 };
     let body = new NSAttributedString("A😀B", [{ range: [0, 4], attributes }]);
-    t.mock.method(Unarchiver, "open", () => ({ decodeAll: () => [body] }));
-    const blob = Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0]);
+    t.mock.method(Unarchiver.prototype, "decodeAll", () => [body]);
+    // A real header so the blob reaches the decoder, whose output the mock above supplies.
+    const blob = Buffer.concat([TYPEDSTREAM_HEADER, Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0])]);
     for (const ranges of [
         [
             [0, 2],
@@ -208,4 +214,52 @@ test("attributedBodyText returns null when NSString has no '+' marker in the sca
     // stray 0x2B beyond the window to prove it's the window bound (not absence) that returns null.
     const noMarker = Buffer.concat([head, nsstring, Buffer.alloc(20, 0x41), Buffer.from([0x2b, 0x05, 0x68, 0x69])]);
     assert.equal(attributedBodyText(noMarker), null);
+});
+
+// ── Robustness (E1): the header gate and the decoder step budget ────────────────────────────────
+
+test("every decoder refuses a blob without the streamtyped header before any decoding happens", t => {
+    const decodeAll = t.mock.method(Unarchiver.prototype, "decodeAll");
+    const styleKey = Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0]);
+    const notTypedstream = [
+        Buffer.concat([Buffer.from("bplist00"), styleKey, Buffer.from("NSString\x01\x94\x84\x01+\x05hello", "latin1")]),
+        // The header is present but not at the start (the old text decoder accepted this).
+        Buffer.concat([Buffer.alloc(2), makeBlob(Buffer.from("hello"), "single"), styleKey]),
+        // An old NeXTSTEP stream version byte in front of an otherwise valid archive.
+        Buffer.concat([Buffer.from([0x03]), FORMATTED_BLOB.subarray(1)]),
+        Buffer.from("040B73747265616D7479706564", "hex") // the magic alone, nothing after it
+    ];
+    for (const blob of notTypedstream) {
+        assert.equal(decodeAttributedBodyFormatting(blob), null);
+        assert.equal(decodeAttributedBodyTopology(blob), null);
+        assert.equal(attributedBodyText(blob), null);
+    }
+    assert.equal(decodeAll.mock.callCount(), 0, "the typedstream decoder never ran");
+    assert.equal(hasTypedstreamMagic(FORMATTED_BLOB), true);
+    assert.equal(hasTypedstreamMagic(EDITED_BLOB), true);
+});
+
+test("a blob that declares an absurd array length is refused before the decoder loops or allocates", () => {
+    // Header, then one top-level typed value whose type encoding (a new shared string: 0x84, length,
+    // bytes) is a C array of 4,294,967,295 unknown-typed ("!") elements. Each element costs zero
+    // bytes, so an unbounded decoder spins through billions of iterations, growing an array that
+    // large, on these 60-odd bytes (measured: the plain library passes 2,000,000 steps in ~300 ms).
+    const encoding = Buffer.from("[4294967295!]", "latin1");
+    const absurd = Buffer.concat([
+        TYPEDSTREAM_HEADER,
+        Buffer.from([0x84, encoding.length]),
+        encoding,
+        Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0])
+    ]);
+    const startedAt = performance.now();
+    assert.equal(decodeAttributedBodyFormatting(absurd), null);
+    assert.equal(decodeAttributedBodyTopology(absurd), null);
+    assert.ok(performance.now() - startedAt < 2_000, "refused by the step budget, not after billions of steps");
+});
+
+test("attributedBodyText refuses an oversized blob and an absurd declared text length before slicing", () => {
+    const payload = Buffer.from("short", "utf8");
+    assert.equal(attributedBodyText(makeBlob(payload, "uint32", 0xffff_ffff)), null);
+    const oversized = Buffer.concat([makeBlob(payload, "single"), Buffer.alloc(MESSAGE_METADATA_BLOB_MAX_BYTES)]);
+    assert.equal(attributedBodyText(oversized), null);
 });

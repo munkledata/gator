@@ -610,7 +610,11 @@ test("the read path warns once and seeds from chat.db when cursor.json cannot be
                     "new messages are delivered normally"
             ]
         );
-        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the repaired cursor is saved at start");
+        assert.equal(
+            (await new FileCursorStore(cursorFile).load()).lastRowId,
+            3,
+            "the repaired cursor is saved at start"
+        );
         assert.equal(await listeners[0]!.poll(), 0, "the first poll reads nothing: the history is not read row by row");
         assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent again");
     } finally {
@@ -654,7 +658,11 @@ test("the read path seeds from chat.db once when there is no cursor.json", async
                     "as new; new messages are delivered normally"
             ]
         );
-        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the seeded cursor is saved at start");
+        assert.equal(
+            (await new FileCursorStore(cursorFile).load()).lastRowId,
+            3,
+            "the seeded cursor is saved at start"
+        );
         assert.equal(await listeners[0]!.poll(), 0, "the first poll reads nothing: the history is not read row by row");
         assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent as new");
     } finally {
@@ -1441,4 +1449,74 @@ test("iMessage poll logs safe failure metadata and aggregate success counts only
         assert.ok(!rendered.includes(canary), `logger must omit private canary: ${canary}`);
     }
     assert.ok(calls.every(call => call.args.length === 1 && typeof call.args[0] === "string"));
+});
+
+// ── Robustness (E1): one poison row must not stall the feed ─────────────────────────────────────
+
+/** A bus whose delivery of one message row always fails, standing in for a fault in the listener's per-row work. */
+class FaultingBus extends EventBus<DomainEvents> {
+    readonly #poisonRowId: number;
+
+    constructor(poisonRowId: number) {
+        super();
+        this.#poisonRowId = poisonRowId;
+    }
+
+    override emit<K extends keyof DomainEvents>(event: K, payload: DomainEvents[K]): void {
+        if (
+            (event === "new-message" || event === "updated-message") &&
+            (payload as Record<string, unknown>)["ROWID"] === this.#poisonRowId
+        ) {
+            throw Object.assign(new Error(`PRIVATE_ROW_CANARY ${JSON.stringify(payload)}`), { code: "EIO" });
+        }
+        super.emit(event, payload);
+    }
+}
+
+test("a message row whose processing faults twice is skipped with only its ROWID logged, and the feed moves on", async () => {
+    const db = seedThreeMessages(); // ROWIDs 1-3; row 2 is the poison row
+    const store = new FakeCursorStore();
+    const { logger, calls } = recordingLogger();
+    const bus = new FaultingBus(2);
+    const news: unknown[] = [];
+    bus.on("new-message", message => news.push(message));
+    const guids = () => news.map(message => (message as Record<string, unknown>)["guid"]);
+    const listener = new IMessageListener(new MessageReader(db, introspectTable(db, "message")), store, bus, logger);
+    try {
+        await listener.init();
+        // First fault: the poll fails and the cursor stays put, so the next poll reads the same rows.
+        await assert.rejects(listener.poll(), /PRIVATE_ROW_CANARY/);
+        assert.equal(listener.status().pollFailed, true);
+        assert.equal(store.saved.lastRowId, 0, "the cursor did not move past the faulting row");
+        assert.deepEqual(guids(), ["g1"], "the rows before the fault were sent");
+
+        // Second fault for the same ROWID: the row is skipped and the cursor moves past it.
+        assert.equal(await listener.poll(), 3);
+        assert.equal(listener.status().pollFailed, false);
+        assert.equal(store.saved.lastRowId, 3, "the cursor advanced past the skipped row");
+        assert.deepEqual(
+            guids(),
+            ["g1", "g1", "g3"],
+            "g1 once more (the accepted duplicate after a failed poll), g2 skipped, g3 delivered"
+        );
+        assert.equal(await listener.poll(), 0, "the skipped row is not read again");
+
+        assert.deepEqual(
+            calls.filter(call => call.level !== "debug").map(call => `${call.level}:${String(call.args[0])}`),
+            [
+                "error:imessage poll message processing failed; message cursor unchanged; retrying next poll; " +
+                    "ROWID=2; code=EIO",
+                "warn:imessage poll skipped a message row after repeated processing faults; ROWID=2; code=EIO"
+            ]
+        );
+        const rendered = JSON.stringify(calls);
+        assert.ok(!rendered.includes("PRIVATE_ROW_CANARY") && !rendered.includes("g2"), "the row itself is never logged");
+        assert.ok(calls.every(call => call.args.length === 1 && typeof call.args[0] === "string"));
+
+        db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g4", 4000);
+        assert.equal(await listener.poll(), 1);
+        assert.deepEqual(guids().at(-1), "g4", "later messages flow normally");
+    } finally {
+        db.close();
+    }
 });

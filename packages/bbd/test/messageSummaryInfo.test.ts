@@ -22,7 +22,7 @@ import { serializeMessage } from "../src/serialize/messageSerializer";
 // exercises the same bplist-parser + attributedBodyText code that runs on live data.
 // ---------------------------------------------------------------------------
 
-/** "streamtyped" magic + NSString class name + '+' (0x2B) marker + length byte + UTF-8 bytes. */
+/** 04 0B "streamtyped" header + NSString class name + '+' (0x2B) marker + length byte + UTF-8 bytes. */
 function typedStreamString(text: string): Buffer {
     const body = Buffer.from(text, "utf8");
     const encodedLength =
@@ -42,6 +42,7 @@ function typedStreamString(text: string): Buffer {
                     return value;
                 })();
     return Buffer.concat([
+        Buffer.from([0x04, 0x0b]), // stream version 4, signature length 11: the bytes every real blob starts with
         Buffer.from("streamtyped", "latin1"),
         Buffer.from("NSString", "latin1"),
         Buffer.from([0x2b]),

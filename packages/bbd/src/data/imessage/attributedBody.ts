@@ -1,4 +1,4 @@
-import { NSAttributedString, Unarchiver } from "@parseaple/typedstream";
+import { NSAttributedString, TypedStreamReader, Unarchiver } from "@parseaple/typedstream";
 import {
     MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
     MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
@@ -13,6 +13,11 @@ import {
 
 /** Hard input bound before invoking the synchronous NSArchiver decoder. */
 export const MESSAGE_METADATA_BLOB_MAX_BYTES = 1024 * 1024;
+/** Apple's typedstream header: stream version 4, then the 11-byte little-endian signature. */
+const TYPEDSTREAM_MAGIC = Buffer.concat([Buffer.from([0x04, 0x0b]), Buffer.from("streamtyped", "latin1")]);
+/** Decoder steps allowed per blob byte, with a floor for tiny blobs. Real archives measure about 0.3. */
+const TYPEDSTREAM_DECODE_STEPS_PER_BYTE = 8;
+const TYPEDSTREAM_DECODE_MIN_STEPS = 1024;
 const MESSAGE_PART_TOPOLOGY_MAX_RUNS = MESSAGE_PART_TOPOLOGY_MAX_PARTS * 4;
 const MESSAGE_PART_ATTRIBUTE = "__kIMMessagePartAttributeName";
 const FILE_TRANSFER_GUID_ATTRIBUTE = "__kIMFileTransferGUIDAttributeName";
@@ -36,6 +41,44 @@ export interface DecodedAttributedBodyTopology {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** True when the blob starts with Apple's `streamtyped` header; nothing else reaches the decoder. */
+export function hasTypedstreamMagic(blob: Buffer): boolean {
+    return (
+        blob.length > TYPEDSTREAM_MAGIC.length && blob.subarray(0, TYPEDSTREAM_MAGIC.length).equals(TYPEDSTREAM_MAGIC)
+    );
+}
+
+/**
+ * The decoder's loops run as many times as the lengths declared inside the blob say, and some
+ * elements cost no bytes at all (an array of unknown-typed values, an empty struct), so a few crafted
+ * or damaged bytes can declare billions of iterations while every read stays "in bounds", and the
+ * daemon would freeze on one row. Rather than re-implementing the parser to check every declared
+ * length first, this reader gives the decoder a step budget proportional to the blob size. A real
+ * archive never comes close; a blob that declares more work than its bytes can carry fails fast, and
+ * the callers' catch turns that into "no decoded body".
+ */
+class BoundedTypedStreamReader extends TypedStreamReader {
+    #steps = 0;
+    readonly #budget: number;
+
+    constructor(blob: Buffer) {
+        super(blob);
+        this.#budget = Math.max(TYPEDSTREAM_DECODE_MIN_STEPS, blob.length * TYPEDSTREAM_DECODE_STEPS_PER_BYTE);
+    }
+
+    override next(): ReturnType<TypedStreamReader["next"]> {
+        if (++this.#steps > this.#budget) {
+            throw new RangeError("typedstream declares more work than its bytes can carry");
+        }
+        return super.next();
+    }
+}
+
+/** Decode every root value of a blob that already passed the size and magic checks. */
+function decodeTypedstream(blob: Buffer): unknown {
+    return new Unarchiver(new BoundedTypedStreamReader(blob), Unarchiver.BinaryDecoding.none).decodeAll();
+}
 
 function isBoundedAttachmentGuid(value: unknown): value is string {
     return (
@@ -78,14 +121,14 @@ function isUtf16Boundary(text: string, index: number): boolean {
 export function decodeAttributedBodyFormatting(blob: unknown): MessageAttributedBodyV1 | null {
     if (
         !Buffer.isBuffer(blob) ||
-        blob.length === 0 ||
         blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES ||
+        !hasTypedstreamMagic(blob) ||
         !MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.some(key => blob.includes(key))
     ) {
         return null;
     }
     try {
-        const strings = attributedStrings(Unarchiver.open(blob, Unarchiver.BinaryDecoding.none).decodeAll());
+        const strings = attributedStrings(decodeTypedstream(blob));
         if (strings.length !== 1) return null;
         const body = strings[0]!;
         if (
@@ -148,13 +191,12 @@ export function decodeAttributedBodyFormatting(blob: unknown): MessageAttributed
  * a partial retraction from guessed ownership.
  */
 export function decodeAttributedBodyTopology(blob: unknown): DecodedAttributedBodyTopology | null {
-    if (!Buffer.isBuffer(blob) || blob.length === 0 || blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES) {
+    if (!Buffer.isBuffer(blob) || blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES || !hasTypedstreamMagic(blob)) {
         return null;
     }
 
     try {
-        const decoded = Unarchiver.open(blob, Unarchiver.BinaryDecoding.none).decodeAll();
-        const strings = attributedStrings(decoded);
+        const strings = attributedStrings(decodeTypedstream(blob));
         if (strings.length !== 1) return null;
         const body = strings[0]!;
         if (
@@ -316,8 +358,9 @@ export function decodeAttributedBodyTopology(blob: unknown): DecodedAttributedBo
  * doesn't look like a streamtyped string rather than throwing.
  */
 export function attributedBodyText(blob: unknown): string | null {
-    if (!Buffer.isBuffer(blob) || blob.length < 16) return null;
-    if (!blob.subarray(0, 16).toString("latin1").includes("streamtyped")) return null;
+    if (!Buffer.isBuffer(blob) || blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES || !hasTypedstreamMagic(blob)) {
+        return null;
+    }
 
     const marker = blob.indexOf("NSString", 0, "latin1");
     if (marker < 0) return null;

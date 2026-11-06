@@ -73,6 +73,7 @@ function attributedBody(value: string): Buffer {
     const text = Buffer.from(value, "utf8");
     assert.ok(text.length > 0 && text.length < 0x80);
     return Buffer.concat([
+        Buffer.from([0x04, 0x0b]), // stream version 4, signature length 11: the bytes every real blob starts with
         Buffer.from("streamtyped\0\0\0\0\0", "latin1"),
         Buffer.from("NSString", "latin1"),
         Buffer.from([0x2b, text.length]),
