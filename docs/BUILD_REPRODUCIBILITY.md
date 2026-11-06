@@ -20,9 +20,8 @@ does not build, sign, tag, or publish. Conversely, `npm run build`, `npm run pac
 `npm run build:equivalence` never call the version command.
 
 Release artifacts must come from a clean, reviewed commit. Local release commands remain disabled.
-The manual production-candidate workflow accepts only a protected `vX.Y.Z` tag whose commit is
-reachable from the protected default branch, then repeats the version/commit checks before signing.
-This document does not authorize dispatching that workflow, publishing its draft, or deploying it.
+The manual production-candidate workflow was retired on 2026-11-06 with the other GitHub workflows;
+production runs local signed builds deployed by [PROD_OPS.md](PROD_OPS.md) section 0.
 
 ## Embedded artifact metadata
 
@@ -82,7 +81,7 @@ linked content; identical same-path inputs produce identical addon bytes and UUI
 entry point runs that rebuild once before Electron Builder, whose own duplicate dependency rebuild is
 disabled so it cannot replace the reviewed outputs with newly linked bytes. The package verifier both
 requires `LC_UUID` and loads all four packaged addon copies with the matching Electron runtime. The
-release-workflow guard pins that ordering for the production path.
+package tests pin that ordering.
 
 The manifests hash every regular file's contents, record explicit symlink targets, and compare file
 types and permission modes. They intentionally ignore filesystem modification times and ownership,
@@ -110,13 +109,14 @@ container nondeterminism with application-content drift. The repository therefor
 complete unpacked application produced by the fixed-time, nonpublishing smoke path. Production
 signature, app and DMG notarization/stapling, Gatekeeper, native-manifest, fixed release checksums,
 CycloneDX dependency SBOM, and GitHub attestations remain separate release gates documented in
-[OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md#release-verification-checklist). The final workflow hashes
-only after notarization has made its last byte change; `SHA256SUMS` binds the exact DMG, embedded
+[OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md#release-verification-checklist). The retired release workflow hashed
+only after notarization had made its last byte change; `SHA256SUMS` binds the exact DMG, embedded
 build metadata, final native-binary manifest, dependency SBOM, release-evidence manifest, and the
 deterministic `gator-rcs-corresponding-source.tar.gz` asset. That source asset contains only the
 shipped sidecar module's allowlisted source plus vendored Go dependencies and a canonical inventory;
-the release job rebuilds it with network access disabled and requires a byte match with the tracked
-pre-sign sidecar before signing credentials are imported.
+the retired release job rebuilt it with network access disabled and required a byte match with the
+tracked pre-sign sidecar before signing credentials were imported. Today `npm run check:security`
+rebuilds the sidecar from the committed source and requires the same byte match.
 
 Gator's artifact and reproducibility-proof surface is ARM64-only. The built-in two-build proof uses
 `package:smoke`, and the explicit `compare` form above is likewise intended for two unpacked ARM64
@@ -125,6 +125,5 @@ instead of being treated as equivalent.
 
 Both attempts intentionally use the same clean checkout, locked dependency tree, account, and build
 host. A pass proves local repeatability under those fixed inputs; it does not prove cross-checkout or
-cross-host reproducibility. Independent CI hosts remain the appropriate place to collect that wider
-evidence. The proof also covers only the ad-hoc `package:smoke` path: an app built with
+cross-host reproducibility. No hosted CI runs any more, so that wider evidence is not collected. The proof also covers only the ad-hoc `package:smoke` path: an app built with
 `npm run package:local-signed` is never one of the compared builds.

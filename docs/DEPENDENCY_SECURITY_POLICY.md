@@ -1,14 +1,15 @@
 # Dependency security policy
 
-This policy applies to every npm workspace in this repository. The CI dependency job is the source
-of truth; local checks are useful evidence, but they do not replace a clean CI run on the commit that
-will be merged or released.
+This policy applies to every npm workspace in this repository. The local security check,
+`npm run check:security` (`scripts/check-security.mjs`), is the source of truth since the GitHub
+workflows were retired on 2026-11-06. Run it on the commit that will be merged or released; every
+line must print `ok`, or `SKIPPED` with a reason that the release record repeats.
 
 ## Vulnerability thresholds
 
 Runtime dependencies and build/development dependencies are reported separately because they pose
 different risks. Both reports currently use a deliberately strict threshold: any known vulnerability
-of **low severity or higher fails CI**.
+of **low severity or higher fails the check**.
 
 - **Runtime policy:** `npm audit --omit=dev --audit-level=low --json` covers packages shipped with or
   loaded by the application. Any finding blocks merge and release until the dependency is patched,
@@ -17,26 +18,28 @@ of **low severity or higher fails CI**.
   including compilers, test tools, and packaging tools. These packages can execute while producing a
   release, so any finding also blocks merge and release under the same exception rule.
 
-Do not lower either threshold merely to make CI pass. A proposed exception must identify the exact
-package and version, explain why the vulnerable code is unreachable here, name an owner, and include
-an expiry date and follow-up issue. There is no current npm exception, and the dependency collector
-has no exception mechanism, so any audit finding fails the dependency job. NPM-DEV-01 was retired on
-2026-10-11; its record is below.
+Do not lower either threshold merely to make the check pass. Build-tool exceptions live in
+`config/audit-allowlist.json`: each entry names the package and the npm advisory number, explains why
+the vulnerable code is unreachable here, names an owner, and carries an expiry date after which the
+check fails again until the entry is reviewed. The runtime audit never uses the allowlist. As of
+2026-11-06 the list holds the two development-only `glob` and `minimatch` advisories reachable only
+through electron-builder, expiring 2027-01-15 (the owner chose to wait for electron-builder 27).
+NPM-DEV-01 was retired on 2026-10-11; its record is below.
 
 ## Integrity, inventory, and licenses
 
 - `npm ls --all --json` must return a complete dependency tree with no reported problems. Missing,
   invalid, extraneous, or peer-conflicted packages fail the dependency job.
 - `npm sbom --sbom-format cyclonedx` must produce a non-empty CycloneDX inventory of the npm package
-  graph. CI retains that machine-readable SBOM together with both audit reports, the tree, and a
-  sanitized status file. This npm inventory does not describe standalone native executables bundled
+  graph. `npm run check:security` writes that SBOM, both audit reports and the tree into a report
+  folder (`GATOR_SECURITY_REPORT_DIR`, or a temporary folder whose path it prints). This npm inventory does not describe standalone native executables bundled
   under `packages/server/appResources`.
 - `config/dependency-license-policy.json` is an exact allowlist, not a pattern match. A dependency
-  whose license expression is absent from that list fails CI. A package with missing registry
+  whose license expression is absent from that list fails `scripts/dependency-license-policy.test.mjs` (part of `npm test`). A package with missing registry
   metadata is accepted only when its exact version, source URL, integrity value, and local license
   hash match a reviewed exception.
-- `package-lock.json` is authoritative. Install and audit evidence must come from `npm ci`; normal CI
-  must never update the lockfile implicitly.
+- `package-lock.json` is authoritative. Install and audit evidence must come from `npm ci`; no check
+  ever updates the lockfile.
 
 ## Native payload inventory and storage
 
@@ -255,7 +258,7 @@ All of the packages below are development-only; the shipped application contains
   [GHSA-hp3w-g68c-fv3c](https://github.com/advisories/GHSA-hp3w-g68c-fv3c) (moderate) and no fixed
   release. Forcing a different major version needs its own review. This one is accepted because
   builder's `@electron/get` 3.1.0 loads global-agent only in `initializeProxy()`, which runs only when
-  `ELECTRON_GET_USE_PROXY` is set, and neither the repository nor CI sets it. Electron's own
+  `ELECTRON_GET_USE_PROXY` is set, and the repository never sets it. Electron's own
   installer uses `@electron/get` 5, which does not depend on global-agent. **Owner:** Gator repository
   maintainer. **Follow-up:** remove the override when electron-builder moves to `@electron/get` 5
   (on 2026-10-11 only the 27.0 prereleases do).
@@ -292,7 +295,7 @@ on both retained Go modules at every weekly review.
 
 ### Go 1.26.10 — GO-2026-6809 (2026-10-23)
 
-On 2026-10-23 `govulncheck` v1.6.0, run as CI runs it, reported one called standard-library
+On 2026-10-23 `govulncheck` v1.6.0, run as `check:security` runs it, reported one called standard-library
 vulnerability in both RCS modules on Go 1.26.9: [GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809),
 "Distrust compromised intermediate certificates in `crypto/x509`". It is fixed in Go 1.26.10, which was
 released on 2026-10-19; the advisory followed on 2026-10-21. The reported traces reach
@@ -303,8 +306,8 @@ Both modules now declare **Go 1.26.10**. No module requirement changed, and `go 
 nothing. After the change `govulncheck` reports no called vulnerabilities in either module. The only
 remaining finding is again [GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932), the unmaintained
 `golang.org/x/crypto/openpgp` package, which neither module imports and which has no fix. The
-manifest's build command, the toolchain pins in both CI workflows (which stay disabled) and the
-contributor docs now name Go 1.26.10.
+manifest's build command and the contributor docs now name Go 1.26.10 (the CI workflows that also
+pinned it were retired on 2026-11-06).
 
 gator-rcs was rebuilt with the manifest's recipe and `GOTOOLCHAIN=go1.26.10`, and two builds are
 identical. There is no earlier Go 1.26.10 binary to calibrate against. The same recipe with Go 1.26.9
@@ -602,7 +605,7 @@ production dependency, not a development-only one: bbd bundles it into the daemo
 | jsdom                                   | 29.1.1                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
 | Repository hooks and verifier utilities | Husky 9.1.7, lint-staged 17.4.1, parse5 8.0.1, picomatch 4.0.7, YAML 2.9.0                | Current resolved releases. Keep the parsers and matcher coordinated with the bounded release/package verifiers that consume them.                                                                                                                                                 |
 | Local process orchestration             | concurrently 7.6.0                                                                        | Development-only supported hold. Its newer majors provide no shipped-runtime benefit; move only with local dual-process startup, signal forwarding, child-exit, and shutdown evidence.                                                                                            |
-| Node ambient types                      | Node 24                                                                                   | Matches the repository and CI runtime family. Move only with the supported runtime and clean-install/build matrix.                                                                                                                                                                |
+| Node ambient types                      | Node 24                                                                                   | Matches the repository runtime family. Move only with the supported runtime and clean-install/build matrix.                                                                                                                                                                |
 
 Prettier's automatic gate is deliberately limited to the root/shared lint and formatting
 configuration plus the changed main-process webpack configuration. The one root policy remains the

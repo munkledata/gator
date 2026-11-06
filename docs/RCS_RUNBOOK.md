@@ -158,7 +158,9 @@ Notes:
 
 ## Corresponding Source and offline rebuild
 
-Every protected draft includes `gator-rcs-corresponding-source.tar.gz` beside the DMG. The archive
+The hosted releases retired on 2026-11-06 included `gator-rcs-corresponding-source.tar.gz` beside the
+DMG; local builds make no archive (the source is this repository at the release commit, as the
+dashboard's RCS page says). The archive
 contains the exact tagged main-module Go source, `go.mod`, `go.sum`, the AGPL-3.0-or-later license,
 build instructions, and vendored dependency source. It deliberately excludes retained binaries,
 `ops/`, and `spike/`.
@@ -171,9 +173,9 @@ GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin G
   go build -mod=vendor -trimpath -buildvcs=false -o gator-rcs .
 ```
 
-The protected workflow performs this build before importing signing credentials, byte-compares the
-result with the tracked ARM64 sidecar, and then checksums and attests the archive with the other
-release subjects. Keep the source asset available for as long as its matching binary is distributed.
+`npm run check:security` performs this build from the committed source and byte-compares the result
+with the tracked ARM64 sidecar (the retired workflow did the same before importing signing
+credentials and attested the archive with the other release subjects). Keep the source asset available for as long as its matching binary is distributed.
 
 ## Keeping libgm current (monthly)
 

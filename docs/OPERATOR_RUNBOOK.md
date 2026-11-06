@@ -25,8 +25,8 @@ generic procedure.
   and same-user access assumptions are explicit exceptions, not protections Gator supplies.
   `rcs-session.json` is sensitive owner-only plaintext and remains sensitive in backups.
 - **Current capability and release decisions:** use the
-  [feature follow-ups](../REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md),
-  [product plan](../POST_REMEDIATION_PLAN_2026-09-18.md) and
+  [feature follow-ups](archive/REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md),
+  [product plan](archive/POST_REMEDIATION_PLAN_2026-09-18.md) and
   [paused local release plan](../RELEASE_PLAN_2026-09-12.md). Dated device passes apply only to their
   recorded artifacts. Source checks do not establish physical-device or clean-Mac acceptance.
 - **Maintenance:** the repository maintainer owns weekly and pre-candidate dependency/advisory
@@ -36,9 +36,9 @@ generic procedure.
 
 Production release work remains **paused**. The owner-selected authority is the
 [local release plan](../RELEASE_PLAN_2026-09-12.md): build/sign/notarize locally, retain candidate
-verification evidence, then upload manually as a separate owner action. Hosted builds, GitHub
-attestations and draft-release workflows are optional. They are not prerequisites for this local
-path and do not authorize resuming it. A supported local production wrapper and exact-candidate
+verification evidence, then upload manually as a separate owner action. The GitHub workflows (hosted builds,
+attestations, draft releases) were retired on 2026-11-06; GitHub Actions is disabled for this
+repository, and their design stays in git history before that date. A supported local production wrapper and exact-candidate
 acceptance remain pending.
 
 `npm run release`, `npm run release-server`, and the package-level release command fail closed.
@@ -47,9 +47,9 @@ Local packages are never notarized and are not production evidence. `npm run pac
 with one exact Apple Development certificate, named by its SHA-1 in `GATOR_SIGN_ID` (no identity is
 discovered), so a server owner's macOS privacy grants survive reinstalls. The script and the
 signing hook also pin the project owner's Team ID, so a certificate from another team needs that
-pin changed first. It is not Developer ID signing and does not satisfy `REL-02`. The retained
-manual `Production release candidate` workflow is historical optional tooling with its own
-protections, documented below for anyone who deliberately chooses that alternative later. Do not
+pin changed first. It is not Developer ID signing and does not satisfy `REL-02`. The manual
+`Production release candidate` workflow was retired on 2026-11-06 with the other GitHub workflows;
+the description below is kept only as history of that design. Do not
 bypass Gatekeeper for installation.
 
 `@bluebubbles/bbd` is bundled as the Electron application's internal daemon resource. The former
@@ -148,7 +148,7 @@ The preceding `859636d...` artifact, signed SHA-256
 in `/Applications/Gator.app` and passed package/signature checks and authenticated helper loading.
 Its local Mac/Samsung Play v79 checks accepted edit, effects, formatted server sync, whole-message
 deletion, and current-location delivery/rendering; Unsend was rejected before dispatch. The
-[dated device checkpoint](../POST_REMEDIATION_PLAN_2026-09-18.md) records the applicable build and
+[dated device checkpoint](archive/POST_REMEDIATION_PLAN_2026-09-18.md) records the applicable build and
 evidence. These historical passes are not live acceptance of the new replacement; the new installation
 and loading were checked independently above.
 The earlier 2026-09-28 app and stopped-state backup remains recoverable under
@@ -341,7 +341,8 @@ Keychain material under its stated account boundary; it is not a generic cross-M
 migration procedure. Without a separately reviewed migration of both boundaries, configure the new
 host from scratch.
 
-After the protected workflow succeeds, download its seven fixed draft assets and verify
+This installer path applied to candidates built by the hosted workflow retired on 2026-11-06; it is
+kept for reference. For such a candidate, download its seven fixed draft assets and verify
 `SHA256SUMS` plus the GitHub attestations before installation. Run the installer as the logged-in
 account that will launch Gator, not as root; it asks for `sudo` only for protected staging and the
 `/Applications` swap:
@@ -380,7 +381,8 @@ GATOR_EXPECTED_TEAM_ID="$GATOR_EXPECTED_TEAM_ID" \
 
 Keep `gator-rcs-corresponding-source.tar.gz` available beside every distributed DMG. It contains the
 same-tag sidecar source, vendored Go dependencies, exact offline build command, and a checksummed
-internal inventory; the workflow rejects it unless that offline build matches the tracked sidecar.
+internal inventory; the retired workflow rejected it unless that offline build matched the tracked
+sidecar. `npm run check:security` performs that same rebuild-and-compare proof locally today.
 
 Use the approved public Developer Team ID, not a value copied from the candidate itself. The
 installer validates the DMG and contained app independently, mounts read-only, pins the ARM64
@@ -2057,8 +2059,10 @@ exception is a release blocker.
 These commands are required evidence, not a claim that the current checkout passes. Run them on the
 exact reviewed commit with Node 24.19.0 and npm 11.19.0. Any failure blocks the artifact.
 
-The following hosted-workflow description is retained for an **optional** alternative; it does not
-supersede the paused local release plan. Repository source keeps `.github/workflows/main.yml` manual-only. A dispatch rejects branches,
+The following hosted-workflow description is **history**: the workflows were deleted on 2026-11-06
+(GitHub Actions is disabled for this repository and the owner chose not to pay for it). It records the
+design that `git show production/2026-11-06-2.0.50:.github/workflows/main.yml` still holds. That
+workflow was manual-only. A dispatch rejects branches,
 unprotected tags, prerelease spellings, tags whose version differs from any reviewed manifest, and
 tagged commits that are not reachable from the protected default branch. The exact tagged commit must
 pass the complete reusable CI graph before the signing job can enter the protected `production`
@@ -2083,8 +2087,8 @@ does not regenerate or rename them after attestation. A workflow failure cannot 
 release; a partial upload can leave only a draft, which the owner must inspect and deliberately
 delete before retrying.
 
-If the owner separately chooses the hosted alternative, complete and record these hosted settings
-before relying on that graph:
+If the hosted alternative were ever restored from history, these settings would have to be completed
+and recorded first:
 
 1. Commit the reviewed workflows, then require the exact **Required CI gate** check in branch
    protection or a repository ruleset. Require pull requests and prevent an unreviewed direct push
@@ -2140,7 +2144,8 @@ npm rebuild better-sqlite3 --ignore-scripts=false
 node node_modules/electron/install.js
 npm run check
 npm run build:equivalence
-node --test scripts/release-workflow.test.mjs scripts/native-binary-manifest.test.mjs scripts/native-binary-runtime.test.mjs scripts/package-smoke-security.test.mjs scripts/verify-packaged-app.test.mjs scripts/operator-runbook.test.mjs
+npm run check:security
+node --test scripts/native-binary-manifest.test.mjs scripts/native-binary-runtime.test.mjs scripts/package-smoke-security.test.mjs scripts/verify-packaged-app.test.mjs scripts/operator-runbook.test.mjs
 ```
 
 The next command re-enables only the reviewed `better-sqlite3` rebuild needed by the Node checks.
@@ -2186,7 +2191,7 @@ For the transferred PKG-06 signed-host check, use the exact clean, downloaded ca
 Before a candidate can be distributed, the release owner must record all of the following:
 
 - a clean, reviewed, versioned commit with the complete verification graph passing on that exact
-  commit; local logs are the chosen evidence, while hosted CI may supplement them;
+  commit; local logs are the evidence;
 - an explicit, reviewed version change created before the artifact build;
 - complete native-binary provenance and a reviewed SBOM, including final packaged-signature evidence
   for the bundled zrok v2 release and live public-tunnel compatibility evidence for the advertised
@@ -2204,8 +2209,8 @@ Before a candidate can be distributed, the release owner must record all of the 
 
 Local artifact-inspection commands for a trusted candidate include the following synthetic paths.
 They must all succeed before installation, but cannot substitute for the notarization record and
-live drills above. The `gh attestation` commands apply only to a candidate built by the optional
-hosted workflow; the signature and Gatekeeper checks apply to both paths.
+live drills above. The `gh attestation` commands applied only to a candidate built by the retired
+hosted workflow; the signature and Gatekeeper checks apply to local candidates.
 
 ```bash
 GATOR_APP="/path/to/Gator.app"
@@ -2275,6 +2280,6 @@ Until the chosen local release gates and exact-candidate acceptance conditions a
 release work paused and
 do not install by bypassing Gatekeeper. The broader dependency and binary policy is documented in
 [DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md). The completed `DOC-03` remediation
-scope is recorded in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md). `REL-01`,
+scope is recorded in [REMEDIATION_PLAN_2026-08-03.md](archive/REMEDIATION_PLAN_2026-08-03.md). `REL-01`,
 `CI-03`, `REL-02`, and `RELEASE-05` remain open and are tracked separately in
 [RELEASE_PLAN_2026-09-12.md](../RELEASE_PLAN_2026-09-12.md).

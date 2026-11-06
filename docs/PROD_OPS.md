@@ -213,6 +213,12 @@ ditto -c -k --keepParent "$APP" "$HOME/Gator-$VERSION.zip"
 shasum -a 256 "$HOME/Gator-$VERSION.zip"
 ```
 
+Also run `npm run check:security` on the release commit: the npm audits against
+`config/audit-allowlist.json`, the Go checks for both RCS modules, the secret scan when `gitleaks`
+is installed, and the sidecar proof (the tracked `gator-rcs` rebuilt from the committed source and
+compared byte for byte). It needs the network and takes a few minutes. Every line must print `ok`,
+or `SKIPPED` with a reason to note in step 11.
+
 **3. Prepare the backup script (build Mac).** Copy the first bash block under
 [Offline application-state backup](OPERATOR_RUNBOOK.md#offline-application-state-backup), from its
 opening `(` to its closing `)`, into `$HOME/Gator-$VERSION-backup.sh` and change only these two

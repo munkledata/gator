@@ -43,7 +43,7 @@ Unsend helper repair is packaged, installed, and authenticated locally; its fres
 remains pending. Each operation
 requires its matching live capability; PDF and captions require
 additional format-specific flags. The accepted local slices and their remaining peer-visible or
-release gates are recorded in [POST-01](POST_REMEDIATION_PLAN_2026-09-18.md). The reply slice passed
+release gates are recorded in [POST-01](docs/archive/POST_REMEDIATION_PLAN_2026-09-18.md). The reply slice passed
 local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send
 and no retry. The formatted-message and whole-message-delete commands are on for the exact
 admitted helper, but still fail closed unless that helper authenticates at runtime. Untargeted
@@ -212,10 +212,11 @@ npm run build      # builds the UI (Vite) → copies it into the shell, then bui
 
 The packaged artifacts land in `./dist` (e.g. `Gator-<version>-arm64.dmg`). Gator supports Apple
 Silicon Macs only: every supported package is ARM64 and requires macOS 15 or later. `npm run release`
-exits without building or publishing. A separate manual GitHub workflow can build a Developer-ID-
-signed, notarized, stapled candidate only from a protected stable tag after the exact commit passes
-the complete CI graph. It attests a fixed artifact set and creates a draft release; the draft must
-remain unpublished until the runbook's hosted-policy and clean-Mac acceptance gates are recorded.
+exits without building or publishing. The GitHub workflows that once built a notarized candidate were
+retired on 2026-11-06: GitHub Actions is disabled for this repository and stays so, and the retired
+design lives only in git history. Production runs local signed builds, deployed by
+[docs/PROD_OPS.md](docs/PROD_OPS.md) section 0 after the local gate (`npm run check`, the browser
+suite, and `npm run check:security`).
 Packaging configuration lives in `packages/server/scripts/electron-builder-config.js`; the bbd daemon
 bundle and the native modules it needs at runtime are shipped via `extraResources`.
 
@@ -227,6 +228,17 @@ single version diff. Build artifacts from that clean, already-versioned commit s
 cannot silently change its version. The lockstep and no-build-mutation rules are covered by the root
 tests in `scripts/bump-version.test.mjs`.
 
+### Threat model
+
+The production Mac is a single-user machine that the owner alone logs into. Programs running under
+that same macOS account are inside the trust boundary: the Keychain vault key is readable by any
+same-user process by design, so the code does not try to defend one same-user process from another.
+The boundaries that matter are the network (the shared password, scoped device credentials, and the
+per-boot local-admin token that only loopback callers can present), the Electron renderer (the
+bridge policy in `packages/server/src/rendererBridgePolicy.ts`), and file ownership and modes.
+Accepted residual: link previews for messages from saved contacts are fetched automatically, so the
+link's server learns the Mac's public address and roughly when the message was viewed.
+
 ### Updating and Gatekeeper
 
 There is no in-app auto-updater and no currently supported public production artifact. Production
@@ -235,13 +247,13 @@ The chosen production path is a locally built, signed and notarized candidate wi
 upload. The supported local production wrapper and exact-candidate acceptance are still pending.
 Local packaging is never notarized: `npm run package:smoke` uses ad-hoc signing, and
 `npm run package:local-signed` signs with the project owner's Apple Development certificate (the
-build pins its Team ID) so that macOS privacy grants survive reinstalls. The retained protected tag
-workflow is optional historical tooling, not a requirement or authorization to resume release.
+build pins its Team ID) so that macOS privacy grants survive reinstalls. There is no hosted release
+workflow any more.
 
 A Gatekeeper refusal does not mean a build is safe to deploy. Do not bypass Gatekeeper for a
 production install. Current capability limits, backup/restore, signatures and upgrade/rollback
 requirements are maintained in the [operator runbook](docs/OPERATOR_RUNBOOK.md). Review repairs are
-tracked in the [feature-preservation follow-ups](REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md); dated acceptance records apply only to their
+tracked in the [feature-preservation follow-ups](docs/archive/REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md); dated acceptance records apply only to their
 recorded server, helper and client bytes.
 
 ## Wire protocol

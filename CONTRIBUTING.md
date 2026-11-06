@@ -80,7 +80,7 @@ npm rebuild better-sqlite3 --ignore-scripts=false
 npm test -w @bluebubbles/bbd
 ```
 
-Run the same non-browser gate used by CI before opening a PR:
+Run the gate before opening a PR. There is no hosted CI; these commands are the gate:
 
 ```bash
 npm test       # all root/workspace/Go/Python tests
@@ -95,11 +95,15 @@ budget only on purpose, in its own commit, and write the reason in a comment nex
 
 The separate `npm run package:smoke` command assembles and verifies an unpacked macOS app without
 publishing or using a signing identity. Its last step runs Electron's own app, which the
-`node node_modules/electron/install.js` setup step above downloads. When GitHub Actions is turned
-on for this repository, CI also runs the Playwright browser smoke test, dependency/security checks,
-Go vulnerability scans, and that packaging smoke on every pull request and push to `master`.
-Production publishing is intentionally disabled: both release workflows and the local
-`npm run release` entry points fail closed until the release-signing plan is complete.
+`node node_modules/electron/install.js` setup step above downloads. GitHub Actions is disabled for
+this repository and its workflows were retired on 2026-11-06. Before a release also run the browser
+suite (`npm run -w @bluebubbles/ui test:e2e`) and `npm run check:security`: the npm audits against
+`config/audit-allowlist.json`, Go formatting, vet, tests and `govulncheck` for both RCS modules, the
+secret scan when `gitleaks` is installed, and the sidecar proof (the tracked `gator-rcs` binary
+rebuilt from the committed source and compared byte for byte). Dependency updates arrive as
+Dependabot pull requests (`.github/dependabot.yml`) and are merged only after those local checks
+pass. Publishing to GitHub is disabled: `npm run release` fails closed; production is deployed from
+local signed builds as `docs/PROD_OPS.md` describes.
 
 ## Secrets: the pre-commit guard
 
@@ -124,7 +128,7 @@ included, is larger than 64 MiB), it blocks the commit rather than letting it th
 
 After the secret check, the same hook runs each workspace's ESLint configuration against only the
 staged UI, protocol, daemon, and Electron files. It does not run Prettier, auto-fix files, tests, or
-builds, so an unstaged edit is never rewritten and the slower checks remain in CI.
+builds, so an unstaged edit is never rewritten and the slower checks stay in `npm run check`.
 
 **Why it's strict:** in July 2026 a Google cookie jar was committed and pushed to what was then a
 public fork. Rewriting history did **not** undo it — GitHub keeps unreachable commit objects, and
