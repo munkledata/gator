@@ -1441,41 +1441,6 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         assert.ok(reportFiles.every(file => !fs.existsSync(file)));
         assert.equal(fs.readFileSync(path.join(logsDir, "unrelated.txt"), "utf8"), "keep");
 
-        const reinjectPath = `${base}/api/v1/admin/private-api/reinject`;
-        const passwordReinject = await fetch(reinjectPath, {
-            method: "POST",
-            headers: {
-                authorization: "Bearer smoke-pass-123",
-                "content-type": "application/json"
-            },
-            body: JSON.stringify({})
-        });
-        assert.equal(passwordReinject.status, 403, "helper reinjection requires local-admin trust");
-        const malformedReinject = await fetch(reinjectPath, {
-            method: "POST",
-            headers: {
-                "x-bbd-local-auth": "smoke-local-token",
-                "content-type": "application/json"
-            },
-            body: JSON.stringify({ privatePath: "PRIVATE_HELPER_INPUT_CANARY" })
-        });
-        assert.equal(malformedReinject.status, 400, "helper reinjection validates before host work");
-        const localReinject = await fetch(reinjectPath, {
-            method: "POST",
-            headers: {
-                "x-bbd-local-auth": "smoke-local-token",
-                "content-type": "application/json"
-            },
-            body: JSON.stringify({})
-        });
-        assert.equal(localReinject.status, 200);
-        const localReinjectBody = (await localReinject.json()) as { data: unknown };
-        assert.deepEqual(localReinjectBody.data, {
-            success: false,
-            injected: [],
-            skipped: [],
-            unavailable_reason: "trusted_helper_unavailable"
-        });
         // FEATURE-07: the real production registry generates one complete local document. The
         // shared password cannot retrieve it, while the shell's per-boot local token can.
         assert.equal((await fetch(`${base}/api/v1/openapi.json`)).status, 401);
@@ -1542,7 +1507,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         );
         assert.equal(openApi.paths["/api/v1/admin/network/lan/activate"]?.post?.operationId, "admin-activate-lan");
         assert.equal(openApi.paths["/api/v1/admin/network/zrok/start"]?.post?.operationId, "admin-start-zrok");
-        assert.equal(openApi.paths["/api/v1/admin/private-api/reinject"]?.post?.operationId, "admin-reinject-helper");
+        assert.equal(openApi.paths["/api/v1/admin/private-api/reinject"], undefined, "the retired reinject route is gone");
         assert.equal(openApi.paths["/api/v1/system/identity"]?.get?.operationId, "admin-get-runtime-identity");
         assert.equal(
             openApi.paths["/api/v1/system/auto-start/status"]?.get?.operationId,
@@ -1668,19 +1633,19 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         ] as const) {
             assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
         }
-        assert.equal(Object.keys(openApi.paths).length, 138, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 134, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 152, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 147, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 13, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            139,
-            "the real OperationRegistry contributes exactly 139 operations"
+            134,
+            "the real OperationRegistry contributes exactly 134 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);

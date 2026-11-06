@@ -1158,48 +1158,9 @@ export const PrivateApiStatusSchema = z
     });
 export type PrivateApiStatus = z.infer<typeof PrivateApiStatusSchema>;
 
-export const ReinjectHelperInputSchema = z.object({}).strict();
-export type ReinjectHelperInput = z.infer<typeof ReinjectHelperInputSchema>;
-
 export const HelperTargetSchema = z.enum(["Messages", "FaceTime"]);
 export type HelperTarget = z.infer<typeof HelperTargetSchema>;
 
-const HelperTargetListSchema = z
-    .array(HelperTargetSchema)
-    .max(2)
-    .refine(targets => new Set(targets).size === targets.length, "helper targets must be unique");
-
-export const ReinjectHelperResultSchema = z
-    .discriminatedUnion("success", [
-        z
-            .object({
-                success: z.literal(true),
-                injected: HelperTargetListSchema,
-                skipped: HelperTargetListSchema,
-                unavailable_reason: z.null()
-            })
-            .strict(),
-        z
-            .object({
-                success: z.literal(false),
-                injected: z.tuple([]),
-                skipped: z.tuple([]),
-                unavailable_reason: z.literal("trusted_helper_unavailable")
-            })
-            .strict()
-    ])
-    .superRefine((result, context) => {
-        if (!result.success) return;
-        const injected = new Set(result.injected);
-        if (result.skipped.some(target => injected.has(target))) {
-            context.addIssue({
-                code: z.ZodIssueCode.custom,
-                path: ["skipped"],
-                message: "injected and skipped helper targets must be disjoint"
-            });
-        }
-    });
-export type ReinjectHelperResult = z.infer<typeof ReinjectHelperResultSchema>;
 
 export const TlsModeSchema = z.enum(["self-signed", "letsencrypt", "custom"]);
 export type TlsMode = z.infer<typeof TlsModeSchema>;
@@ -2364,11 +2325,6 @@ export const AdminDashboardOperations = {
     getPrivateApiStatus: {
         ...AdminDashboardRoutes.getPrivateApiStatus,
         outputSchema: PrivateApiStatusSchema
-    },
-    reinjectHelper: {
-        ...AdminDashboardRoutes.reinjectHelper,
-        inputSchema: ReinjectHelperInputSchema,
-        outputSchema: ReinjectHelperResultSchema
     },
     getTlsStatus: {
         ...AdminDashboardRoutes.getTlsStatus,

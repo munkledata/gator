@@ -287,39 +287,10 @@ test("admin operations expose the five first-class FCM and Firebase setup operat
     }
 });
 
-test("helper reinjection is strict, local-admin-only, and truthful when no helper exists", async () => {
+test("the admin builder registers exactly the reviewed first-class operations", () => {
     const { byName, ops } = setup();
-    const operation = byName("admin-reinject-helper");
-
-    assert.equal(ops.length, 16, "the admin builder has every reviewed first-class operation");
-    assert.ok(operation);
-    assert.equal(operation.path, "/api/v1/admin/private-api/reinject");
-    assert.equal(operation.auth, true);
-    assert.equal(operation.adminOnly, true);
-
-    assert.equal((await executeOperation(operation, { input: {}, credential: "pw" }, ctx, auth)).status, 403);
-    assert.equal(
-        (
-            await executeOperation(
-                operation,
-                { input: { privatePath: "PRIVATE_HELPER_INPUT_CANARY" }, trusted: true },
-                ctx,
-                auth
-            )
-        ).status,
-        400
-    );
-
-    assert.deepEqual(await executeOperation(operation, { input: {}, trusted: true }, ctx, auth), {
-        status: 200,
-        message: "Success",
-        data: {
-            success: false,
-            injected: [],
-            skipped: [],
-            unavailable_reason: "trusted_helper_unavailable"
-        }
-    });
+    assert.equal(ops.length, 15, "the admin builder has every reviewed first-class operation");
+    assert.equal(byName("admin-reinject-helper"), undefined, "the retired reinject control is gone");
 });
 
 test("typed Let's Encrypt issuance is one strict local-admin-only operation outside the broad builder", async () => {
@@ -350,7 +321,7 @@ test("typed Let's Encrypt issuance is one strict local-admin-only operation outs
             { status: 503, type: "tls_issuance_unconfirmed", retryable: false }
         ]
     );
-    assert.equal(setup().ops.length, 16, "the existing broad admin builder count stays unchanged");
+    assert.equal(setup().ops.length, 15, "the existing broad admin builder count stays unchanged");
 
     assert.equal(
         (

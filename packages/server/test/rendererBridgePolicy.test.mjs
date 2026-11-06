@@ -88,7 +88,6 @@ const expectedRoutes = [
     "POST /api/v1/admin/network/lan/activate",
     "POST /api/v1/admin/network/zrok/start",
     "POST /api/v1/admin/tls/letsencrypt/issue",
-    "POST /api/v1/admin/private-api/reinject",
     "POST /api/v1/admin/system/auto-start/reconcile",
     "POST /api/v1/admin/system/keep-awake/reconcile",
     "POST /api/v1/admin/findmy/keys/import",
@@ -423,13 +422,6 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
     assert.ok(lan);
     assert.match(lan.detail, /reachable by every device on your local network/);
     assert.equal(lan.confirmLabel, "Enable LAN mode");
-    assert.ok(
-        policy.nativeConfirmationFor({
-            kind: "admin-route",
-            method: "POST",
-            path: "/api/v1/admin/private-api/reinject"
-        })
-    );
     assert.ok(
         policy.nativeConfirmationFor({
             kind: "admin-route",

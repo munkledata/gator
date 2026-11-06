@@ -189,7 +189,6 @@ export const AdminDashboardRoutes = {
     getPermissions: get("admin-get-permissions", "/api/v1/system/permissions"),
     getPrivateApiRequirements: get("admin-get-private-api-requirements", "/api/v1/private-api/requirements"),
     getPrivateApiStatus: get("admin-get-private-api-status", "/api/v1/private-api/status"),
-    reinjectHelper: post("admin-reinject-helper", "/api/v1/admin/private-api/reinject"),
     getTlsStatus: get("admin-get-tls-status", "/api/v1/tls/status"),
     issueLetsEncrypt: post("admin-issue-letsencrypt", "/api/v1/admin/tls/letsencrypt/issue"),
     getFindMyKeyStatus: get("admin-get-findmy-key-status", "/api/v1/admin/findmy/keys/status"),

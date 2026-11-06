@@ -62,7 +62,6 @@ import type {
     RcsStatusResult,
     RcsReauthCookiesInput,
     RcsReauthCookiesResult,
-    ReinjectHelperResult,
     RevokeDeviceCredentialInput,
     RevokeDeviceCredentialResult,
     RuntimeIdentityResult,
@@ -124,15 +123,6 @@ type RuntimeGuard<T> = (value: unknown) => value is T;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === "object" && !Array.isArray(value);
-
-/** Return Zod-equivalent safe arrays: require dense slots and reject fields Zod would strip. */
-function isDenseArray<T>(value: unknown, itemGuard: RuntimeGuard<T>): value is T[] {
-    if (!Array.isArray(value) || Reflect.ownKeys(value).length !== value.length + 1) return false;
-    for (let index = 0; index < value.length; index += 1) {
-        if (!Object.hasOwn(value, index) || !itemGuard(value[index])) return false;
-    }
-    return true;
-}
 
 function hasExactOwnKeys(
     value: Record<string, unknown>,
@@ -428,41 +418,6 @@ const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is Pri
         (!value.connected || value.available) &&
         (!value.ft_connected || value.ft_available)
     );
-};
-
-const HELPER_TARGETS = new Set(["Messages", "FaceTime"]);
-const isHelperTarget = (value: unknown): value is ReinjectHelperResult["injected"][number] =>
-    isString(value) && HELPER_TARGETS.has(value);
-
-const isHelperTargetList = (value: unknown): value is ReinjectHelperResult["injected"] =>
-    Array.isArray(value) &&
-    value.length <= 2 &&
-    isDenseArray(value, isHelperTarget) &&
-    new Set(value).size === value.length;
-
-const isReinjectHelperResult: RuntimeGuard<ReinjectHelperResult> = (value): value is ReinjectHelperResult => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, ["success", "injected", "skipped", "unavailable_reason"]))
-        return false;
-    if (value.success === false) {
-        return (
-            Array.isArray(value.injected) &&
-            value.injected.length === 0 &&
-            isDenseArray(value.injected, isHelperTarget) &&
-            Array.isArray(value.skipped) &&
-            value.skipped.length === 0 &&
-            isDenseArray(value.skipped, isHelperTarget) &&
-            value.unavailable_reason === "trusted_helper_unavailable"
-        );
-    }
-    if (
-        value.success !== true ||
-        value.unavailable_reason !== null ||
-        !isHelperTargetList(value.injected) ||
-        !isHelperTargetList(value.skipped)
-    )
-        return false;
-    const injected = new Set(value.injected);
-    return !value.skipped.some(target => injected.has(target));
 };
 
 const TLS_CERTIFICATE_SOURCES = new Set(["self-signed", "letsencrypt", "custom"]);
@@ -863,7 +818,7 @@ function checkedWebPushSubject(operation: string, value: unknown): string {
  *   also reads the config-snapshot socket event (socket events never pass the daemon's output check);
  * - getFirebaseSetupStatus uses parseFirebaseSetupState, which also reads the firebase-setup-status
  *   socket event and replaces provider error text with one fixed message;
- * - getPrivateApiStatus and reinjectHelper (their answers carry the FaceTime helper fields) and
+ * - getPrivateApiStatus (its answer carries the FaceTime helper fields) and
  *   getTlsStatus and issueLetsEncrypt (built-in HTTPS) keep their guards until those features are
  *   reviewed on their own.
  */
@@ -907,14 +862,6 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         ): (() => Promise<T>) =>
         () =>
             checkedRequest(operation, guard, checker);
-    const emptyBody =
-        <T>(
-            operation: DashboardRoute,
-            guard: RuntimeGuard<T>,
-            checker: ValueChecker = checkedValue
-        ): (() => Promise<T>) =>
-        () =>
-            checkedRequest(operation, guard, checker, {});
     const strictInput =
         <I, O>(
             operation: DashboardRoute,
@@ -1021,7 +968,6 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         getPrivateApiRequirements: () =>
             callWithoutBody<PrivateApiRequirementsResult>(AdminDashboardRoutes.getPrivateApiRequirements),
         getPrivateApiStatus: noBody(AdminDashboardRoutes.getPrivateApiStatus, isPrivateApiStatus),
-        reinjectHelper: emptyBody(AdminDashboardRoutes.reinjectHelper, isReinjectHelperResult, checkedPlainDataValue),
         getTlsStatus: noBody(AdminDashboardRoutes.getTlsStatus, isTlsRuntimeStatus, checkedPlainDataValue),
         async issueLetsEncrypt(input: IssueLetsEncryptInput): Promise<IssueLetsEncryptResult> {
             const operation = AdminDashboardRoutes.issueLetsEncrypt;

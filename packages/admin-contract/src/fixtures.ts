@@ -45,7 +45,6 @@ import {
     RcsUnpairResultSchema,
     RcsStatusResultSchema,
     RcsReauthCookiesResultSchema,
-    ReinjectHelperResultSchema,
     RuntimeIdentityResultSchema,
     PublicIpResultSchema,
     PurgeDevicesResultSchema,
@@ -415,20 +414,6 @@ export const PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE = canonicalFixture(PrivateAp
     ft_connected: false,
     ft_enabled: false,
     ft_unavailable_reason: "trusted_helper_unavailable"
-});
-
-export const REINJECT_HELPER_SUCCESS_FIXTURE = canonicalFixture(ReinjectHelperResultSchema, {
-    success: true,
-    injected: ["Messages"],
-    skipped: ["FaceTime"],
-    unavailable_reason: null
-});
-
-export const REINJECT_HELPER_UNAVAILABLE_FIXTURE = canonicalFixture(ReinjectHelperResultSchema, {
-    success: false,
-    injected: [],
-    skipped: [],
-    unavailable_reason: "trusted_helper_unavailable"
 });
 
 export const TLS_RUNTIME_STATUS_FALLBACK_FIXTURE = canonicalFixture(TlsRuntimeStatusSchema, {

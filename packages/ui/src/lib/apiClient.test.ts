@@ -110,11 +110,10 @@ describe("closed privilege inventories", () => {
     it("contains the reviewed 15 shell and 40 privileged route entries", () => {
         expect(SHELL_CHANNEL_VALUES).toHaveLength(15);
         expect(new Set(SHELL_CHANNEL_VALUES).size).toBe(15);
-        expect(PRIVILEGED_ROUTE_PATTERNS).toHaveLength(40);
-        expect(new Set(PRIVILEGED_ROUTE_PATTERNS).size).toBe(40);
+        expect(PRIVILEGED_ROUTE_PATTERNS).toHaveLength(39);
+        expect(new Set(PRIVILEGED_ROUTE_PATTERNS).size).toBe(39);
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/tls/letsencrypt/issue");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/findmy/keys/import");
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/private-api/reinject");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/devices/remove");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/auto-start/reconcile");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/keep-awake/reconcile");
@@ -204,18 +203,6 @@ describe("REST transport", () => {
             allowed: true
         });
         expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/tls/letsencrypt/issue", input);
-        expect(fetchMock).not.toHaveBeenCalled();
-    });
-
-    it("routes helper reinjection through the local-admin bridge", async () => {
-        const bridge = installBridge();
-        const fetchMock = vi.fn();
-        vi.stubGlobal("fetch", fetchMock);
-
-        await expect(apiClient.request("POST", "/api/v1/admin/private-api/reinject", {})).resolves.toEqual({
-            allowed: true
-        });
-        expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/private-api/reinject", {});
         expect(fetchMock).not.toHaveBeenCalled();
     });
 

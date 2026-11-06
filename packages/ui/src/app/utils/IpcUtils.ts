@@ -18,7 +18,6 @@ import {
     type IssueDeviceCredentialResult,
     type GenerateVapidKeysResult,
     type PrivateApiStatus,
-    type ReinjectHelperResult,
     type SendTestNotificationResult,
     type StartFirebaseSetupResult,
     type WebPushMutationResult,
@@ -211,10 +210,6 @@ export const openNotificationPrefs = (): Promise<void> => invokeShellAction('ope
 
 export const getPrivateApiStatus = async (): Promise<PrivateApiStatus> => {
     return await adminContractClient.getPrivateApiStatus();
-};
-
-export const reinjectHelper = async (): Promise<ReinjectHelperResult> => {
-    return await adminContractClient.reinjectHelper();
 };
 
 export const getAttachmentCacheInfo = async (): Promise<AttachmentCacheInfo> => {

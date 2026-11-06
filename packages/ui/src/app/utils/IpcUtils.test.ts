@@ -16,7 +16,6 @@ import {
     PERMISSIONS_SUCCESS_FIXTURE,
     PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE,
     PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
-    REINJECT_HELPER_SUCCESS_FIXTURE,
     PURGE_DEVICES_SUCCESS_FIXTURE,
     SANITIZED_CONFIG_FIXTURE,
     SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE,
@@ -262,36 +261,6 @@ describe.each([
         requestMock.mockRejectedValue(rejection);
 
         await expect(read()).rejects.toBe(rejection);
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-});
-
-describe("helper reinjection shared-contract wrapper", () => {
-    it("uses the exact privileged typed route without the compatibility dispatcher", async () => {
-        requestMock.mockResolvedValue(REINJECT_HELPER_SUCCESS_FIXTURE);
-
-        await expect(Ipc.reinjectHelper()).resolves.toEqual(REINJECT_HELPER_SUCCESS_FIXTURE);
-
-        expect(requestMock).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/private-api/reinject",
-            {}
-        );
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects malformed helper targets through one fixed browser boundary", async () => {
-        requestMock.mockResolvedValue({
-            success: true,
-            injected: ["Messages", "Messages", "PRIVATE_HELPER_TARGET_CANARY"],
-            skipped: ["Messages"],
-            unavailable_reason: null
-        });
-
-        const rejection = (await Ipc.reinjectHelper().catch(reason => reason)) as Error;
-
-        expect(rejection.message).toBe("The server returned an invalid response for admin-reinject-helper");
-        expect(String(rejection)).not.toContain("PRIVATE_HELPER_TARGET_CANARY");
         expect(invokeMock).not.toHaveBeenCalled();
     });
 });

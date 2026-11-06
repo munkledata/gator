@@ -33,7 +33,6 @@ import {
     type IssueLetsEncryptInput,
     type IssueLetsEncryptResult,
     IssueLetsEncryptResultSchema,
-    type ReinjectHelperResult,
     type SetFcmOAuthClientInput,
     type SetFcmOAuthClientResult,
     type SetFcmServiceAccountInput,
@@ -138,26 +137,6 @@ const WEBPUSH_SUBJECT_VALIDATION_ERROR = {
     fallbackMessage: WEBPUSH_SUBJECT_VALIDATION_MESSAGE
 } as const satisfies OperationErrorContract;
 
-// Nothing produces this error any more (the route below always answers "unavailable"). It stays
-// declared only so the published API contract is unchanged; removing it is a deliberate contract
-// change that also updates the complete-document digest in test/openapi.test.ts.
-export const HELPER_REINJECT_FAILED_MESSAGE = "Failed to re-inject the helper. Try again.";
-export const HELPER_REINJECT_ERROR = {
-    status: 503,
-    description: "The trusted helper could not be scheduled for re-injection.",
-    type: "helper_reinject_failed",
-    retryable: true,
-    exampleMessage: HELPER_REINJECT_FAILED_MESSAGE,
-    fallbackMessage: HELPER_REINJECT_FAILED_MESSAGE
-} as const satisfies OperationErrorContract;
-
-/**
- * The legacy broad reinject control remains closed. Lifecycle startup alone owns the narrowly
- * admitted fixed-command helpers; no public/admin command can widen or inject them.
- */
-function trustedHelperUnavailable(): ReinjectHelperResult {
-    return { success: false, injected: [], skipped: [], unavailable_reason: "trusted_helper_unavailable" };
-}
 
 export const LAN_ADDRESS_UNAVAILABLE_MESSAGE =
     "A LAN address is not currently available. Connect this Mac to the local network and try again.";
@@ -1317,17 +1296,6 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
             ],
             summary: "Start the selected local Zrok profile and wait for a public-share outcome",
             handler: () => networkTransitions.startZrok()
-        }),
-        defineContractOperation({
-            ...AdminDashboardOperations.reinjectHelper,
-            auth: true,
-            adminOnly: true,
-            input: AdminDashboardOperations.reinjectHelper.inputSchema,
-            outputSchema: AdminDashboardOperations.reinjectHelper.outputSchema,
-            errors: [HELPER_REINJECT_ERROR],
-            examples: [{ name: "trusted-helper-unavailable", input: {}, output: trustedHelperUnavailable() }],
-            summary: "Report legacy all-purpose Private API reinjection as unavailable",
-            handler: () => trustedHelperUnavailable()
         }),
         defineContractOperation({
             name: "admin-server-status",

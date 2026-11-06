@@ -113,8 +113,6 @@ import {
     QueryChatsResultSchema,
     PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE,
     PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
-    REINJECT_HELPER_SUCCESS_FIXTURE,
-    REINJECT_HELPER_UNAVAILABLE_FIXTURE,
     RCS_PAIRING_FAILURE_MESSAGE,
     RCS_PAIR_START_FIXTURE,
     RCS_PAIR_STATUS_AWAITING_EMOJI_FIXTURE,
@@ -169,7 +167,6 @@ import {
     PermissionsResultSchema,
     PrivateApiRequirementsResultSchema,
     PrivateApiStatusSchema,
-    ReinjectHelperResultSchema,
     ReconcileAutoStartInputSchema,
     ReconcileKeepAwakeInputSchema,
     SendTestNotificationResultSchema,
@@ -564,14 +561,6 @@ test("canonical dashboard fixtures are generated through their strict schemas", 
         PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE
     );
     assert.deepEqual(
-        ReinjectHelperResultSchema.parse(REINJECT_HELPER_SUCCESS_FIXTURE),
-        REINJECT_HELPER_SUCCESS_FIXTURE
-    );
-    assert.deepEqual(
-        ReinjectHelperResultSchema.parse(REINJECT_HELPER_UNAVAILABLE_FIXTURE),
-        REINJECT_HELPER_UNAVAILABLE_FIXTURE
-    );
-    assert.deepEqual(
         RcsReauthCookiesResultSchema.parse(RCS_REAUTH_COOKIES_APPLIED_FIXTURE),
         RCS_REAUTH_COOKIES_APPLIED_FIXTURE
     );
@@ -685,7 +674,6 @@ test("reviewed dashboard routes include config, status, device, helper, TLS, Fin
             operations["syncCloudflareDdns"],
             operations["activateLan"],
             operations["startZrok"],
-            operations["reinjectHelper"],
             operations["getTlsStatus"],
             operations["issueLetsEncrypt"],
             operations["getFindMyKeyStatus"],
@@ -859,11 +847,6 @@ test("reviewed dashboard routes include config, status, device, helper, TLS, Fin
                 path: "/api/v1/admin/network/zrok/start"
             },
             {
-                name: "admin-reinject-helper",
-                method: "POST",
-                path: "/api/v1/admin/private-api/reinject"
-            },
-            {
                 name: "admin-get-tls-status",
                 method: "GET",
                 path: "/api/v1/tls/status"
@@ -980,7 +963,7 @@ test("reviewed dashboard routes include config, status, device, helper, TLS, Fin
             }
         ]
     );
-    assert.equal(Object.keys(AdminDashboardOperations).length, 69);
+    assert.equal(Object.keys(AdminDashboardOperations).length, 68);
 });
 
 test("browser route descriptors retain exactly three enumerable own fields", () => {
@@ -2179,8 +2162,7 @@ test("simple client wrappers preserve Promise timing, extraction, arity, and fre
         ["syncCloudflareDdns", AdminDashboardOperations.syncCloudflareDdns, CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE],
         ["activateLan", AdminDashboardOperations.activateLan, ACTIVATE_LAN_SUCCESS_FIXTURE],
         ["startZrok", AdminDashboardOperations.startZrok, START_ZROK_READY_FIXTURE],
-        ["reconcileKeepAwake", AdminDashboardOperations.reconcileKeepAwake, KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE],
-        ["reinjectHelper", AdminDashboardOperations.reinjectHelper, REINJECT_HELPER_SUCCESS_FIXTURE]
+        ["reconcileKeepAwake", AdminDashboardOperations.reconcileKeepAwake, KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE]
     ] as const;
     for (const [methodName, operation, response] of emptyBodyCases) {
         const calls: unknown[][] = [];
@@ -2395,7 +2377,6 @@ test("browser client derives every migrated route from the descriptor map and va
         [operationKey(AdminDashboardOperations.getPermissions), PERMISSIONS_SUCCESS_FIXTURE],
         [operationKey(AdminDashboardOperations.getPrivateApiRequirements), PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE],
         [operationKey(AdminDashboardOperations.getPrivateApiStatus), PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE],
-        [operationKey(AdminDashboardOperations.reinjectHelper), REINJECT_HELPER_SUCCESS_FIXTURE],
         [operationKey(AdminDashboardOperations.getTlsStatus), TLS_RUNTIME_STATUS_FALLBACK_FIXTURE],
         [operationKey(AdminDashboardOperations.issueLetsEncrypt), ISSUE_LETSENCRYPT_SUCCESS_FIXTURE],
         [operationKey(AdminDashboardOperations.getFindMyKeyStatus), FIND_MY_KEYS_STATUS_FIXTURE],
@@ -2521,7 +2502,6 @@ test("browser client derives every migrated route from the descriptor map and va
     assert.deepEqual(await client.getPermissions(), PERMISSIONS_SUCCESS_FIXTURE);
     assert.deepEqual(await client.getPrivateApiRequirements(), PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE);
     assertDetachedEqual(await client.getPrivateApiStatus(), PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE);
-    assertDetachedEqual(await client.reinjectHelper(), REINJECT_HELPER_SUCCESS_FIXTURE);
     assertDetachedEqual(await client.getTlsStatus(), TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
     assertDetachedEqual(
         await client.issueLetsEncrypt({
@@ -2632,7 +2612,6 @@ test("browser client derives every migrated route from the descriptor map and va
         expectedCall(AdminDashboardOperations.getPermissions),
         expectedCall(AdminDashboardOperations.getPrivateApiRequirements),
         expectedCall(AdminDashboardOperations.getPrivateApiStatus),
-        expectedCall(AdminDashboardOperations.reinjectHelper, {}),
         expectedCall(AdminDashboardOperations.getTlsStatus),
         expectedCall(AdminDashboardOperations.issueLetsEncrypt, {
             email: "owner@example.test",
@@ -4629,83 +4608,6 @@ test("runtime-status contracts reject shape drift", async () => {
     ]) {
         assert.equal(PrivateApiRequirementsResultSchema.safeParse(oversized).success, false);
     }
-});
-
-test("helper reinjection contract is exact, bounded, detached, and non-reflective", async () => {
-    const accepted = [
-        REINJECT_HELPER_SUCCESS_FIXTURE,
-        REINJECT_HELPER_UNAVAILABLE_FIXTURE,
-        { success: true, injected: [], skipped: [], unavailable_reason: null }
-    ];
-    for (const value of accepted) {
-        assert.deepEqual(ReinjectHelperResultSchema.parse(value), value);
-    }
-
-    const sparseTargets = new Array(1);
-    const malformed = [
-        { ...REINJECT_HELPER_SUCCESS_FIXTURE, privatePath: "PRIVATE_HELPER_PATH_CANARY" },
-        { success: true, injected: ["Unknown"], skipped: [], unavailable_reason: null },
-        { success: true, injected: ["Messages", "Messages"], skipped: [], unavailable_reason: null },
-        { success: true, injected: ["Messages"], skipped: ["Messages"], unavailable_reason: null },
-        { success: true, injected: ["Messages", "FaceTime", "Messages"], skipped: [], unavailable_reason: null },
-        { success: true, injected: sparseTargets, skipped: [], unavailable_reason: null },
-        { success: true, injected: [], skipped: [], unavailableReason: null },
-        { success: false, injected: ["Messages"], skipped: [], unavailable_reason: "trusted_helper_unavailable" },
-        { success: false, injected: [], skipped: [], unavailable_reason: null }
-    ];
-    for (const value of malformed) {
-        assert.equal(ReinjectHelperResultSchema.safeParse(value).success, false);
-        const client = createAdminContractClient(async () => value);
-        const error = await client.reinjectHelper().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-reinject-helper");
-        assert.equal(error.message, "The server returned an invalid response for admin-reinject-helper");
-        assert.doesNotMatch(error.message, /PRIVATE_HELPER_PATH_CANARY|Unknown/);
-    }
-
-    let getterReads = 0;
-    for (const hostile of [
-        Object.defineProperty({ success: true, skipped: [], unavailable_reason: null }, "injected", {
-            enumerable: true,
-            get() {
-                getterReads += 1;
-                return ["Messages"];
-            }
-        }),
-        Object.defineProperty({ success: true, skipped: [], unavailable_reason: null }, "injected", {
-            enumerable: true,
-            get() {
-                throw new Error("PRIVATE_HELPER_GETTER_CANARY");
-            }
-        }),
-        new Proxy(REINJECT_HELPER_SUCCESS_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_HELPER_PROXY_CANARY");
-            }
-        })
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.reinjectHelper().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.message, "The server returned an invalid response for admin-reinject-helper");
-        assert.doesNotMatch(error.message, /PRIVATE_HELPER_(?:GETTER|PROXY)_CANARY/);
-    }
-    assert.equal(getterReads, 0, "the browser boundary rejects accessors without evaluating them");
-
-    const mutable = {
-        success: true as const,
-        injected: ["Messages" as const],
-        skipped: ["FaceTime" as const],
-        unavailable_reason: null
-    };
-    const client = createAdminContractClient(async (_method, _path, body) => {
-        assert.deepEqual(body, {});
-        return mutable;
-    });
-    const snapshot = await client.reinjectHelper();
-    mutable.injected[0] = "Messages";
-    mutable.skipped.length = 0;
-    assertDetachedEqual(snapshot, REINJECT_HELPER_SUCCESS_FIXTURE);
 });
 
 test("TLS runtime status is exact, relational, detached, and non-reflective", async () => {

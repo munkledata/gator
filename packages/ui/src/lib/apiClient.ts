@@ -192,7 +192,6 @@ export const PRIVILEGED_ROUTE_PATTERNS = [
     'POST /api/v1/admin/network/lan/activate',
     'POST /api/v1/admin/network/zrok/start',
     'POST /api/v1/admin/tls/letsencrypt/issue',
-    'POST /api/v1/admin/private-api/reinject',
     'POST /api/v1/admin/system/auto-start/reconcile',
     'POST /api/v1/admin/system/keep-awake/reconcile',
     'POST /api/v1/admin/findmy/keys/import',
@@ -229,7 +228,7 @@ export const PRIVILEGED_ROUTE_SUFFIXES = Object.freeze({
         'config devices/purge devices/remove notifications/webpush/keys notifications/webpush/disable ' +
             'device-credentials/issue device-credentials/revoke ' +
             'notifications/fcm/service-account notifications/fcm/setup network/cloudflare-ddns/sync ' +
-            'network/lan/activate network/zrok/start tls/letsencrypt/issue private-api/reinject ' +
+            'network/lan/activate network/zrok/start tls/letsencrypt/issue ' +
             'system/auto-start/reconcile system/keep-awake/reconcile findmy/keys/import',
         'cache/attachments/clear contact/permission/request message-backup/run ' +
             'message-backup/test-connection devices/test-notification rcs/pair/start ' +

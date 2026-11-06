@@ -234,7 +234,6 @@ export const PRIVILEGED_ROUTE_PATTERNS = [
     "POST /api/v1/admin/network/lan/activate",
     "POST /api/v1/admin/network/zrok/start",
     "POST /api/v1/admin/tls/letsencrypt/issue",
-    "POST /api/v1/admin/private-api/reinject",
     "POST /api/v1/admin/system/auto-start/reconcile",
     "POST /api/v1/admin/system/keep-awake/reconcile",
     "POST /api/v1/admin/findmy/keys/import",
