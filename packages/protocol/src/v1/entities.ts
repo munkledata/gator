@@ -31,7 +31,7 @@ export const MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART = 64;
 export const MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS = 512;
 /** Maximum decoded UTF-8 text retained for one edit-history revision. */
 export const MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES = 65_536;
-/** Bounds for the additive, four-style attributed-body projection. */
+/** Bounds for the additive attributed-body projection (four styles and mention presence). */
 export const MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES = 65_536;
 export const MESSAGE_ATTRIBUTED_BODY_MAX_RUNS = 512;
 export const MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS = [
@@ -40,15 +40,25 @@ export const MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS = [
     "__kIMTextUnderlineAttributeName",
     "__kIMTextStrikethroughAttributeName"
 ] as const;
+/**
+ * Marks a run that is a confirmed @mention. Only its presence crosses the wire, always as 1: Apple
+ * stores the mentioned handle as the value, and that address never leaves the server.
+ */
+export const MESSAGE_ATTRIBUTED_BODY_MENTION_KEY = "__kIMMentionConfirmedMention";
 
-/** Sanitized visual styles only; no raw Apple attributes or attachment metadata. */
+/** Sanitized visual styles and mention presence only; no raw Apple attributes or attachment metadata. */
 export type MessageAttributedBodyV1 = [
     {
         string: string;
         runs: {
             /** Contiguous UTF-16 NSRange: start, length. */
             range: [number, number];
-            attributes: Partial<Record<(typeof MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS)[number], 1>>;
+            attributes: Partial<
+                Record<
+                    (typeof MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS)[number] | typeof MESSAGE_ATTRIBUTED_BODY_MENTION_KEY,
+                    1
+                >
+            >;
         }[];
     }
 ];

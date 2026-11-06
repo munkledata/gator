@@ -5,6 +5,7 @@ import { MessageAttributedBodySchema } from "@bluebubbles/admin-contract";
 import {
     MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
     MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
+    MESSAGE_ATTRIBUTED_BODY_MENTION_KEY,
     MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS
 } from "@bluebubbles/protocol";
 import {
@@ -21,7 +22,8 @@ const TYPEDSTREAM_HEADER = Buffer.from("040B73747265616D747970656481E803", "hex"
 
 // Synthetic Foundation NSArchiver fixture: four styles over `A😀bold`, then a zero-valued style
 // and a plain tail. Unknown, mention, and attachment attributes are deliberately present to prove
-// their values do not cross the wire. No fixture was copied from a real user's conversation.
+// their values do not cross the wire (a mention crosses as presence only, never its handle). No
+// fixture was copied from a real user's conversation.
 const FORMATTED_BLOB = Buffer.from(
     "BAtzdHJlYW10eXBlZIHoA4QBQISEhBlOU011dGFibGVBdHRyaWJ1dGVkU3RyaW5nAISEEk5TQXR0cmlidXRlZFN0cmluZwCEhAhOU09iamVjdACFkoSEhA9OU011dGFibGVTdHJpbmcBhIQITlNTdHJpbmcBlYQBKxNB8J+YgGJvbGQgcGxhaW4gZW5khoQCaUkBB5KEhIQMTlNEaWN0aW9uYXJ5AJWEAWkIkoSYmCNfX2tJTVRleHRTdHJpa2V0aHJvdWdoQXR0cmlidXRlTmFtZYaShISECE5TTnVtYmVyAISEB05TVmFsdWUAlYQBKoSEAXGfAYaShJiYHF9fa0lNTWVudGlvbkNvbmZpcm1lZE1lbnRpb26GkoSYmA9QUklWQVRFX01FTlRJT06GkoSYmAx1bmtub3duLXBhdGiGkoSYmBgvcHJpdmF0ZS9hdHRhY2htZW50L2ZpbGWGkoSYmBxfX2tJTVRleHRJdGFsaWNBdHRyaWJ1dGVOYW1lhpKckoSYmCJfX2tJTUZpbGVUcmFuc2ZlckdVSURBdHRyaWJ1dGVOYW1lhpKEmJgXUFJJVkFURV9BVFRBQ0hNRU5UX0dVSUSGkoSYmBpfX2tJTVRleHRCb2xkQXR0cmlidXRlTmFtZYaSnJKEmJgdX19rSU1NZXNzYWdlUGFydEF0dHJpYnV0ZU5hbWWGkoSdnp+fAIaShJiYH19fa0lNVGV4dFVuZGVybGluZUF0dHJpYnV0ZU5hbWWGkpyGmQIGkoSamwGSp5KphpkDBJKEmpsAhoY=",
     "base64"
@@ -35,7 +37,10 @@ test("four-style attributed body survives serialization using bounded client run
             runs: [
                 {
                     range: [0, 7],
-                    attributes: Object.fromEntries(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.map(key => [key, 1]))
+                    attributes: {
+                        ...Object.fromEntries(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.map(key => [key, 1])),
+                        [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: 1
+                    }
                 },
                 { range: [7, 6], attributes: {} },
                 { range: [13, 4], attributes: {} }
@@ -46,6 +51,99 @@ test("four-style attributed body survives serialization using bounded client run
     const message = serializeMessage({ guid: "formatted", text: "A😀bold plain end", attributedBody: FORMATTED_BLOB });
     assert.deepEqual(message.attributedBody, projected);
     assert.doesNotMatch(JSON.stringify(message.attributedBody), /PRIVATE_|unknown-path|\/private\/attachment/);
+    // The mention's handle never leaves the server in any field, only the fact of the mention.
+    assert.doesNotMatch(JSON.stringify(message), /PRIVATE_MENTION/);
+});
+
+// Synthetic mention-only fixture, archived with Foundation's NSArchiver from made-up text:
+// "Hi Sam, lunch?" with a confirmed mention of "sam@example.com" over "Sam", and no styles.
+const MENTION_ONLY_BLOB = Buffer.from(
+    "BAtzdHJlYW10eXBlZIHoA4QBQISEhBlOU011dGFibGVBdHRyaWJ1dGVkU3RyaW5nAISEEk5TQXR0cmlidXRlZFN0cmluZwCEhAhOU09iamVjdACFkoSEhA9OU011dGFibGVTdHJpbmcBhIQITlNTdHJpbmcBlYQBKw5IaSBTYW0sIGx1bmNoP4aEAmlJAQOShISEDE5TRGljdGlvbmFyeQCVhAFpAZKEmJgdX19rSU1NZXNzYWdlUGFydEF0dHJpYnV0ZU5hbWWGkoSEhAhOU051bWJlcgCEhAdOU1ZhbHVlAJWEASqEhAFxnwCGhpkCA5KEmpsCkoSYmBxfX2tJTU1lbnRpb25Db25maXJtZWRNZW50aW9uhpKEmJgPc2FtQGV4YW1wbGUuY29thpKbkpyGmQEIhg==",
+    "base64"
+);
+
+test("a confirmed mention crosses the wire as presence only, even with no other formatting", () => {
+    const projected = decodeAttributedBodyFormatting(MENTION_ONLY_BLOB);
+    assert.deepEqual(projected, [
+        {
+            string: "Hi Sam, lunch?",
+            runs: [
+                { range: [0, 3], attributes: {} },
+                { range: [3, 3], attributes: { [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: 1 } },
+                { range: [6, 8], attributes: {} }
+            ]
+        }
+    ]);
+    assert.deepEqual(MessageAttributedBodySchema.parse(projected), projected);
+    const message = serializeMessage({ guid: "mention", text: "Hi Sam, lunch?", attributedBody: MENTION_ONLY_BLOB });
+    assert.deepEqual(message.attributedBody, projected);
+    assert.doesNotMatch(JSON.stringify(message), /sam@example\.com/);
+});
+
+test("a mention needs a non-empty handle, and the wire refuses anything but presence", t => {
+    let body = new NSAttributedString("Hi Sam", [
+        { range: [0, 6], attributes: { [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: "" } }
+    ]);
+    t.mock.method(Unarchiver.prototype, "decodeAll", () => [body]);
+    // A real header so the blob reaches the decoder, whose output the mock above supplies.
+    const blob = Buffer.concat([TYPEDSTREAM_HEADER, Buffer.from(MESSAGE_ATTRIBUTED_BODY_MENTION_KEY)]);
+    assert.equal(decodeAttributedBodyFormatting(blob), null);
+    body = new NSAttributedString("Hi Sam", [
+        { range: [0, 6], attributes: { [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: "sam@example.com" } }
+    ]);
+    assert.deepEqual(decodeAttributedBodyFormatting(blob), [
+        { string: "Hi Sam", runs: [{ range: [0, 6], attributes: { [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: 1 } }] }
+    ]);
+    // A valid bold run keeps the body formatted, so only the mention's own rule can refuse it.
+    for (const value of ["sam@example.com", true, 0, 2]) {
+        assert.equal(
+            MessageAttributedBodySchema.safeParse([
+                {
+                    string: "Hi Sam",
+                    runs: [
+                        {
+                            range: [0, 6],
+                            attributes: { __kIMTextBoldAttributeName: 1, [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: value }
+                        }
+                    ]
+                }
+            ]).success,
+            false,
+            String(value)
+        );
+    }
+});
+
+test("a mention and bold on neighbouring runs each land on their own runs", t => {
+    // "Hi @Sam bold": plain, then a bold mention, then bold alone.
+    const body = new NSAttributedString("Hi @Sam bold", [
+        { range: [0, 3], attributes: {} },
+        {
+            range: [3, 4],
+            attributes: { [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: "sam@example.com", __kIMTextBoldAttributeName: 1 }
+        },
+        { range: [7, 5], attributes: { __kIMTextBoldAttributeName: 1 } }
+    ]);
+    t.mock.method(Unarchiver.prototype, "decodeAll", () => [body]);
+    // A real header so the blob reaches the decoder, whose output the mock above supplies.
+    const projected = decodeAttributedBodyFormatting(
+        Buffer.concat([TYPEDSTREAM_HEADER, Buffer.from(MESSAGE_ATTRIBUTED_BODY_MENTION_KEY)])
+    );
+    assert.deepEqual(projected, [
+        {
+            string: "Hi @Sam bold",
+            runs: [
+                { range: [0, 3], attributes: {} },
+                {
+                    range: [3, 4],
+                    attributes: { __kIMTextBoldAttributeName: 1, [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: 1 }
+                },
+                { range: [7, 5], attributes: { __kIMTextBoldAttributeName: 1 } }
+            ]
+        }
+    ]);
+    assert.deepEqual(MessageAttributedBodySchema.parse(projected), projected);
+    assert.doesNotMatch(JSON.stringify(projected), /sam@example\.com/);
 });
 
 test("formatted body is omitted for plain, malformed, oversized, and retraction-evidenced messages", () => {

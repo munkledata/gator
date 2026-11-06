@@ -526,7 +526,7 @@ test("the complete production OpenAPI document has a reviewed deterministic snap
         const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
         assert.equal(
             digest,
-            "e4dc4a7f0b249da144aca430cd9f8d73aa06c068283143f659449ac094919609",
+            "10538b4f3d11e2f8bbc7c4b61a3a2e415c40fec38f345137e66af09d27d52eba",
             `the published API document changed (digest ${digest}); review a BBD_OPENAPI_DUMP diff before updating it`
         );
     } finally {

@@ -254,7 +254,9 @@ export const MessageAttributedBodySchema = z
                                         __kIMTextBoldAttributeName: z.literal(1).optional(),
                                         __kIMTextItalicAttributeName: z.literal(1).optional(),
                                         __kIMTextUnderlineAttributeName: z.literal(1).optional(),
-                                        __kIMTextStrikethroughAttributeName: z.literal(1).optional()
+                                        __kIMTextStrikethroughAttributeName: z.literal(1).optional(),
+                                        // A confirmed @mention: presence only, never the address.
+                                        __kIMMentionConfirmedMention: z.literal(1).optional()
                                     })
                                     .strict()
                             })
@@ -287,7 +289,7 @@ export const MessageAttributedBodySchema = z
             ctx.addIssue({
                 code: "custom",
                 path: [0, "runs"],
-                message: "formatted runs must cover the body and contain an allowed style"
+                message: "formatted runs must cover the body and contain an allowed style or mention"
             });
         }
     });

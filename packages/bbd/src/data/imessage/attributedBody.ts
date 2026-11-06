@@ -2,6 +2,7 @@ import { NSAttributedString, TypedStreamReader, Unarchiver } from "@parseaple/ty
 import {
     MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
     MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
+    MESSAGE_ATTRIBUTED_BODY_MENTION_KEY,
     MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS,
     MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
     MESSAGE_PART_INDEX_MAX,
@@ -114,16 +115,19 @@ function isUtf16Boundary(text: string, index: number): boolean {
 }
 
 /**
- * Project only four reviewed visual styles into the RN client's existing `{ string, runs }`
- * format. Plain bodies take a cheap attribute-name check; nothing from an unknown Apple attribute
- * crosses the wire. Invalid/partial ranges fall back to the ordinary plain-text serializer.
+ * Project only four reviewed visual styles, and whether a run is a confirmed @mention, into the RN
+ * client's existing `{ string, runs }` format. A mention crosses the wire as presence only (1):
+ * Apple stores the mentioned handle as its value, and that address never leaves the server. Plain
+ * bodies take a cheap attribute-name check; nothing from an unknown Apple attribute crosses the
+ * wire. Invalid/partial ranges fall back to the ordinary plain-text serializer.
  */
 export function decodeAttributedBodyFormatting(blob: unknown): MessageAttributedBodyV1 | null {
     if (
         !Buffer.isBuffer(blob) ||
         blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES ||
         !hasTypedstreamMagic(blob) ||
-        !MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.some(key => blob.includes(key))
+        (!MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.some(key => blob.includes(key)) &&
+            !blob.includes(MESSAGE_ATTRIBUTED_BODY_MENTION_KEY))
     ) {
         return null;
     }
@@ -173,6 +177,12 @@ export function decodeAttributedBodyFormatting(blob: unknown): MessageAttributed
                     attributes[key] = 1;
                     hasFormatting = true;
                 }
+            }
+            // Apple's value is the mentioned handle; only the fact of a mention is projected.
+            const mention = candidate["attributes"][MESSAGE_ATTRIBUTED_BODY_MENTION_KEY];
+            if (typeof mention === "string" && mention.length > 0) {
+                attributes[MESSAGE_ATTRIBUTED_BODY_MENTION_KEY] = 1;
+                hasFormatting = true;
             }
             runs.push({ range: [text.length, rangeText.length], attributes });
             text += rangeText;
