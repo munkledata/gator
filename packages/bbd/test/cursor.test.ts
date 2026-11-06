@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ColumnSet } from "../src/data/imessage/schema";
-import { INITIAL_CURSOR, buildDeltaQuery, advanceCursor, type Cursor } from "../src/data/imessage/cursor";
+import {
+    INITIAL_CURSOR,
+    buildDeltaQuery,
+    buildSeedQuery,
+    advanceCursor,
+    seedCursorMarks,
+    type Cursor
+} from "../src/data/imessage/cursor";
 import { SCHEDULE_STATE, unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 
 test("delta query includes only the date columns that exist on this schema", () => {
@@ -159,4 +166,61 @@ test("advanceCursor treats schedule_type without a projected schedule_state as o
     );
     assert.equal(next.maxDate, 123, "partial-schema date folds consistently with the generic query");
     assert.deepEqual(next.pendingScheduledRowIds, [], "a stale watch is removed");
+});
+
+// ── First run / lost cursor seeding (B4) ────────────────────────────────────────────────────────
+
+test("seed query aggregates only the date columns that exist and leaves scheduled base dates out", () => {
+    const modern = new ColumnSet(["ROWID", "date", "date_edited", "date_retracted", "date_delivered", "date_read"]);
+    const { select, params } = buildSeedQuery(modern);
+    assert.match(select, /^MAX\(message\.ROWID\) AS lastRowId, /);
+    assert.match(select, /MAX\(message\.date\) AS maxDate/);
+    assert.match(select, /MAX\(message\.date_edited\) AS maxDateEdited/);
+    assert.match(select, /MAX\(message\.date_read\) AS maxDateRead/);
+    assert.deepEqual(params, {});
+
+    // A legacy schema without edit columns must not reference them.
+    const legacy = buildSeedQuery(new ColumnSet(["ROWID", "date"]));
+    assert.doesNotMatch(legacy.select, /date_edited|date_retracted|date_delivered|date_read/);
+    assert.match(legacy.select, /MAX\(message\.date\) AS maxDate/);
+
+    // With Send-Later columns, only the base date excludes scheduled rows (as advanceCursor does).
+    const scheduled = buildSeedQuery(
+        new ColumnSet(["ROWID", "date", "date_delivered", "schedule_type", "schedule_state"])
+    );
+    assert.match(
+        scheduled.select,
+        /MAX\(CASE WHEN COALESCE\(message\.schedule_type, 0\) <> @scheduledType THEN message\.date END\) AS maxDate/
+    );
+    assert.match(scheduled.select, /MAX\(message\.date_delivered\) AS maxDateDelivered/);
+    assert.deepEqual(scheduled.params, { scheduledType: 2 });
+
+    // schedule_type without schedule_state is ordinary, consistent with buildDeltaQuery/advanceCursor.
+    const partial = buildSeedQuery(new ColumnSet(["ROWID", "date", "schedule_type"]));
+    assert.match(partial.select, /MAX\(message\.date\) AS maxDate/);
+    assert.deepEqual(partial.params, {});
+});
+
+test("seedCursorMarks replaces the marks a seed row carries, reads NULL as 0, and leaves the rest alone", () => {
+    const start: Cursor = { ...INITIAL_CURSOR, maxDateRead: 5, pendingScheduledRowIds: [7], maxDeleteDate: 999 };
+    const next = seedCursorMarks(start, { lastRowId: 42, maxDate: 100, maxDateEdited: null });
+    assert.deepEqual(next, { ...start, lastRowId: 42, maxDate: 100, maxDateEdited: 0 });
+    assert.equal(next.maxDateRead, 5, "a column absent from the seed row keeps the cursor's mark");
+    assert.equal(next.maxDeleteDate, 999, "the deletion mark is not the seed's to touch");
+    assert.deepEqual(next.pendingScheduledRowIds, [7], "nor is the pending Send-Later registry");
+    assert.deepEqual(seedCursorMarks(INITIAL_CURSOR, { lastRowId: null, maxDate: null }), INITIAL_CURSOR);
+    const appleNanoseconds = 790_000_000_000_000_000; // above 2^53, as real chat.db dates are
+    assert.equal(seedCursorMarks(INITIAL_CURSOR, { maxDate: appleNanoseconds }).maxDate, appleNanoseconds);
+});
+
+test("seedCursorMarks refuses a mark that is not a nonnegative integer instead of seeding 0", () => {
+    for (const bad of [
+        { lastRowId: -1 },
+        { maxDate: 1.5 },
+        { maxDateRead: "7" },
+        { lastRowId: NaN },
+        { maxDate: true }
+    ]) {
+        assert.throws(() => seedCursorMarks(INITIAL_CURSOR, bad), TypeError);
+    }
 });

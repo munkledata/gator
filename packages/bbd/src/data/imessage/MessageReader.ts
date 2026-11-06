@@ -2,7 +2,14 @@ import type DatabaseType from "better-sqlite3";
 import { hasRecoverableMessageIdentity, introspectTable, tableExists, type ColumnSet } from "./schema";
 import { attributedBodyText, MESSAGE_METADATA_BLOB_MAX_BYTES } from "./attributedBody";
 import { parseMessageSummaryMetadata } from "./messageSummaryInfo";
-import { type Cursor, MAX_PENDING_SCHEDULED_ROW_IDS, buildDeltaQuery, advanceCursor } from "./cursor";
+import {
+    type Cursor,
+    MAX_PENDING_SCHEDULED_ROW_IDS,
+    buildDeltaQuery,
+    buildSeedQuery,
+    advanceCursor,
+    seedCursorMarks
+} from "./cursor";
 import {
     appleDateToUnixMs,
     isPendingScheduled,
@@ -325,25 +332,8 @@ export class MessageReader {
         }
         if (cursor.pendingScheduledRowIds !== null) return { cursor, sentRowsToReplay: [] };
 
-        const stateParams = SCHEDULE_STATE_PENDING.map((state, index) => [`pendingState${index}`, state] as const);
         const migrationLimit = MAX_PENDING_SCHEDULED_ROW_IDS + 1;
-        const pendingSql =
-            "SELECT message.ROWID AS ROWID FROM message " +
-            "WHERE message.ROWID <= @lastRowId AND message.schedule_type = @scheduledType " +
-            `AND ${this.#visibleMessagePredicate()} ` +
-            `AND message.schedule_state IN (${stateParams.map(([key]) => `@${key}`).join(", ")}) ` +
-            "ORDER BY message.ROWID ASC LIMIT @migrationLimit";
-        const params: Record<string, number> = {
-            lastRowId: cursor.lastRowId,
-            scheduledType: SCHEDULE_TYPE.SCHEDULED,
-            migrationLimit
-        };
-        for (const [key, state] of stateParams) params[key] = state;
-        const pendingRows = this.#db.prepare(pendingSql).all(params) as Record<string, unknown>[];
-        const pendingScheduledRowIds = pendingRows.map(rowIdOf).filter((rowId): rowId is number => rowId !== null);
-        if (pendingScheduledRowIds.length > MAX_PENDING_SCHEDULED_ROW_IDS) {
-            throw new Error("pending scheduled message tracking limit exceeded");
-        }
+        const pendingScheduledRowIds = this.#pendingScheduledRowIdsThrough(cursor.lastRowId);
 
         let sentRowsToReplay: Record<string, unknown>[] = [];
         if (this.#message.has("date")) {
@@ -372,6 +362,55 @@ export class MessageReader {
             cursor: { ...cursor, pendingScheduledRowIds },
             sentRowsToReplay
         };
+    }
+
+    /**
+     * The visible Send-Later rows at or below `lastRowId` that are still pending, in ROWID order: the
+     * registry a cursor needs so each one is re-read until it sends. Bounded like the registry itself.
+     */
+    #pendingScheduledRowIdsThrough(lastRowId: number): number[] {
+        const stateParams = SCHEDULE_STATE_PENDING.map((state, index) => [`pendingState${index}`, state] as const);
+        const pendingSql =
+            "SELECT message.ROWID AS ROWID FROM message " +
+            "WHERE message.ROWID <= @lastRowId AND message.schedule_type = @scheduledType " +
+            `AND ${this.#visibleMessagePredicate()} ` +
+            `AND message.schedule_state IN (${stateParams.map(([key]) => `@${key}`).join(", ")}) ` +
+            "ORDER BY message.ROWID ASC LIMIT @limit";
+        const params: Record<string, number> = {
+            lastRowId,
+            scheduledType: SCHEDULE_TYPE.SCHEDULED,
+            limit: MAX_PENDING_SCHEDULED_ROW_IDS + 1
+        };
+        for (const [key, state] of stateParams) params[key] = state;
+        const pendingRows = this.#db.prepare(pendingSql).all(params) as Record<string, unknown>[];
+        const pendingScheduledRowIds = pendingRows.map(rowIdOf).filter((rowId): rowId is number => rowId !== null);
+        if (pendingScheduledRowIds.length > MAX_PENDING_SCHEDULED_ROW_IDS) {
+            throw new Error("pending scheduled message tracking limit exceeded");
+        }
+        return pendingScheduledRowIds;
+    }
+
+    /**
+     * The position `cursor` would hold after a full read of chat.db, computed with one aggregate
+     * query instead of reading every row: the newest ROWID, each tracked date column's maximum (a
+     * Send-Later base date left out, as {@link advanceCursor} leaves it out), and the pending
+     * Send-Later rows to keep watching. The deletion mark is the caller's (FileCursorStore seeds it).
+     *
+     * For a first run or a lost cursor.json: the listener starts here, so the messages already in
+     * chat.db are neither read nor sent again. A read error or an unusable value throws; the caller
+     * must fail loudly rather than start from 0, which would send every message to every phone.
+     */
+    seedCursor(cursor: Cursor): Cursor {
+        const { select, params } = buildSeedQuery(this.#message);
+        const row = this.#db.prepare(`SELECT ${select} FROM message`).get(params) as
+            | Record<string, unknown>
+            | undefined;
+        if (row === undefined) throw new Error("message cursor seed returned no row");
+        const seeded = seedCursorMarks(cursor, row);
+        const pendingScheduledRowIds = this.#tracksScheduledMessages()
+            ? this.#pendingScheduledRowIdsThrough(seeded.lastRowId)
+            : [];
+        return { ...seeded, pendingScheduledRowIds };
     }
 
     /** Indexed, bounded primary-key reads for state-only transitions (Send-Later, send failures). */

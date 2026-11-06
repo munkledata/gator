@@ -412,16 +412,18 @@ function seedThreeMessages(): Database.Database {
     return db;
 }
 
-test("an unusable saved cursor catches up once without sending existing messages again", async () => {
+test("an unusable saved cursor is seeded from chat.db at init, without sending existing messages again", async () => {
     const db = seedThreeMessages();
     const store = new DiscardedCursorStore();
     const { listener, news, updates } = listenerFor(db, store);
     try {
         await listener.init();
-        await listener.poll();
+        assert.equal(listener.cursor.lastRowId, 3, "init seeds the position from the newest row in chat.db");
+        assert.equal(listener.cursor.maxDate, 3000, "and from the newest tracked date");
+        assert.equal(store.saved.lastRowId, 3, "the seeded position is saved before the first poll");
+        assert.equal(await listener.poll(), 0, "the first poll finds nothing new: the history is not read row by row");
         assert.equal(news.length, 0, "messages already in chat.db are not sent again");
         assert.equal(updates.length, 0);
-        assert.equal(store.saved.lastRowId, 3, "the cursor still moves past the skipped history");
 
         db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g4", 4000);
         await listener.poll();
@@ -437,35 +439,44 @@ class NoSavedCursorStore extends FakeCursorStore {
     readonly missingCursorFile = true;
 }
 
-test("a missing saved cursor catches up once without sending existing messages", async () => {
+test("a missing saved cursor is seeded from chat.db at init; a message that arrives before the first poll is sent", async () => {
     const db = seedThreeMessages();
     const store = new NoSavedCursorStore();
     const { listener, news, updates } = listenerFor(db, store);
     try {
         await listener.init();
-        await listener.poll();
-        assert.equal(news.length, 0, "messages already in chat.db are not sent as new");
-        assert.equal(updates.length, 0);
-        assert.equal(store.saved.lastRowId, 3, "the cursor still moves past the skipped history");
-
+        assert.equal(store.saved.lastRowId, 3, "the seeded position is saved at init");
+        // Arrives after the seed but before the first poll: newer than the seed, so it is delivered
+        // (the old catch-up read would have swallowed it along with the history).
         db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g4", 4000);
+        assert.equal(await listener.poll(), 1);
+        assert.deepEqual(
+            news.map(message => (message as Record<string, unknown>)["guid"]),
+            ["g4"],
+            "only the message newer than the seed is sent; messages already in chat.db are not sent as new"
+        );
+        assert.equal(updates.length, 0);
+        assert.equal(store.saved.lastRowId, 4);
+
+        db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g5", 5000);
         await listener.poll();
-        assert.equal(news.length, 1, "a message that arrives afterwards is delivered normally");
+        assert.equal(news.length, 2, "a message that arrives afterwards is delivered normally");
         assert.equal(updates.length, 0);
     } finally {
         db.close();
     }
 });
 
-test("an unusable cursor.json that cannot be saved still skips the history only once", async () => {
+test("an unusable cursor.json that cannot be saved still starts from the seeded position", async () => {
     const db = seedThreeMessages();
     const { listener, news, updates } = listenerFor(db, new DiscardedUnwritableCursorStore());
     try {
         await listener.init();
-        await listener.poll();
-        assert.equal(news.length, 0, "the catch-up sends nothing");
+        assert.equal(listener.status().cursorSaveFailed, true, "the failed save of the seed is reported at once");
+        assert.equal(listener.cursor.lastRowId, 3, "the seeded marks are kept in memory");
+        assert.equal(await listener.poll(), 0, "nothing new: the history is neither read nor sent");
+        assert.equal(news.length, 0);
         assert.equal(listener.status().cursorSaveFailed, true, "read-path health still reports the failed save");
-        assert.equal(listener.cursor.lastRowId, 3, "the caught-up marks are kept in memory");
 
         assert.equal(await listener.poll(), 0);
         assert.equal(news.length, 0, "the history is not read and sent again on the next poll");
@@ -483,12 +494,12 @@ test("a cursor.json fixed while Gator runs is saved on the next poll, even with 
         await listener.init();
         await listener.poll();
         assert.equal(listener.status().cursorSaveFailed, true);
-        assert.equal(store.saved.lastRowId, 0, "the caught-up position is only in memory");
+        assert.equal(store.saved.lastRowId, 0, "the seeded position is only in memory");
 
         store.writable = true; // the owner fixes cursor.json while Gator keeps running
         assert.equal(await listener.poll(), 0, "an idle poll: nothing new in chat.db");
-        assert.deepEqual(store.saved, listener.cursor, "the caught-up position is now saved");
-        assert.equal(store.saved.lastRowId, 3, "so a restart does not send the skipped history again");
+        assert.deepEqual(store.saved, listener.cursor, "the seeded position is now saved");
+        assert.equal(store.saved.lastRowId, 3, "so a restart does not have to seed again");
         assert.equal(listener.status().cursorSaveFailed, false, "read-path health recovers");
         assert.equal(news.length, 0);
     } finally {
@@ -564,7 +575,7 @@ test("a restart before a failed save works sends those messages once more", asyn
     }
 });
 
-test("the read path warns once and skips the history when cursor.json cannot be used", async (t) => {
+test("the read path warns once and seeds from chat.db when cursor.json cannot be used", async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-cursor-"));
     const cursorFile = path.join(dir, "cursor.json");
     fs.writeFileSync(cursorFile, "{not json", { mode: 0o600 });
@@ -594,13 +605,14 @@ test("the read path warns once and skips the history when cursor.json cannot be 
         assert.deepEqual(
             calls.map(call => `${call.level}:${String(call.args[0])}`),
             [
-                "warn:read path: cursor.json could not be used, so messages already in chat.db are skipped " +
-                    "instead of being sent again; new messages are delivered normally"
+                "warn:read path: cursor.json could not be used, so the position was seeded from the newest " +
+                    "message already in chat.db instead of sending the history again; " +
+                    "new messages are delivered normally"
             ]
         );
-        assert.equal(await listeners[0]!.poll(), 3);
+        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the repaired cursor is saved at start");
+        assert.equal(await listeners[0]!.poll(), 0, "the first poll reads nothing: the history is not read row by row");
         assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent again");
-        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the repaired cursor is saved");
     } finally {
         await service.stop?.();
         db.close();
@@ -608,7 +620,7 @@ test("the read path warns once and skips the history when cursor.json cannot be 
     }
 });
 
-test("the read path skips the history once when there is no cursor.json", async (t) => {
+test("the read path seeds from chat.db once when there is no cursor.json", async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-cursor-"));
     const cursorFile = path.join(dir, "cursor.json"); // never created: a new install, or the file was removed
     const db = seedThreeMessages();
@@ -637,16 +649,47 @@ test("the read path skips the history once when there is no cursor.json", async 
         assert.deepEqual(
             calls.map(call => `${call.level}:${String(call.args[0])}`),
             [
-                "info:read path: no saved cursor.json (a new install, or the file was removed), so messages " +
-                    "already in chat.db are skipped instead of being sent as new; new messages are delivered normally"
+                "info:read path: no saved cursor.json (a new install, or the file was removed), so the position " +
+                    "was seeded from the newest message already in chat.db instead of sending the history " +
+                    "as new; new messages are delivered normally"
             ]
         );
-        assert.equal(await listeners[0]!.poll(), 3);
+        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the seeded cursor is saved at start");
+        assert.equal(await listeners[0]!.poll(), 0, "the first poll reads nothing: the history is not read row by row");
         assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent as new");
-        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the caught-up cursor is saved");
     } finally {
         await service.stop?.();
         db.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("the read path fails to start loudly when the first-run seed cannot read chat.db", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-cursor-"));
+    const cursorFile = path.join(dir, "cursor.json"); // never created, so the position must be seeded
+    const db = seedThreeMessages();
+    const { logger, calls } = recordingLogger();
+    const { service } = composeReadPath({
+        chatDatabaseUnavailable: false,
+        cursorFilePath: cursorFile,
+        messagesDirectory: dir,
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: new DeletedMessageReader(db),
+        readObservedDeletions: cursor => ({ rows: [], maxDeleteDate: cursor.maxDeleteDate }),
+        bus: new EventBus<DomainEvents>(),
+        logger
+    });
+    db.close(); // the seed's one aggregate read now fails, as it would on a damaged chat.db
+    try {
+        await assert.rejects(async () => {
+            await service.start();
+        }, /not open/);
+        const health = await service.health?.();
+        assert.equal(health?.detail, "read path is not running", "the lifecycle sees a failed start");
+        assert.equal(fs.existsSync(cursorFile), false, "no zero position is written, so a later start seeds again");
+        assert.deepEqual(calls, [], "nothing is logged here; the lifecycle reports the failed start");
+    } finally {
+        await service.stop?.();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -1197,7 +1240,7 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
         assert.deepEqual(
             news.map(message => message["guid"]),
             [],
-            "a fresh install sends no message history: the missing cursor.json is caught up once"
+            "a fresh install sends no message history: the missing cursor.json is seeded from chat.db"
         );
         assert.equal(deleted.length, 0, "no replay of pre-existing deletions on first run");
 

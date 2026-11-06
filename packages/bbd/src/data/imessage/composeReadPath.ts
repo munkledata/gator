@@ -64,14 +64,15 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
                 if (activeGeneration !== generation) return;
                 if (cursorStore.discardedUnreadableCursor) {
                     options.logger.warn(
-                        "read path: cursor.json could not be used, so messages already in chat.db are skipped " +
-                            "instead of being sent again; new messages are delivered normally"
+                        "read path: cursor.json could not be used, so the position was seeded from the newest " +
+                            "message already in chat.db instead of sending the history again; " +
+                            "new messages are delivered normally"
                     );
                 } else if (cursorStore.missingCursorFile) {
                     options.logger.info(
-                        "read path: no saved cursor.json (a new install, or the file was removed), so messages " +
-                            "already in chat.db are skipped instead of being sent as new; " +
-                            "new messages are delivered normally"
+                        "read path: no saved cursor.json (a new install, or the file was removed), so the position " +
+                            "was seeded from the newest message already in chat.db instead of sending the history " +
+                            "as new; new messages are delivered normally"
                     );
                 }
                 watcher.start();

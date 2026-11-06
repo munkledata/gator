@@ -138,8 +138,9 @@ function requireCursorForSave(value: unknown): Cursor {
  * Persists the detection cursor to a JSON file, so a restart resumes exactly where
  * it left off. A missing file starts from the initial cursor and sets
  * {@link missingCursorFile}. A file that exists but cannot be used also starts from the
- * initial cursor, but sets {@link discardedUnreadableCursor}. Either way the listener skips
- * the existing history once instead of sending it all. Neither case is a crash.
+ * initial cursor, but sets {@link discardedUnreadableCursor}. Either way the listener then
+ * seeds the message marks from the newest rows already in chat.db (MessageReader.seedCursor)
+ * instead of reading and sending the whole history. Neither case is a crash here.
  */
 export class FileCursorStore implements CursorStore {
     readonly #directoryPath: string;
@@ -172,8 +173,9 @@ export class FileCursorStore implements CursorStore {
     async load(): Promise<Cursor> {
         this.discardedUnreadableCursor = false;
         this.missingCursorFile = false;
-        // The message marks restart at 0, but deletions must NOT backfill: seed maxDeleteDate to
-        // the current max so pre-existing Recently-Deleted rows don't emit.
+        // The message marks restart at 0 here (the listener seeds them from chat.db before its first
+        // poll), but deletions must NOT backfill: seed maxDeleteDate to the current max so
+        // pre-existing Recently-Deleted rows don't emit.
         const initialCursor = (): Cursor => ({
             ...INITIAL_CURSOR,
             pendingScheduledRowIds: [],
@@ -189,13 +191,14 @@ export class FileCursorStore implements CursorStore {
             );
         } catch {
             // The file (or its folder) could not be read safely: a read error, a second hard link,
-            // another owner, or too large. Start over, but flag it so the history is not sent again.
+            // another owner, or too large. Start over, but flag it so the listener seeds its position
+            // from chat.db and the history is not sent again.
             this.discardedUnreadableCursor = true;
             return initialCursor();
         }
-        // A missing file starts from the initial cursor too, and the listener skips the history once.
-        // On a new install there is nobody to send it to; after a lost file it would push every old
-        // message to every phone.
+        // A missing file starts from the initial cursor too, and the listener seeds its position the
+        // same way. On a new install there is nobody to send the history to; after a lost file it
+        // would push every old message to every phone.
         if (contents === null) {
             this.missingCursorFile = true;
             return initialCursor();

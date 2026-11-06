@@ -114,6 +114,58 @@ export function buildDeltaQuery(
     return { where: clauses.join(" OR "), params };
 }
 
+type SeedCursorKey = "lastRowId" | DateCursorKey;
+
+const SEED_CURSOR_KEYS: readonly SeedCursorKey[] = ["lastRowId", ...DATE_FIELDS.map(([, key]) => key)];
+
+/**
+ * Build the aggregate SELECT list + params that compute, in one row, the position a cursor would
+ * hold after reading every row of `message`: the newest ROWID and each tracked date column's
+ * maximum, again only for the columns this macOS has. With the Send-Later columns, a scheduled row's
+ * base date is left out exactly as {@link advanceCursor} leaves it out, so a future scheduled time
+ * never seeds the ordinary watermark. Used on a first run or after a lost cursor.json instead of a
+ * full read (see MessageReader.seedCursor).
+ */
+export function buildSeedQuery(message: ColumnSet): { select: string; params: Record<string, number> } {
+    const columns = ["MAX(message.ROWID) AS lastRowId"];
+    const params: Record<string, number> = {};
+    const tracksScheduled = message.has("schedule_type") && message.has("schedule_state");
+    if (tracksScheduled) params["scheduledType"] = SCHEDULE_TYPE.SCHEDULED;
+    for (const [column, key] of DATE_FIELDS) {
+        if (!message.has(column)) continue;
+        columns.push(
+            tracksScheduled && column === "date"
+                ? `MAX(CASE WHEN COALESCE(message.schedule_type, 0) <> @scheduledType THEN message.date END) AS ${key}`
+                : `MAX(message.${column}) AS ${key}`
+        );
+    }
+    return { select: columns.join(", "), params };
+}
+
+/**
+ * Apply the one row {@link buildSeedQuery} returns: every mark the row carries replaces the
+ * cursor's, and SQL NULL (an empty table or column) means 0. Marks for columns this macOS lacks are
+ * not in the row and keep the cursor's value. The deletion mark and the pending Send-Later registry
+ * are not touched. A value that is not a nonnegative integer throws: a seed must never fall back to 0
+ * quietly, because 0 means "send every message in chat.db again".
+ */
+export function seedCursorMarks(cursor: Cursor, row: Record<string, unknown>): Cursor {
+    const next: Cursor = { ...cursor };
+    for (const key of SEED_CURSOR_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(row, key)) continue;
+        const value = row[key];
+        if (value === null) {
+            next[key] = 0;
+            continue;
+        }
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+            throw new TypeError("message cursor seed returned a mark that is not a nonnegative integer");
+        }
+        next[key] = value;
+    }
+    return next;
+}
+
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
 
 /**

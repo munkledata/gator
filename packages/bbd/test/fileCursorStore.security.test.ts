@@ -130,7 +130,7 @@ test("a missing cursor.json is a fresh install and is not flagged as discarded",
         const store = new FileCursorStore(path.join(root, "state", "cursor.json"));
         assert.deepEqual(await store.load(), INITIAL_CURSOR);
         assert.equal(store.discardedUnreadableCursor, false);
-        assert.equal(store.missingCursorFile, true, "so the listener skips the history once");
+        assert.equal(store.missingCursorFile, true, "so the listener seeds its position from chat.db");
 
         // For example, the read path is stopped and started again after its first save.
         await store.save({ ...INITIAL_CURSOR, lastRowId: 5 });

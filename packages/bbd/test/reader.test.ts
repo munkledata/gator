@@ -342,3 +342,79 @@ test("readers return empty results when chat.db is unavailable and the fallback 
     assert.equal(handles.getHandle("person@example.test"), undefined);
     assert.deepEqual(attachments.getMessageAttachments("missing-guid"), []);
 });
+
+// ── First run / lost cursor seeding (B4) ────────────────────────────────────────────────────────
+
+test("seedCursor lands where a full read from the initial cursor would, without reading the rows", () => {
+    const db = seed();
+    db.prepare("UPDATE message SET date_edited = ? WHERE guid = ?").run(5000, "g1");
+    const reader = new MessageReader(db, introspectTable(db, "message"));
+    const fullRead = reader.readSince(INITIAL_CURSOR).cursor;
+
+    const seeded = reader.seedCursor({ ...INITIAL_CURSOR, maxDeleteDate: 777 });
+    assert.deepEqual(seeded, { ...fullRead, maxDeleteDate: 777 }, "same marks; the deletion mark is the caller's");
+    assert.equal(seeded.lastRowId, 2);
+    assert.equal(seeded.maxDate, 2000);
+    assert.equal(seeded.maxDateEdited, 5000);
+    assert.deepEqual(reader.readSince(seeded).rows, [], "nothing already in chat.db qualifies again");
+
+    db.prepare("INSERT INTO message(guid, text, date) VALUES (?, ?, ?)").run("g3", "new", 3000);
+    assert.deepEqual(
+        reader.readSince(seeded).rows.map(row => row["guid"]),
+        ["g3"],
+        "a message that arrives later is read normally"
+    );
+});
+
+test("seedCursor on an empty table, or a schema without date columns, stays at the initial marks", () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT)");
+    const reader = new MessageReader(db, introspectTable(db, "message"));
+    assert.deepEqual(reader.seedCursor(INITIAL_CURSOR), INITIAL_CURSOR);
+    db.prepare("INSERT INTO message(guid) VALUES (?)").run("g1");
+    assert.deepEqual(reader.seedCursor(INITIAL_CURSOR), { ...INITIAL_CURSOR, lastRowId: 1 });
+});
+
+test("seedCursor keeps a pending Send-Later row's date out of the watermark and keeps watching its ROWID", () => {
+    const db = new Database(":memory:");
+    db.exec(
+        "CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER, " +
+            "date_delivered INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 0, " +
+            "schedule_type INTEGER DEFAULT 0, schedule_state INTEGER DEFAULT 0)"
+    );
+    const ordinary = unixMsToAppleNanos(Date.UTC(2020, 0, 1));
+    const scheduledFor = unixMsToAppleNanos(Date.UTC(2020, 6, 1));
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("plain", ordinary);
+    db.prepare("INSERT INTO message(guid, date, schedule_type, schedule_state, is_sent) VALUES (?, ?, 2, 2, 1)").run(
+        "pending",
+        scheduledFor
+    );
+    db.prepare(
+        "INSERT INTO message(guid, date, date_delivered, schedule_type, schedule_state, is_sent) VALUES (?, ?, ?, 2, 3, 1)"
+    ).run("sent", scheduledFor - 1, scheduledFor + 5);
+    const reader = new MessageReader(db, introspectTable(db, "message"));
+
+    const seeded = reader.seedCursor(INITIAL_CURSOR);
+    assert.equal(seeded.lastRowId, 3);
+    assert.equal(seeded.maxDate, ordinary, "scheduled base dates never seed the ordinary watermark");
+    assert.equal(seeded.maxDateDelivered, scheduledFor + 5, "a scheduled row's receipt dates fold normally");
+    assert.deepEqual(seeded.pendingScheduledRowIds, [2], "the pending row stays watched until it sends");
+    assert.deepEqual(seeded, reader.readSince(INITIAL_CURSOR).cursor, "identical to the position a full read reaches");
+    assert.deepEqual(reader.readSince(seeded).rows, [], "the pending row stays suppressed, nothing else qualifies");
+
+    db.prepare("UPDATE message SET schedule_state = 3 WHERE ROWID = 2").run(); // the scheduled send happens
+    const sent = reader.readSince(seeded);
+    assert.deepEqual(
+        sent.rows.map(row => row["guid"]),
+        ["pending"],
+        "the watched row is read once when it sends"
+    );
+    assert.deepEqual(sent.cursor.pendingScheduledRowIds, [], "and then leaves the watch");
+});
+
+test("seedCursor throws instead of starting from 0 when chat.db cannot be read", () => {
+    const db = seed();
+    const reader = new MessageReader(db, introspectTable(db, "message"));
+    db.close();
+    assert.throws(() => reader.seedCursor(INITIAL_CURSOR), /not open/);
+});

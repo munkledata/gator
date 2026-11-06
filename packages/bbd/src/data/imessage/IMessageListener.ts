@@ -13,13 +13,14 @@ export interface CursorStore {
     save(cursor: Cursor): Promise<void>;
     /**
      * True when the last load() found a saved cursor it could not use and returned the initial
-     * cursor instead. The listener then catches up once without sending the messages already in
-     * chat.db again. Stores that never discard a saved cursor can leave this out.
+     * cursor instead. The listener then seeds its position from the messages already in chat.db
+     * (one aggregate read) so they are not sent again. Stores that never discard a saved cursor can
+     * leave this out.
      */
     readonly discardedUnreadableCursor?: boolean;
     /**
-     * True when the last load() found no saved cursor at all; the listener then catches up once.
-     * Stores that cannot tell leave this out.
+     * True when the last load() found no saved cursor at all; the listener then seeds its position
+     * from chat.db the same way. Stores that cannot tell leave this out.
      */
     readonly missingCursorFile?: boolean;
 }
@@ -57,7 +58,9 @@ const IMESSAGE_POLL_OVERDUE_MS = 15_000;
  * moves forward in memory and is saved to cursor.json. A failed save is retried on every
  * poll, and only a restart before it succeeds sends the unsaved messages again. This is
  * the same event surface the legacy `IMessageListener` exposed, so downstream
- * (the serializer, sinks) is unaffected.
+ * (the serializer, sinks) is unaffected. On a first run, or when cursor.json is missing or
+ * unusable, `init()` seeds the position from the newest message already in chat.db
+ * (MessageReader.seedCursor), so the history is neither read row by row nor sent again.
  *
  * When `readObservedDeletions` is supplied, the SAME tick also asks the shared deletion ledger
  * for the "Recently Deleted" rows (macOS 13+) newer than the cursor's deletion mark and emits
@@ -83,8 +86,6 @@ export class IMessageListener {
     #messageStateReadFailed = false;
     #pollFailed = false;
     #cursorSaveFailed = false;
-    /** Set when init() got the initial cursor in place of a missing or unusable saved cursor. */
-    #skipHistoryOnce = false;
 
     constructor(
         reader: MessageReader,
@@ -103,9 +104,21 @@ export class IMessageListener {
     }
 
     async init(): Promise<void> {
-        this.#cursor = await this.#cursorStore.load();
-        this.#skipHistoryOnce =
+        const loaded = await this.#cursorStore.load();
+        const noSavedPosition =
             this.#cursorStore.discardedUnreadableCursor === true || this.#cursorStore.missingCursorFile === true;
+        if (!noSavedPosition) {
+            this.#cursor = loaded;
+            return;
+        }
+        // No usable saved position (a new install, or cursor.json was removed or damaged): start from
+        // the newest message already in chat.db with one aggregate read, instead of reading every row
+        // to get there. A failed seed throws, so the read path fails to start loudly rather than start
+        // from 0 and send every message in chat.db to every phone.
+        this.#cursor = this.#reader.seedCursor(loaded);
+        // Save the seeded position right away: it repairs a damaged cursor.json, and a restart before
+        // the first change does not depend on seeding again. A failed save is retried on every poll.
+        await this.#saveCursor(this.#cursor);
     }
 
     get cursor(): Cursor {
@@ -195,11 +208,26 @@ export class IMessageListener {
         return this.#pollTail;
     }
 
+    /** Save the cursor; a failure is reported once through the health status and retried on every poll. */
+    async #saveCursor(cursor: Cursor): Promise<void> {
+        try {
+            await this.#cursorStore.save(cursor);
+            if (this.#cursorSaveFailed) this.#logger.info("read path: cursor.json saved again");
+            this.#cursorSaveFailed = false;
+        } catch (error) {
+            if (!this.#cursorSaveFailed) {
+                this.#logger.warn(
+                    "read path: cursor.json could not be saved; new messages are still sent once each, " +
+                        "but a restart before it is saved sends the messages since the last save again; " +
+                        `retrying on every poll; ${formatSafeErrorMetadata(error)}`
+                );
+            }
+            this.#cursorSaveFailed = true;
+        }
+    }
+
     async #pollOnce(): Promise<number> {
         const previous = this.#cursor;
-        // After a missing or unusable saved cursor, the first successful read only catches up: it
-        // moves the marks past the messages already in chat.db without sending them.
-        const skipHistory = this.#skipHistoryOnce;
         // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must degrade
         // to "no message changes this tick" + a log, never throw out of poll (audit F19). We do NOT
         // return early: deletion detection below uses an INDEPENDENT cursor/table, so a persistent
@@ -215,7 +243,6 @@ export class IMessageListener {
             cursor = result.cursor;
             messageCursorChanged = result.cursorChanged;
             this.#messageReadFailed = false;
-            if (skipHistory) this.#skipHistoryOnce = false;
         } catch (e) {
             this.#messageReadFailed = true;
             this.#logger.error(
@@ -239,8 +266,6 @@ export class IMessageListener {
                 suppressed++;
                 continue;
             }
-            // Catching up: the cursor still advances past this row, but it is not sent again.
-            if (skipHistory) continue;
             const isNew = asNumber(row["ROWID"]) > previous.lastRowId;
             this.#bus.emit(isNew ? "new-message" : "updated-message", row);
             emitted++;
@@ -329,20 +354,7 @@ export class IMessageListener {
             // the disk is full). The save is retried on every poll. Until it works, a restart starts
             // from the last saved position and sends those messages once more, which is better than
             // losing them.
-            try {
-                await this.#cursorStore.save(nextCursor);
-                if (this.#cursorSaveFailed) this.#logger.info("read path: cursor.json saved again");
-                this.#cursorSaveFailed = false;
-            } catch (error) {
-                if (!this.#cursorSaveFailed) {
-                    this.#logger.warn(
-                        "read path: cursor.json could not be saved; new messages are still sent once each, " +
-                            "but a restart before it is saved sends the messages since the last save again; " +
-                            `retrying on every poll; ${formatSafeErrorMetadata(error)}`
-                    );
-                }
-                this.#cursorSaveFailed = true;
-            }
+            await this.#saveCursor(nextCursor);
             this.#cursor = nextCursor;
             this.#logger.debug(
                 `imessage poll completed; changes_emitted=${emitted} ` +
