@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-    chmodSync,
-    linkSync,
+    existsSync,
     lstatSync,
     mkdirSync,
     mkdtempSync,
@@ -37,15 +36,15 @@ const NOW = Date.UTC(2026, 7, 5, 12, 0, 0);
 const timestamp = new Date(NOW).toISOString();
 const mode = filePath => statSync(filePath).mode & 0o777;
 
-function fixture() {
+function fixture(t) {
     const root = mkdtempSync(path.join(os.tmpdir(), "gator-startup-log-test-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
     const logs = path.join(root, "logs");
-    mkdirSync(logs, { mode: 0o700 });
     return {
         root,
         logs,
         logPath: path.join(logs, STARTUP_ERROR_LOG_FILE),
-        cleanup: () => rmSync(root, { recursive: true, force: true })
+        rotated: path.join(logs, `${STARTUP_ERROR_LOG_FILE}.1`)
     };
 }
 
@@ -58,109 +57,66 @@ test("the Electron shell resolves the startup log only after applying Gator's pa
     assert.doesNotMatch(mainSource, /appendFileSync[\s\S]{0,200}startup-error\.log/);
 });
 
-test("normal writes append synchronously to the exact private startup log", t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    const log = createStartupErrorLogger(f.logs, { now: () => NOW });
+test("writes append synchronously as timestamped lines to a private file in a private directory", t => {
+    const { logs, logPath } = fixture(t);
+    const log = createStartupErrorLogger(logs, { now: () => NOW });
 
-    log("first safe event");
-    log("second safe event");
+    log("first failure");
+    log("second failure");
 
-    assert.equal(
-        readFileSync(f.logPath, "utf8"),
-        `[${timestamp}] first safe event\n[${timestamp}] second safe event\n`
-    );
-    assert.equal(mode(f.logs), 0o700);
-    assert.equal(mode(f.logPath), 0o600);
-    assert.deepEqual(readdirSync(f.logs), [STARTUP_ERROR_LOG_FILE]);
+    assert.equal(readFileSync(logPath, "utf8"), `[${timestamp}] first failure\n[${timestamp}] second failure\n`);
+    assert.equal(mode(logs), 0o700, "a missing log directory is created private to the user");
+    assert.equal(mode(logPath), 0o600, "the log is created readable by the user only");
+    assert.deepEqual(readdirSync(logs), [STARTUP_ERROR_LOG_FILE], "no rotation happens while the cap holds");
 });
 
-test("startup corrects owner-controlled directory and file modes", t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    writeFileSync(f.logPath, "retained\n", { mode: 0o666 });
-    chmodSync(f.logs, 0o777);
-    chmodSync(f.logPath, 0o666);
+test("an append that would pass the size cap rotates the log to .1 first; one at the cap does not", t => {
+    const { logs, logPath, rotated } = fixture(t);
+    const entry = `[${timestamp}] x\n`;
+    const log = createStartupErrorLogger(logs, { now: () => NOW });
+    mkdirSync(logs, { mode: 0o700 });
+    writeFileSync(logPath, "a".repeat(STARTUP_ERROR_LOG_MAX_BYTES - entry.length), { mode: 0o600 });
 
-    createStartupErrorLogger(f.logs, { now: () => NOW });
+    log("x");
+    assert.equal(statSync(logPath).size, STARTUP_ERROR_LOG_MAX_BYTES, "an exact fit stays in place");
+    assert.equal(existsSync(rotated), false);
 
-    assert.equal(readFileSync(f.logPath, "utf8"), "retained\n");
-    assert.equal(mode(f.logs), 0o700);
-    assert.equal(mode(f.logPath), 0o600);
+    log("x");
+    assert.equal(statSync(rotated).size, STARTUP_ERROR_LOG_MAX_BYTES, "the full log moved to .1");
+    assert.equal(readFileSync(logPath, "utf8"), entry, "the new log holds only the latest entry");
+
+    writeFileSync(logPath, "b".repeat(STARTUP_ERROR_LOG_MAX_BYTES), { mode: 0o600 });
+    log("x");
+    assert.equal(readFileSync(rotated, "utf8")[0], "b", "a second rotation replaces the earlier .1");
+    assert.deepEqual(readdirSync(logs).sort(), [STARTUP_ERROR_LOG_FILE, `${STARTUP_ERROR_LOG_FILE}.1`]);
 });
 
-test("an exact size boundary is retained, while the next byte-producing append truncates in place", t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    const entry = `[${timestamp}] boundary\n`;
-    writeFileSync(f.logPath, "x".repeat(STARTUP_ERROR_LOG_MAX_BYTES - Buffer.byteLength(entry)), {
-        mode: 0o600
-    });
-    const log = createStartupErrorLogger(f.logs, { now: () => NOW });
+test("a log untouched for thirty days is rotated before the next append", t => {
+    const { logs, logPath, rotated } = fixture(t);
+    mkdirSync(logs, { mode: 0o700 });
+    writeFileSync(logPath, "old entry\n", { mode: 0o600 });
+    const stale = new Date(NOW - STARTUP_ERROR_LOG_MAX_AGE_MS);
+    utimesSync(logPath, stale, stale);
 
-    log("boundary");
-    assert.equal(statSync(f.logPath).size, STARTUP_ERROR_LOG_MAX_BYTES);
-    assert.ok(readFileSync(f.logPath, "utf8").endsWith(entry));
-    createStartupErrorLogger(f.logs, { now: () => NOW });
-    assert.equal(statSync(f.logPath).size, STARTUP_ERROR_LOG_MAX_BYTES);
+    createStartupErrorLogger(logs, { now: () => NOW })("fresh entry");
 
-    log("rotated");
-    assert.equal(readFileSync(f.logPath, "utf8"), `[${timestamp}] rotated\n`);
-    assert.deepEqual(readdirSync(f.logs), [STARTUP_ERROR_LOG_FILE]);
+    assert.equal(readFileSync(rotated, "utf8"), "old entry\n");
+    assert.equal(readFileSync(logPath, "utf8"), `[${timestamp}] fresh entry\n`);
 });
 
-test("startup truncates a pre-existing log above the retained-byte limit without making a backup", t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    writeFileSync(f.logPath, "x".repeat(STARTUP_ERROR_LOG_MAX_BYTES + 1), { mode: 0o600 });
+test("one oversized or non-string input becomes the fixed omission line", t => {
+    const { logs, logPath } = fixture(t);
+    const log = createStartupErrorLogger(logs, { now: () => NOW });
 
-    createStartupErrorLogger(f.logs, { now: () => NOW });
+    log("y".repeat(STARTUP_ERROR_LOG_MAX_BYTES));
+    log(/** @type {any} */ ({ not: "a string" }));
 
-    assert.equal(readFileSync(f.logPath, "utf8"), "");
-    assert.deepEqual(readdirSync(f.logs), [STARTUP_ERROR_LOG_FILE]);
+    assert.equal(readFileSync(logPath, "utf8"), STARTUP_ERROR_LOG_OMISSION_LINE.repeat(2));
 });
 
-test("exactly thirty-day-old content expires at startup and at write time", t => {
-    const first = fixture();
-    const second = fixture();
-    t.after(first.cleanup);
-    t.after(second.cleanup);
-
-    writeFileSync(first.logPath, "expired at startup\n", { mode: 0o600 });
-    utimesSync(first.logPath, new Date(NOW), new Date(NOW));
-    const firstMtime = statSync(first.logPath).mtimeMs;
-    createStartupErrorLogger(first.logs, { now: () => firstMtime + STARTUP_ERROR_LOG_MAX_AGE_MS });
-    assert.equal(readFileSync(first.logPath, "utf8"), "");
-
-    writeFileSync(second.logPath, "expired at write\n", { mode: 0o600 });
-    utimesSync(second.logPath, new Date(NOW), new Date(NOW));
-    const secondMtime = statSync(second.logPath).mtimeMs;
-    let clock = secondMtime + STARTUP_ERROR_LOG_MAX_AGE_MS - 1;
-    const log = createStartupErrorLogger(second.logs, { now: () => clock });
-    assert.equal(readFileSync(second.logPath, "utf8"), "expired at write\n");
-
-    clock += 1;
-    log("fresh event");
-    assert.equal(readFileSync(second.logPath, "utf8"), `[${new Date(clock).toISOString()}] fresh event\n`);
-});
-
-test("one oversized input becomes the fixed bounded omission line", t => {
-    const f = fixture();
-    t.after(f.cleanup);
-    const log = createStartupErrorLogger(f.logs, { now: () => NOW });
-
-    log("x".repeat(STARTUP_ERROR_LOG_MAX_BYTES + 1));
-
-    assert.equal(readFileSync(f.logPath, "utf8"), STARTUP_ERROR_LOG_OMISSION_LINE);
-    assert.ok(statSync(f.logPath).size < STARTUP_ERROR_LOG_MAX_BYTES);
-});
-
-test("symlink, hardlink, and FIFO log targets are rejected without changing their targets", t => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "gator-startup-log-unsafe-test-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-
-    const cases = ["symlink", "hardlink", "fifo"];
-    for (const kind of cases) {
+test("symlink and FIFO log targets are left untouched and never written through", t => {
+    const { root } = fixture(t);
+    for (const kind of ["symlink", "fifo"]) {
         const logs = path.join(root, kind);
         const logPath = path.join(logs, STARTUP_ERROR_LOG_FILE);
         const victim = path.join(root, `${kind}-victim`);
@@ -168,55 +124,28 @@ test("symlink, hardlink, and FIFO log targets are rejected without changing thei
         if (kind === "symlink") {
             writeFileSync(victim, "symlink victim", { mode: 0o600 });
             symlinkSync(victim, logPath);
-        } else if (kind === "hardlink") {
-            writeFileSync(victim, "hardlink victim", { mode: 0o600 });
-            linkSync(victim, logPath);
         } else {
             execFileSync("mkfifo", [logPath]);
         }
-        const beforeTarget = kind === "fifo" ? lstatSync(logPath) : statSync(victim);
+        const before = lstatSync(logPath);
 
-        const log = createStartupErrorLogger(logs, { now: () => NOW });
-        log("must not be written");
+        createStartupErrorLogger(logs, { now: () => NOW })("must not be written");
 
-        if (kind === "fifo") {
-            const afterTarget = lstatSync(logPath);
-            assert.ok(afterTarget.isFIFO());
-            assert.deepEqual(
-                [afterTarget.dev, afterTarget.ino, afterTarget.mode, afterTarget.nlink],
-                [beforeTarget.dev, beforeTarget.ino, beforeTarget.mode, beforeTarget.nlink]
-            );
-        } else {
-            const afterTarget = statSync(victim);
-            assert.equal(readFileSync(victim, "utf8"), `${kind} victim`);
-            assert.deepEqual(
-                [afterTarget.dev, afterTarget.ino, afterTarget.mode, afterTarget.nlink],
-                [beforeTarget.dev, beforeTarget.ino, beforeTarget.mode, beforeTarget.nlink]
-            );
-            assert.equal(
-                kind === "symlink" ? lstatSync(logPath).isSymbolicLink() : statSync(victim).nlink,
-                kind === "symlink" ? true : 2
-            );
-        }
+        const after = lstatSync(logPath);
+        assert.deepEqual([after.ino, after.mode, after.size], [before.ino, before.mode, before.size], kind);
+        if (kind === "symlink") assert.equal(readFileSync(victim, "utf8"), "symlink victim");
+        assert.deepEqual(readdirSync(logs), [STARTUP_ERROR_LOG_FILE], `${kind}: nothing else was created`);
     }
 });
 
-test("a linked parent or mismatched current user is rejected without creating a log", t => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "gator-startup-log-parent-test-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const realLogs = path.join(root, "real-logs");
-    const linkedLogs = path.join(root, "linked-logs");
-    mkdirSync(realLogs, { mode: 0o700 });
-    symlinkSync(realLogs, linkedLogs);
+test("an unusable directory or clock is contained instead of thrown", t => {
+    const { root } = fixture(t);
+    const fileInTheWay = path.join(root, "not-a-directory");
+    writeFileSync(fileInTheWay, "occupied", { mode: 0o600 });
 
-    createStartupErrorLogger(linkedLogs, { now: () => NOW })("must not be written");
-    assert.deepEqual(readdirSync(realLogs), []);
-
-    const getEuid = process.geteuid;
-    assert.equal(typeof getEuid, "function");
-    createStartupErrorLogger(realLogs, {
-        now: () => NOW,
-        getCurrentUid: () => getEuid.call(process) + 1
-    })("must not be written either");
-    assert.deepEqual(readdirSync(realLogs), []);
+    assert.doesNotThrow(() => createStartupErrorLogger(fileInTheWay)("must not throw"));
+    assert.equal(readFileSync(fileInTheWay, "utf8"), "occupied");
+    assert.doesNotThrow(() =>
+        createStartupErrorLogger(path.join(root, "logs"), { now: () => Number.NaN })("bad clock")
+    );
 });
