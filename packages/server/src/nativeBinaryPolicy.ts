@@ -1,3 +1,14 @@
+/**
+ * Packaging-consistency check for the native payloads bundled under appResources.
+ *
+ * Before each daemon fork the shell confirms that every bundled executable it hands to the daemon
+ * is the one the manifest describes: a regular file, reached through no symbolic link under
+ * appResources, of the recorded size and with the recorded sha256. That catches a stale, truncated
+ * or mis-copied payload after packaging. It is not the integrity control: the outer code signature
+ * (`codesign` on the app bundle) seals the manifest together with every payload, and whoever can
+ * rewrite a payload under this user can rewrite the manifest too. Each payload is therefore read
+ * once per fork, opened with O_NOFOLLOW, and nothing re-checks inodes or timestamps around that read.
+ */
 import { createHash } from "crypto";
 import fs from "fs";
 import path from "path";
@@ -139,6 +150,10 @@ export class NativeBinaryIntegrityError extends Error {
     }
 }
 
+/**
+ * Read-only, without following links (Darwin's O_NOFOLLOW_ANY refuses a link in any path component),
+ * and O_NONBLOCK so that a non-regular file cannot stall the open.
+ */
 function boundedNoFollowReadFlags(): number {
     if (typeof fs.constants.O_NOFOLLOW !== "number" || typeof fs.constants.O_NONBLOCK !== "number") {
         throw new Error("bounded no-follow reads are unavailable");
@@ -150,115 +165,47 @@ function boundedNoFollowReadFlags(): number {
     );
 }
 
-function sameRegularFileSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
-    return (
-        right.isFile() &&
-        !right.isSymbolicLink() &&
-        left.nlink === BigInt(1) &&
-        right.nlink === BigInt(1) &&
-        right.dev === left.dev &&
-        right.ino === left.ino &&
-        right.size === left.size &&
-        right.mtimeNs === left.mtimeNs &&
-        right.ctimeNs === left.ctimeNs
-    );
-}
-
-function readExactManifestBytes(descriptor: number, size: number): Buffer {
-    const bytes = Buffer.alloc(size);
-    let offset = 0;
-    while (offset < size) {
-        const count = fs.readSync(descriptor, bytes, offset, size - offset, offset);
-        if (count <= 0) throw new Error("manifest ended before its captured size");
-        offset += count;
-    }
-    return bytes;
-}
-
-function readManifestSnapshot(manifestPath: string): Buffer {
-    let requestedBefore: fs.BigIntStats;
+/**
+ * Open a canonical path without following links, hand the descriptor to `read` and close it. The
+ * caller passes a realpath because ancestors of appResources may legitimately be links (/var on
+ * macOS), which O_NOFOLLOW_ANY would otherwise refuse.
+ */
+function withNoFollowDescriptor<T>(canonicalPath: string, read: (descriptor: number) => T): T {
+    const descriptor = fs.openSync(canonicalPath, boundedNoFollowReadFlags());
     try {
-        requestedBefore = fs.lstatSync(manifestPath, { bigint: true });
+        return read(descriptor);
+    } finally {
+        fs.closeSync(descriptor);
+    }
+}
+
+/** True when `relative` (a path.relative result) leaves the directory it was computed against. */
+function escapesRoot(relative: string): boolean {
+    return relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
+/** Read the manifest once per generation: a regular file (lstat follows no link) of at most MAX_MANIFEST_BYTES. */
+function readManifestBytes(manifestPath: string): Buffer {
+    let stats: fs.Stats;
+    try {
+        stats = fs.lstatSync(manifestPath);
     } catch {
         throw new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
     }
-    if (
-        !requestedBefore.isFile() ||
-        requestedBefore.isSymbolicLink() ||
-        requestedBefore.size > BigInt(MAX_MANIFEST_BYTES)
-    ) {
+    if (!stats.isFile() || stats.size > MAX_MANIFEST_BYTES) {
         throw new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest is not a bounded regular file");
     }
-
-    let descriptor: number | null = null;
-    let snapshot: Buffer | null = null;
-    let integrityFailure: NativeBinaryIntegrityError | null = null;
     try {
-        // Preserve compatible ancestor symlinks, then pin the canonical regular file. Darwin's
-        // O_NOFOLLOW_ANY also rejects a path-component substitution between realpath and open.
-        const canonicalPath = fs.realpathSync(manifestPath);
-        const canonicalBefore = fs.lstatSync(canonicalPath, { bigint: true });
-        if (!sameRegularFileSnapshot(requestedBefore, canonicalBefore)) {
-            throw new Error("manifest changed while resolving its canonical path");
-        }
-
-        descriptor = fs.openSync(canonicalPath, boundedNoFollowReadFlags());
-        const before = fs.fstatSync(descriptor, { bigint: true });
-        if (before.size > BigInt(MAX_MANIFEST_BYTES) || !sameRegularFileSnapshot(requestedBefore, before)) {
-            throw new Error("manifest changed while opening");
-        }
-
-        const size = Number(before.size);
-        const bytes = readExactManifestBytes(descriptor, size);
-        if (fs.readSync(descriptor, Buffer.alloc(1), 0, 1, size) !== 0) {
-            throw new Error("manifest grew while reading");
-        }
-        const between = fs.fstatSync(descriptor, { bigint: true });
-        if (!sameRegularFileSnapshot(before, between)) {
-            throw new Error("manifest metadata changed while reading");
-        }
-
-        // A second exact read protects filesystems whose timestamps are too coarse to expose a
-        // same-length rewrite. No bytes are decoded or parsed until both snapshots agree.
-        const confirmation = readExactManifestBytes(descriptor, size);
-        if (!confirmation.equals(bytes) || fs.readSync(descriptor, Buffer.alloc(1), 0, 1, size) !== 0) {
-            throw new Error("manifest bytes changed while reading");
-        }
-        const after = fs.fstatSync(descriptor, { bigint: true });
-        const requestedAfter = fs.lstatSync(manifestPath, { bigint: true });
-        const canonicalAfter = fs.lstatSync(canonicalPath, { bigint: true });
-        if (
-            !sameRegularFileSnapshot(before, after) ||
-            !sameRegularFileSnapshot(before, requestedAfter) ||
-            !sameRegularFileSnapshot(before, canonicalAfter)
-        ) {
-            throw new Error("manifest changed before snapshot completion");
-        }
-        snapshot = bytes;
-    } catch (error) {
-        integrityFailure =
-            error instanceof NativeBinaryIntegrityError
-                ? error
-                : new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
-    }
-    if (descriptor !== null) {
-        try {
-            fs.closeSync(descriptor);
-        } catch {
-            integrityFailure ??= new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
-        }
-    }
-    if (integrityFailure) throw integrityFailure;
-    if (snapshot === null) {
+        return withNoFollowDescriptor(fs.realpathSync(manifestPath), descriptor => fs.readFileSync(descriptor));
+    } catch {
         throw new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
     }
-    return snapshot;
 }
 
 function parseManifest(manifestPath: string): NativeBinaryManifest {
     let parsed: unknown;
     try {
-        parsed = JSON.parse(readManifestSnapshot(manifestPath).toString("utf8"));
+        parsed = JSON.parse(readManifestBytes(manifestPath).toString("utf8"));
     } catch (error) {
         if (error instanceof NativeBinaryIntegrityError) throw error;
         throw new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
@@ -294,127 +241,16 @@ function parseManifest(manifestPath: string): NativeBinaryManifest {
     return manifest;
 }
 
-function hashExactPayloadBytes(descriptor: number, size: number): string {
+/** One streaming pass: the sha256 of everything the descriptor yields, read in 1 MiB pieces. */
+function sha256OfDescriptor(descriptor: number): string {
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(1024 * 1024);
-    let offset = 0;
-    while (offset < size) {
-        const bytesRead = fs.readSync(descriptor, buffer, 0, Math.min(buffer.length, size - offset), offset);
-        if (bytesRead <= 0) throw new Error("payload ended before its captured size");
+    let bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+    while (bytesRead > 0) {
         hash.update(buffer.subarray(0, bytesRead));
-        offset += bytesRead;
-    }
-    if (fs.readSync(descriptor, Buffer.alloc(1), 0, 1, size) !== 0) {
-        throw new Error("payload grew while hashing");
+        bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
     }
     return hash.digest("hex");
-}
-
-function verifyPayloadDigestSnapshot(
-    requestedPath: string,
-    canonicalPath: string,
-    expectedSnapshot: fs.BigIntStats,
-    entry: Readonly<NativeBinaryEntry>
-): void {
-    let descriptor: number | null = null;
-    let integrityFailure: NativeBinaryIntegrityError | null = null;
-    try {
-        descriptor = fs.openSync(canonicalPath, boundedNoFollowReadFlags());
-        const before = fs.fstatSync(descriptor, { bigint: true });
-        if (!sameRegularFileSnapshot(expectedSnapshot, before)) {
-            throw new NativeBinaryIntegrityError("PAYLOAD_NOT_REGULAR", entry.path);
-        }
-        if (before.size !== BigInt(entry.size)) {
-            throw new NativeBinaryIntegrityError("PAYLOAD_SIZE_MISMATCH", entry.path);
-        }
-
-        const digest = hashExactPayloadBytes(descriptor, entry.size);
-        const between = fs.fstatSync(descriptor, { bigint: true });
-        if (!sameRegularFileSnapshot(before, between)) {
-            throw new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
-        }
-
-        // Repeat the exact positional digest pass so a same-length rewrite cannot hide behind a
-        // coarse filesystem timestamp. No verified entry is returned until both passes agree.
-        const confirmation = hashExactPayloadBytes(descriptor, entry.size);
-        const after = fs.fstatSync(descriptor, { bigint: true });
-        const requestedAfter = fs.lstatSync(requestedPath, { bigint: true });
-        const canonicalAfter = fs.lstatSync(canonicalPath, { bigint: true });
-        if (
-            !sameRegularFileSnapshot(before, after) ||
-            !sameRegularFileSnapshot(before, requestedAfter) ||
-            !sameRegularFileSnapshot(before, canonicalAfter) ||
-            digest !== confirmation ||
-            digest !== entry.sha256
-        ) {
-            throw new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
-        }
-    } catch (error) {
-        integrityFailure =
-            error instanceof NativeBinaryIntegrityError
-                ? error
-                : new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
-    }
-    if (descriptor !== null) {
-        try {
-            fs.closeSync(descriptor);
-        } catch {
-            integrityFailure ??= new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
-        }
-    }
-    if (integrityFailure) throw integrityFailure;
-}
-
-function copyNativeBinaryEntry(entry: Readonly<NativeBinaryEntry>): NativeBinaryEntry {
-    return {
-        ...entry,
-        ...(entry.architectures ? { architectures: [...entry.architectures] } : {}),
-        ...(entry.sourceSignature
-            ? {
-                  sourceSignature: {
-                      ...entry.sourceSignature,
-                      ...(Array.isArray(entry.sourceSignature.entitlements)
-                          ? { entitlements: [...entry.sourceSignature.entitlements] }
-                          : {})
-                  }
-              }
-            : {}),
-        ...(entry.packagingPolicy
-            ? {
-                  packagingPolicy: {
-                      ...entry.packagingPolicy,
-                      ...(Array.isArray(entry.packagingPolicy.allowedTransforms)
-                          ? { allowedTransforms: [...entry.packagingPolicy.allowedTransforms] }
-                          : {})
-                  }
-              }
-            : {}),
-        ...(entry.packagingTransform
-            ? {
-                  packagingTransform: {
-                      ...entry.packagingTransform,
-                      ...(entry.packagingTransform.signature
-                          ? {
-                                signature: {
-                                    ...entry.packagingTransform.signature,
-                                    ...(Array.isArray(entry.packagingTransform.signature.entitlements)
-                                        ? { entitlements: [...entry.packagingTransform.signature.entitlements] }
-                                        : {})
-                                }
-                            }
-                          : {}),
-                      ...(entry.packagingTransform.contentProof
-                          ? { contentProof: { ...entry.packagingTransform.contentProof } }
-                          : {}),
-                      ...(entry.packagingTransform.outerSignature
-                          ? { outerSignature: { ...entry.packagingTransform.outerSignature } }
-                          : {})
-                  }
-              }
-            : {}),
-        ...(entry.provenance ? { provenance: { ...entry.provenance } } : {}),
-        ...(entry.securityReview ? { securityReview: { ...entry.securityReview } } : {})
-    };
 }
 
 function verifyNativeBinaryFromGeneration(
@@ -424,7 +260,7 @@ function verifyNativeBinaryFromGeneration(
 ): NativeBinaryEntry {
     const absoluteBinary = path.resolve(binaryPath);
     const relative = path.relative(resourcesRoot, absoluteBinary);
-    if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    if (escapesRoot(relative)) {
         throw new NativeBinaryIntegrityError("PATH_OUTSIDE_RESOURCES", "payload escaped appResources");
     }
 
@@ -434,47 +270,50 @@ function verifyNativeBinaryFromGeneration(
         throw new NativeBinaryIntegrityError("PAYLOAD_UNDECLARED", manifestKey);
     }
 
-    let requestedBefore: fs.BigIntStats;
+    // One lstat: the payload exists, is a regular file (lstat follows no link) and has the recorded size.
+    let stats: fs.Stats;
     try {
-        requestedBefore = fs.lstatSync(absoluteBinary, { bigint: true });
+        stats = fs.lstatSync(absoluteBinary);
     } catch {
         throw new NativeBinaryIntegrityError("PAYLOAD_MISSING", manifestKey);
     }
-    if (!requestedBefore.isFile() || requestedBefore.isSymbolicLink()) {
+    if (!stats.isFile()) {
         throw new NativeBinaryIntegrityError("PAYLOAD_NOT_REGULAR", manifestKey);
     }
+    if (stats.size !== entry.size) {
+        throw new NativeBinaryIntegrityError("PAYLOAD_SIZE_MISMATCH", manifestKey);
+    }
 
+    // No path component under appResources may be a link: the payload has to resolve to exactly the
+    // manifest's place inside the real appResources directory. Ancestors above appResources may be
+    // links (/var on macOS), so both sides are compared through realpath.
     let realResourcesRoot: string;
     let realBinary: string;
-    let canonicalBefore: fs.BigIntStats;
     try {
         realResourcesRoot = fs.realpathSync(resourcesRoot);
         realBinary = fs.realpathSync(absoluteBinary);
-        canonicalBefore = fs.lstatSync(realBinary, { bigint: true });
     } catch {
         throw new NativeBinaryIntegrityError("PAYLOAD_MISSING", manifestKey);
     }
-    const realRelative = path.relative(realResourcesRoot, realBinary);
-    if (
-        realRelative === "" ||
-        realRelative === ".." ||
-        realRelative.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(realRelative)
-    ) {
+    if (escapesRoot(path.relative(realResourcesRoot, realBinary))) {
         throw new NativeBinaryIntegrityError("PATH_OUTSIDE_RESOURCES", "payload resolved outside appResources");
     }
     if (realBinary !== path.join(realResourcesRoot, relative)) {
         throw new NativeBinaryIntegrityError("PAYLOAD_NOT_REGULAR", `${manifestKey} contains a linked path component`);
     }
-    if (!sameRegularFileSnapshot(requestedBefore, canonicalBefore)) {
-        throw new NativeBinaryIntegrityError("PAYLOAD_NOT_REGULAR", manifestKey);
+
+    // One hash pass over the whole payload; a read failure fails closed like a wrong digest.
+    let digest: string;
+    try {
+        digest = withNoFollowDescriptor(realBinary, sha256OfDescriptor);
+    } catch {
+        throw new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", manifestKey);
     }
-    if (requestedBefore.size !== BigInt(entry.size)) {
-        throw new NativeBinaryIntegrityError("PAYLOAD_SIZE_MISMATCH", manifestKey);
+    if (digest !== entry.sha256) {
+        throw new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", manifestKey);
     }
-    verifyPayloadDigestSnapshot(absoluteBinary, realBinary, requestedBefore, entry);
-    // The generation's entry set remains private and cannot be changed through a returned value.
-    return copyNativeBinaryEntry(entry);
+    // The generation's entry set stays private: callers get their own copy.
+    return structuredClone(entry);
 }
 
 function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntry {
@@ -639,14 +478,14 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
 }
 
 /**
- * Pin one validated manifest entry set for a single caller-owned verification generation.
- * Payload bytes are still independently opened and hashed when each method is invoked.
+ * Read and validate the manifest once for one daemon fork. Each method then checks one payload
+ * against that fixed entry set: one lstat and one hash pass per call, nothing cached across calls.
  */
 export function createNativeBinaryVerificationGeneration(manifestPath: string): NativeBinaryVerificationGeneration {
     const resourcesRoot = path.dirname(path.resolve(manifestPath));
     const manifest = parseManifest(manifestPath);
     const entriesByPath: ReadonlyMap<string, Readonly<NativeBinaryEntry>> = new Map(
-        manifest.files.map(entry => [entry.path, Object.freeze(copyNativeBinaryEntry(entry))])
+        manifest.files.map(entry => [entry.path, entry])
     );
     const verifyFromGeneration = (binaryPath: string): NativeBinaryEntry =>
         verifyNativeBinaryFromGeneration(resourcesRoot, entriesByPath, binaryPath);
@@ -659,18 +498,19 @@ export function createNativeBinaryVerificationGeneration(manifestPath: string): 
 }
 
 /**
- * Verify one bundled executable against the manifest sealed into appResources.
- * This is intentionally synchronous: it runs only during shell startup and no
- * unverified child/helper path is handed to the backend while hashing is pending.
+ * Check one bundled executable against the manifest packaged next to it. This is intentionally
+ * synchronous: it runs only while the shell prepares a daemon fork, and no unchecked child or
+ * helper path is handed to the daemon while a payload is still being read.
  */
 export function verifyNativeBinary(manifestPath: string, binaryPath: string): NativeBinaryEntry {
     return createNativeBinaryVerificationGeneration(manifestPath).verifyNativeBinary(binaryPath);
 }
 
 /**
- * Apply the stricter execution policy for helpers injected into Apple applications. A matching
- * digest proves only that bytes match this bundle; it does not make an opaque historical binary
- * reviewable. Keep this separate from zrok/RCS, whose provenance policies and protocols differ.
+ * Apply the stricter admission policy for the helper injected into Messages. A matching digest
+ * proves only that the bytes are the ones this bundle was packaged with; the manifest entry must
+ * also carry the reviewed source provenance. Keep this separate from zrok/RCS, whose provenance
+ * policies and protocols differ.
  */
 export function verifyPrivateApiHelper(manifestPath: string, binaryPath: string): NativeBinaryEntry {
     return createNativeBinaryVerificationGeneration(manifestPath).verifyPrivateApiHelper(binaryPath);
