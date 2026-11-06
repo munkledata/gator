@@ -4901,11 +4901,12 @@ test("RCS background and completion failures log no temp guid, media payload, or
 });
 
 test("attachment upload Logger calls have a reviewed one-string-argument AST inventory", () => {
-    // The route and the two staging files it imports. Each file's count pins where its calls live.
+    // The route, the shared receiver and the two staging files. Each file's count pins where its calls live.
     const sources = [
         { path: new URL("../src/api/uploadStagingFs.ts", import.meta.url), expectedCalls: 0 },
         { path: new URL("../src/api/uploadStaging.ts", import.meta.url), expectedCalls: 4 },
-        { path: new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url), expectedCalls: 13 }
+        { path: new URL("../src/api/receiveMultipartUpload.ts", import.meta.url), expectedCalls: 7 },
+        { path: new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url), expectedCalls: 4 }
     ];
     const methods = new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
     const calls: Array<{ call: ts.CallExpression; sourceFile: ts.SourceFile }> = [];
@@ -4938,7 +4939,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
         );
     }
 
-    assert.equal(calls.length, 17, "audit every Logger call in the upload route and its staging files");
+    assert.equal(calls.length, 15, "audit every Logger call in the upload route and its staging files");
     for (const { call, sourceFile } of calls) {
         assert.equal(call.arguments.length, 1, `${call.getText(sourceFile)} must receive exactly one argument`);
         assert.doesNotMatch(
@@ -4954,19 +4955,17 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             "`upload staging cleanup incomplete; failed_count=${boundedUploadLogCount(failed)}; retry=pending`",
             "`upload staging check failed, so attachment sends may be refused; other services keep running; ${formatSafeErrorMetadata(error)}`",
             '"upload staging check passed; attachment sends resumed"',
-            "`attachment RCS preparation cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
-            "`attachment RCS preparation handoff failed; reservation=released; ${formatSafeErrorMetadata(error)}`",
-            "`attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`",
-            "`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`",
+            "`${subject} staging initialization failed; ${formatSafeErrorMetadata(error)}`",
+            "`${subject} upload slot release failed; ${formatSafeErrorMetadata(error)}`",
+            "`${subject} upload timed out`",
+            "`${subject} upload aborted by the client`",
+            "`${subject} staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
+            "`${subject} staging deferral failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
+            "`${subject} staging reservation release failed; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs upload refused; cause=${refusal}`",
             "`attachment rcs background send failed; retryable=${retryable}; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background completion failed; ${formatSafeErrorMetadata(error)}`",
-            '"could not refresh attachment staging handoff time"',
-            '"attachment upload timed out"',
-            '"attachment upload aborted by the client"',
-            "`attachment staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
-            "`attachment staging reservation release failed; ${formatSafeErrorMetadata(error)}`",
-            "`attachment staging deferral failed; folder=retained; ${formatSafeErrorMetadata(error)}`"
+            '"could not refresh attachment staging handoff time"'
         ],
         "each retained log has fixed context plus reviewed bounded metadata"
     );

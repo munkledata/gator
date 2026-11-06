@@ -1,11 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
-import { formatSafeErrorMetadata } from "../core/safeError";
 import {
     IdempotencyCacheError,
     IdempotencyOutcomeUnknownError,
@@ -24,71 +22,20 @@ import {
     type IMessageGroupPhotoSender,
     type IMessageGroupPhotoTargetReader
 } from "../private-api/IMessageGroupPhotoSender";
-import {
-    stagingSweepAgeMsForUploadTimeout,
-    stageUploadFile,
-    stagingUploadClientError,
-    UploadConcurrencyGate,
-    type UploadStagingReservation
-} from "./uploadStaging";
-import {
-    createSecureStagingDirectory,
-    prepareSecureStagingRoot,
-    readStagedUploadFile,
-    removeSecureStagingDirectory,
-    sweepOldStagingDirs,
-    touchStagingDirectory,
-    type SecureStagingDirectory,
-    type SecureStagingRoot,
-    type StagedUploadFile
-} from "./uploadStagingFs";
+import { stageUploadFile, type UploadConcurrencyGate } from "./uploadStaging";
+import { readStagedUploadFile } from "./uploadStagingFs";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
-import { createInternalErrorEnvelope, type AuthConfig } from "./execute";
+import type { AuthConfig } from "./execute";
 import {
     DecodingGroupIconImageValidator,
     GroupIconImageError,
     type GroupIconImageValidator
 } from "./groupIconImageValidator";
-import {
-    abortReason,
-    declaredUploadLength,
-    multipartClientError,
-    nextWithAbort,
-    safeUploadFilename,
-    trackMultipartClosingBoundary,
-    UploadFilenameError,
-    UploadFileSizeLimitError,
-    type UploadHttpResponse
-} from "./multipartUpload";
+import { safeUploadFilename, UploadFileSizeLimitError, type UploadHttpResponse } from "./multipartUpload";
+import { MultipartLimitError, receiveMultipartUpload } from "./receiveMultipartUpload";
 
-const DEFAULT_GROUP_ICON_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
-const MIN_GROUP_ICON_SWEEP_AGE_MS = 15 * 60 * 1000;
-const GROUP_ICON_SWEEP_SAFETY_MS = 5 * 60 * 1000;
 /** A group icon is one display image, not arbitrary media; 20 MiB leaves ample room for originals. */
 export const GROUP_ICON_MAX_BYTES = 20 * 1024 * 1024;
-
-class GroupIconUploadTimeoutError extends Error {
-    constructor(timeoutMs: number) {
-        super(`group icon upload timed out after ${timeoutMs}ms`);
-        this.name = "GroupIconUploadTimeoutError";
-    }
-}
-
-class GroupIconUploadAbortedError extends Error {
-    constructor() {
-        super("group icon upload was aborted by the client");
-        this.name = "GroupIconUploadAbortedError";
-    }
-}
-
-class GroupIconMultipartLimitError extends Error {
-    readonly code = "BBD_MULTIPART_LIMIT";
-
-    constructor(kind: "files" | "fields") {
-        super(`multipart upload exceeds the ${kind} limit`);
-        this.name = "GroupIconMultipartLimitError";
-    }
-}
 
 class GroupIconRoutingFieldError extends Error {
     constructor(
@@ -177,28 +124,11 @@ export interface GroupIconRoutesDeps {
  */
 export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesDeps): void {
     const uploadGate = deps.uploadGate;
-    const configuredTimeout = deps.uploadTimeoutMs ?? DEFAULT_GROUP_ICON_UPLOAD_TIMEOUT_MS;
-    const uploadTimeoutMs =
-        Number.isFinite(configuredTimeout) && configuredTimeout > 0
-            ? configuredTimeout
-            : DEFAULT_GROUP_ICON_UPLOAD_TIMEOUT_MS;
     const configuredMaxBytes = deps.groupIconMaxBytes ?? GROUP_ICON_MAX_BYTES;
     const groupIconMaxBytes =
         Number.isSafeInteger(configuredMaxBytes) && configuredMaxBytes > 0 ? configuredMaxBytes : GROUP_ICON_MAX_BYTES;
     const imageValidator =
         deps.imageValidator ?? new DecodingGroupIconImageValidator({ maxInputBytes: groupIconMaxBytes });
-    const stagingSweepAgeMs = Math.max(
-        MIN_GROUP_ICON_SWEEP_AGE_MS,
-        stagingSweepAgeMsForUploadTimeout(uploadTimeoutMs),
-        uploadTimeoutMs + GROUP_ICON_SWEEP_SAFETY_MS
-    );
-    const logSafely = (level: "warn" | "error", buildMessage: () => string): void => {
-        try {
-            deps.logger[level](buildMessage());
-        } catch {
-            // Diagnostics must never own the response or resource-release path.
-        }
-    };
     app.post(
         "/api/v1/chat/:guid/icon",
         {
@@ -258,238 +188,73 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
             }
         },
         async (request, reply) => {
-            if (!request.isMultipart()) {
-                return reply
-                    .header("Connection", "close")
-                    .status(400)
-                    .send(failure(400, ResponseMessage.BAD_REQUEST, { message: "expected multipart/form-data" }));
-            }
-
-            let stagingRoot: SecureStagingRoot;
-            try {
-                stagingRoot = await prepareSecureStagingRoot(deps.imessageStagingDir ?? os.tmpdir());
-            } catch (error) {
-                logSafely(
-                    "error",
-                    () =>
-                        `group-icon: staging failed; operation=prepare-root; outcome=unavailable; ${formatSafeErrorMetadata(error)}`
-                );
-                return reply
-                    .header("Connection", "close")
-                    .status(503)
-                    .send(
-                        failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
-                            type: "staging_check_failed",
-                            retryable: true,
-                            message: "upload staging directory is unavailable"
-                        })
-                    );
-            }
-            const stagingBase = stagingRoot.path;
-            let releaseUploadSlot: (() => Promise<void>) | null;
-            try {
-                releaseUploadSlot = await uploadGate.tryAcquire(stagingBase);
-            } catch (error) {
-                const clientError = stagingUploadClientError(error);
-                if (!clientError) throw error;
-                return reply.header("Connection", "close").status(clientError.statusCode).send(clientError.body);
-            }
-            if (!releaseUploadSlot) {
-                return reply
-                    .header("Connection", "close")
-                    .status(503)
-                    .send(
-                        failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
-                            type: "upload_busy",
-                            retryable: true,
-                            message: "too many uploads are already in progress"
-                        })
-                    );
-            }
-
-            const fields: Record<string, string> = {};
-            let tmpDir: string | undefined;
-            let stagedDirectory: SecureStagingDirectory | undefined;
-            let filePath: string | undefined;
-            let stagedFile: StagedUploadFile | undefined;
-            let fileName: string;
-            let truncated = false;
-            let fileParts = 0;
-            let fieldParts = 0;
-            let deferCleanup = false;
-            let stagingReservation: UploadStagingReservation | undefined;
-            const uploadAbort = new AbortController();
-            const onClientAbort = (): void => uploadAbort.abort(new GroupIconUploadAbortedError());
-            const onClientClose = (): void => {
-                if (!request.raw.complete) onClientAbort();
-            };
-            request.raw.once("aborted", onClientAbort);
-            request.raw.once("close", onClientClose);
-            const uploadTimer = setTimeout(
-                () => uploadAbort.abort(new GroupIconUploadTimeoutError(uploadTimeoutMs)),
-                uploadTimeoutMs
-            );
-            uploadTimer.unref();
-
-            let response: UploadHttpResponse | undefined;
-            try {
-                upload: {
-                    for (const prefix of ["gator-upload-", "gator-icon-"] as const) {
-                        await sweepOldStagingDirs(
-                            stagingBase,
-                            prefix,
-                            stagingSweepAgeMs,
-                            async cleanedPath => await uploadGate.noteStagingPathCleaned(cleanedPath)
-                        ).catch(() => {});
+            const chatGuid = (request.params as { guid: string }).guid;
+            return await receiveMultipartUpload({
+                request,
+                reply,
+                subject: "group icon",
+                prefix: "gator-icon-",
+                stagingDirectory: deps.imessageStagingDir,
+                uploadGate,
+                uploadTimeoutMs: deps.uploadTimeoutMs,
+                logger: deps.logger,
+                limits: { files: 1, fields: 1 },
+                stageFile: deps.stageFile,
+                onField(part, upload) {
+                    if (upload.fieldParts > 1) throw new MultipartLimitError("fields");
+                    if (part.valueTruncated) {
+                        throw new GroupIconRoutingFieldError(
+                            "multipart_field_too_large",
+                            "multipart field exceeds the maximum size"
+                        );
                     }
-                    if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
-                    stagingReservation = await uploadGate.reserveStaging(
-                        stagingBase,
-                        declaredUploadLength(request.headers["content-length"])
-                    );
-                    const activeReservation = stagingReservation;
-                    if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
-
-                    // Yield one part beyond each public count limit so the route can classify it and
-                    // close the connection instead of relying on the parser's unpipe behavior.
-                    request.raw.pause();
-                    const closingBoundary = trackMultipartClosingBoundary(request.raw, request.headers["content-type"]);
-                    const parts = request.parts({ limits: { files: 2, fields: 2 } });
-                    const stopParts = (): void => {
-                        request.raw.pause();
-                        try {
-                            const stopped = parts.return?.();
-                            if (stopped) void Promise.resolve(stopped).catch(() => {});
-                        } catch {
-                            // The client or multipart parser may already have torn the iterator down.
-                        }
-                    };
-                    uploadAbort.signal.addEventListener("abort", stopParts, { once: true });
-                    let partsCompleted = false;
-                    let pendingNext: ReturnType<typeof parts.next> | undefined;
-                    try {
-                        while (true) {
-                            const next = await (pendingNext ?? nextWithAbort(parts, uploadAbort.signal));
-                            pendingNext = undefined;
-                            if (next.done) break;
-                            const part = next.value;
-                            if (part.type === "file") {
-                                fileParts += 1;
-                                if (fileParts > 1) {
-                                    part.file.resume();
-                                    throw new GroupIconMultipartLimitError("files");
-                                }
-                                if (part.fieldname !== "icon") {
-                                    part.file.resume();
-                                    throw new GroupIconRoutingFieldError(
-                                        "invalid_group_photo_field",
-                                        "the uploaded file field must be named icon"
-                                    );
-                                }
-                                // basename() flattens a path-traversal filename before it hits the staging dir.
-                                fileName = safeUploadFilename(part.filename, "icon");
-                                if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
-                                stagedDirectory = await createSecureStagingDirectory(stagingRoot, "gator-icon-");
-                                tmpDir = stagedDirectory.path;
-                                filePath = path.join(tmpDir, fileName);
-                                const abortFile = (): void => {
-                                    part.file.destroy(abortReason(uploadAbort.signal));
-                                };
-                                uploadAbort.signal.addEventListener("abort", abortFile, { once: true });
-                                try {
-                                    // Keep the parser advancing while the file is staged. Busboy can
-                                    // report malformed EOF through the iterator while leaving the
-                                    // individual file stream open, so forward only that rejection to
-                                    // the writer. A normal next part remains ordered for this loop.
-                                    pendingNext = nextWithAbort(parts, uploadAbort.signal);
-                                    const parserFailure = pendingNext.then<never>(
-                                        nextPart => {
-                                            if (nextPart.done && part.file.destroyed && !part.file.readableEnded) {
-                                                throw new Error("Premature close while parsing multipart file");
-                                            }
-                                            return new Promise<never>(() => {});
-                                        },
-                                        error => {
-                                            throw error;
-                                        }
-                                    );
-                                    // Keep the independent parser step observed even when an injected
-                                    // writer does not consume this optional failure seam.
-                                    void parserFailure.catch(() => {});
-                                    stagedFile = await (deps.stageFile ?? stageUploadFile)(
-                                        part.file,
-                                        filePath,
-                                        activeReservation,
-                                        uploadAbort.signal,
-                                        groupIconMaxBytes,
-                                        parserFailure
-                                    );
-                                } finally {
-                                    uploadAbort.signal.removeEventListener("abort", abortFile);
-                                }
-                                // With throwFileSizeLimit:false, busboy flags an over-limit file instead of throwing.
-                                if (part.file.truncated) truncated = true;
-                            } else {
-                                fieldParts += 1;
-                                if (fieldParts > 1) throw new GroupIconMultipartLimitError("fields");
-                                if (part.valueTruncated) {
-                                    throw new GroupIconRoutingFieldError(
-                                        "multipart_field_too_large",
-                                        "multipart field exceeds the maximum size"
-                                    );
-                                }
-                                if (part.fieldname !== "tempGuid") {
-                                    throw new GroupIconRoutingFieldError(
-                                        "invalid_group_photo_field",
-                                        "group photo uploads accept only icon and tempGuid"
-                                    );
-                                }
-                                if (fields.tempGuid !== undefined) {
-                                    throw new GroupIconRoutingFieldError(
-                                        "duplicate_group_photo_field",
-                                        "tempGuid may only be provided once"
-                                    );
-                                }
-                                fields[part.fieldname] = String(part.value);
-                            }
-                        }
-                        closingBoundary.assertComplete();
-                        partsCompleted = true;
-                    } finally {
-                        if (!partsCompleted) stopParts();
-                        uploadAbort.signal.removeEventListener("abort", stopParts);
-                        closingBoundary.stop();
+                    if (part.fieldname !== "tempGuid") {
+                        throw new GroupIconRoutingFieldError(
+                            "invalid_group_photo_field",
+                            "group photo uploads accept only icon and tempGuid"
+                        );
                     }
-                    await activeReservation.finish();
-
-                    // The deadline covers receipt + staging, not the retained compatibility dispatch.
-                    clearTimeout(uploadTimer);
-                    request.raw.off("aborted", onClientAbort);
-                    request.raw.off("close", onClientClose);
-
-                    if (truncated) {
-                        response = {
+                    if (upload.fields.tempGuid !== undefined) {
+                        throw new GroupIconRoutingFieldError(
+                            "duplicate_group_photo_field",
+                            "tempGuid may only be provided once"
+                        );
+                    }
+                },
+                admit(part, upload) {
+                    if (upload.fileParts > 1) throw new MultipartLimitError("files");
+                    if (part.fieldname !== "icon") {
+                        throw new GroupIconRoutingFieldError(
+                            "invalid_group_photo_field",
+                            "the uploaded file field must be named icon"
+                        );
+                    }
+                    // basename() flattens a path-traversal filename before it hits the staging dir.
+                    return { fileName: safeUploadFilename(part.filename, "icon"), maxBytes: groupIconMaxBytes };
+                },
+                dispatch: async upload => {
+                    const [icon] = upload.files;
+                    if (icon?.truncated) {
+                        return {
                             statusCode: 400,
                             body: failure(400, ResponseMessage.BAD_REQUEST, {
                                 message: "image exceeds the maximum size"
                             })
                         };
-                        break upload;
                     }
-                    if (!filePath) {
-                        response = {
+                    if (!icon || !upload.directory) {
+                        return {
                             statusCode: 400,
                             body: failure(400, ResponseMessage.BAD_REQUEST, { message: "no file part in upload" })
                         };
-                        break upload;
                     }
-                    if (Object.keys(fields).join(",") !== "tempGuid") {
+                    if (Object.keys(upload.fields).join(",") !== "tempGuid") {
                         throw new GroupIconRoutingFieldError(
                             "imessage_retry_key_required",
                             "iMessage group photo upload requires a stable tempGuid"
                         );
                     }
-                    const tempGuid = fields.tempGuid;
+                    const tempGuid = upload.fields.tempGuid;
                     if (
                         tempGuid === undefined ||
                         tempGuid.length === 0 ||
@@ -504,190 +269,85 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                         );
                     }
 
-                    if (!stagedDirectory || !stagedFile) throw new Error("staged group icon is unavailable");
-                    const imageBytes = await readStagedUploadFile(filePath, groupIconMaxBytes);
+                    const imageBytes = await readStagedUploadFile(icon.filePath, groupIconMaxBytes);
                     const validated = await imageValidator.validate(imageBytes);
                     // Keep the compatibility path canonical: its extension agrees with the decoded
                     // bytes, not the untrusted multipart filename (e.g. JPEG bytes named `icon.svg`).
-                    const canonicalPath = path.join(tmpDir!, `group-icon.${validated.extension}`);
+                    let filePath = icon.filePath;
+                    const canonicalPath = path.join(upload.directory.path, `group-icon.${validated.extension}`);
                     if (canonicalPath !== filePath) {
                         await fs.rename(filePath, canonicalPath);
                         filePath = canonicalPath;
                     }
 
-                    const chatGuid = (request.params as { guid: string }).guid;
                     const fingerprint = idempotencyFingerprint("set-imessage-group-photo", {
                         operation: "set",
                         chatGuid,
                         type: validated.type,
-                        size: stagedFile.size,
-                        sha256: stagedFile.sha256 ?? createHash("sha256").update(imageBytes).digest("hex")
+                        size: icon.file.size,
+                        sha256: icon.file.sha256 ?? createHash("sha256").update(imageBytes).digest("hex")
                     });
-                    const dispatch = async (lease: IdempotencyLease): Promise<{ viaPrivateApi: true }> => {
+                    const dispatchOnce = async (lease: IdempotencyLease): Promise<{ viaPrivateApi: true }> => {
                         assertExistingIMessageGroupPhotoTarget(
                             deps.chatReader,
                             chatGuid,
                             deps.acceptsAnyGroupPrefix?.() === true
                         );
                         if (!deps.groupPhoto.isConnected()) throw new IMessageGroupPhotoUnavailableError();
-                        if (!stagedDirectory || !filePath) throw new Error("staged group icon is unavailable");
                         // The retention clock starts at the handoff, not at the write.
-                        await touchStagingDirectory(stagedDirectory, new Date());
+                        await upload.touch();
                         lease.retainSuccessFor(IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS);
                         try {
                             const result = await deps.groupPhoto.setGroupPhoto({ chatGuid, filePath });
                             if (result.guid !== chatGuid || result.operation !== "set") {
                                 throw new IMessageGroupPhotoOutcomeUnknownError();
                             }
-                            deferCleanup = true;
-                            await touchStagingDirectory(stagedDirectory, new Date()).catch(() => {});
+                            upload.keep();
+                            await upload.touch().catch(() => {});
                             return { viaPrivateApi: true as const };
                         } catch (error) {
                             if (error instanceof IMessageGroupPhotoOutcomeUnknownError) {
-                                deferCleanup = true;
+                                upload.keep();
                                 lease.retainRejection();
                             }
                             throw error;
                         }
                     };
-                    await deps.idempotency!.run(tempGuid, fingerprint, dispatch);
-                    response = {
+                    await deps.idempotency!.run(tempGuid, fingerprint, dispatchOnce);
+                    return {
                         statusCode: 200,
                         body: success({ updated: true, guid: chatGuid, operation: "set" as const })
                     };
-                }
-            } catch (e) {
-                const reason = uploadAbort.signal.aborted ? abortReason(uploadAbort.signal) : e;
-                if (reason instanceof GroupIconUploadTimeoutError) {
-                    logSafely("warn", () => "group-icon: upload ended; operation=receive; outcome=timed-out");
-                    response = {
-                        statusCode: 503,
-                        closeConnection: true,
-                        body: failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
-                            type: "upload_timeout",
-                            retryable: true,
-                            message: reason.message
-                        })
-                    };
-                } else if (reason instanceof GroupIconUploadAbortedError || request.raw.aborted) {
-                    logSafely("warn", () => "group-icon: upload ended; operation=receive; outcome=client-aborted");
-                    response = undefined;
-                } else if (reason instanceof UploadFileSizeLimitError) {
-                    response = {
-                        statusCode: 413,
-                        closeConnection: true,
-                        body: failure(413, ResponseMessage.PAYLOAD_TOO_LARGE, {
-                            type: "group_icon_too_large",
-                            retryable: false,
-                            message: `group icon exceeds the configured ${reason.maxBytes}-byte size limit`
-                        })
-                    };
-                } else if (reason instanceof UploadFilenameError) {
-                    response = {
-                        statusCode: 400,
-                        closeConnection: true,
-                        body: failure(400, ResponseMessage.BAD_REQUEST, {
-                            type: "invalid_filename",
-                            retryable: false,
-                            message: reason.message
-                        })
-                    };
-                } else if (reason instanceof GroupIconRoutingFieldError) {
-                    response = {
-                        statusCode: 400,
-                        closeConnection: true,
-                        body: failure(400, ResponseMessage.BAD_REQUEST, {
-                            type: reason.type,
-                            retryable: false,
-                            message: reason.message
-                        })
-                    };
-                } else if (reason instanceof IdempotencyCacheError) {
-                    response = {
-                        statusCode: reason.status,
-                        body: failure(
-                            reason.status,
-                            reason.status === 503
-                                ? ResponseMessage.SERVICE_UNAVAILABLE
-                                : reason.status === 409
-                                  ? ResponseMessage.CONFLICT
-                                  : ResponseMessage.BAD_REQUEST,
-                            { type: reason.type, retryable: reason.status === 503, message: reason.message }
-                        )
-                    };
-                } else if (reason instanceof IdempotencyOutcomeUnknownError) {
-                    response = groupPhotoClientError(new IMessageGroupPhotoOutcomeUnknownError());
-                } else {
-                    response =
-                        groupPhotoClientError(reason) ??
-                        imageValidationClientError(reason) ??
-                        stagingUploadClientError(reason) ??
-                        multipartClientError(reason);
-                    if (!response) {
-                        const envelope = createInternalErrorEnvelope(deps.logger, reason, {
-                            kind: "http-request"
-                        });
-                        response = {
-                            statusCode: 500,
+                },
+                clientError: reason => {
+                    if (reason instanceof UploadFileSizeLimitError) {
+                        return {
+                            statusCode: 413,
                             closeConnection: true,
-                            body: envelope
+                            body: failure(413, ResponseMessage.PAYLOAD_TOO_LARGE, {
+                                type: "group_icon_too_large",
+                                retryable: false,
+                                message: `group icon exceeds the configured ${reason.maxBytes}-byte size limit`
+                            })
                         };
                     }
-                }
-            } finally {
-                clearTimeout(uploadTimer);
-                request.raw.off("aborted", onClientAbort);
-                request.raw.off("close", onClientClose);
-                let stagingCleaned = !tmpDir;
-                if (tmpDir && stagedDirectory && !deferCleanup) {
-                    try {
-                        await removeSecureStagingDirectory(stagingRoot, stagedDirectory);
-                        stagingCleaned = true;
-                    } catch (error) {
-                        // The folder is left for the age-based sweep, and its bytes are released below.
-                        logSafely(
-                            "warn",
-                            () =>
-                                `group-icon: cleanup failed; operation=remove-staging; outcome=retained; ${formatSafeErrorMetadata(error)}`
-                        );
+                    if (reason instanceof GroupIconRoutingFieldError) {
+                        return {
+                            statusCode: 400,
+                            closeConnection: true,
+                            body: failure(400, ResponseMessage.BAD_REQUEST, {
+                                type: reason.type,
+                                retryable: false,
+                                message: reason.message
+                            })
+                        };
                     }
-                }
-                if (stagingReservation) {
-                    if (stagingCleaned || !deferCleanup) {
-                        await stagingReservation
-                            .release()
-                            .catch(error =>
-                                logSafely(
-                                    "warn",
-                                    () =>
-                                        `group-icon: cleanup failed; operation=release-reservation; outcome=unknown; ${formatSafeErrorMetadata(error)}`
-                                )
-                            );
-                    } else if (tmpDir) {
-                        await uploadGate
-                            .deferReservationUntilCleanup(tmpDir, stagingReservation)
-                            .catch(error =>
-                                logSafely(
-                                    "warn",
-                                    () =>
-                                        `group-icon: cleanup failed; operation=defer-reservation; outcome=retained; ${formatSafeErrorMetadata(error)}`
-                                )
-                            );
+                    if (reason instanceof IdempotencyOutcomeUnknownError) {
+                        return groupPhotoClientError(new IMessageGroupPhotoOutcomeUnknownError());
                     }
+                    return groupPhotoClientError(reason) ?? imageValidationClientError(reason);
                 }
-                await releaseUploadSlot().catch(error =>
-                    logSafely(
-                        "warn",
-                        () =>
-                            `group-icon: cleanup failed; operation=release-slot; outcome=unknown; ${formatSafeErrorMetadata(error)}`
-                    )
-                );
-            }
-
-            // Cleanup and slot release must be observable before the caller can retry.
-            if (!response) return reply;
-            if (response.closeConnection || !request.raw.complete) reply.header("Connection", "close");
-            return reply.status(response.statusCode).send(response.body);
+            });
         }
     );
 }

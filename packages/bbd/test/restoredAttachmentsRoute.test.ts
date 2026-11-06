@@ -169,7 +169,7 @@ test("multi-file upload sends several typed files as one message and keeps them 
             assert.match(path.basename(path.dirname(filePath)), /^gator-upload-/);
             assert.equal(fs.existsSync(filePath), true, "kept until the sweeper removes it");
         }
-        assert.equal(stagedFolders(stagingDir).length, 2, "one owner-only folder per file");
+        assert.equal(stagedFolders(stagingDir).length, 1, "one owner-only folder per upload");
 
         // Same tempGuid and bytes replays the acknowledgement without a second send.
         const replay = await app.inject({

@@ -513,8 +513,7 @@ test("SET group icon staging-root failure logs safe metadata without retaining i
         assertReviewedGroupIconLogs(capture, [
             {
                 level: "error",
-                message:
-                    "group-icon: staging failed; operation=prepare-root; outcome=unavailable; code=EEXIST errno=-17"
+                message: "group icon staging initialization failed; code=EEXIST errno=-17"
             }
         ]);
     } finally {
@@ -822,12 +821,11 @@ test("SET group icon contains deferred-reservation and slot release failures wit
         assertReviewedGroupIconLogs(capture, [
             {
                 level: "warn",
-                message:
-                    "group-icon: cleanup failed; operation=defer-reservation; outcome=retained; code=ENOSPC errno=5"
+                message: "group icon staging deferral failed; folder=retained; code=ENOSPC errno=5"
             },
             {
                 level: "warn",
-                message: "group-icon: cleanup failed; operation=release-slot; outcome=unknown; code=EIO errno=5"
+                message: "group icon upload slot release failed; code=EIO errno=5"
             }
         ]);
     } finally {
@@ -1671,7 +1669,7 @@ async function stalledIconUploadTimesOut(uploadTimeoutMs: number): Promise<boole
         assertReviewedGroupIconLogs(capture, [
             {
                 level: "warn",
-                message: "group-icon: upload ended; operation=receive; outcome=timed-out"
+                message: "group icon upload timed out"
             }
         ]);
         return true;
@@ -1739,7 +1737,7 @@ test("SET group icon: a client abort removes the partial file and does not leak 
         assertReviewedGroupIconLogs(capture, [
             {
                 level: "warn",
-                message: "group-icon: upload ended; operation=receive; outcome=client-aborted"
+                message: "group icon upload aborted by the client"
             }
         ]);
     } finally {
