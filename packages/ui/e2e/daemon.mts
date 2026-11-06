@@ -90,6 +90,12 @@ const attachmentFixture = process.env.GATOR_E2E_SETUP_DAEMON === "1"
     ? undefined : await startAttachmentSecurityFixture();
 const cloudflareDdnsFetch: DdnsFetch = async (url, init) => {
     let body: unknown;
+    if (url === "https://1.1.1.1/cdn-cgi/trace") {
+        return new Response("fl=1\nip=8.8.4.4\nts=1\n", {
+            status: 200,
+            headers: { "content-type": "text/plain" }
+        }) as Awaited<ReturnType<DdnsFetch>>;
+    }
     if (url === "https://api.ipify.org?format=json") {
         body = { ip: "8.8.4.4" };
     } else if (url.includes("/zones?name=")) {

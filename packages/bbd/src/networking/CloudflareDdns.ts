@@ -25,6 +25,11 @@ import {
  * or configured proxy mode changed. `fetch` is injected so the API + IP lookup are
  * unit-testable.
  *
+ * The public IP comes from Cloudflare's own trace endpoint first and from ipify only as a
+ * fallback. A new address reaches DNS only after two consecutive syncs saw the same address,
+ * so one wrong or stale answer from an IP echo never rewrites the record: the first sighting
+ * comes back as a pending result and the next sync applies it if the answer repeats.
+ *
  * Default is DNS-only (grey-cloud, `proxied: false`): the record exposes the real IP so
  * clients can reach the server directly on its port — Cloudflare's HTTP proxy can't
  * forward the arbitrary port a Gator server listens on.
@@ -164,6 +169,8 @@ export interface CloudflareDdnsSettings {
 export interface DdnsSyncResult {
     ok: boolean;
     changed: boolean;
+    /** Set when a new address was seen for the first time; the next sync must repeat it before DNS changes. */
+    pending?: boolean;
     ip?: string;
     previous?: string;
     record?: string;
@@ -188,6 +195,7 @@ interface DdnsSettledHealthOutcome {
     revision: number;
     configFingerprint: string;
     ok: boolean;
+    pending: boolean;
 }
 
 interface DdnsGeneration {
@@ -204,6 +212,10 @@ interface DdnsGeneration {
 type DdnsLifecyclePhase = "new" | "running" | "stopping" | "stopped";
 
 const CF_API = "https://api.cloudflare.com/client/v4";
+/** Cloudflare's own echo of the caller's address: the same operator that holds the record. */
+const TRACE_LOOKUP_URL = "https://1.1.1.1/cdn-cgi/trace";
+/** Third-party echo, consulted only when the trace endpoint gives no usable answer. */
+const IPIFY_LOOKUP_URL = "https://api.ipify.org?format=json";
 
 
 function canonicalDnsName(value: string): string {
@@ -304,6 +316,8 @@ export class CloudflareDdns {
     #nextGenerationId = 1;
     #generation: DdnsGeneration = newDdnsGeneration(0);
     #stopInFlight: Promise<void> | null = null;
+    /** The address the previous sync resolved; a change is applied only when a sync sees it twice in a row. */
+    #lastSeenPublicIp: string | null = null;
 
     constructor(
         getSettings: () => CloudflareDdnsSettings,
@@ -323,7 +337,7 @@ export class CloudflareDdns {
         this.#shutdownTimeoutMs = boundedShutdownTimeout(opts.shutdownTimeoutMs);
     }
 
-    /** Best-effort WAN IP: ipify first, Cloudflare's trace as a fallback. */
+    /** Best-effort WAN IP: Cloudflare's trace endpoint first, ipify as a fallback. */
     getPublicIp(): Promise<string> {
         const generation = this.#admittedGeneration();
         if (!generation) {
@@ -339,34 +353,28 @@ export class CloudflareDdns {
 
     async #getPublicIp(signal?: AbortSignal): Promise<string> {
         try {
-            const { response, text } = await this.#request(
-                "ipify_lookup",
-                "https://api.ipify.org?format=json",
-                {},
-                signal
-            );
+            const { response, text } = await this.#request("trace_lookup", TRACE_LOOKUP_URL, {}, signal);
             if (response.ok) {
-                const data: unknown = JSON.parse(text);
-                const candidate = isRecord(data) ? ownValue(data, "ip") : undefined;
-                const ip = typeof candidate === "string" ? candidate.trim() : "";
+                const ip = text.match(/^ip=(.+)$/m)?.[1]?.trim() ?? "";
                 if (isIP(ip) === 4 && isPublicIpAddress(ip)) return ip;
             }
         } catch {
             if (signal?.aborted) throw ddnsError("public_ip_lookup", "CANCELLED");
-            /* fall through to the trace endpoint */
+            /* fall through to ipify */
         }
         if (signal?.aborted) throw ddnsError("public_ip_lookup", "CANCELLED");
-        const { response, text: txt } = await this.#request(
-            "trace_lookup",
-            "https://1.1.1.1/cdn-cgi/trace",
-            {},
-            signal
-        );
+        const { response, text } = await this.#request("ipify_lookup", IPIFY_LOOKUP_URL, {}, signal);
         if (!response.ok) {
-            throw ddnsError("trace_lookup", "HTTP_ERROR", response.status);
+            throw ddnsError("ipify_lookup", "HTTP_ERROR", response.status);
         }
-        const m = txt.match(/^ip=(.+)$/m);
-        const ip = m?.[1]?.trim() ?? "";
+        let data: unknown;
+        try {
+            data = JSON.parse(text);
+        } catch {
+            throw ddnsError("public_ip_lookup", "INVALID_RESPONSE");
+        }
+        const candidate = isRecord(data) ? ownValue(data, "ip") : undefined;
+        const ip = typeof candidate === "string" ? candidate.trim() : "";
         if (isIP(ip) === 4 && isPublicIpAddress(ip)) return ip;
         throw ddnsError("public_ip_lookup", "INVALID_RESPONSE");
     }
@@ -385,7 +393,13 @@ export class CloudflareDdns {
         return this.#trackOperation(generation, async () => {
             if (!this.#generationAcceptsWork(generation)) return this.#unavailableSyncResult();
             const result = await this.#enqueueSync(generation, snapshot);
-            this.#recordSettledHealthOutcome(generation, revision, snapshot.fingerprint, result.ok);
+            this.#recordSettledHealthOutcome(
+                generation,
+                revision,
+                snapshot.fingerprint,
+                result.ok,
+                result.pending === true
+            );
             return result;
         });
     }
@@ -441,7 +455,15 @@ export class CloudflareDdns {
             if (!s.apiToken || !s.record) {
                 return { ok: false, changed: false, message: "Cloudflare DDNS needs an API token and a record name" };
             }
-            const ip = await this.#getPublicIp(signal);
+            let ip: string;
+            try {
+                ip = await this.#getPublicIp(signal);
+            } catch (error) {
+                this.#lastSeenPublicIp = null;
+                throw error;
+            }
+            const confirmed = this.#lastSeenPublicIp === ip;
+            this.#lastSeenPublicIp = ip;
             this.#assertSyncCurrent(generation, snapshot.identity);
             const zone = snapshot.identity.zone;
             const zoneId = await this.#zoneId(zone, s.apiToken, signal);
@@ -453,6 +475,16 @@ export class CloudflareDdns {
                 return { ok: true, changed: false, ip, record: s.record, message: `${s.record} already points at ${ip}` };
             }
             const proxyOnlyUpdate = rec !== null && rec.content === ip && rec.proxied !== s.proxied;
+            if (!proxyOnlyUpdate && !confirmed) {
+                return {
+                    ok: true,
+                    changed: false,
+                    pending: true,
+                    ip,
+                    record: s.record,
+                    message: `${s.record} will point at ${ip} once the next sync confirms the address`
+                };
+            }
             const previous: string | undefined = rec?.content;
             this.#assertSyncCurrent(generation, snapshot.identity);
             await this.#upsert(
@@ -534,6 +566,9 @@ export class CloudflareDdns {
                 if (!this.#isRunningGeneration(generation)) return;
                 if (!r.ok) this.#logger?.warn("cloudflare ddns sync failed; details=omitted");
                 else if (r.changed) this.#logger?.info("cloudflare ddns sync completed; outcome=changed");
+                else if (r.pending) {
+                    this.#logger?.info("cloudflare ddns sync completed; outcome=pending-confirmation");
+                }
             } else {
                 this.#invalidateSettledHealthOutcome(generation);
             }
@@ -656,6 +691,9 @@ export class CloudflareDdns {
                 "required"
             );
         }
+        if (outcome.pending) {
+            return healthyDdnsHealth("Cloudflare DDNS is confirming a new public address", "required");
+        }
         return healthyDdnsHealth("Cloudflare DDNS is synchronized", "required");
     }
 
@@ -690,7 +728,8 @@ export class CloudflareDdns {
         generation: DdnsGeneration,
         revision: number,
         configFingerprint: string,
-        ok: boolean
+        ok: boolean,
+        pending: boolean
     ): void {
         if (!this.#generationAcceptsWork(generation)) return;
         const current = generation.lastSettledHealthOutcome;
@@ -698,7 +737,8 @@ export class CloudflareDdns {
         generation.lastSettledHealthOutcome = {
             revision,
             configFingerprint,
-            ok
+            ok,
+            pending
         };
     }
 

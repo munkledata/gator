@@ -116,6 +116,16 @@ function ipifyResponse(ip = "8.8.8.8") {
     };
 }
 
+function traceResponse(ip = "8.8.8.8") {
+    const body = `fl=1\nip=${ip}\nts=1\n`;
+    return {
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        text: async () => body
+    };
+}
+
 const DDNS_PRIVATE_CANARIES = {
     domain: "token-password-private.ddns.example.test",
     zone: "PRIVATE_DDNS_ZONE.example.test",
@@ -201,7 +211,7 @@ function jsonResponse(body: unknown, status = 200) {
     };
 }
 
-/** A fake Cloudflare + ipify endpoint. `recordContent: null` => the record doesn't exist yet. */
+/** A fake Cloudflare API, trace, and ipify endpoint. `recordContent: null` => the record doesn't exist yet. */
 function fakeCf(opts: {
     publicIp: string;
     recordContent: string | null;
@@ -218,6 +228,7 @@ function fakeCf(opts: {
     const fetch: DdnsFetch = async (url, init = { redirect: "manual" }) => {
         const method = init.method ?? "GET";
         calls.push({ method, url, body: init.body ? JSON.parse(init.body) : undefined });
+        if (url.includes("cdn-cgi/trace")) return res(200, `fl=1\nip=${opts.publicIp}\nts=1\n`);
         if (url.includes("ipify")) return res(200, { ip: opts.publicIp });
         if (url.includes("/zones?name="))
             return res(200, { success: true, result: [{ id: "zone1", name: "example.com" }] });
@@ -247,11 +258,27 @@ function fakeCf(opts: {
     return { fetch, calls };
 }
 
-test("syncOnce updates the A record when the IP changed", async () => {
+test("syncOnce updates the A record once two consecutive syncs agree on the new IP", async () => {
     const { fetch, calls } = fakeCf({ publicIp: "8.8.8.8", recordContent: "9.9.9.9" });
-    const r = await new CloudflareDdns(settings, { fetch }).syncOnce();
+    const ddns = new CloudflareDdns(settings, { fetch });
+    const first = await ddns.syncOnce();
+    assert.deepEqual(first, {
+        ok: true,
+        changed: false,
+        pending: true,
+        ip: "8.8.8.8",
+        record: "bb.example.com",
+        message: "bb.example.com will point at 8.8.8.8 once the next sync confirms the address"
+    });
+    assert.equal(
+        calls.some(c => c.method === "PUT" || c.method === "POST"),
+        false,
+        "the first sighting of a new address writes nothing"
+    );
+    const r = await ddns.syncOnce();
     assert.equal(r.ok, true);
     assert.equal(r.changed, true);
+    assert.equal(r.pending, undefined);
     assert.equal(r.ip, "8.8.8.8");
     assert.equal(r.previous, "9.9.9.9");
     const put = calls.find(c => c.method === "PUT");
@@ -267,14 +294,16 @@ test("syncOnce does not mutate when the existing IP and proxy mode both match", 
         recordContent: "8.8.8.8",
         recordProxied: false
     });
-    const r = await new CloudflareDdns(() => settings({ proxied: false }), { fetch }).syncOnce();
-    assert.deepEqual(r, {
+    const ddns = new CloudflareDdns(() => settings({ proxied: false }), { fetch });
+    const expected = {
         ok: true,
         changed: false,
         ip: "8.8.8.8",
         record: "bb.example.com",
         message: "bb.example.com already points at 8.8.8.8"
-    });
+    };
+    assert.deepEqual(await ddns.syncOnce(), expected, "the first sync after start-up is not a pending sighting");
+    assert.deepEqual(await ddns.syncOnce(), expected, "a confirmed address that already matches changes nothing");
     assert.equal(
         calls.some(c => c.method === "PUT" || c.method === "POST"),
         false
@@ -343,7 +372,9 @@ test("syncOnce rejects missing or malformed provider proxy mode before mutation"
 
 test("syncOnce creates the record when it doesn't exist yet", async () => {
     const { fetch, calls } = fakeCf({ publicIp: "8.8.8.8", recordContent: null });
-    const r = await new CloudflareDdns(settings, { fetch }).syncOnce();
+    const ddns = new CloudflareDdns(settings, { fetch });
+    assert.equal((await ddns.syncOnce()).pending, true, "a missing record also waits for the address to repeat");
+    const r = await ddns.syncOnce();
     assert.equal(r.changed, true);
     const post = calls.find(c => c.method === "POST");
     assert.ok(post, "expected a POST to create the record");
@@ -369,9 +400,11 @@ test("legacy enabled alias stays dashboard-only and the next manual sync rereads
     configInput = { cloudflareDdnsEnabled: true, cloudflare_ddns_enabled: undefined };
 
     const second = await service.syncOnce();
-    assert.equal(second.changed, true);
+    assert.equal(second.pending, true, "the next admitted sync rereads canonical enablement and sees the address");
+    const third = await service.syncOnce();
+    assert.equal(third.changed, true);
     const posts = calls.filter(call => call.method === "POST");
-    assert.equal(posts.length, 1, "the next admitted sync rereads canonical enablement");
+    assert.equal(posts.length, 1, "the confirming sync writes exactly once");
     assert.equal(posts[0]?.body.name, "bb.example.com");
 });
 
@@ -405,9 +438,11 @@ test("legacy record alias stays dashboard-only and the next manual sync rereads 
     assert.equal(Object.hasOwn(canonical, "cloudflare_ddns_record"), false, "the alias tombstone becomes absence");
 
     const second = await service.syncOnce();
-    assert.equal(second.changed, true);
+    assert.equal(second.pending, true, "the next admitted sync sees the address but waits for it to repeat");
+    const third = await service.syncOnce();
+    assert.equal(third.changed, true);
     const mutations = calls.filter(call => call.method === "PUT" || call.method === "POST");
-    assert.equal(mutations.length, 1, "the next admitted sync performs exactly one fake DNS mutation");
+    assert.equal(mutations.length, 1, "the confirming sync performs exactly one fake DNS mutation");
     assert.equal(mutations[0]?.method, "POST");
     assert.equal(mutations[0]?.body.name, canonicalRecord, "the mutation uses only the canonical record");
 });
@@ -441,12 +476,21 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
     assert.equal(aliasOnly.cloudflareDdnsZone, "", "alias-only input keeps the canonical zone empty");
     assert.equal(aliasOnly.cloudflare_ddns_zone, legacyZone, "the dashboard alias remains independently visible");
 
+    const sighting = await service.syncOnce();
+    assert.equal(sighting.pending, true, "the first explicit sync only records the address");
     const first = await service.syncOnce();
     assert.equal(first.changed, true);
     let zoneLookups = calls.filter(call => call.url.includes("/zones?name="));
-    assert.equal(zoneLookups.length, 1, "the first explicit sync reaches only the injected fake boundary");
-    assert.ok(zoneLookups[0]?.url.includes("/zones?name=example.com"), "runtime derives the canonical empty zone");
-    assert.equal(zoneLookups[0]?.url.includes(legacyZone), false, "the persisted alias never becomes authoritative");
+    assert.equal(zoneLookups.length, 2, "both explicit syncs reach only the injected fake boundary");
+    assert.ok(
+        zoneLookups.every(lookup => lookup.url.includes("/zones?name=example.com")),
+        "runtime derives the canonical empty zone"
+    );
+    assert.equal(
+        zoneLookups.some(lookup => lookup.url.includes(legacyZone)),
+        false,
+        "the persisted alias never becomes authoritative"
+    );
 
     const originalSetTimeout = globalThis.setTimeout;
     const originalClearTimeout = globalThis.clearTimeout;
@@ -493,13 +537,13 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
         const second = await service.syncOnce();
         assert.equal(second.changed, true);
         zoneLookups = calls.filter(call => call.url.includes("/zones?name="));
-        assert.equal(zoneLookups.length, 2, "only the next explicit sync samples the new canonical zone");
+        assert.equal(zoneLookups.length, 3, "only the next explicit sync samples the new canonical zone");
         assert.ok(
-            zoneLookups[1]?.url.includes("/zones?name=canonical-zone.example.test"),
+            zoneLookups[2]?.url.includes("/zones?name=canonical-zone.example.test"),
             "runtime applies its established trim, trailing-dot, and case normalization on use"
         );
         assert.equal(
-            JSON.stringify({ first, second, calls }).includes(legacyZone),
+            JSON.stringify({ sighting, first, second, calls }).includes(legacyZone),
             false,
             "the alias never reaches output"
         );
@@ -521,6 +565,7 @@ test("legacy proxied alias stays dashboard-only and the next manual sync rereads
         { fetch }
     );
 
+    assert.equal((await service.syncOnce()).pending, true, "the first sync only records the address");
     const first = await service.syncOnce();
     assert.equal(first.changed, true);
     const firstPost = calls.find(call => call.method === "POST");
@@ -560,43 +605,58 @@ test("syncOnce safely classifies a Cloudflare API error without throwing", async
         json: async () => ({ success: false, errors: [{ message: "Invalid API token" }] }),
         text: async () => ""
     });
-    // getPublicIp needs to succeed first; route ipify ok, zones 403.
-    const f: DdnsFetch = async (url, init) =>
-        url.includes("ipify")
-            ? {
-                  ok: true,
-                  status: 200,
-                  json: async () => ({ ip: "8.8.8.8" }),
-                  text: async () => JSON.stringify({ ip: "8.8.8.8" })
-              }
-            : fetch(url, init);
+    // getPublicIp needs to succeed first; route the trace lookup ok, zones 403.
+    const f: DdnsFetch = async (url, init) => (url.includes("cdn-cgi/trace") ? traceResponse() : fetch(url, init));
     const r = await new CloudflareDdns(settings, { fetch: f }).syncOnce();
     assert.equal(r.ok, false);
     assert.equal(r.message, "Cloudflare DDNS request failed; operation=zone_lookup; status=403; code=HTTP_ERROR");
     assert.ok(!r.message.includes("Invalid API token"));
 });
 
-test("getPublicIp falls back to the trace endpoint when ipify fails", async () => {
+test("getPublicIp prefers the Cloudflare trace endpoint when both sources answer", async () => {
+    const requested: string[] = [];
     const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
-        return { ok: true, status: 200, json: async () => ({}), text: async () => "fl=1\nip=1.0.0.1\nts=1\n" };
+        requested.push(url);
+        if (url.includes("cdn-cgi/trace")) return traceResponse("1.0.0.1");
+        return ipifyResponse("8.8.4.4");
     };
     const ip = await new CloudflareDdns(settings, { fetch }).getPublicIp();
-    assert.equal(ip, "1.0.0.1");
+    assert.equal(ip, "1.0.0.1", "the trace answer wins");
+    assert.deepEqual(requested, ["https://1.1.1.1/cdn-cgi/trace"], "ipify is not consulted when the trace answers");
 });
 
-test("getPublicIp ignores a private ipify answer and accepts a globally public trace answer", async () => {
-    const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return ipifyResponse("192.168.1.50");
-        return {
-            ok: true,
-            status: 200,
-            json: async () => ({}),
-            text: async () => "fl=1\nip=8.8.4.4\nts=1\n"
+test("getPublicIp falls back to ipify when the trace endpoint fails", async () => {
+    const traceFailures: Array<{ label: string; respond: () => Promise<Awaited<ReturnType<DdnsFetch>>> }> = [
+        {
+            label: "HTTP error",
+            respond: async () => ({ ok: false, status: 500, json: async () => ({}), text: async () => "" })
+        },
+        {
+            label: "transport error",
+            respond: async () => {
+                throw new Error(OUTBOUND_BODY_CANARY);
+            }
+        },
+        {
+            label: "body without an ip line",
+            respond: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => "fl=1\nts=1\n" })
+        },
+        { label: "private address", respond: async () => traceResponse("192.168.1.50") }
+    ];
+    for (const failure of traceFailures) {
+        const requested: string[] = [];
+        const fetch: DdnsFetch = async url => {
+            requested.push(url);
+            if (url.includes("cdn-cgi/trace")) return await failure.respond();
+            return ipifyResponse("8.8.4.4");
         };
-    };
-
-    assert.equal(await new CloudflareDdns(settings, { fetch }).getPublicIp(), "8.8.4.4");
+        assert.equal(await new CloudflareDdns(settings, { fetch }).getPublicIp(), "8.8.4.4", failure.label);
+        assert.deepEqual(
+            requested,
+            ["https://1.1.1.1/cdn-cgi/trace", "https://api.ipify.org?format=json"],
+            failure.label
+        );
+    }
 });
 
 test("getPublicIp rejects non-public and non-IPv4 addresses", async () => {
@@ -641,15 +701,25 @@ test("getPublicIp rejects non-public and non-IPv4 addresses", async () => {
     }
 });
 
-test("getPublicIp throws when both ipify and the trace fallback fail to yield an IP", async () => {
-    const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
-        // trace body with no `ip=` line
-        return { ok: true, status: 200, json: async () => ({}), text: async () => "fl=1\nts=1\nvisit_scheme=https\n" };
+test("getPublicIp throws when neither the trace endpoint nor the ipify fallback yields an IP", async () => {
+    // trace body with no `ip=` line
+    const traceWithoutIp = {
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        text: async () => "fl=1\nts=1\nvisit_scheme=https\n"
     };
+    const noUsableAnswer: DdnsFetch = async url => (url.includes("ipify") ? jsonResponse({}) : traceWithoutIp);
     await assert.rejects(
-        new CloudflareDdns(settings, { fetch }).getPublicIp(),
+        new CloudflareDdns(settings, { fetch: noUsableAnswer }).getPublicIp(),
         /operation=public_ip_lookup; code=INVALID_RESPONSE/
+    );
+
+    const fallbackHttpError: DdnsFetch = async url =>
+        url.includes("ipify") ? { ok: false, status: 500, json: async () => ({}), text: async () => "" } : traceWithoutIp;
+    await assert.rejects(
+        new CloudflareDdns(settings, { fetch: fallbackHttpError }).getPublicIp(),
+        /operation=ipify_lookup; status=500; code=HTTP_ERROR/
     );
 });
 
@@ -660,19 +730,14 @@ test("syncOnce surfaces ok:false when getPublicIp cannot determine the IP", asyn
     };
     const r = await new CloudflareDdns(settings, { fetch }).syncOnce();
     assert.equal(r.ok, false);
-    assert.match(r.message, /operation=public_ip_lookup; code=INVALID_RESPONSE/);
+    assert.equal(r.changed, false);
+    assert.equal(r.pending, undefined, "a failed lookup is not a pending sighting");
+    assert.match(r.message, /operation=ipify_lookup; status=500; code=HTTP_ERROR/);
 });
 
 test("syncOnce surfaces ok:false when the zone is not found for this token", async () => {
     const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) {
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({ ip: "8.8.8.8" }),
-                text: async () => JSON.stringify({ ip: "8.8.8.8" })
-            };
-        }
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         // zone lookup succeeds at the HTTP level but returns no matching zone
         if (url.includes("/zones?name=")) {
             return {
@@ -863,13 +928,15 @@ test("syncOnce classifies Cloudflare JSON before DNS mutation authority", async 
         });
         let mutationCalls = 0;
         const fetch: DdnsFetch = async url => {
-            if (url.includes("ipify")) return ipifyResponse();
+            if (url.includes("cdn-cgi/trace")) return traceResponse();
             if (url.includes("/zones?name=")) return response(scenario.zone);
             if (url.includes("/dns_records?")) return response(scenario.lookup);
             mutationCalls++;
             return response(scenario.mutation);
         };
-        const result = await new CloudflareDdns(settings, { fetch }).syncOnce();
+        const ddns = new CloudflareDdns(settings, { fetch });
+        await ddns.syncOnce(); // the first sighting of the address; only the confirming sync may write
+        const result = await ddns.syncOnce();
         assert.equal(result.ok, false, scenario.label);
         assert.equal(result.changed, false, scenario.label);
         assert.equal(result.message, scenario.expected, scenario.label);
@@ -883,15 +950,19 @@ test("syncOnce classifies Cloudflare JSON before DNS mutation authority", async 
             return {
                 ok: true,
                 status: 200,
-                text: async () => "fl=1\nip=8.8.4.4\nts=1\n"
+                text: async () => "fl=1\nts=1\n"
             };
         };
-        assert.equal(await new CloudflareDdns(settings, { fetch }).getPublicIp(), "8.8.4.4");
+        await assert.rejects(
+            new CloudflareDdns(settings, { fetch }).getPublicIp(),
+            /operation=public_ip_lookup; code=INVALID_RESPONSE/,
+            `ipify fallback body ${JSON.stringify(ipifyBody)} must not gain address authority`
+        );
     }
 
     let happyMutationCalls = 0;
     const happyFetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return jsonResponse({ ip: "8.8.8.8", additive: true });
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         if (url.includes("/zones?name=")) return jsonResponse(validZone);
         if (url.includes("/dns_records?")) {
             return jsonResponse({
@@ -912,10 +983,124 @@ test("syncOnce classifies Cloudflare JSON before DNS mutation authority", async 
         happyMutationCalls++;
         return jsonResponse(validMutation);
     };
-    const happy = await new CloudflareDdns(settings, { fetch: happyFetch }).syncOnce();
+    const happyDdns = new CloudflareDdns(settings, { fetch: happyFetch });
+    assert.equal((await happyDdns.syncOnce()).pending, true);
+    const happy = await happyDdns.syncOnce();
     assert.equal(happy.ok, true);
     assert.equal(happy.changed, true);
     assert.equal(happyMutationCalls, 1);
+});
+
+/** Like `fakeCf`, but the address and the record can change between syncs, and writes update the record. */
+function fakeCfLive(initial: { publicIp: string; recordContent: string | null }) {
+    const state = { ...initial, lookupFails: false };
+    const writes: string[] = [];
+    const fetch: DdnsFetch = async (url, init = { redirect: "manual" }) => {
+        if (url.includes("cdn-cgi/trace") || url.includes("ipify")) {
+            if (state.lookupFails) return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
+            return url.includes("ipify") ? ipifyResponse(state.publicIp) : traceResponse(state.publicIp);
+        }
+        if (url.includes("/zones?name=")) return jsonResponse({ success: true, result: [{ id: "zone1" }] });
+        if (url.includes("/dns_records?")) {
+            const result =
+                state.recordContent === null
+                    ? []
+                    : [{ id: "rec1", type: "A", name: "bb.example.com", content: state.recordContent, proxied: false }];
+            return jsonResponse({ success: true, result });
+        }
+        const body = init.body ? (JSON.parse(init.body) as { content: string }) : { content: "" };
+        writes.push(body.content);
+        state.recordContent = body.content;
+        return jsonResponse({ success: true, result: { id: "rec1", ...body } });
+    };
+    return { fetch, state, writes };
+}
+
+test("syncOnce applies a new address only when two consecutive syncs agree on it", async () => {
+    const { fetch, state, writes } = fakeCfLive({ publicIp: "8.8.8.8", recordContent: "9.9.9.9" });
+    const ddns = new CloudflareDdns(settings, { fetch });
+
+    assert.equal(await ddns.getPublicIp(), "8.8.8.8");
+    assert.equal(await ddns.getPublicIp(), "8.8.8.8");
+    const first = await ddns.syncOnce();
+    assert.equal(first.pending, true, "dashboard public-IP reads do not count as sightings");
+    assert.deepEqual(writes, []);
+
+    const second = await ddns.syncOnce();
+    assert.equal(second.ok, true);
+    assert.equal(second.changed, true);
+    assert.equal(second.pending, undefined);
+    assert.deepEqual(writes, ["8.8.8.8"]);
+    assert.equal(state.recordContent, "8.8.8.8");
+
+    assert.deepEqual(await ddns.syncOnce(), {
+        ok: true,
+        changed: false,
+        ip: "8.8.8.8",
+        record: "bb.example.com",
+        message: "bb.example.com already points at 8.8.8.8"
+    });
+    assert.deepEqual(writes, ["8.8.8.8"]);
+});
+
+test("syncOnce never applies a flapping address", async () => {
+    const { fetch, state, writes } = fakeCfLive({ publicIp: "8.8.8.8", recordContent: "8.8.8.8" });
+    const ddns = new CloudflareDdns(settings, { fetch });
+
+    for (const publicIp of ["1.0.0.1", "8.8.8.8", "1.0.0.1", "8.8.4.4", "1.0.0.1", "8.8.4.4"]) {
+        state.publicIp = publicIp;
+        const result = await ddns.syncOnce();
+        assert.equal(result.ok, true, publicIp);
+        assert.equal(result.changed, false, publicIp);
+        assert.equal(result.pending === true, publicIp !== "8.8.8.8", publicIp);
+    }
+    assert.deepEqual(writes, [], "no single sighting changes the record");
+    assert.equal(state.recordContent, "8.8.8.8");
+
+    const settled = await ddns.syncOnce();
+    assert.equal(settled.changed, true, "the address repeating on consecutive syncs applies it");
+    assert.deepEqual(writes, ["8.8.4.4"]);
+});
+
+test("a failed lookup resets the pending address so the next sighting starts over", async () => {
+    const { fetch, state, writes } = fakeCfLive({ publicIp: "8.8.8.8", recordContent: "9.9.9.9" });
+    const ddns = new CloudflareDdns(settings, { fetch });
+
+    assert.equal((await ddns.syncOnce()).pending, true);
+    state.lookupFails = true;
+    const failed = await ddns.syncOnce();
+    assert.equal(failed.ok, false);
+    assert.equal(failed.pending, undefined);
+    assert.match(failed.message, /operation=ipify_lookup; status=503; code=HTTP_ERROR/);
+    state.lookupFails = false;
+    assert.equal((await ddns.syncOnce()).pending, true, "the sighting after a failure is a first sighting again");
+    assert.deepEqual(writes, []);
+    assert.equal((await ddns.syncOnce()).changed, true);
+    assert.deepEqual(writes, ["8.8.8.8"]);
+});
+
+test("a pending tick reports a healthy unchanged outcome and logs only a fixed line", async () => {
+    const { fetch } = fakeCf({ publicIp: DDNS_PRIVATE_CANARIES.ip, recordContent: DDNS_PRIVATE_CANARIES.previousIp });
+    let resolveLogged!: () => void;
+    const logged = new Promise<void>(resolve => (resolveLogged = resolve));
+    const logger = new CapturingLogger(call => {
+        if (call.level === "info") resolveLogged();
+    });
+    const ddns = new CloudflareDdns(settings, { fetch, logger });
+
+    try {
+        ddns.start();
+        await waitForLog(logged);
+        assert.deepEqual(ddns.health(), {
+            ok: true,
+            detail: "Cloudflare DDNS is confirming a new public address",
+            classification: { state: "healthy", requirement: "required" }
+        });
+    } finally {
+        await ddns.stop();
+    }
+
+    assert.equal(assertDdnsLogsSafe(logger), "info:cloudflare ddns sync completed; outcome=pending-confirmation");
 });
 
 test("runtime interval normalization stays finite and inside Node's timer boundary", () => {
@@ -1242,10 +1427,10 @@ test("CloudflareDdns stop aborts a lifecycle fetch and restart uses a fresh sign
     let stallFirstRun = true;
     let resolveFirstFetch!: () => void;
     const firstFetch = new Promise<void>(resolve => (resolveFirstFetch = resolve));
-    let resolveChanged!: () => void;
-    const changed = new Promise<void>(resolve => (resolveChanged = resolve));
+    let resolveCompleted!: () => void;
+    const completed = new Promise<void>(resolve => (resolveCompleted = resolve));
     const logger = new CapturingLogger(call => {
-        if (call.level === "info") resolveChanged();
+        if (call.level === "info") resolveCompleted();
     });
     const fetch: DdnsFetch = async (url, init) => {
         assert.ok(init?.signal);
@@ -1269,7 +1454,7 @@ test("CloudflareDdns stop aborts a lifecycle fetch and restart uses a fresh sign
 
     stallFirstRun = false;
     ddns.start();
-    await completesWithin(changed, 1_000, "restarted DDNS run did not complete");
+    await completesWithin(completed, 1_000, "restarted DDNS run did not complete");
     const restartSignals = requestSignals.filter(signal => signal !== firstSignal);
     assert.ok(restartSignals.length > 0);
     assert.ok(
@@ -1320,7 +1505,7 @@ test("CloudflareDdns stop cancels a stalled response body", async () => {
     await completesWithin(ddns.stop(), 250, "DDNS body shutdown did not drain");
 
     assert.equal(requestSignal?.aborted, true);
-    assert.equal(fetchCalls, 1, "the aborted ipify body cannot fall through to another lifecycle fetch");
+    assert.equal(fetchCalls, 1, "the aborted trace body cannot fall through to the ipify fallback");
 });
 
 test("CloudflareDdns stop has a finite budget when an injected fetch ignores AbortSignal", async () => {
@@ -1367,7 +1552,7 @@ test("CloudflareDdns stop during record lookup starts no post-stop DNS mutation"
     const fetch: DdnsFetch = async (url, init) => {
         const method = init?.method ?? "GET";
         calls.push({ method, url });
-        if (url.includes("ipify")) return response({ ip: "8.8.8.8" });
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         if (url.includes("/zones?name=")) {
             return response({ success: true, result: [{ id: "zone1" }] });
         }
@@ -1424,10 +1609,8 @@ test("CloudflareDdns stop owns public lookups, denies post-stop I/O, and restart
                     );
             });
         }
-        if (url.includes("ipify")) return ipifyResponse();
-        if (url.includes("cdn-cgi/trace")) {
-            return jsonResponse("fl=1\nip=8.8.8.8\nts=1\n");
-        }
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
+        if (url.includes("api.ipify.org")) return ipifyResponse();
         throw new Error("a public-IP lookup must not call the Cloudflare API");
     };
     const ddns = new CloudflareDdns(() => settings({ enabled: false }), {
@@ -1467,19 +1650,19 @@ test("CloudflareDdns stop owns public lookups, denies post-stop I/O, and restart
 
 test("CloudflareDdns restart is isolated from a timed-out old generation and its late cleanup", async () => {
     const oldFetchStarted = deferred<void>();
-    const oldReply = deferred<ReturnType<typeof ipifyResponse>>();
+    const oldReply = deferred<ReturnType<typeof traceResponse>>();
     const requestSignals: AbortSignal[] = [];
     let fetchCalls = 0;
     const fetch: DdnsFetch = async (url, init) => {
         fetchCalls += 1;
-        assert.ok(url.includes("ipify"));
+        assert.ok(url.includes("cdn-cgi/trace"), "the trace endpoint is the primary lookup");
         assert.ok(init?.signal);
         requestSignals.push(init.signal);
         if (fetchCalls === 1) {
             oldFetchStarted.resolve(undefined);
             return await oldReply.promise;
         }
-        return ipifyResponse("8.8.4.4");
+        return traceResponse("8.8.4.4");
     };
     const ddns = new CloudflareDdns(() => settings({ enabled: false }), {
         fetch,
@@ -1498,7 +1681,7 @@ test("CloudflareDdns restart is isolated from a timed-out old generation and its
     assert.equal(await ddns.getPublicIp(), "8.8.4.4");
     assert.equal(requestSignals[1]?.aborted, false, "restart owns a non-aborted request signal");
 
-    oldReply.resolve(ipifyResponse());
+    oldReply.resolve(traceResponse());
     await assert.rejects(oldLookup, /operation=public_ip_lookup; code=CANCELLED/);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(
@@ -1513,12 +1696,12 @@ test("CloudflareDdns stop aborts an active manual sync and cancels its queued su
     const firstFetchStarted = deferred<void>();
     let releaseFirstFetch!: () => void;
     let firstSignal: AbortSignal | undefined;
-    let firstIpify = true;
+    let firstTrace = true;
     const requests: { method: string; url: string }[] = [];
     const fetch: DdnsFetch = async (url, init) => {
         requests.push({ method: init?.method ?? "GET", url });
-        if (url.includes("ipify") && firstIpify) {
-            firstIpify = false;
+        if (url.includes("cdn-cgi/trace") && firstTrace) {
+            firstTrace = false;
             firstSignal = init?.signal;
             assert.ok(firstSignal);
             firstFetchStarted.resolve(undefined);
@@ -1531,8 +1714,8 @@ test("CloudflareDdns stop aborts an active manual sync and cancels its queued su
                     );
             });
         }
-        if (url.includes("ipify")) return ipifyResponse();
-        if (url.includes("cdn-cgi/trace")) return jsonResponse("fl=1\nip=8.8.8.8\nts=1\n");
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
+        if (url.includes("api.ipify.org")) return ipifyResponse();
         if (url.includes("/zones?name=")) {
             return jsonResponse({ success: true, result: [{ id: "zone1" }] });
         }
@@ -1605,7 +1788,7 @@ test("CloudflareDdns serializes old and new settings so the final saved intent w
         const authorization = init?.headers?.Authorization;
         const body = init?.body ? JSON.parse(init.body) : undefined;
         requests.push({ method, url, authorization, body });
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         if (url.includes("/zones?name=")) {
             return jsonResponse({ success: true, result: [{ id: "zone1" }] });
         }
@@ -1684,7 +1867,7 @@ test("CloudflareDdns fences every material setting change but ignores interval-o
         let current = base;
         let mutationCount = 0;
         const fetch: DdnsFetch = async (url, init) => {
-            if (url.includes("ipify")) return ipifyResponse();
+            if (url.includes("cdn-cgi/trace")) return traceResponse();
             if (url.includes("/zones?name=")) {
                 return jsonResponse({ success: true, result: [{ id: "zone1" }] });
             }
@@ -1732,7 +1915,7 @@ test("CloudflareDdns fences every material setting change but ignores interval-o
         let current = base;
         let mutationCount = 0;
         const fetch: DdnsFetch = async (url, init) => {
-            if (url.includes("ipify")) return ipifyResponse();
+            if (url.includes("cdn-cgi/trace")) return traceResponse();
             if (url.includes("/zones?name=")) {
                 return jsonResponse({ success: true, result: [{ id: "zone1" }] });
             }
@@ -1755,7 +1938,9 @@ test("CloudflareDdns fences every material setting change but ignores interval-o
             const body = init?.body ? JSON.parse(init.body) : {};
             return jsonResponse({ success: true, result: { id: "rec1", ...body } });
         };
-        const result = await new CloudflareDdns(() => current, { fetch }).syncOnce();
+        const ddns = new CloudflareDdns(() => current, { fetch });
+        assert.equal((await ddns.syncOnce()).pending, true, `${scenario.label}: the first sighting writes nothing`);
+        const result = await ddns.syncOnce();
         assert.equal(result.ok, true, scenario.label);
         assert.equal(result.changed, true, scenario.label);
         assert.equal(mutationCount, 1, scenario.label);
@@ -1763,7 +1948,7 @@ test("CloudflareDdns fences every material setting change but ignores interval-o
 
     let noChangeCurrent = base;
     const noChangeFetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         if (url.includes("/zones?name=")) {
             return jsonResponse({ success: true, result: [{ id: "zone1" }] });
         }
@@ -1814,7 +1999,7 @@ test("CloudflareDdns serializes a held old write before the current-settings wri
         const authorization = init?.headers?.Authorization;
         const body = init?.body ? JSON.parse(init.body) : undefined;
         requests.push({ authorization, body });
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         if (url.includes("/zones?name=")) {
             return jsonResponse({ success: true, result: [{ id: "zone1" }] });
         }
@@ -1847,6 +2032,7 @@ test("CloudflareDdns serializes a held old write before the current-settings wri
     };
     const ddns = new CloudflareDdns(() => current, { fetch });
 
+    assert.equal((await ddns.syncOnce()).pending, true, "the first sighting of the address writes nothing");
     const oldSync = ddns.syncOnce();
     await completesWithin(mutationStarted.promise, 1_000, "old-settings mutation did not start");
     current = settings({
@@ -1893,7 +2079,7 @@ test("CloudflareDdns reports an outcome-neutral result when shutdown follows wri
     const mutationReply = deferred<unknown>();
     let mutationSignal: AbortSignal | undefined;
     const fetch: DdnsFetch = async (url, init) => {
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         if (url.includes("/zones?name=")) {
             return jsonResponse({ success: true, result: [{ id: "zone1" }] });
         }
@@ -1923,6 +2109,7 @@ test("CloudflareDdns reports an outcome-neutral result when shutdown follows wri
         shutdownTimeoutMs: 5
     });
 
+    assert.equal((await ddns.syncOnce()).pending, true, "the first sighting of the address writes nothing");
     const syncing = ddns.syncOnce();
     await completesWithin(mutationStarted.promise, 1_000, "mutation did not reach dispatch");
     await assert.rejects(
@@ -1953,7 +2140,7 @@ test("CloudflareDdns reports an outcome-neutral result for any unconfirmed dispa
         const mutationStarted = deferred<void>();
         const rejectMutation = deferred<void>();
         const fetch: DdnsFetch = async (url, init) => {
-            if (url.includes("ipify")) return ipifyResponse();
+            if (url.includes("cdn-cgi/trace")) return traceResponse();
             if (url.includes("/zones?name=")) {
                 return jsonResponse({ success: true, result: [{ id: "zone1" }] });
             }
@@ -1978,6 +2165,7 @@ test("CloudflareDdns reports an outcome-neutral result for any unconfirmed dispa
         };
         const ddns = new CloudflareDdns(() => current, { fetch });
 
+        assert.equal((await ddns.syncOnce()).pending, true, "the first sighting of the address writes nothing");
         const syncing = ddns.syncOnce();
         await completesWithin(mutationStarted.promise, 1_000, "mutation was not dispatched");
         if (settingsChange) {
@@ -2011,7 +2199,7 @@ test("CloudflareDdns aborts a hung API fetch with a fixed timeout result", async
     let requestSignal: AbortSignal | undefined;
     const fetch: DdnsFetch = async (url, init) => {
         assert.ok(init?.signal, "every DDNS fetch receives a cancellation signal");
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         requestSignal = init.signal;
         return rejectWhenAborted(requestSignal);
     };
@@ -2032,7 +2220,7 @@ test("CloudflareDdns keeps the deadline active while an API body stalls", async 
     let requestSignal: AbortSignal | undefined;
     const fetch: DdnsFetch = async (url, init) => {
         assert.ok(init?.signal);
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         requestSignal = init.signal;
         return {
             ok: true,
@@ -2059,7 +2247,7 @@ test("CloudflareDdns keeps the deadline active while an API body stalls", async 
 test("CloudflareDdns cancels an oversized API body at the configured cap", async () => {
     let cancelled = false;
     const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return ipifyResponse();
+        if (url.includes("cdn-cgi/trace")) return traceResponse();
         return {
             ok: true,
             status: 200,
@@ -2086,7 +2274,7 @@ test("CloudflareDdns cancels an oversized API body at the configured cap", async
 test("CloudflareDdns cancels HTTP error bodies without reading hostile prose", async () => {
     let cancelled = false;
     const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) return ipifyResponse(DDNS_PRIVATE_CANARIES.ip);
+        if (url.includes("cdn-cgi/trace")) return traceResponse(DDNS_PRIVATE_CANARIES.ip);
         return {
             ok: false,
             status: 401,
@@ -2128,7 +2316,7 @@ test("CloudflareDdns keeps changed result details for callers but logs only a fi
             authorization: init?.headers?.Authorization,
             body: init?.body
         });
-        if (url.includes("ipify")) return response({ ip: DDNS_PRIVATE_CANARIES.ip });
+        if (url.includes("cdn-cgi/trace")) return traceResponse(DDNS_PRIVATE_CANARIES.ip);
         if (url.includes("/zones?name=")) {
             return response({ success: true, result: [{ id: DDNS_PRIVATE_CANARIES.zoneId }] });
         }
@@ -2159,6 +2347,7 @@ test("CloudflareDdns keeps changed result details for callers but logs only a fi
     });
     const ddns = new CloudflareDdns(privateSettings, { fetch, logger });
 
+    assert.equal((await ddns.syncOnce()).pending, true, "the first sighting of the address writes nothing");
     const result = await ddns.syncOnce();
     assert.deepEqual(result, {
         ok: true,
@@ -2174,6 +2363,7 @@ test("CloudflareDdns keeps changed result details for callers but logs only a fi
     try {
         ddns.start();
         await waitForLog(logged);
+        assert.equal(ddns.health().detail, "Cloudflare DDNS is synchronized", "a confirmed write settles health");
     } finally {
         await ddns.stop();
     }
@@ -2202,14 +2392,7 @@ test("CloudflareDdns omits hostile failure prose from callers and logs", async (
         `${DDNS_PRIVATE_CANARIES.message} ${DDNS_PRIVATE_CANARIES.path} ` +
         `${DDNS_PRIVATE_CANARIES.url} ${DDNS_PRIVATE_CANARIES.token}`;
     const fetch: DdnsFetch = async url => {
-        if (url.includes("ipify")) {
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({ ip: DDNS_PRIVATE_CANARIES.ip }),
-                text: async () => JSON.stringify({ ip: DDNS_PRIVATE_CANARIES.ip })
-            };
-        }
+        if (url.includes("cdn-cgi/trace")) return traceResponse(DDNS_PRIVATE_CANARIES.ip);
         const body = {
             success: false,
             errors: [{ code: 9109, message: hostileFailure }]
@@ -2252,7 +2435,7 @@ test("CloudflareDdns omits hostile failure prose from callers and logs", async (
 test("Cloudflare DNS Logger calls have a one-string-argument AST contract", () => {
     const sources = [
         { path: new URL("../src/networking/CloudflareDns01.ts", import.meta.url), expectedCalls: 2 },
-        { path: new URL("../src/networking/CloudflareDdns.ts", import.meta.url), expectedCalls: 4 }
+        { path: new URL("../src/networking/CloudflareDdns.ts", import.meta.url), expectedCalls: 5 }
     ];
     const methods = new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
 

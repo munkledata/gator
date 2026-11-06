@@ -209,12 +209,31 @@ test("Cloudflare settings use the typed public-IP read and privileged manual-syn
     expect(await publicIp.json()).toMatchObject({ data: { ip: "8.8.4.4" } });
     await expect(page.getByText("Current public IP: 8.8.4.4")).toBeVisible();
 
-    const syncResponse = page.waitForResponse(
-        response =>
-            response.request().method() === "POST" &&
-            responsePath(response) === "/api/v1/admin/network/cloudflare-ddns/sync"
-    );
-    await page.getByRole("button", { name: "Update DNS now" }).press("Enter");
+    const isSyncResponse = (response: Response): boolean =>
+        response.request().method() === "POST" &&
+        responsePath(response) === "/api/v1/admin/network/cloudflare-ddns/sync";
+    const updateNow = page.getByRole("button", { name: "Update DNS now" });
+    const region = page.getByRole("region", { name: "Cloudflare DDNS status and settings" });
+
+    // The first sync only records the new address; the record changes once a second sync repeats it.
+    const pendingResponse = page.waitForResponse(isSyncResponse);
+    await updateNow.press("Enter");
+    const pending = await pendingResponse;
+    expect(pending.ok()).toBe(true);
+    expect(await pending.json()).toMatchObject({
+        data: {
+            ok: true,
+            changed: false,
+            ip: "8.8.4.4",
+            record: "bb.example.com"
+        }
+    });
+    await expect(
+        region.getByText("bb.example.com will point at 8.8.4.4 once the next sync confirms the address", { exact: true })
+    ).toBeVisible();
+
+    const syncResponse = page.waitForResponse(isSyncResponse);
+    await updateNow.press("Enter");
     const sync = await syncResponse;
     expect(sync.ok()).toBe(true);
     expect(await sync.json()).toMatchObject({
@@ -225,9 +244,5 @@ test("Cloudflare settings use the typed public-IP read and privileged manual-syn
             record: "bb.example.com"
         }
     });
-    await expect(
-        page
-            .getByRole("region", { name: "Cloudflare DDNS status and settings" })
-            .getByText("bb.example.com -> 8.8.4.4", { exact: true })
-    ).toBeVisible();
+    await expect(region.getByText("bb.example.com -> 8.8.4.4", { exact: true })).toBeVisible();
 });

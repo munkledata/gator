@@ -135,6 +135,12 @@ function createCloudflareDdnsFetch(): { fetch: DdnsFetch; requests: string[] } {
     const fetch: DdnsFetch = async (url, init = { redirect: "manual" }) => {
         requests.push(`${init.method ?? "GET"} ${url}`);
         let body: unknown;
+        if (url === "https://1.1.1.1/cdn-cgi/trace") {
+            return new Response("fl=1\nip=8.8.4.4\nts=1\n", {
+                status: 200,
+                headers: { "content-type": "text/plain" }
+            }) as Awaited<ReturnType<DdnsFetch>>;
+        }
         if (url === "https://api.ipify.org?format=json") {
             body = { ip: "8.8.4.4" };
         } else if (url.includes("/zones?name=")) {
@@ -1091,7 +1097,24 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             body: "{}"
         });
         assert.equal(cloudflareSync.status, 200);
-        assert.deepEqual(((await cloudflareSync.json()) as { data: unknown }).data, {
+        assert.deepEqual(
+            ((await cloudflareSync.json()) as { data: unknown }).data,
+            {
+                ok: true,
+                changed: false,
+                ip: "8.8.4.4",
+                record: "bb.example.com",
+                message: "bb.example.com will point at 8.8.4.4 once the next sync confirms the address"
+            },
+            "the first sighting of the address writes nothing and carries no internal pending marker"
+        );
+        const confirmedCloudflareSync = await fetch(`${base}/api/v1/admin/network/cloudflare-ddns/sync`, {
+            method: "POST",
+            headers: { "x-bbd-local-auth": "smoke-local-token", "content-type": "application/json" },
+            body: "{}"
+        });
+        assert.equal(confirmedCloudflareSync.status, 200);
+        assert.deepEqual(((await confirmedCloudflareSync.json()) as { data: unknown }).data, {
             ok: true,
             changed: true,
             ip: "8.8.4.4",
@@ -1099,8 +1122,14 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             message: "bb.example.com -> 8.8.4.4"
         });
         assert.equal(
+            cloudflare.requests.some(request => request.includes("1.1.1.1/cdn-cgi/trace")),
+            true,
+            "the Cloudflare trace endpoint is the primary public-address source"
+        );
+        assert.equal(
             cloudflare.requests.some(request => request.includes("api.ipify.org")),
-            true
+            false,
+            "ipify is only a fallback"
         );
         assert.equal(
             cloudflare.requests.some(request => request.includes("api.cloudflare.com")),
