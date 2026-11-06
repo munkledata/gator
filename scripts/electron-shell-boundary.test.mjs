@@ -334,7 +334,7 @@ function assertArm64BundledRuntimeSelection(source) {
             node => ts.isCallExpression(node) && node.expression.getText(sourceFile) === "verifiedBundledBinary"
         );
         assert.equal(verifiedCalls.length, 1, `${label} must pass through verifiedBundledBinary exactly once`);
-        assert.equal(verifiedCalls[0].arguments.length, 3);
+        assert.equal(verifiedCalls[0].arguments.length, 4);
         assertIdentifier(verifiedCalls[0].arguments[0], "verification", `${label} must use the pinned generation`);
         assertIdentifier(verifiedCalls[0].arguments[1], "resourcesRoot", `${label} must use the pinned resource root`);
         assertPathJoin(
@@ -343,6 +343,7 @@ function assertArm64BundledRuntimeSelection(source) {
             pathParts.map(literal => ({ literal })),
             `${label} must use only its hard-coded ARM64 payload`
         );
+        assertIdentifier(verifiedCalls[0].arguments[3], "rejections", `${label} must record a refused payload`);
     }
 
     assert.doesNotMatch(
@@ -619,13 +620,18 @@ test("Electron admits only the verified Messages helper and keeps narrow FaceTim
             node => ts.isCallExpression(node) && node.expression.getText(mainFile) === resolverName
         );
         assert.equal(resolverCalls.length, 1, `${resolverName} must consume the one pinned generation`);
-        assert.equal(resolverCalls[0].arguments.length, 2);
+        assert.equal(resolverCalls[0].arguments.length, 3);
         assertIdentifier(
             resolverCalls[0].arguments[0],
             "verification",
             `${resolverName} must use the pinned generation`
         );
         assertIdentifier(resolverCalls[0].arguments[1], "resourcesRoot", `${resolverName} must use the pinned root`);
+        assertIdentifier(
+            resolverCalls[0].arguments[2],
+            "rejections",
+            `${resolverName} must record a refused payload for the dashboard alert`
+        );
     }
     const helperResolverCalls = collect(
         generation.body,
@@ -641,9 +647,10 @@ test("Electron admits only the verified Messages helper and keeps narrow FaceTim
         2,
         "native resource resolution has one manifest-failure and one result return"
     );
+    // The manifest-failure return carries only the rejections list; the result return names every resource.
     const resourceResult = generationReturns
         .map(statement => unwrapExpression(statement.expression))
-        .find(expression => expression && ts.isObjectLiteralExpression(expression) && expression.properties.length > 0);
+        .find(expression => expression && ts.isObjectLiteralExpression(expression) && expression.properties.length > 1);
     assert.ok(resourceResult && ts.isObjectLiteralExpression(resourceResult));
     const faceTimeResource = assignedProperty(resourceResult, "faceTimeNarrowHelper");
     const unavailableFaceTime = unwrapExpression(faceTimeResource.initializer);

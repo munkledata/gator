@@ -372,13 +372,12 @@ const messagesHelperResource = (
 
     // Admission permits a load attempt; only the daemon's authenticated connection proves that
     // this host loaded the helper. Boot arguments are not an application-level prerequisite.
-    const helperRelative = path.join("private-api", "macos11", "BlueBubblesHelper.dylib");
-    const helperPath = path.join(resourcesRoot, helperRelative);
+    const helperPath = path.join(resourcesRoot, "private-api", "macos11", "BlueBubblesHelper.dylib");
     try {
         const entry = verification.verifyPrivateApiHelper(helperPath);
         return { path: helperPath, sha256: entry.sha256 };
     } catch (error) {
-        recordNativeIntegrityRejection(rejections, helperRelative, error);
+        recordNativeIntegrityRejection(rejections, "private-api/macos11/BlueBubblesHelper.dylib", error);
         return undefined;
     }
 };
