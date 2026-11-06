@@ -322,7 +322,7 @@ test("contract workspace tool ownership rejects compiler removal, range drift, a
     );
 });
 
-test("workspace scripts keep every reviewed CI and root command exact", () => {
+test("workspace scripts keep every reviewed command exact", () => {
     for (const [packagePath, expectedScripts] of reviewedWorkspaceScripts) {
         assertReviewedWorkspaceScripts(readPackage(packagePath), expectedScripts);
     }
