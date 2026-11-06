@@ -6,9 +6,11 @@
       "path": "packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
       "product": "gator-rcs",
       "version": "same-commit",
-      "size": 16980402,
-      "sha256": "237b4d34dd3890c845545d002845fedd8016a69398bdda7753e875cb3e7dee28",
-      "architectures": ["arm64"],
+      "size": 14177266,
+      "sha256": "10b40f369373c5d7a5cfd71b99c0b6732a9a039a54c16cf32e10228bd1f0db61",
+      "architectures": [
+        "arm64"
+      ],
       "sourceSignature": {
         "kind": "linker-signed-adhoc"
       },
@@ -24,9 +26,9 @@
         "status": "same-commit-source",
         "sourceDirectory": "packages/rcs-sidecar",
         "sourceRevision": "same-commit",
-        "sourceBinarySha256": "237b4d34dd3890c845545d002845fedd8016a69398bdda7753e875cb3e7dee28",
-        "goModSha256": "cca1b1bc24c8b0d74c3d23bfaa8af1a636eb6f604ac55b04afb6e659b0b69061",
-        "goSumSha256": "a73710e829310f4221ce5139628fc2bdadb2cf7a17f2f4050f112b1512f31dbe",
+        "sourceBinarySha256": "10b40f369373c5d7a5cfd71b99c0b6732a9a039a54c16cf32e10228bd1f0db61",
+        "goModSha256": "90d0712a856f0bc5b75a0e449b53899aeba0c1bcf13c2343a8444a2f18d77105",
+        "goSumSha256": "f39ad6321b5cc35e28e98a02421c0be2acadcfa8f903ed2a1f32322bf331c5e8",
         "buildCommand": "GOTOOLCHAIN=go1.26.10 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor && GOTOOLCHAIN=go1.26.10 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -o <output> ."
       },
       "securityReview": {
@@ -40,7 +42,9 @@
       "version": "2.0.4",
       "size": 91046448,
       "sha256": "e33e92b5510bf7854e38548c5e2f54f535bac62af8db5996ec65152378787104",
-      "architectures": ["arm64"],
+      "architectures": [
+        "arm64"
+      ],
       "sourceSignature": {
         "kind": "adhoc",
         "identifier": "zrok2",
@@ -95,7 +99,9 @@
       "version": "0.0.20",
       "size": 658480,
       "sha256": "7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938",
-      "architectures": ["arm64e"],
+      "architectures": [
+        "arm64e"
+      ],
       "helperRole": "messages",
       "helperProtocolVersion": 3,
       "minimumMacOS": "26.0",
@@ -103,7 +109,10 @@
       "installName": "@rpath/BlueBubblesHelper.dylib",
       "machOUuid": "E4C958F9-50E3-3DDC-BCE8-4D5268D14000",
       "packagingPolicy": {
-        "allowedTransforms": ["developer-id-resign-v1", "local-adhoc-resign-v1"]
+        "allowedTransforms": [
+          "developer-id-resign-v1",
+          "local-adhoc-resign-v1"
+        ]
       },
       "sourceSignature": {
         "kind": "apple-development",
@@ -156,7 +165,9 @@
       "version": "same-commit",
       "size": 92816,
       "sha256": "3a157e578a81b2df1b6d2df1d78430919daa87297d9f481b6a46fa2177b428b4",
-      "architectures": ["arm64"],
+      "architectures": [
+        "arm64"
+      ],
       "sourceSignature": {
         "kind": "linker-signed-adhoc"
       },
