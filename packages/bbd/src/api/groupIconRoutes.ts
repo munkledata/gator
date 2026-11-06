@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -31,15 +32,12 @@ import {
     type UploadStagingReservation
 } from "./uploadStaging";
 import {
-    assertSecureStagingDirectory,
     createSecureStagingDirectory,
-    identifyStagedUploadFile,
     prepareSecureStagingRoot,
     readStagedUploadFile,
     removeSecureStagingDirectory,
-    renameStagedUploadFile,
     sweepOldStagingDirs,
-    touchSecureStagingDirectory,
+    touchStagingDirectory,
     type SecureStagingDirectory,
     type SecureStagingRoot,
     type StagedUploadFile
@@ -393,7 +391,6 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                 if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
                                 stagedDirectory = await createSecureStagingDirectory(stagingRoot, "gator-icon-");
                                 tmpDir = stagedDirectory.path;
-                                await activeReservation.setStagingPath(tmpDir);
                                 filePath = path.join(tmpDir, fileName);
                                 const abortFile = (): void => {
                                     part.file.destroy(abortReason(uploadAbort.signal));
@@ -427,8 +424,6 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                         groupIconMaxBytes,
                                         parserFailure
                                     );
-                                    stagedFile ??= await identifyStagedUploadFile(filePath);
-                                    await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
                                 } finally {
                                     uploadAbort.signal.removeEventListener("abort", abortFile);
                                 }
@@ -509,30 +504,16 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                         );
                     }
 
-                    if (!stagedDirectory || !stagedFile) throw new Error("staged group icon identity is unavailable");
-                    const imageBytes = await readStagedUploadFile(
-                        stagingRoot,
-                        stagedDirectory,
-                        filePath,
-                        stagedFile,
-                        groupIconMaxBytes
-                    );
+                    if (!stagedDirectory || !stagedFile) throw new Error("staged group icon is unavailable");
+                    const imageBytes = await readStagedUploadFile(filePath, groupIconMaxBytes);
                     const validated = await imageValidator.validate(imageBytes);
                     // Keep the compatibility path canonical: its extension agrees with the decoded
                     // bytes, not the untrusted multipart filename (e.g. JPEG bytes named `icon.svg`).
                     const canonicalPath = path.join(tmpDir!, `group-icon.${validated.extension}`);
                     if (canonicalPath !== filePath) {
-                        stagedFile = await renameStagedUploadFile(
-                            stagingRoot,
-                            stagedDirectory,
-                            filePath,
-                            canonicalPath,
-                            stagedFile
-                        );
+                        await fs.rename(filePath, canonicalPath);
                         filePath = canonicalPath;
                     }
-                    await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
-                    await identifyStagedUploadFile(filePath, stagedFile);
 
                     const chatGuid = (request.params as { guid: string }).guid;
                     const fingerprint = idempotencyFingerprint("set-imessage-group-photo", {
@@ -549,13 +530,9 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                             deps.acceptsAnyGroupPrefix?.() === true
                         );
                         if (!deps.groupPhoto.isConnected()) throw new IMessageGroupPhotoUnavailableError();
-                        if (!stagedDirectory || !stagedFile || !filePath) {
-                            throw new Error("staged group icon identity is unavailable");
-                        }
-                        await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
-                        await identifyStagedUploadFile(filePath, stagedFile);
-                        await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date());
-                        await activeReservation.markDeferred();
+                        if (!stagedDirectory || !filePath) throw new Error("staged group icon is unavailable");
+                        // The retention clock starts at the handoff, not at the write.
+                        await touchStagingDirectory(stagedDirectory, new Date());
                         lease.retainSuccessFor(IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS);
                         try {
                             const result = await deps.groupPhoto.setGroupPhoto({ chatGuid, filePath });
@@ -563,7 +540,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                 throw new IMessageGroupPhotoOutcomeUnknownError();
                             }
                             deferCleanup = true;
-                            await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date()).catch(() => {});
+                            await touchStagingDirectory(stagedDirectory, new Date()).catch(() => {});
                             return { viaPrivateApi: true as const };
                         } catch (error) {
                             if (error instanceof IMessageGroupPhotoOutcomeUnknownError) {
@@ -667,30 +644,12 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                         await removeSecureStagingDirectory(stagingRoot, stagedDirectory);
                         stagingCleaned = true;
                     } catch (error) {
-                        try {
-                            await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
-                            logSafely(
-                                "warn",
-                                () =>
-                                    `group-icon: cleanup failed; operation=remove-staging; outcome=retained; ${formatSafeErrorMetadata(error)}`
-                            );
-                        } catch (checkError) {
-                            if (
-                                typeof checkError === "object" &&
-                                checkError !== null &&
-                                "code" in checkError &&
-                                checkError.code === "ENOENT"
-                            ) {
-                                // Another cleanup path already removed the staging directory.
-                                stagingCleaned = true;
-                            } else {
-                                logSafely(
-                                    "warn",
-                                    () =>
-                                        `group-icon: cleanup failed; operation=verify-staging; outcome=unknown; ${formatSafeErrorMetadata(checkError)}`
-                                );
-                            }
-                        }
+                        // The folder is left for the age-based sweep, and its bytes are released below.
+                        logSafely(
+                            "warn",
+                            () =>
+                                `group-icon: cleanup failed; operation=remove-staging; outcome=retained; ${formatSafeErrorMetadata(error)}`
+                        );
                     }
                 }
                 if (stagingReservation) {

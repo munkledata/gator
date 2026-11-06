@@ -23,12 +23,7 @@ import {
     UploadStagingSweeper,
     UploadStagingError
 } from "../src/api/uploadStaging";
-import {
-    createSecureStagingDirectory,
-    prepareSecureStagingRoot,
-    removeSecureStagingDirectory,
-    sweepOldStagingDirs
-} from "../src/api/uploadStagingFs";
+import { sweepOldStagingDirs } from "../src/api/uploadStagingFs";
 import {
     base64EncodedByteLength,
     DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY,
@@ -338,7 +333,6 @@ interface UploadGateHooks {
 }
 
 class HookedUploadGate extends UploadConcurrencyGate {
-    readonly stagingPaths: string[] = [];
     readonly #hooks: UploadGateHooks;
     readonly #reservation: UploadStagingReservation;
 
@@ -347,7 +341,6 @@ class HookedUploadGate extends UploadConcurrencyGate {
         this.#hooks = hooks;
         let reservedBytes = 0;
         let writtenBytes = 0;
-        let deferred = false;
         this.#reservation = {
             get reservedBytes(): number {
                 return reservedBytes;
@@ -355,20 +348,11 @@ class HookedUploadGate extends UploadConcurrencyGate {
             get writtenBytes(): number {
                 return writtenBytes;
             },
-            get deferred(): boolean {
-                return deferred;
-            },
             prepareWrite: async byteLength => {
                 reservedBytes = Math.max(reservedBytes, writtenBytes + byteLength);
             },
             noteWritten: byteLength => {
                 writtenBytes += byteLength;
-            },
-            setStagingPath: async stagingPath => {
-                this.stagingPaths.push(stagingPath);
-            },
-            markDeferred: async () => {
-                deferred = true;
             },
             finish: async () => {
                 await this.#hooks.finishReservation?.();
@@ -442,19 +426,17 @@ test("legacy buffered attachments use the secure deferred staging lifecycle", as
         assert.equal(fs.existsSync(preservedDirectory), false);
         assert.equal(gate.reservedBytes, 0);
 
-        // A discard whose folder cannot be removed still gives back its bytes and its slot. The folder
-        // stays for the age-based sweep.
-        const stuck = await stager.stage("stuck.bin", Buffer.from("stuck"));
-        assert.equal(gate.reservedBytes, Buffer.byteLength("stuck"));
-        const stuckDirectory = path.dirname(stuck.filePath);
-        const strayPath = path.join(stuckDirectory, ".DS_Store");
-        fs.writeFileSync(strayPath, "finder");
-        await assert.rejects(() => stuck.discard());
-        assert.equal(fs.existsSync(stuckDirectory), true, "the folder that could not be removed stays");
-        assert.equal(fs.readFileSync(strayPath, "utf8"), "finder");
+        // A discard removes the whole folder, a stray Finder item beside the file included, and gives
+        // back its bytes and its slot.
+        const stray = await stager.stage("stray.bin", Buffer.from("stray"));
+        assert.equal(gate.reservedBytes, Buffer.byteLength("stray"));
+        const strayDirectory = path.dirname(stray.filePath);
+        fs.writeFileSync(path.join(strayDirectory, ".DS_Store"), "finder");
+        await stray.discard();
+        assert.equal(fs.existsSync(strayDirectory), false, "the folder goes with its stray item");
         assert.equal(gate.reservedBytes, 0);
         assert.equal(gate.stagingObjectCount, 0);
-        // The gate has only one slot, so this stage succeeds only if the failed discard returned it.
+        // The gate has only one slot, so this stage succeeds only if the discard returned it.
         const next = await stager.stage("next.bin", Buffer.from("next"));
         await next.discard();
         assert.equal(gate.reservedBytes, 0);
@@ -1013,7 +995,6 @@ test("the free-space floor also counts bytes other uploads reserved but have not
         // Once the 800 bytes are on disk and recorded as written, the free space already excludes them.
         const stagedPath = path.join(stagingDir, "gator-upload-free-space-floor");
         fs.mkdirSync(stagedPath);
-        await first.setStagingPath(stagedPath);
         fs.writeFileSync(path.join(stagedPath, "photo.jpg"), Buffer.alloc(800));
         first.noteWritten(800);
         second = await gate.reserveStaging(stagingDir, 150);
@@ -1043,7 +1024,6 @@ test("the object cap counts pathless and deferred reservations but lets an admit
     let retry: UploadStagingReservation | undefined;
     try {
         await gate.deferReservationUntilCleanup(stagedPath, handedOff);
-        assert.equal(handedOff.deferred, true);
         await assert.rejects(
             () => gate.reserveStaging(stagingDir, 1),
             (error: unknown) => error instanceof UploadStagingError && error.type === "staging_object_limit"
@@ -1060,112 +1040,6 @@ test("the object cap counts pathless and deferred reservations but lets an admit
         await retry?.release();
         await pathless.release();
         await handedOff.release();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("a failed folder check in set-path or defer answers a retryable 503 and changes nothing", async () => {
-    const stagingDir = tmpDir();
-    const gate = new UploadConcurrencyGate({
-        maxReservedBytes: 100,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 1_000
-    });
-    // Like a real upload, reserve before the folder exists.
-    const reservation = await gate.reserveStaging(stagingDir, 10);
-    const stagedPath = path.join(stagingDir, "gator-upload-own-folder-check");
-    const strayPath = path.join(stagedPath, ".DS_Store");
-    fs.mkdirSync(stagedPath);
-    fs.writeFileSync(path.join(stagedPath, "photo.jpg"), Buffer.alloc(10));
-    const retryableCheckFailure = (error: unknown): boolean =>
-        error instanceof UploadStagingError &&
-        error.type === "staging_check_failed" &&
-        error.retryable &&
-        error.message === "upload staging folder failed its safety check";
-    try {
-        // A Finder .DS_Store beside the photo is a second entry, so the folder fails its check.
-        fs.writeFileSync(strayPath, "finder");
-        await assert.rejects(() => reservation.setStagingPath(stagedPath), retryableCheckFailure);
-        assert.equal(gate.reservedBytes, 10);
-        fs.rmSync(strayPath);
-        await reservation.setStagingPath(stagedPath);
-
-        fs.writeFileSync(strayPath, "finder");
-        await assert.rejects(() => reservation.markDeferred(), retryableCheckFailure);
-        assert.equal(reservation.deferred, false, "a failed check does not hand the upload off");
-        assert.equal(reservation.reservedBytes, 10);
-        assert.equal(gate.reservedBytes, 10, "a failed check leaves the reserved bytes alone");
-        fs.rmSync(strayPath);
-        await reservation.markDeferred();
-        assert.equal(reservation.deferred, true);
-
-        // A deferral that fails its folder check gives the bytes back at once: nothing else would. The
-        // folder and its stray item stay for the age-based sweep.
-        const fresh = await gate.reserveStaging(stagingDir, 10);
-        assert.equal(gate.reservedBytes, 20);
-        assert.equal(gate.stagingObjectCount, 2);
-        const deferralPath = path.join(stagingDir, "gator-upload-deferral-check");
-        const deferralStrayPath = path.join(deferralPath, ".DS_Store");
-        fs.mkdirSync(deferralPath);
-        fs.writeFileSync(path.join(deferralPath, "photo.jpg"), Buffer.alloc(10));
-        fs.writeFileSync(deferralStrayPath, "finder");
-        await assert.rejects(() => gate.deferReservationUntilCleanup(deferralPath, fresh), retryableCheckFailure);
-        assert.equal(gate.reservedBytes, 10, "the failed deferral released its bytes");
-        assert.equal(gate.stagingObjectCount, 1, "the failed deferral released its staging object");
-        assert.equal(fs.readFileSync(deferralStrayPath, "utf8"), "finder", "the stray item is untouched");
-    } finally {
-        await reservation.release();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("release waits for a folder check already in progress and refuses later ones", async () => {
-    const stagingDir = tmpDir();
-    const gate = new UploadConcurrencyGate({
-        maxReservedBytes: 100,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 1_000
-    });
-    const reservation = await gate.reserveStaging(stagingDir, 10);
-    const stagedPath = path.join(stagingDir, "gator-upload-check-in-progress");
-    fs.mkdirSync(stagedPath);
-    fs.writeFileSync(path.join(stagedPath, "photo.jpg"), Buffer.alloc(10));
-    const checkStarted = deferred<void>();
-    const allowCheck = deferred<void>();
-    const originalRealpath = fs.promises.realpath.bind(fs.promises);
-    // Pause set-path's folder check part-way through, for this folder only.
-    mock.method(fs.promises, "realpath", async (...args: Parameters<typeof fs.promises.realpath>) => {
-        if (path.resolve(String(args[0])) === stagedPath) {
-            checkStarted.resolve(undefined);
-            await allowCheck.promise;
-        }
-        return await originalRealpath(...args);
-    });
-    const events: string[] = [];
-    try {
-        const checkFinished = reservation.setStagingPath(stagedPath).then(() => {
-            events.push("check finished");
-        });
-        await within("the paused folder check", checkStarted.promise);
-        const releaseFinished = reservation.release().then(() => {
-            events.push("release finished");
-        });
-        await assert.rejects(() => reservation.markDeferred(), /staging reservation has already been released/);
-        // Let one event-loop turn pass first, so a release that did not wait could finish early.
-        await new Promise(resolve => setImmediate(resolve));
-        events.push("check unblocked");
-        allowCheck.resolve(undefined);
-        await within("the folder check and the release", Promise.all([checkFinished, releaseFinished]));
-
-        assert.deepEqual(events, ["check unblocked", "check finished", "release finished"]);
-        assert.equal(reservation.deferred, false);
-        assert.equal(reservation.reservedBytes, 0);
-        assert.equal(gate.reservedBytes, 0);
-    } finally {
-        allowCheck.resolve(undefined);
-        mock.restoreAll();
-        // A stuck release would stick here as well and hide the timeout above, so cap it and ignore its error.
-        await within("the cleanup release", reservation.release(), 1_000).catch(() => {});
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
@@ -1416,140 +1290,6 @@ test("failed removals still respect the per-sweep attempt limit", async () => {
     }
 });
 
-test("an entry added after the sweep's check survives, and handed-off bytes wait for a later sweep", async () => {
-    const stagingDir = fs.realpathSync(tmpDir());
-    const gate = new UploadConcurrencyGate({ minFreeBytes: 0, statDiskAvailableBytes: async () => 1024 * 1024 });
-    const stager = new SecureBufferedAttachmentStager(stagingDir, gate);
-    const sweeperLogger = new CapturingLogger();
-    const sweeper = new UploadStagingSweeper({
-        directory: stagingDir,
-        maxAgeMs: 1_000,
-        uploadGate: gate,
-        logger: sweeperLogger
-    });
-    const originalRmdir = fs.promises.rmdir.bind(fs.promises);
-    try {
-        // A contact card handed to Messages: only the age-based sweep may delete its folder and free its bytes.
-        const lease = await stager.stage("card.vcf", Buffer.from("BEGIN:VCARD"));
-        await lease.prepareForHandoff();
-        await lease.preserve();
-        const folder = path.dirname(lease.filePath);
-        const added = path.join(folder, "added-after-check.txt");
-        const old = new Date(Date.now() - 60_000);
-        fs.utimesSync(folder, old, old);
-
-        // Another process writes a file after the sweep checked the folder and removed card.vcf,
-        // just before the folder itself is removed.
-        let rmdirCalls = 0;
-        mock.method(fs.promises, "rmdir", async (...args: Parameters<typeof fs.promises.rmdir>) => {
-            if (path.resolve(String(args[0])) === folder) {
-                rmdirCalls += 1;
-                fs.writeFileSync(added, "not Gator's");
-            }
-            return await originalRmdir(...args);
-        });
-        await sweeper.runOnce();
-        mock.restoreAll();
-
-        assert.equal(rmdirCalls, 1, "the removal reached rmdir once");
-        assert.equal(fs.readFileSync(added, "utf8"), "not Gator's", "the racing removal leaves the added file alone");
-        assert.deepEqual(fs.readdirSync(folder), ["added-after-check.txt"], "only the checked file was removed");
-        assert.equal(gate.reservedBytes, Buffer.byteLength("BEGIN:VCARD"), "the handed-off bytes stay reserved");
-        assert.equal(gate.stagingObjectCount, 1);
-        assert.equal(sweeper.uploadsBlocked, false);
-        assert.equal(
-            assertUploadLogsSafe(sweeperLogger, [stagingDir]),
-            "warn:upload staging cleanup incomplete; failed_count=1; retry=pending"
-        );
-
-        // A later sweep checks the folder from scratch, as today. The added file is now its one private
-        // regular file, so that sweep deletes it and the folder, and the bytes come back.
-        fs.utimesSync(folder, old, old);
-        await sweeper.runOnce();
-        assert.equal(fs.existsSync(folder), false);
-        assert.equal(gate.reservedBytes, 0);
-        assert.equal(gate.stagingObjectCount, 0);
-        assert.equal(sweeperLogger.calls.length, 1, "the successful later sweep logs nothing");
-    } finally {
-        mock.restoreAll();
-        await sweeper.stop();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("a staging folder already gone when rmdir runs counts as removed, as with fs.rm's force option", async () => {
-    const stagingDir = fs.realpathSync(tmpDir());
-    const gate = new UploadConcurrencyGate({ minFreeBytes: 0, statDiskAvailableBytes: async () => 1024 * 1024 });
-    const stager = new SecureBufferedAttachmentStager(stagingDir, gate);
-    const originalRmdir = fs.promises.rmdir.bind(fs.promises);
-    try {
-        const lease = await stager.stage("photo.jpg", Buffer.from("jpeg"));
-        await lease.prepareForHandoff();
-        await lease.preserve();
-        const folder = path.dirname(lease.filePath);
-        const old = new Date(Date.now() - 60_000);
-        fs.utimesSync(folder, old, old);
-        // Another cleanup removes the now-empty folder between this removal's unlink and its rmdir.
-        mock.method(fs.promises, "rmdir", async (...args: Parameters<typeof fs.promises.rmdir>) => {
-            if (path.resolve(String(args[0])) === folder) fs.rmdirSync(folder);
-            return await originalRmdir(...args);
-        });
-        const swept = await sweepOldStagingDirs(stagingDir, "gator-upload-", 1_000, removedPath =>
-            gate.noteStagingPathCleaned(removedPath)
-        );
-        assert.deepEqual(swept, { removed: 1, failed: 0 });
-        assert.equal(fs.existsSync(folder), false);
-        assert.equal(gate.reservedBytes, 0, "the handed-off bytes come back");
-        assert.equal(gate.stagingObjectCount, 0);
-    } finally {
-        mock.restoreAll();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("the staging remover deletes only the file its check saw, so one added before its unlink survives", async () => {
-    const stagingDir = fs.realpathSync(tmpDir());
-    const originalOpendir = fs.promises.opendir.bind(fs.promises);
-    const originalLstat = fs.promises.lstat.bind(fs.promises);
-    try {
-        const root = await prepareSecureStagingRoot(stagingDir);
-        const staged = await createSecureStagingDirectory(root, "gator-upload-");
-        const checkedFile = path.join(staged.path, "photo.jpg");
-        const added = path.join(staged.path, "added-after-check.txt");
-        fs.writeFileSync(checkedFile, "jpeg", { mode: 0o600 });
-
-        // Write a second private file at assertSecureStagingDirectory's folder lstat: the first one after the
-        // check has listed the folder (opendir) and re-checked the root, so after the check, before the unlink.
-        let listed = false;
-        let rootRechecked = false;
-        let additions = 0;
-        mock.method(fs.promises, "opendir", async (...args: Parameters<typeof fs.promises.opendir>) => {
-            const directory = await originalOpendir(...args);
-            if (path.resolve(String(args[0])) === staged.path) listed = true;
-            return directory;
-        });
-        mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
-            const target = path.resolve(String(args[0]));
-            if (listed && target === root.path) rootRechecked = true;
-            if (rootRechecked && target === staged.path && additions === 0) {
-                additions += 1;
-                fs.writeFileSync(added, "not Gator's", { mode: 0o600 });
-            }
-            return await originalLstat(...args);
-        });
-        await assert.rejects(() => removeSecureStagingDirectory(root, staged), { code: "ENOTEMPTY", syscall: "rmdir" });
-        mock.restoreAll();
-
-        assert.equal(additions, 1, "the second file was added once, at the identity re-check");
-        assert.equal(fs.readFileSync(added, "utf8"), "not Gator's", "the file added after the check survives");
-        assert.equal(fs.existsSync(staged.path), true, "the folder stays for a later try");
-        assert.deepEqual(fs.readdirSync(staged.path), ["added-after-check.txt"], "only the checked file was removed");
-    } finally {
-        mock.restoreAll();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
 test("a hanging statfs probe times out and the same gate accepts the next reservation", async () => {
     const stagingDir = tmpDir();
     let statCalls = 0;
@@ -1646,7 +1386,7 @@ test("the lifecycle sweeper retries a failed rm without another upload and joins
     }
 });
 
-test("a stray item in one old staging folder no longer blocks uploads or health", async () => {
+test("old staging folders go with whatever they hold, links are never followed, and an unremovable one is only counted", async () => {
     const stagingDir = tmpDir();
     const canaryDir = tmpDir();
     const canaryFile = path.join(canaryDir, "canary.txt");
@@ -1655,7 +1395,7 @@ test("a stray item in one old staging folder no longer blocks uploads or health"
     fs.mkdirSync(canaryFolder);
     fs.writeFileSync(path.join(canaryFolder, "photo.jpg"), "outside-staging-photo");
 
-    // Each bad item fails the sweep's inspection in its own way; only the clean folder may be deleted.
+    // Each old item is removed whole; a symlink is unlinked, so nothing outside staging is touched.
     const withStray = path.join(stagingDir, "gator-upload-stray-ds-store");
     fs.mkdirSync(withStray);
     fs.writeFileSync(path.join(withStray, "photo.jpg"), "jpeg");
@@ -1678,8 +1418,17 @@ test("a stray item in one old staging folder no longer blocks uploads or health"
     const old = new Date(Date.now() - 60 * 60_000);
     for (const item of [withStray, nested, linkedPayload, unreadable, rootFile, clean]) fs.utimesSync(item, old, old);
     fs.lutimesSync(rootLink, old, old);
+    const stillThere = (target: string): boolean => {
+        try {
+            fs.lstatSync(target);
+            return true;
+        } catch {
+            return false;
+        }
+    };
 
-    const cleanupIncompleteLine = "warn:upload staging cleanup incomplete; failed_count=6; retry=pending";
+    // Only the folder that cannot be listed survives; it is counted in the warning, never escalated.
+    const cleanupIncompleteLine = "warn:upload staging cleanup incomplete; failed_count=1; retry=pending";
     const composedLogger = new CapturingLogger();
     const attachmentWrites = composeAttachmentWrites({
         stagingDirectory: stagingDir,
@@ -1703,7 +1452,9 @@ test("a stray item in one old staging folder no longer blocks uploads or health"
             detail: "Upload staging cleanup scheduling is active",
             classification: { state: "healthy", requirement: "required" }
         });
-        assert.equal(fs.existsSync(clean), false, "the clean old folder is still deleted");
+        for (const item of [withStray, nested, linkedPayload, rootLink, rootFile, clean]) {
+            assert.equal(stillThere(item), false, `${path.basename(item)} is removed`);
+        }
         assert.equal(assertUploadLogsSafe(composedLogger, [stagingDir, canaryDir]), cleanupIncompleteLine);
 
         await sweeper.runOnce();
@@ -1719,12 +1470,6 @@ test("a stray item in one old staging folder no longer blocks uploads or health"
         await reservation.release();
         await releaseSlot();
 
-        assert.deepEqual(fs.readdirSync(withStray).sort(), [".DS_Store", "photo.jpg"]);
-        assert.equal(fs.readFileSync(path.join(withStray, ".DS_Store"), "utf8"), "finder");
-        assert.deepEqual(fs.readdirSync(nested), ["unexpected"]);
-        assert.equal(fs.lstatSync(path.join(linkedPayload, "payload")).isSymbolicLink(), true);
-        assert.equal(fs.lstatSync(rootLink).isSymbolicLink(), true);
-        assert.equal(fs.readFileSync(rootFile, "utf8"), "not-a-folder");
         assert.equal(fs.statSync(unreadable).mode & 0o777, 0, "the unreadable folder keeps its mode");
         fs.chmodSync(unreadable, 0o700);
         assert.equal(fs.readFileSync(path.join(unreadable, "payload"), "utf8"), "charged");
@@ -2264,10 +2009,7 @@ test("iMessage voice upload has an independent gate, fixed audio flag, and uncer
         assert.equal(path.basename(String(transport.lastRequest?.data?.["filePath"])), "note.m4a");
         assert.equal((await send(app, body({ tempGuid: "voice-first" }))).statusCode, 200);
         assert.equal(transport.sends, 1, "voice replay must not dispatch twice");
-        const changedKind = await send(
-            app,
-            imageUploadBody({ chatGuid, tempGuid: "voice-first" }, SMALL_PNG)
-        );
+        const changedKind = await send(app, imageUploadBody({ chatGuid, tempGuid: "voice-first" }, SMALL_PNG));
         assert.equal(changedKind.statusCode, 409, "a voice retry key cannot be reused for an image");
 
         for (const [key, fields, bytes, name, mime] of [
@@ -2294,7 +2036,12 @@ test("iMessage voice upload has an independent gate, fixed audio flag, and uncer
             );
             assert.ok([400, 404].includes(rejected.statusCode), invalidChat);
         }
-        const ordinaryBody = imageUploadBody({ chatGuid, tempGuid: "late-voice-mode" }, SMALL_M4A, "note.m4a", "audio/mp4");
+        const ordinaryBody = imageUploadBody(
+            { chatGuid, tempGuid: "late-voice-mode" },
+            SMALL_M4A,
+            "note.m4a",
+            "audio/mp4"
+        );
         const closing = Buffer.from(`--${BOUNDARY}--\r\n`);
         const lateMode = Buffer.concat([
             ordinaryBody.subarray(0, -closing.length),
@@ -2492,15 +2239,10 @@ test("stageUploadFile reports a descriptor close failure without an uncaught str
         get writtenBytes() {
             return writtenBytes;
         },
-        get deferred() {
-            return false;
-        },
         async prepareWrite() {},
         noteWritten(byteLength: number) {
             writtenBytes += byteLength;
         },
-        async setStagingPath() {},
-        async markDeferred() {},
         async finish() {},
         async release() {}
     };
@@ -2586,66 +2328,7 @@ test(
     }
 );
 
-test("an extra file in the upload's own folder before the helper call answers 503 and sends nothing", async () => {
-    const stagingDir = tmpDir();
-    const transport = new FakeTransport();
-    const routeLogger = new CapturingLogger();
-    const uploadGate = new UploadConcurrencyGate({ minFreeBytes: 0 });
-    let strayPath: string | undefined;
-    const app = await buildApp({
-        transport,
-        stagingDir,
-        routeLogger,
-        uploadGate,
-        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
-            // Plant one Finder .DS_Store beside the first upload's photo, after the photo is written.
-            if (!strayPath) {
-                strayPath = path.join(path.dirname(filePath), ".DS_Store");
-                fs.writeFileSync(strayPath, "finder");
-            }
-            return staged;
-        }
-    });
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: URL_,
-            headers: uploadHeaders(),
-            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "stray-own-folder" }, SMALL_PNG)
-        });
-        assert.equal(response.statusCode, 503);
-        assert.equal(response.json().error.type, "staging_check_failed");
-        assert.equal(response.json().error.retryable, true);
-        assert.equal(response.json().error.message, "upload staging folder failed its safety check");
-        assert.equal(transport.sends, 0, "the helper never sees a folder with an extra file");
-        assert.ok(strayPath);
-        assert.equal(fs.readFileSync(strayPath, "utf8"), "finder", "the extra file is left untouched");
-        assert.equal(stagedUploadDirs(stagingDir).length, 1, "the folder is kept for the age-based sweep");
-        assert.equal(uploadGate.reservedBytes, 0);
-        assert.equal(uploadGate.stagingObjectCount, 0);
-        assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir]),
-            "warn:attachment staging cleanup identity check failed; details=omitted\n" +
-                "warn:attachment staging cleanup failed; folder=retained; details=omitted"
-        );
-
-        // The kept folder holds back only itself, so the next upload is sent.
-        const next = await app.inject({
-            method: "POST",
-            url: URL_,
-            headers: uploadHeaders(),
-            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "after-stray-own-folder" }, SMALL_PNG)
-        });
-        assert.equal(next.statusCode, 200);
-        assert.equal(transport.sends, 1);
-    } finally {
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("an iMessage upload succeeds while an old upload folder holds a stray file", async () => {
+test("an iMessage upload succeeds while the request-time sweep removes an old folder holding a stray file", async () => {
     const stagingDir = tmpDir();
     const strayFolder = path.join(stagingDir, "gator-upload-7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d");
     fs.mkdirSync(strayFolder);
@@ -2666,14 +2349,9 @@ test("an iMessage upload succeeds while an old upload folder holds a stray file"
         });
         assert.equal(response.statusCode, 200);
         assert.equal(transport.sends, 1);
-        assert.deepEqual(
-            fs.readdirSync(strayFolder).sort(),
-            [".DS_Store", "photo.jpg"],
-            "the stray folder is untouched"
-        );
-        assert.equal(fs.readFileSync(path.join(strayFolder, ".DS_Store"), "utf8"), "finder");
+        assert.equal(fs.existsSync(strayFolder), false, "the old folder goes, stray item and all");
         assert.equal(uploadGate.reservedBytes, SMALL_PNG.byteLength, "the handed-off photo stays reserved");
-        // The request-time sweep skips the stray folder without logging, so the route logs nothing here.
+        // The request-time sweep runs quietly, so the route logs nothing here.
         assert.deepEqual(routeLogger.calls, []);
     } finally {
         await app.close();
@@ -3436,10 +3114,7 @@ test(
         let firstReadSignal: AbortSignal | undefined;
         let readCalls = 0;
         const readStagedUploadFile: NonNullable<AttachmentUploadDeps["readStagedUploadFile"]> = async (
-            _root,
-            _stagingDirectory,
             _filePath,
-            _expectedFile,
             _maxBytes,
             signal
         ) => {
@@ -3668,7 +3343,7 @@ test(
             captureRcsSender: sender => {
                 rcsSender = sender;
             },
-            readStagedUploadFile: async (_root, _directory, _file, _identity, _maxBytes, signal) => {
+            readStagedUploadFile: async (_filePath, _maxBytes, signal) => {
                 readCalls += 1;
                 rawReadSignal = signal;
                 return rawRead.promise;
@@ -3713,86 +3388,6 @@ test(
         }
     }
 );
-
-test("RCS preparation handoff rejects a replacement at the staged pathname", { timeout: 3_000 }, async () => {
-    class TrackingUploadGate extends UploadConcurrencyGate {
-        deferCalls = 0;
-
-        override async deferReservationUntilCleanup(
-            stagingPath: string,
-            reservation: UploadStagingReservation
-        ): Promise<void> {
-            this.deferCalls += 1;
-            await super.deferReservationUntilCleanup(stagingPath, reservation);
-        }
-    }
-
-    const stagingDir = tmpDir();
-    const uploadGate = new TrackingUploadGate({
-        maxConcurrent: 1,
-        maxReservedBytes: 1_024,
-        maxStagingObjects: 8,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 1024 * 1024
-    });
-    const rcsMediaDispatchGate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 64 });
-    const routeLogger = new CapturingLogger();
-    const rawRead = deferred<Buffer>();
-    const { impl, calls } = stubSidecarFetch({
-        ok: true,
-        body: { status: "SUCCESS", tmpID: "replaced-by-stub", type: "RCS" }
-    });
-    const app = await buildApp({
-        rcs: { fetchImpl: impl, mediaPreparationTimeoutMs: 20 },
-        stagingDir,
-        routeLogger,
-        uploadGate,
-        rcsMediaDispatchGate,
-        readStagedUploadFile: async () => rawRead.promise
-    });
-
-    try {
-        const response = await within(
-            "the replacement-identity preparation timeout",
-            app.inject({
-                method: "POST",
-                url: URL_,
-                headers: uploadHeaders(),
-                payload: multipartBody(
-                    { chatGuid: RCS_UPLOAD_CHAT_GUID },
-                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
-                )
-            })
-        );
-        assert.equal(response.statusCode, 503);
-        assert.equal(response.json().error.type, "media_preparation_timeout");
-
-        const stagedName = stagedUploadDirs(stagingDir)[0];
-        assert.ok(stagedName);
-        const stagedPath = path.join(stagingDir, stagedName);
-        const quarantinedPath = path.join(stagingDir, "quarantined-original-preparation");
-        fs.renameSync(stagedPath, quarantinedPath);
-        fs.mkdirSync(stagedPath, { mode: 0o700 });
-        const replacementCanary = path.join(stagedPath, "replacement-canary");
-        fs.writeFileSync(replacementCanary, "replacement", { mode: 0o600 });
-
-        rawRead.resolve(Buffer.from("JPG"));
-        await waitUntil("the rejected replacement cleanup", () =>
-            routeLogger.calls.some(call => call.message.includes("preparation handoff failed"))
-        );
-        assert.equal(uploadGate.deferCalls, 0, "identity failure happens before the path-keyed deferral");
-        assert.equal(uploadGate.reservedBytes, 0, "the bytes are released; the replacement is never adopted");
-        assert.equal(uploadGate.stagingObjectCount, 0);
-        assert.equal(fs.readFileSync(replacementCanary, "utf8"), "replacement");
-        assert.equal(fs.existsSync(quarantinedPath), true, "the original inode is also preserved");
-        assert.equal(calls.length, 0, "late raw settlement cannot dispatch");
-        assert.equal(rcsMediaDispatchGate.active, 0, "media capacity follows raw settlement, not cleanup success");
-    } finally {
-        rawRead.resolve(Buffer.from("JPG"));
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
 
 test("RCS upload with tempGuid retains an outcome-unknown tombstone after background failure", async () => {
     const { impl, calls } = stubSidecarFetch({ ok: false, status: 502 });
@@ -3935,7 +3530,10 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: RCS_UPLOAD_CHAT_GUID }, { name: "sync.jpg", mime: "image/jpeg", data: "JPG" })
+            payload: multipartBody(
+                { chatGuid: RCS_UPLOAD_CHAT_GUID },
+                { name: "sync.jpg", mime: "image/jpeg", data: "JPG" }
+            )
         });
         assert.equal(synchronousBusy.statusCode, 503, "synchronous RCS sends share the same capacity budget");
         assert.equal(synchronousBusy.json().error.type, "rcs_dispatch_busy");
@@ -5117,44 +4715,6 @@ test("attachment staging initialization failure logs no root, request, or creden
     }
 });
 
-test("attachment staging creation identity failure logs only safe metadata", async () => {
-    const parent = tmpDir();
-    const stagingDir = path.join(parent, UPLOAD_PRIVATE_CANARIES.stagingPath);
-    fs.mkdirSync(stagingDir);
-    const routeLogger = new CapturingLogger();
-    const uploadGate = new HookedUploadGate({
-        onReserve: directory => {
-            fs.rmSync(directory, { recursive: true, force: true });
-            fs.mkdirSync(directory);
-            fs.writeFileSync(path.join(directory, UPLOAD_PRIVATE_CANARIES.manifest), UPLOAD_PRIVATE_CANARIES.payload);
-        }
-    });
-    const app = await buildApp({
-        stagingDir,
-        routeLogger,
-        password: UPLOAD_PRIVATE_CANARIES.password,
-        uploadGate
-    });
-
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: PRIVATE_UPLOAD_URL,
-            headers: uploadHeaders(UPLOAD_PRIVATE_CANARIES.password),
-            payload: privateUploadBody()
-        });
-        assert.equal(response.statusCode, 500);
-        const requestId = assertGenericUploadFailure(response.json(), [stagingDir, PRIVATE_UPLOAD_URL]);
-        assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir, PRIVATE_UPLOAD_URL]),
-            `error:http request failed; requestId=${requestId}; details=omitted`
-        );
-    } finally {
-        await app.close();
-        fs.rmSync(parent, { recursive: true, force: true });
-    }
-});
-
 test("attachment upload cleanup and slot failures retain behavior without leaking data", async () => {
     const parent = tmpDir();
     const stagingDir = path.join(parent, UPLOAD_PRIVATE_CANARIES.stagingPath);
@@ -5174,13 +4734,6 @@ test("attachment upload cleanup and slot failures retain behavior without leakin
         password: UPLOAD_PRIVATE_CANARIES.password,
         uploadGate,
         stageFile: async (source, filePath) => {
-            const stagedDirectory = path.dirname(filePath);
-            fs.rmSync(stagedDirectory, { recursive: true, force: true });
-            fs.mkdirSync(stagedDirectory);
-            fs.writeFileSync(
-                path.join(stagedDirectory, `identity-${UPLOAD_PRIVATE_CANARIES.filename}`),
-                UPLOAD_PRIVATE_CANARIES.payload
-            );
             const error = hostileUploadError("EIO", filePath);
             source.destroy(error);
             throw error;
@@ -5195,17 +4748,11 @@ test("attachment upload cleanup and slot failures retain behavior without leakin
             payload: privateUploadBody()
         });
         assert.equal(response.statusCode, 500);
-        const requestId = assertGenericUploadFailure(response.json(), [stagingDir, ...uploadGate.stagingPaths]);
+        const requestId = assertGenericUploadFailure(response.json(), [stagingDir]);
+        assert.deepEqual(stagedUploadDirs(stagingDir), [], "the failed upload's folder is removed before the reply");
         assert.equal(
-            stagedUploadDirs(stagingDir).length,
-            1,
-            "identity-mismatched replacement data is preserved instead of recursively removed"
-        );
-        assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir, ...uploadGate.stagingPaths]),
+            assertUploadLogsSafe(routeLogger, [stagingDir]),
             `error:http request failed; requestId=${requestId}; code=EIO\n` +
-                "warn:attachment staging cleanup identity check failed; details=omitted\n" +
-                "warn:attachment staging cleanup failed; folder=retained; details=omitted\n" +
                 "warn:attachment staging reservation release failed; code=EACCES\n" +
                 "warn:attachment upload slot release failed; code=EPERM"
         );
@@ -5274,7 +4821,7 @@ test("unknown helper outcome and deferral failure logs omit helper and staging d
         assert.deepEqual(Object.keys(transport.lastRequest?.data ?? {}).sort(), ["chatGuid", "filePath"]);
         assert.equal(stagedUploadDirs(stagingDir).length, 1, "an outcome-unknown helper path remains retained");
         assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir, ...uploadGate.stagingPaths]),
+            assertUploadLogsSafe(routeLogger, [stagingDir]),
             "warn:attachment staging deferral failed; folder=retained; code=EIO"
         );
     } finally {
@@ -5358,7 +4905,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
     const sources = [
         { path: new URL("../src/api/uploadStagingFs.ts", import.meta.url), expectedCalls: 0 },
         { path: new URL("../src/api/uploadStaging.ts", import.meta.url), expectedCalls: 4 },
-        { path: new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url), expectedCalls: 15 }
+        { path: new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url), expectedCalls: 13 }
     ];
     const methods = new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
     const calls: Array<{ call: ts.CallExpression; sourceFile: ts.SourceFile }> = [];
@@ -5391,7 +4938,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
         );
     }
 
-    assert.equal(calls.length, 19, "audit every Logger call in the upload route and its staging files");
+    assert.equal(calls.length, 17, "audit every Logger call in the upload route and its staging files");
     for (const { call, sourceFile } of calls) {
         assert.equal(call.arguments.length, 1, `${call.getText(sourceFile)} must receive exactly one argument`);
         assert.doesNotMatch(
@@ -5407,8 +4954,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             "`upload staging cleanup incomplete; failed_count=${boundedUploadLogCount(failed)}; retry=pending`",
             "`upload staging check failed, so attachment sends may be refused; other services keep running; ${formatSafeErrorMetadata(error)}`",
             '"upload staging check passed; attachment sends resumed"',
-            "`attachment RCS preparation cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`",
-            "`attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`",
+            "`attachment RCS preparation cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
             "`attachment RCS preparation handoff failed; reservation=released; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`",
             "`attachment upload slot release failed; ${formatSafeErrorMetadata(error)}`",
@@ -5418,7 +4964,6 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             '"could not refresh attachment staging handoff time"',
             '"attachment upload timed out"',
             '"attachment upload aborted by the client"',
-            "`attachment staging cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`",
             "`attachment staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging reservation release failed; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging deferral failed; folder=retained; ${formatSafeErrorMetadata(error)}`"
@@ -5542,7 +5087,6 @@ test("an RCS upload reaches the sidecar with the cache's short tmp id", async ()
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
-
 
 test("an RCS upload records its caption and type, opens its record at the hand-off, and closes it when the send fails", async () => {
     const stagingDir = tmpDir();

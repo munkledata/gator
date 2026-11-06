@@ -50,13 +50,11 @@ import {
     type UploadStagingReservation
 } from "./uploadStaging";
 import {
-    assertSecureStagingDirectory,
     createSecureStagingDirectory,
-    identifyStagedUploadFile,
     prepareSecureStagingRoot,
     removeSecureStagingDirectory,
     sweepOldStagingDirs,
-    touchSecureStagingDirectory,
+    touchStagingDirectory,
     type SecureStagingDirectory,
     type SecureStagingRoot,
     type StagedUploadFile
@@ -381,7 +379,6 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                             filePath: path.join(directory.path, fileName)
                         };
                         staged.push(entry);
-                        await reservation.setStagingPath(directory.path);
                         const abortFile = (): void => {
                             part.file.destroy(abortReason(uploadAbort.signal));
                         };
@@ -408,7 +405,6 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                                 fileLimit,
                                 parserFailure
                             );
-                            await assertSecureStagingDirectory(stagingRoot, directory);
                         } finally {
                             uploadAbort.signal.removeEventListener("abort", abortFile);
                         }
@@ -479,9 +475,7 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                 });
                 const dispatch = async (): Promise<SendResult> => {
                     for (const entry of staged) {
-                        if (!entry.file) throw new Error("staged file identity is unavailable");
-                        await assertSecureStagingDirectory(stagingRoot, entry.directory);
-                        await identifyStagedUploadFile(entry.filePath, entry.file);
+                        if (!entry.file) throw new Error("staged file is unavailable");
                         try {
                             await assertRestoredAttachmentFile(entry.filePath, entry.file.size);
                         } catch {
@@ -491,10 +485,8 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                             );
                         }
                     }
-                    for (const entry of staged) {
-                        await touchSecureStagingDirectory(stagingRoot, entry.directory, new Date());
-                        await entry.reservation.markDeferred();
-                    }
+                    // The retention clock starts at the handoff, not at the write.
+                    for (const entry of staged) await touchStagingDirectory(entry.directory, new Date());
                     try {
                         const sent = await sender.sendAttachments({
                             chatGuid,
@@ -504,7 +496,7 @@ export function mountRestoredAttachmentsRoute(app: FastifyInstance, deps: Restor
                         deferCleanup = true;
                         const handoffAt = new Date();
                         for (const entry of staged) {
-                            await touchSecureStagingDirectory(stagingRoot, entry.directory, handoffAt).catch(() => {});
+                            await touchStagingDirectory(entry.directory, handoffAt).catch(() => {});
                         }
                         return { guid: sent.guid, viaPrivateApi: true };
                     } catch (error) {

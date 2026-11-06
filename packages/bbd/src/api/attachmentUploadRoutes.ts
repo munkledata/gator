@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -57,19 +58,13 @@ import {
     type UploadStagingReservation
 } from "./uploadStaging";
 import {
-    assertSecureStagingDirectory,
     createSecureStagingDirectory,
-    fingerprintOf,
-    identifyStagedUploadFile,
-    inspectSecureStagingDirectory,
-    isErrno,
-    openVerifiedRegularFile,
+    openStagedUploadFile,
     prepareSecureStagingRoot,
     readStagedUploadFile,
     removeSecureStagingDirectory,
-    sameFingerprint,
     sweepOldStagingDirs,
-    touchSecureStagingDirectory,
+    touchStagingDirectory,
     type SecureStagingDirectory,
     type SecureStagingRoot,
     type StagedUploadFile
@@ -238,7 +233,6 @@ function parseTempGuid(value: string | undefined): string | undefined {
 /** Only the explicitly enabled, narrowly validated formats reach the attachment helper. */
 async function assertNarrowIMessageAttachment(
     filePath: string,
-    expected: StagedUploadFile,
     name: string,
     fileName: string,
     mimeType: string,
@@ -259,28 +253,24 @@ async function assertNarrowIMessageAttachment(
     const png = extension === ".png" && mimeType === "image/png";
     const pdf = allowPdf && extension === ".pdf" && mimeType === "application/pdf";
     if (!jpeg && !png && !pdf) throw invalid();
-    const opened = await openVerifiedRegularFile(filePath, expected);
+    const handle = await openStagedUploadFile(filePath);
     try {
         const signature = Buffer.alloc(8);
-        const { bytesRead } = await opened.handle.read(signature, 0, signature.length, 0);
+        const { bytesRead } = await handle.read(signature, 0, signature.length, 0);
         const valid = jpeg
             ? bytesRead >= 3 && signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff
             : png
               ? bytesRead >= 8 && signature.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
               : bytesRead >= 8 && /^%PDF-[0-9]\.[0-9]$/.test(signature.toString("ascii"));
         if (!valid) throw invalid();
-        if (!sameFingerprint(fingerprintOf(await opened.handle.stat({ bigint: true })), opened.file)) {
-            throw new Error("upload staging file changed while checking its signature");
-        }
     } finally {
-        await opened.handle.close();
+        await handle.close();
     }
 }
 
-/** M4A container check, in addition to the route's exact MIME/name and staged-file identity checks. */
+/** M4A container check, in addition to the route's exact MIME/name checks. */
 async function assertNarrowIMessageVoice(
     filePath: string,
-    expected: StagedUploadFile,
     name: string,
     fileName: string,
     mimeType: string
@@ -293,17 +283,14 @@ async function assertNarrowIMessageVoice(
     if (name !== fileName || path.extname(name).toLowerCase() !== ".m4a" || mimeType !== "audio/mp4") {
         throw invalid();
     }
-    const opened = await openVerifiedRegularFile(filePath, expected);
+    const handle = await openStagedUploadFile(filePath);
     try {
         const signature = Buffer.alloc(12);
-        const { bytesRead } = await opened.handle.read(signature, 0, signature.length, 0);
+        const { bytesRead } = await handle.read(signature, 0, signature.length, 0);
         if (bytesRead < 12 || signature.readUInt32BE(0) < 12 || signature.toString("ascii", 4, 8) !== "ftyp")
             throw invalid();
-        if (!sameFingerprint(fingerprintOf(await opened.handle.stat({ bigint: true })), opened.file)) {
-            throw new Error("upload staging file changed while checking its signature");
-        }
     } finally {
-        await opened.handle.close();
+        await handle.close();
     }
 }
 
@@ -361,44 +348,24 @@ function transferRcsPreparationCleanup(
     root: SecureStagingRoot,
     stagingDirectory: SecureStagingDirectory,
     reservation: UploadStagingReservation,
-    uploadGate: UploadConcurrencyGate,
     logger: Logger
 ): void {
     const cleanup = async (): Promise<void> => {
         try {
             await removeSecureStagingDirectory(root, stagingDirectory);
         } catch (error) {
-            try {
-                await inspectSecureStagingDirectory(root, stagingDirectory.path, stagingDirectory.identity);
-            } catch (checkError) {
-                if (isErrno(checkError, "ENOENT")) {
-                    await reservation.release();
-                    return;
-                }
-                logSafely(() =>
-                    logger.warn(
-                        `attachment RCS preparation cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`
-                    )
-                );
-                throw checkError;
-            }
+            // The folder waits for the age-based sweep; nothing else would release its bytes.
             logSafely(() =>
                 logger.warn(
-                    `attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`
+                    `attachment RCS preparation cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`
                 )
             );
-            // Re-check the original folder before the path-keyed gate can see it, so a replacement at
-            // the same path fails here and is never adopted.
-            await reservation.markDeferred();
-            await uploadGate.deferReservationUntilCleanup(stagingDirectory.path, reservation);
-            return;
         }
         await reservation.release();
     };
     const continuation = preparation.then(cleanup, cleanup);
     void continuation.catch(async error => {
-        // Nothing else will release these bytes now. A folder that is still this upload's waits for
-        // the age-based sweep; a replacement at the same path is never adopted.
+        // Nothing else will release these bytes now; the folder waits for the age-based sweep.
         await reservation.release().catch(() => {});
         logSafely(() =>
             logger.warn(
@@ -867,7 +834,6 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                             if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
                             stagedDirectory = await createSecureStagingDirectory(stagingRoot, "gator-upload-");
                             tmpDir = stagedDirectory.path;
-                            await activeReservation.setStagingPath(tmpDir);
                             filePath = path.join(tmpDir, fileName);
                             // The async-iterator wrapper is important: on malformed EOF, Busboy closes
                             // its file stream early. A direct pipeline can wait forever, while the
@@ -910,8 +876,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                     sendViaRcs ? rcsMediaMaxBytes : IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES,
                                     parserFailure
                                 );
-                                stagedFile = staged ?? (await identifyStagedUploadFile(filePath));
-                                await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
+                                stagedFile = staged ?? { size: (await fs.stat(filePath)).size };
                             } finally {
                                 uploadAbort.signal.removeEventListener("abort", abortFile);
                             }
@@ -1098,7 +1063,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     routedAdmission = preflight.admission;
                     // Over Google's media limit → permanent 413 BEFORE the whole-file base64 read
                     // (memory guard + an honest "don't retry this file" signal).
-                    if (!stagedFile || !stagedDirectory) throw new Error("staged RCS file identity is unavailable");
+                    if (!stagedFile) throw new Error("staged RCS file is unavailable");
                     rcsMediaBytes = stagedFile.size;
                     if (rcsMediaBytes > rcsMediaMaxBytes) {
                         response = {
@@ -1154,21 +1119,10 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                 clientAttemptGeneration,
                                 encodedBytes: base64EncodedByteLength(rcsMediaBytes),
                                 dispatchReservation: rcsDispatchReservation,
-                                loadDataBase64: async signal => {
-                                    if (!stagedDirectory || !stagedFile) {
-                                        throw new Error("staged RCS file identity is unavailable");
-                                    }
-                                    return (
-                                        await readRcsStagedUploadFile(
-                                            stagingRoot,
-                                            stagedDirectory,
-                                            uploadedPath,
-                                            stagedFile,
-                                            rcsMediaMaxBytes,
-                                            signal
-                                        )
-                                    ).toString("base64");
-                                },
+                                loadDataBase64: async signal =>
+                                    (await readRcsStagedUploadFile(uploadedPath, rcsMediaMaxBytes, signal)).toString(
+                                        "base64"
+                                    ),
                                 onBackgroundSendError: (error, retryable) =>
                                     logSafely(() =>
                                         deps.logger.warn(
@@ -1191,18 +1145,13 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         return attempt.outcome;
                     }
 
-                    // The narrow iMessage branch passes the verified on-disk path without a base64 copy.
-                    if (!stagedDirectory || !stagedFile) {
-                        throw new Error("staged iMessage file identity is unavailable");
-                    }
-                    await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
-                    await identifyStagedUploadFile(uploadedPath, stagedFile);
+                    // The narrow iMessage branch passes the staged on-disk path without a base64 copy.
+                    if (!stagedDirectory) throw new Error("staged iMessage file is unavailable");
                     if (voiceUpload) {
-                        await assertNarrowIMessageVoice(uploadedPath, stagedFile, name, fileName, mimeType);
+                        await assertNarrowIMessageVoice(uploadedPath, name, fileName, mimeType);
                     } else {
                         await assertNarrowIMessageAttachment(
                             uploadedPath,
-                            stagedFile,
                             name,
                             fileName,
                             mimeType,
@@ -1211,12 +1160,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     }
                     // Capability loss during a slow upload must fail before the one-way helper call.
                     if (!voiceUpload) assertNarrowIMessageCaption(text);
-                    // Preserve the uncertain-outcome retention boundary. This touch must succeed
-                    // before the handoff is marked; a proven pre-dispatch failure is reclaimed below.
-                    await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date());
-                    // Mark the handoff immediately before helper dispatch. markDeferred also re-checks
-                    // that the folder still holds only this file, so a planted extra entry is never sent.
-                    await activeReservation.markDeferred();
+                    // The retention clock starts at the handoff, so a helper call interrupted by a crash
+                    // keeps its full sweep window. A proven pre-dispatch failure is reclaimed below.
+                    await touchStagingDirectory(stagedDirectory, new Date());
                     const result = await admission.dispatch(
                         {
                             filePath: uploadedPath,
@@ -1239,7 +1185,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     // its full historical retention window rather than borrowing upload time.
                     if (tmpDir) {
                         const handoffAt = new Date();
-                        await touchSecureStagingDirectory(stagingRoot, stagedDirectory, handoffAt).catch(() =>
+                        await touchStagingDirectory(stagedDirectory, handoffAt).catch(() =>
                             logSafely(() => deps.logger.warn("could not refresh attachment staging handoff time"))
                         );
                     }
@@ -1365,7 +1311,6 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     stagingRoot,
                     rcsPreparationCleanupHandoff.stagingDirectory,
                     rcsPreparationCleanupHandoff.reservation,
-                    uploadGate,
                     deps.logger
                 );
                 // The observed continuation now exclusively owns these resources. Clearing the
@@ -1387,32 +1332,12 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     await removeSecureStagingDirectory(stagingRoot, stagedDirectory);
                     stagingCleaned = true;
                 } catch (error) {
-                    // The removal can fail because another teardown path already removed the folder,
-                    // or because an entry appeared after its check (ENOTEMPTY). A folder that is already
-                    // gone counts as cleaned; one that is still there is left for the age-based sweep,
-                    // and its bytes are released below.
-                    try {
-                        await inspectSecureStagingDirectory(stagingRoot, tmpDir, stagedDirectory.identity);
-                        stagingCleaned = false;
-                    } catch (checkError) {
-                        if (isErrno(checkError, "ENOENT")) {
-                            stagingCleaned = true;
-                        } else {
-                            stagingCleaned = false;
-                            logSafely(() =>
-                                deps.logger.warn(
-                                    `attachment staging cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`
-                                )
-                            );
-                        }
-                    }
-                    if (!stagingCleaned) {
-                        logSafely(() =>
-                            deps.logger.warn(
-                                `attachment staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`
-                            )
-                        );
-                    }
+                    // The folder is left for the age-based sweep, and its bytes are released below.
+                    logSafely(() =>
+                        deps.logger.warn(
+                            `attachment staging cleanup failed; folder=retained; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
                 }
             }
             if (stagingReservation) {

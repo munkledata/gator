@@ -25,7 +25,6 @@ import type { PrivateApiTransport, TransportRequest, TransportResponse } from ".
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { RateLimiter } from "../src/api/auth";
 import type { AuthConfig } from "../src/api/execute";
-import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
 const logger = createConsoleLogger("t", { level: "fatal" });
 const GROUP_ICON_PRIVATE_CANARIES = [
@@ -187,13 +186,8 @@ class CleanupFailureGate extends UploadConcurrencyGate {
             get writtenBytes() {
                 return reservation.writtenBytes;
             },
-            get deferred() {
-                return reservation.deferred;
-            },
             prepareWrite: async byteLength => await reservation.prepareWrite(byteLength),
             noteWritten: byteLength => reservation.noteWritten(byteLength),
-            setStagingPath: async stagingPath => await reservation.setStagingPath(stagingPath),
-            markDeferred: async () => await reservation.markDeferred(),
             finish: async () => await reservation.finish(),
             async release() {
                 await reservation.release();
@@ -1084,90 +1078,6 @@ test(
         }
     }
 );
-
-test("group-icon staging with an injected extra entry fails closed and quarantines the path", async () => {
-    const stagingDir = tmpDir();
-    const capture = makeGroupIconLogCapture();
-    const uploadGate = new UploadConcurrencyGate();
-    const { app, transport } = await buildApp({
-        stagingDir,
-        uploadGate,
-        routeLogger: capture.logger,
-        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
-            fs.writeFileSync(path.join(path.dirname(filePath), GROUP_ICON_PRIVATE_CANARIES[1]), "extra");
-            return staged;
-        }
-    });
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
-            headers: MULTIPART_HEADERS,
-            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: GROUP_ICON_PRIVATE_CANARIES[2] })
-        });
-
-        assert.equal(response.statusCode, 503);
-        assert.equal(response.json().error.type, "staging_check_failed");
-        assert.equal(transport.sends, 0, "an unowned staging entry can never reach the helper");
-        assert.equal(stagedIconDirs(stagingDir).length, 1, "cleanup will not traverse unowned directory contents");
-        assert.equal(uploadGate.reservedBytes, 0);
-        assertReviewedGroupIconLogs(capture, [
-            {
-                level: "warn",
-                message: "group-icon: cleanup failed; operation=remove-staging; outcome=retained; details=omitted"
-            }
-        ]);
-    } finally {
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("group-icon cleanup identity-check failure logs a fixed unknown outcome", async () => {
-    const stagingDir = tmpDir();
-    const capture = makeGroupIconLogCapture();
-    const uploadGate = new UploadConcurrencyGate();
-    const { app, transport } = await buildApp({
-        stagingDir,
-        uploadGate,
-        routeLogger: capture.logger,
-        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
-            const originalDirectory = path.dirname(filePath);
-            fs.renameSync(originalDirectory, `${originalDirectory}-original`);
-            fs.mkdirSync(originalDirectory);
-            fs.writeFileSync(path.join(originalDirectory, GROUP_ICON_PRIVATE_CANARIES[1]), "replacement");
-            return staged;
-        }
-    });
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
-            headers: MULTIPART_HEADERS,
-            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: GROUP_ICON_PRIVATE_CANARIES[2] })
-        });
-
-        assert.equal(response.statusCode, 500);
-        const requestId = assertGenericInternalError(response.json(), GROUP_ICON_PRIVATE_CANARIES);
-        assert.equal(transport.sends, 0);
-        assert.equal(uploadGate.reservedBytes, 0);
-        assertReviewedGroupIconLogs(capture, [
-            {
-                level: "error",
-                message: `http request failed; requestId=${requestId}; details=omitted`
-            },
-            {
-                level: "warn",
-                message: "group-icon: cleanup failed; operation=verify-staging; outcome=unknown; details=omitted"
-            }
-        ]);
-    } finally {
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
 
 test("SET group icon rejects a request with no file part (400)", async () => {
     const { app } = await buildApp({ stagingDir: tmpDir() });
