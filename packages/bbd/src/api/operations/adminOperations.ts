@@ -15,6 +15,7 @@ import type { CloudflareDdns, DdnsSyncResult } from "../../networking/Cloudflare
 import type { ZrokTunnel } from "../../networking/ZrokTunnel";
 import { normalizedCertificateHost, type TlsMaterial } from "../../networking/CertificateService";
 import { getLanIpv4 } from "../../networking/lanAddress";
+import type { SendLedgerShape } from "../../messaging/SqliteIdempotencyStore";
 import {
     type ActivateLanResult,
     type AdminHealthResult,
@@ -58,10 +59,24 @@ const UpdateConfigExampleOutput = SanitizedConfigResultSchema.parse(
     sanitizeConfig({ ...DEFAULT_CONFIG, ...UpdateConfigExampleInput })
 );
 
+const RowCount = z.number().int().nonnegative();
+/** Row counts of the shared client-send ledger by state; legacy rows are counted apart. */
+const SendLedgerShapeSchema = z
+    .object({
+        reserved: RowCount,
+        provisional: RowCount,
+        success: RowCount,
+        failure: RowCount,
+        legacyUnknown: RowCount
+    })
+    .strict();
+
 const ServerStatusResultSchema = z
     .object({
         version: z.string().min(1),
-        uptimeMs: z.number().int().nonnegative()
+        uptimeMs: z.number().int().nonnegative(),
+        /** Null while the ledger file is unavailable (its health row is Degraded then). */
+        sendLedger: SendLedgerShapeSchema.nullable()
     })
     .strict();
 
@@ -880,6 +895,8 @@ export interface AdminOperationDeps {
     cloudflareDdns?: Pick<CloudflareDdns, "getPublicIp" | "syncOnce">;
     networkTransitions?: NetworkTransitionCoordinator;
     health: () => Promise<Record<string, HealthStatus>> | Record<string, HealthStatus>;
+    /** Per-state row counts of the shared client-send ledger; null while its file is unavailable. */
+    sendLedger?: () => SendLedgerShape | null;
     logger?: Logger;
     generateVapidKeys?: () => VapidKeys;
 }
@@ -1309,11 +1326,19 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
                 {
                     name: "running-daemon",
                     input: {},
-                    output: { version: "2.0.15", uptimeMs: 5_000 }
+                    output: {
+                        version: "2.0.15",
+                        uptimeMs: 5_000,
+                        sendLedger: { reserved: 0, provisional: 1, success: 12, failure: 2, legacyUnknown: 0 }
+                    }
                 }
             ],
             summary: "Daemon status",
-            handler: () => ({ version: deps.version, uptimeMs: Math.max(0, now() - deps.startedAt) })
+            handler: () => ({
+                version: deps.version,
+                uptimeMs: Math.max(0, now() - deps.startedAt),
+                sendLedger: deps.sendLedger?.() ?? null
+            })
         }),
         defineContractOperation({
             ...AdminDashboardOperations.getAdminHealth,

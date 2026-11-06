@@ -565,6 +565,18 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             false,
             "the authenticated diagnostic exposes classifications, not reporter detail prose"
         );
+
+        const adminStatusResponse = await fetch(`${base}/api/v1/admin/status`, {
+            headers: { "x-bbd-local-auth": "smoke-local-token" }
+        });
+        assert.equal(adminStatusResponse.status, 200);
+        const adminStatus = (await adminStatusResponse.json()) as { data: Record<string, unknown> };
+        assert.deepEqual(
+            adminStatus.data.sendLedger,
+            { reserved: 0, provisional: 0, success: 0, failure: 0, legacyUnknown: 0 },
+            "the composed daemon reports its real (empty) send ledger"
+        );
+
         const autoStartReadBaseline = autoStartStatusReads;
         assert.equal(autoStartReadBaseline, 1, "the local-admin health snapshot reads Auto Start once");
 

@@ -12,7 +12,11 @@ import { IdempotencyCache, type IdempotencyPersistence } from "./IdempotencyCach
 import { isFaceTimeLinkSuccessMarker } from "../private-api/FaceTimeLinkCreator";
 import { isFaceTimeCallStartSuccessMarker } from "../private-api/FaceTimeCallStarter";
 import { isValidIMessageTextAcknowledgement } from "../private-api/IMessageTextSender";
-import { SqliteIdempotencyStore, type IdempotencyReplayValueContext } from "./SqliteIdempotencyStore";
+import {
+    SqliteIdempotencyStore,
+    type IdempotencyReplayValueContext,
+    type SendLedgerShape
+} from "./SqliteIdempotencyStore";
 
 /**
  * The shared client-send ledger stays above the RCS cache's 50,000-message window. Most confirmed
@@ -147,6 +151,8 @@ export interface SendIdempotencyComposition {
     /** Isolated so a client-selected key cannot collide with a scheduled occurrence. */
     readonly scheduled: IdempotencyCache<unknown>;
     readonly service: Service;
+    /** Row counts of the shared client-send ledger by state, or null while its file is unavailable. */
+    readonly sendLedger: () => SendLedgerShape | null;
     /** Idempotent emergency cleanup for failures outside Supervisor ownership. */
     close(): void;
 }
@@ -179,19 +185,25 @@ function unavailableSendHistory(): IdempotencyPersistence<unknown> {
  * Both constructors close a half-opened file before they throw.
  */
 export function composeSendIdempotency(options: SendIdempotencyCompositionOptions): SendIdempotencyComposition {
+    const storeOptions = { now: options.now, logger: options.logger };
     let sendHistoryFailed = false;
     let send: IdempotencyCache<unknown>;
+    let sendStore: SqliteIdempotencyStore<unknown> | undefined;
     try {
+        sendStore = new SqliteIdempotencyStore<unknown>(
+            path.join(options.directory, "send-idempotency.db"),
+            isSendReplayValue,
+            storeOptions
+        );
         send = new IdempotencyCache<unknown>({
             ttlMs: options.ttlMs,
             maxEntries: SEND_IDEMPOTENCY_MAX_ENTRIES,
             now: options.now,
-            persistence: new SqliteIdempotencyStore<unknown>(
-                path.join(options.directory, "send-idempotency.db"),
-                isSendReplayValue
-            )
+            persistence: sendStore
         });
     } catch (error) {
+        // A cache constructor that failed has already closed the store it was given.
+        sendStore = undefined;
         sendHistoryFailed = true;
         options.logger?.warn(
             "send history: send-idempotency.db could not be opened, so sends from phones are refused " +
@@ -214,7 +226,8 @@ export function composeSendIdempotency(options: SendIdempotencyCompositionOption
             now: options.now,
             persistence: new SqliteIdempotencyStore<unknown>(
                 path.join(options.directory, "scheduled-send-idempotency.db"),
-                isScheduledReplayValue
+                isScheduledReplayValue,
+                storeOptions
             )
         });
     } catch (error) {
@@ -268,6 +281,9 @@ export function composeSendIdempotency(options: SendIdempotencyCompositionOption
               };
     };
 
+    const sendLedger = (): SendLedgerShape | null =>
+        sendStore !== undefined && sendStore.isOpen() ? sendStore.shape() : null;
+
     return {
         send,
         scheduled,
@@ -277,6 +293,7 @@ export function composeSendIdempotency(options: SendIdempotencyCompositionOption
             stop: close,
             health
         },
+        sendLedger,
         close
     };
 }

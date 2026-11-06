@@ -564,6 +564,7 @@ async function composeAndStartBackend(
             webPushMutations: notifications.webPushMutations,
             fcmFirebaseMutations: notifications.fcmFirebaseMutations,
             cloudflareDdns: ddns.client,
+            sendLedger: sendIdempotencyRuntime.sendLedger,
             version: BBD_VERSION
         });
         const { tunnelApi, zrok, adminOperations } = remoteAccess;

@@ -562,7 +562,7 @@ test("final REST-only admin operations traverse real Fastify without live host w
         assert.deepEqual(statusResponse.json(), {
             status: 200,
             message: "Success",
-            data: { version: "2.0.0", uptimeMs: 5000 }
+            data: { version: "2.0.0", uptimeMs: 5000, sendLedger: null }
         });
 
         const passwordHealth = await app.inject({
@@ -1422,7 +1422,15 @@ test("admin-server-status reports version and uptime", async () => {
     assert.ok((operation.examples?.length ?? 0) > 0, "daemon status has a checked public example");
     const r = await executeOperation(operation, { input: {}, credential: "pw" }, ctx, auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.data, { version: "2.0.0", uptimeMs: 5000 });
+    assert.deepEqual(r.data, { version: "2.0.0", uptimeMs: 5000, sendLedger: null });
+});
+
+test("admin-server-status reports the send ledger's row counts by state", async () => {
+    const shape = { reserved: 1, provisional: 2, success: 30, failure: 4, legacyUnknown: 5 };
+    const { byName } = setup(undefined, { sendLedger: () => shape });
+    const r = await executeOperation(byName("admin-server-status"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { version: "2.0.0", uptimeMs: 5000, sendLedger: shape });
 });
 
 test("first-class Web Push routes are admin-only, strict, and preserve safe mutation events", async () => {

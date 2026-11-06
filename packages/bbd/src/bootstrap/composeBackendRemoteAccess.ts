@@ -31,6 +31,7 @@ export interface BackendRemoteAccessOptions {
     webPushMutations: AdminOperationsCompositionOptions["webPushMutations"];
     fcmFirebaseMutations: AdminOperationsCompositionOptions["fcmFirebaseMutations"];
     cloudflareDdns: AdminOperationsCompositionOptions["cloudflareDdns"];
+    sendLedger: AdminOperationsCompositionOptions["sendLedger"];
     version: AdminOperationsCompositionOptions["version"];
 }
 
@@ -74,6 +75,7 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
         fcmFirebaseMutations: options.fcmFirebaseMutations,
         cloudflareDdns: options.cloudflareDdns,
         networkTransitions: zrok.networkTransitions,
+        sendLedger: options.sendLedger,
         version: options.version,
         // GET /api/v1/admin/status reports uptime counted from this moment.
         startedAt: Date.now()

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import type { Logger } from "../core/logger";
 import type {
     IdempotencyPersistence,
     IdempotencyReserveResult,
@@ -39,6 +40,31 @@ const REPLAY_VALUE_READ_SQL = `
     END AS value_json`;
 /** Old rows predate request fingerprints, so they must never match a newly fingerprinted request. */
 const LEGACY_UNKNOWN_FINGERPRINT = "__bbd_legacy_unknown_fingerprint_v0__";
+const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * A failure row stops a retry from sending twice after an unknown outcome. Nobody retries a send a
+ * month later, so after this long the row only costs space.
+ */
+export const FAILURE_ROW_RETENTION_MS = 30 * DAY_MS;
+/** A legacy row can never match a request again, so it only ever answers "key reused". */
+export const LEGACY_ROW_RETENTION_MS = 90 * DAY_MS;
+
+/** Row counts by state. Legacy rows are counted apart, so the five numbers add up to the row total. */
+export interface SendLedgerShape {
+    readonly reserved: number;
+    readonly provisional: number;
+    readonly success: number;
+    readonly failure: number;
+    /** Rows written before request fingerprints existed (see LEGACY_UNKNOWN_FINGERPRINT). */
+    readonly legacyUnknown: number;
+}
+
+export interface SqliteIdempotencyStoreOptions {
+    /** Clock that stamps `updated_at` and ages rows out. Production uses the wall clock. */
+    readonly now?: () => number;
+    /** Gets one warning, with counts only, for each purge that aged out at least one row. */
+    readonly logger?: Pick<Logger, "warn">;
+}
 
 export interface IdempotencyReplayValueContext {
     readonly key: string;
@@ -86,15 +112,25 @@ function sameFile(left: fs.Stats, right: fs.Stats): boolean {
 
 /**
  * Crash-safe, bounded send tombstones in a dedicated SQLite database. The database contains only
- * an idempotency key, request fingerprint, send result metadata, and success expiry — never message
- * text, recipients, or attachment bytes.
+ * an idempotency key, request fingerprint, send result metadata, success expiry, and the time of
+ * each row's last change — never message text, recipients, or attachment bytes.
  */
 export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
     readonly #sqlite: Database.Database;
     readonly #replayValueGuard?: IdempotencyReplayValueGuard;
+    readonly #now: () => number;
+    readonly #logger?: Pick<Logger, "warn">;
+    readonly #fileName: string;
 
-    constructor(dbPath: string, replayValueGuard?: IdempotencyReplayValueGuard) {
+    constructor(
+        dbPath: string,
+        replayValueGuard?: IdempotencyReplayValueGuard,
+        options: SqliteIdempotencyStoreOptions = {}
+    ) {
         this.#replayValueGuard = replayValueGuard;
+        this.#now = options.now ?? Date.now;
+        this.#logger = options.logger;
+        this.#fileName = path.basename(dbPath);
         const prepared = prepareOwnerOnlyDatabaseFile(dbPath);
         let sqlite: Database.Database | undefined;
         try {
@@ -122,6 +158,11 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
         }
     }
 
+    /**
+     * `updated_at` is the unix-ms time of the row's last change. Its default of 0 lets the previous
+     * release, which does not know the column, keep writing this file during a rollback; such rows
+     * are stamped at the next open (see #stampUnstampedRows). The schema version therefore stays 1.
+     */
     #createCurrentTable(): void {
         this.#sqlite.exec(
             `CREATE TABLE send_idempotency (
@@ -131,6 +172,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                  state TEXT NOT NULL CHECK (state IN ('reserved', 'provisional', 'success', 'failure')),
                  value_json TEXT,
                  expires_at INTEGER,
+                 updated_at INTEGER NOT NULL DEFAULT 0,
                  CHECK (
                      (state = 'success' AND expires_at IS NOT NULL) OR
                      (state != 'success' AND expires_at IS NULL)
@@ -141,8 +183,15 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                  )
              );
              CREATE INDEX send_idempotency_expiry
-                 ON send_idempotency(expires_at);`
+                 ON send_idempotency(expires_at);
+             CREATE INDEX send_idempotency_updated
+                 ON send_idempotency(updated_at);`
         );
+    }
+
+    /** Rows written by a daemon that predates `updated_at` start their retention clock now. */
+    #stampUnstampedRows(): void {
+        this.#sqlite.prepare("UPDATE send_idempotency SET updated_at = ? WHERE updated_at = 0").run(this.#now());
     }
 
     #initializeSchema(): void {
@@ -171,9 +220,16 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             fingerprint?.notnull === 1 &&
             expiresAt?.notnull === 0;
         if (currentShape) {
-            this.#sqlite.exec(
-                "CREATE INDEX IF NOT EXISTS send_idempotency_expiry ON send_idempotency(expires_at)"
-            );
+            this.#sqlite.transaction(() => {
+                if (!columns.some(column => column.name === "updated_at")) {
+                    this.#sqlite.exec("ALTER TABLE send_idempotency ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0");
+                }
+                this.#sqlite.exec(
+                    `CREATE INDEX IF NOT EXISTS send_idempotency_expiry ON send_idempotency(expires_at);
+                     CREATE INDEX IF NOT EXISTS send_idempotency_updated ON send_idempotency(updated_at);`
+                );
+                this.#stampUnstampedRows();
+            })();
             return;
         }
 
@@ -193,16 +249,17 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             this.#sqlite
                 .prepare(
                     `INSERT INTO send_idempotency
-                         (key, fingerprint, token, state, value_json, expires_at)
+                         (key, fingerprint, token, state, value_json, expires_at, updated_at)
                      SELECT key,
                             ${fingerprintExpression},
                             token,
                             state,
                             value_json,
-                            CASE WHEN state = 'success' THEN expires_at ELSE NULL END
+                            CASE WHEN state = 'success' THEN expires_at ELSE NULL END,
+                            ?
                        FROM send_idempotency_legacy`
                 )
-                .run(LEGACY_UNKNOWN_FINGERPRINT);
+                .run(LEGACY_UNKNOWN_FINGERPRINT, this.#now());
             this.#sqlite.exec("DROP TABLE send_idempotency_legacy");
             this.#sqlite.pragma(`user_version = ${SCHEMA_VERSION}`);
         })();
@@ -277,10 +334,48 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             .get(key) as StoredRow | undefined;
     }
 
-    #deleteExpired(nowMs: number): void {
+    /**
+     * Delete rows that no longer protect anything: confirmed successes past their replay expiry (by
+     * the caller's clock, as before), failed sends older than 30 days, and legacy rows older than 90
+     * days. Aging uses the store's own clock because that clock stamped `updated_at`. One warning
+     * per purge that aged out at least one row, with counts only.
+     */
+    #deleteExpired(nowMs: number, key?: string): void {
+        const keyScope = key === undefined ? "" : " AND key = ?";
+        const keyParams = key === undefined ? [] : [key];
+        const storeNow = this.#now();
         this.#sqlite
-            .prepare("DELETE FROM send_idempotency WHERE state = 'success' AND expires_at <= ?")
-            .run(nowMs);
+            .prepare(`DELETE FROM send_idempotency WHERE state = 'success' AND expires_at <= ?${keyScope}`)
+            .run(nowMs, ...keyParams);
+        const failures = this.#sqlite
+            .prepare(
+                `DELETE FROM send_idempotency
+                  WHERE state = 'failure' AND fingerprint != ? AND updated_at <= ?${keyScope}`
+            )
+            .run(LEGACY_UNKNOWN_FINGERPRINT, storeNow - FAILURE_ROW_RETENTION_MS, ...keyParams).changes;
+        const legacy = this.#sqlite
+            .prepare(`DELETE FROM send_idempotency WHERE fingerprint = ? AND updated_at <= ?${keyScope}`)
+            .run(LEGACY_UNKNOWN_FINGERPRINT, storeNow - LEGACY_ROW_RETENTION_MS, ...keyParams).changes;
+        if (failures + legacy > 0) {
+            this.#logger?.warn(
+                `send history: ${this.#fileName} aged out ${failures} failed-send rows older than 30 days ` +
+                    `and ${legacy} legacy rows older than 90 days`
+            );
+        }
+    }
+
+    /** Row counts by state, legacy rows apart. Read-only: it never purges or changes durable send state. */
+    shape(): SendLedgerShape {
+        return this.#sqlite
+            .prepare(
+                `SELECT COUNT(CASE WHEN fingerprint != @legacy AND state = 'reserved' THEN 1 END) AS reserved,
+                        COUNT(CASE WHEN fingerprint != @legacy AND state = 'provisional' THEN 1 END) AS provisional,
+                        COUNT(CASE WHEN fingerprint != @legacy AND state = 'success' THEN 1 END) AS success,
+                        COUNT(CASE WHEN fingerprint != @legacy AND state = 'failure' THEN 1 END) AS failure,
+                        COUNT(CASE WHEN fingerprint = @legacy THEN 1 END) AS legacyUnknown
+                   FROM send_idempotency`
+            )
+            .get({ legacy: LEGACY_UNKNOWN_FINGERPRINT }) as SendLedgerShape;
     }
 
     load(nowMs: number, maxEntries: number): StoredIdempotencyEntry<T>[] {
@@ -300,12 +395,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
 
     lookup(key: string, nowMs: number): StoredIdempotencyEntry<T> | undefined {
         return this.#sqlite.transaction(() => {
-            this.#sqlite
-                .prepare(
-                    `DELETE FROM send_idempotency
-                      WHERE key = ? AND state = 'success' AND expires_at <= ?`
-                )
-                .run(key, nowMs);
+            this.#deleteExpired(nowMs, key);
             const row = this.#row(key);
             return row ? this.#entry(row) : undefined;
         })();
@@ -353,10 +443,10 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             this.#sqlite
                 .prepare(
                     `INSERT INTO send_idempotency
-                         (key, fingerprint, token, state, value_json, expires_at)
-                     VALUES (?, ?, ?, 'reserved', NULL, NULL)`
+                         (key, fingerprint, token, state, value_json, expires_at, updated_at)
+                     VALUES (?, ?, ?, 'reserved', NULL, NULL, ?)`
                 )
-                .run(key, fingerprint, token);
+                .run(key, fingerprint, token, this.#now());
             return evictedKeys.length > 0 ? { kind: "reserved", evictedKeys } : { kind: "reserved" };
         });
         return reserve();
@@ -391,10 +481,10 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
         const result = this.#sqlite
             .prepare(
                 `UPDATE send_idempotency
-                    SET state = 'provisional', value_json = ?, expires_at = NULL
+                    SET state = 'provisional', value_json = ?, expires_at = NULL, updated_at = ?
                   WHERE key = ? AND token = ? AND state = 'reserved'`
             )
-            .run(this.#serialized(value, { key, token }), key, token);
+            .run(this.#serialized(value, { key, token }), this.#now(), key, token);
         this.#assertOneChange(result.changes, "provisional settlement");
     }
 
@@ -402,10 +492,10 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
         const result = this.#sqlite
             .prepare(
                 `UPDATE send_idempotency
-                    SET state = 'success', value_json = ?, expires_at = ?
+                    SET state = 'success', value_json = ?, expires_at = ?, updated_at = ?
                   WHERE key = ? AND token = ? AND state IN ('reserved', 'provisional')`
             )
-            .run(this.#serialized(value, { key, token }), expiresAt, key, token);
+            .run(this.#serialized(value, { key, token }), expiresAt, this.#now(), key, token);
         this.#assertOneChange(result.changes, "success settlement");
     }
 
@@ -422,10 +512,10 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                 const inserted = this.#sqlite
                     .prepare(
                         `INSERT INTO send_idempotency
-                             (key, fingerprint, token, state, value_json, expires_at)
-                         VALUES (?, ?, ?, 'failure', NULL, NULL)`
+                             (key, fingerprint, token, state, value_json, expires_at, updated_at)
+                         VALUES (?, ?, ?, 'failure', NULL, NULL, ?)`
                     )
-                    .run(key, fingerprint, token);
+                    .run(key, fingerprint, token, this.#now());
                 this.#assertOneChange(inserted.changes, "failure settlement");
                 return;
             }
@@ -443,11 +533,11 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             const result = this.#sqlite
                 .prepare(
                     `UPDATE send_idempotency
-                        SET state = 'failure', value_json = NULL, expires_at = NULL
+                        SET state = 'failure', value_json = NULL, expires_at = NULL, updated_at = ?
                       WHERE key = ? AND token = ? AND fingerprint = ?
                         AND state = ? AND expires_at IS ?`
                 )
-                .run(key, token, fingerprint, current.state, current.expires_at);
+                .run(this.#now(), key, token, fingerprint, current.state, current.expires_at);
             this.#assertOneChange(result.changes, "failure settlement");
         })();
     }
