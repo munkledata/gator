@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -22,6 +23,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 )
 
 // PairState is the pairing state machine surfaced by GET /pair/status.
@@ -616,6 +618,24 @@ func (b *Bridge) SetPingInterval(d time.Duration) bool {
 	return true
 }
 
+// libgmHTTPSettings bounds only the connection setup of libgm's HTTP client (dial and TLS
+// handshake). The long poll waits minutes for a response by design, so a response-header or
+// global timeout would cut it off; those keep the library's defaults.
+func libgmHTTPSettings() exhttp.ClientSettings {
+	return exhttp.ClientSettings{}.WithDialTimeout(30 * time.Second).WithTLSHandshakeTimeout(30 * time.Second)
+}
+
+// rpcContext bounds one libgm call. Since v0.2609 libgm's calls take a context, so a call that
+// outlives its deadline is abandoned by the library itself; callRPC's own timeout stays as the
+// backstop for a call that ignores cancellation.
+func rpcContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), timeout)
+}
+
+// maxMediaDownloadBytes caps one streamed media download (libgm v0.2609 streams instead of
+// returning bytes). RCS files are at most 100 MB, so a larger answer is refused, not buffered.
+const maxMediaDownloadBytes int64 = 128 << 20
+
 // newClient builds a libgm client with this bridge's event handler and ping cadence.
 // Both construction sites (resume in Start, fresh pair in StartPairing) go through it so
 // a new client-level setting can never be applied to only one of them. libgm intentionally
@@ -623,7 +643,7 @@ func (b *Bridge) SetPingInterval(d time.Duration) bool {
 // response bodies, and message identifiers. Bridge-owned, reviewed events continue to use
 // b.log, but dependency internals must never reach the production sink.
 func (b *Bridge) newClient(sess *libgm.AuthData, generation uint64) *libgm.Client {
-	cli := libgm.NewClient(sess, nil, zerolog.Nop())
+	cli := libgm.NewClient(sess, nil, zerolog.Nop(), libgmHTTPSettings())
 	cli.SetEventHandler(func(evt any) {
 		b.handleEvent(generation, evt)
 	})
@@ -788,7 +808,9 @@ func safeConnect(cli *libgm.Client) (err error) {
 			err = fmt.Errorf("libgm panicked while connecting (session is likely corrupt or incomplete): %v", r)
 		}
 	}()
-	return cli.Connect()
+	// The context outlives this call: libgm keeps it for the long poll Connect starts. Polling
+	// ends through Disconnect, as before, never through this context.
+	return cli.Connect(context.Background())
 }
 
 func (b *Bridge) loadSession() (*libgm.AuthData, error) {
@@ -1005,7 +1027,9 @@ func (b *Bridge) runPairing(
 	pair := b.pairFn
 	if pair == nil {
 		pair = func(ctx context.Context, cli *libgm.Client, emojiCallback func(string)) error {
-			emoji, pairingSession, err := cli.StartGaiaPairing(ctx)
+			// The second context outlives pairing: libgm keeps it for the connection it opens
+			// once the phone confirms, so it is never the request's own context.
+			emoji, pairingSession, err := cli.StartGaiaPairing(ctx, context.Background())
 			if err != nil {
 				return err
 			}
@@ -1022,7 +1046,7 @@ func (b *Bridge) runPairing(
 			// internal goroutine; that dependency-level stop-before-publication gap remains explicit.
 			// A reconnect failure did not make pairing fail in libgm; preserve that contract by
 			// reporting the same fatal-listen event and still committing the paired credentials.
-			if err := cli.Reconnect(); err != nil {
+			if err := cli.Reconnect(context.Background()); err != nil {
 				b.handleEvent(generation, &events.ListenFatalError{
 					Error: fmt.Errorf("failed to reconnect after pair success: %w", err),
 				})
@@ -1261,7 +1285,7 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	// via CookiesLock), then reconnect so the fresh cookies are used for the token refresh +
 	// long-poll.
 	sess.SetCookies(mergeCookies(b.lastCookies, cookies))
-	if err := cli.Reconnect(); err != nil {
+	if err := cli.Reconnect(context.Background()); err != nil {
 		b.mu.Lock()
 		b.lastError = "cookie reauth reconnect failed: " + err.Error()
 		b.mu.Unlock()
@@ -1563,7 +1587,7 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 		return false, err
 	}
 	b.log.Warn().Msg("Refreshing RCS auth token (Reconnect, reusing stored cookies — no re-pair)")
-	if err := cli.Reconnect(); err != nil {
+	if err := cli.Reconnect(context.Background()); err != nil {
 		if isAuthError(err) {
 			b.markCookiesExpired("automatic token refresh was rejected — the Google cookies have expired")
 		} else {
@@ -1795,7 +1819,11 @@ func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRe
 			if cerr != nil {
 				return cerr
 			}
-			call = cli.ListConversations
+			call = func(count int, folder gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+				ctx, cancel := rpcContext(b.rpcDeadline())
+				defer cancel()
+				return cli.ListConversations(ctx, &gmproto.ListConversationsRequest{Count: int64(count), Folder: folder})
+			}
 		}
 		resp, rerr := callRPC(b.rpcDeadline(), func() (*gmproto.ListConversationsResponse, error) {
 			return call(count, folder)
@@ -1855,7 +1883,11 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 			if cerr != nil {
 				return cerr
 			}
-			call = cli.FetchMessages
+			call = func(convID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				ctx, cancel := rpcContext(b.rpcDeadline())
+				defer cancel()
+				return cli.FetchMessages(ctx, convID, count, cursor)
+			}
 		}
 		resp, rerr := callRPC(b.rpcDeadline(), func() (*gmproto.ListMessagesResponse, error) {
 			return call(convID, count, cursor)
@@ -2047,7 +2079,9 @@ func (b *Bridge) sendWithInfo(
 		return nil, err
 	}
 	conv, err := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
-		return cli.GetConversation(convID)
+		ctx, cancel := rpcContext(rpcTimeout)
+		defer cancel()
+		return cli.GetConversation(ctx, convID)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to look up conversation: %w", err)
@@ -2068,7 +2102,9 @@ func (b *Bridge) sendWithInfo(
 		TmpID:      tmpID,
 	}
 	resp, err := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.SendMessageResponse, error) {
-		return cli.SendMessage(req)
+		ctx, cancel := rpcContext(rpcTimeout)
+		defer cancel()
+		return cli.SendMessage(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -2102,7 +2138,9 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 			return errSessionIdentityChanged
 		}
 		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.GetOrCreateConversationResponse, error) {
-			return cli.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
+			ctx, cancel := rpcContext(rpcTimeout)
+			defer cancel()
+			return cli.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
 				Numbers: []*gmproto.ContactNumber{{
 					MysteriousInt: 2,
 					Number:        address,
@@ -2143,9 +2181,17 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 		if e != nil {
 			return e
 		}
-		data, e := cli.DownloadMedia(mediaID, key)
+		body, e := cli.DownloadMedia(mediaID, key)
 		if e != nil {
 			return e
+		}
+		defer body.Close()
+		data, e := io.ReadAll(io.LimitReader(body, maxMediaDownloadBytes+1))
+		if e != nil {
+			return e
+		}
+		if int64(len(data)) > maxMediaDownloadBytes {
+			return fmt.Errorf("media download exceeds %d bytes", maxMediaDownloadBytes)
 		}
 		out = data
 		return nil
@@ -2177,7 +2223,11 @@ func (b *Bridge) requestFullSizeImage(job fullSizeJob) error {
 		if err != nil {
 			return err
 		}
-		call = cli.GetFullSizeImage
+		call = func(messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error) {
+			ctx, cancel := rpcContext(b.fullSizeDeadline())
+			defer cancel()
+			return cli.GetFullSizeImage(ctx, messageID, actionMessageID)
+		}
 	}
 	_, err := callRPC(b.fullSizeDeadline(), func() (*gmproto.GetFullSizeImageResponse, error) {
 		return call(job.key.messageID, job.key.partID)
@@ -2214,7 +2264,9 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 		mID := messageID
 		if mID == "" {
 			conv, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
-				return cli.GetConversation(convID)
+				ctx, cancel := rpcContext(rpcTimeout)
+				defer cancel()
+				return cli.GetConversation(ctx, convID)
 			})
 			if e != nil {
 				return fmt.Errorf("failed to look up conversation for mark-read: %w", e)
@@ -2224,7 +2276,11 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 				return errors.New("conversation has no latest message to mark read")
 			}
 		}
-		return callRPCVoidForMutation(rpcTimeout, lease, func() error { return cli.MarkRead(convID, mID) })
+		return callRPCVoidForMutation(rpcTimeout, lease, func() error {
+			ctx, cancel := rpcContext(rpcTimeout)
+			defer cancel()
+			return cli.MarkRead(ctx, convID, mID)
+		})
 	})
 }
 
@@ -2253,14 +2309,18 @@ func (b *Bridge) SetTyping(convID string, typing bool) error {
 			return e
 		}
 		conv, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
-			return cli.GetConversation(convID)
+			ctx, cancel := rpcContext(rpcTimeout)
+			defer cancel()
+			return cli.GetConversation(ctx, convID)
 		})
 		if e != nil {
 			return fmt.Errorf("failed to look up conversation for typing: %w", e)
 		}
 		// cli.SetTyping is a fire-and-forget POST (sendMessageNoResponse), so it
 		// cannot hang on the RPC response channel — no callRPC wrapper needed.
-		return cli.SetTyping(convID, conv.GetSimCard().GetSIMData().GetSIMPayload())
+		ctx, cancel := rpcContext(rpcTimeout)
+		defer cancel()
+		return cli.SetTyping(ctx, convID, conv.GetSimCard().GetSIMData().GetSIMPayload())
 	})
 }
 
@@ -2316,7 +2376,9 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 		// The connector attaches the SIM for add/switch but not for remove.
 		if act != gmproto.SendReactionRequest_REMOVE {
 			conv, ce := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
-				return cli.GetConversation(convID)
+				ctx, cancel := rpcContext(rpcTimeout)
+				defer cancel()
+				return cli.GetConversation(ctx, convID)
 			})
 			if ce != nil {
 				return fmt.Errorf("failed to look up conversation for reaction: %w", ce)
@@ -2324,7 +2386,9 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 			req.SIMPayload = conv.GetSimCard().GetSIMData().GetSIMPayload()
 		}
 		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.SendReactionResponse, error) {
-			return cli.SendReaction(req)
+			ctx, cancel := rpcContext(rpcTimeout)
+			defer cancel()
+			return cli.SendReaction(ctx, req)
 		})
 		if e != nil {
 			return e

@@ -23,6 +23,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 )
 
 const (
@@ -68,10 +69,10 @@ func loadOrPair() (bool, error) {
 		if decErr := json.NewDecoder(f).Decode(&sess); decErr != nil {
 			return false, fmt.Errorf("failed to decode %s: %w", sessionFile, decErr)
 		}
-		cli = libgm.NewClient(&sess, nil, log)
+		cli = libgm.NewClient(&sess, nil, log, exhttp.ClientSettings{})
 		cli.SetEventHandler(evtHandler)
 		log.Info().Msg("Loaded session.json — connecting without re-pairing")
-		if err := cli.Connect(); err != nil {
+		if err := cli.Connect(context.Background()); err != nil {
 			return false, fmt.Errorf("failed to connect with saved session: %w", err)
 		}
 		return true, nil
@@ -108,7 +109,7 @@ func doPairing() error {
 
 	sess = *libgm.NewAuthData()
 	sess.SetCookies(cookies)
-	cli = libgm.NewClient(&sess, nil, log)
+	cli = libgm.NewClient(&sess, nil, log, exhttp.ClientSettings{})
 	cli.SetEventHandler(evtHandler)
 
 	fmt.Println("\nStarting Gaia pairing — make sure the phone is in")
@@ -221,7 +222,7 @@ func shutdown() {
 }
 
 func printConversations() {
-	resp, err := cli.ListConversations(20, gmproto.ListConversationsRequest_INBOX)
+	resp, err := cli.ListConversations(context.Background(), &gmproto.ListConversationsRequest{Count: 20, Folder: gmproto.ListConversationsRequest_INBOX})
 	if err != nil {
 		log.Err(err).Msg("ListConversations failed")
 		return
@@ -242,7 +243,7 @@ func printConversations() {
 }
 
 func doSend(convID, text string) {
-	conv, err := cli.GetConversation(convID)
+	conv, err := cli.GetConversation(context.Background(), convID)
 	if err != nil {
 		log.Err(err).Str("conv", convID).Msg("Could not look up conversation before sending")
 		return
@@ -264,7 +265,7 @@ func doSend(convID, text string) {
 		SIMPayload: conv.GetSimCard().GetSIMData().GetSIMPayload(),
 		TmpID:      tmpID,
 	}
-	resp, err := cli.SendMessage(req)
+	resp, err := cli.SendMessage(context.Background(), req)
 	if err != nil {
 		log.Err(err).Str("conv", convID).Msg("SendMessage failed")
 		return
