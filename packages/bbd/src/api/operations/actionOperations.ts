@@ -3,7 +3,7 @@ import { createActionHelpers, type ActionOperationDeps } from "./actionOperation
 import { buildSendOperations } from "./sendOperations";
 import { buildIMessageSendOperations } from "./imessageSendOperations";
 import { buildGroupChatOperations, buildTypingAndReadOperations } from "./chatOperations";
-import { buildMessageChangeOperations, buildRetiredMessageDeleteOperations } from "./messageChangeOperations";
+import { buildMessageChangeOperations } from "./messageChangeOperations";
 // Re-exported because src/index.ts and test/actionOperations.test.ts get these two from this file.
 export { ACTION_OPERATION_ERROR_CAPABILITIES, UNSUPPORTED_RCS_ACTION_ERRORS } from "./actionOperationContracts";
 // Re-exported because composeOperationRegistry.ts, src/index.ts and several tests get these from this file.
@@ -27,7 +27,6 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         ...buildIMessageSendOperations(deps),
         ...buildTypingAndReadOperations(helpers),
         ...buildMessageChangeOperations(deps, helpers),
-        ...buildGroupChatOperations(deps, helpers),
-        ...buildRetiredMessageDeleteOperations(helpers)
+        ...buildGroupChatOperations(deps, helpers)
     ];
 }

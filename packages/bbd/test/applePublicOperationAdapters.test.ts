@@ -8,15 +8,12 @@ import { mountFastify } from "../src/api/fastifyAdapter";
 import { buildFaceTimeOperations } from "../src/api/operations/facetimeOperations";
 import { buildFindMyOperations, type FindMyOperationDeps } from "../src/api/operations/findmyOperations";
 import { buildHandleOperations } from "../src/api/operations/handleOperations";
-import { buildIcloudOperations } from "../src/api/operations/icloudOperations";
 import { OperationRegistry } from "../src/api/registry";
 import { mountSocket } from "../src/api/socketAdapter";
 import { createConsoleLogger } from "../src/core/logger";
 import type { FindMyFriend } from "../src/findmy/FindMyService";
 import type { FindMyDevice } from "../src/findmy/FindMyDevicesReader";
-import { MessageSender } from "../src/messaging/MessageSender";
 import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
-import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import { HelperFaceTimeLinkCreator } from "../src/private-api/FaceTimeLinkCreator";
 import { HelperFaceTimeCallStarter } from "../src/private-api/FaceTimeCallStarter";
 import { HelperFaceTimeCallAnswerer, HelperFaceTimeCallLeaver } from "../src/private-api/FaceTimeCallController";
@@ -173,20 +170,11 @@ function normalizeInternalError(
 test("Apple public operations traverse real HTTP and Socket.IO adapters without live host effects", async () => {
     const messagesTransport = new DisconnectedTransport();
     const faceTimeTransport = new DisconnectedTransport();
-    let appleScriptCalls = 0;
-    const appleScriptRunner: AppleScriptRunner = {
-        run: async () => {
-            appleScriptCalls += 1;
-            return "";
-        }
-    };
-    const sender = new MessageSender(messagesTransport, new AppleScriptFallback(appleScriptRunner, logger), logger);
     const faceTimeLinkIdempotency = new IdempotencyCache<unknown>();
     const retiredOperations = [
         ...buildHandleOperations({
             imessageAvailability: new HelperIMessageAvailabilityReader(messagesTransport)
         }),
-        ...buildIcloudOperations({ sender }),
         ...buildFaceTimeOperations({
             linkCreator: new HelperFaceTimeLinkCreator(faceTimeTransport, false),
             callStarter: new HelperFaceTimeCallStarter(faceTimeTransport, false),
@@ -313,8 +301,6 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
         "get-findmy-friends",
         "get-findmy-item-groups",
         "get-findmy-items",
-        "icloud-account-info",
-        "icloud-set-alias",
         "leave-facetime-call",
         "refresh-findmy-devices",
         "refresh-findmy-friends",
@@ -322,7 +308,7 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
         "start-facetime-call"
     ];
     assert.deepEqual(operations.map(operation => operation.name).sort(), expectedOperationNames);
-    assert.equal(operations.length, 14);
+    assert.equal(operations.length, 12);
     assert.equal(
         operations.every(operation => operation.auth === true),
         true
@@ -376,21 +362,7 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
         httpPayload: { address: privateHandle },
         socketInput: { address: privateHandle }
     };
-    const retiredScenarios: OperationScenario[] = [
-        {
-            name: "icloud-account-info",
-            method: "GET",
-            url: "/api/v1/icloud/account",
-            socketInput: {}
-        },
-        {
-            name: "icloud-set-alias",
-            method: "POST",
-            url: "/api/v1/icloud/account/alias",
-            httpPayload: { alias: privateAlias },
-            socketInput: { alias: privateAlias }
-        }
-    ];
+    const retiredScenarios: OperationScenario[] = [];
     const publicFindMyScenarios: Array<OperationScenario & { expected: WireEnvelope }> = [
         {
             name: "get-findmy-friends",
@@ -574,11 +546,10 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
             true,
             "the call-start operation is intentionally REST-only"
         );
-        assert.equal(messagesTransport.isConnectedCalls, 6);
+        assert.equal(messagesTransport.isConnectedCalls, 2);
         assert.equal(faceTimeTransport.isConnectedCalls, 0);
         assert.deepEqual(messagesTransport.requests, [], "retired Messages helper operations never dispatch");
         assert.deepEqual(faceTimeTransport.requests, [], "disabled narrow FaceTime operations never dispatch");
-        assert.equal(appleScriptCalls, 0, "retired compatibility queries and controls never use Messages AppleScript");
 
         for (const scenario of publicFindMyScenarios) {
             const http = await callHttp(app, scenario);

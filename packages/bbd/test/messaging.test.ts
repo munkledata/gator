@@ -544,28 +544,7 @@ test("markUnread sends mark-chat-unread and requires the Private API", async () 
     await assert.rejects(() => sender.markUnread("c"), /requires the Private API/);
 });
 
-test("deleteChat sends delete-chat and requires the Private API", async () => {
-    const t = new FakeTransport();
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    await sender.deleteChat("iMessage;-;chat1");
-    assert.equal(t.lastRequest?.action, "delete-chat");
-    assert.deepEqual(t.lastRequest?.data, { chatGuid: "iMessage;-;chat1" });
-    t.connected = false;
-    await assert.rejects(() => sender.deleteChat("c"), /requires the Private API/);
-});
 
-test("deleteMessage sends delete-message with the chat/message guid + partIndex (defaults 0); requires the Private API", async () => {
-    const t = new FakeTransport();
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    await sender.deleteMessage({ chatGuid: "c", messageGuid: "m", partIndex: 2 });
-    assert.equal(t.lastRequest?.action, "delete-message");
-    assert.deepEqual(t.lastRequest?.data, { chatGuid: "c", messageGuid: "m", partIndex: 2 });
-    // partIndex defaults to 0 when omitted (matches unsend-message).
-    await sender.deleteMessage({ chatGuid: "c", messageGuid: "m" });
-    assert.deepEqual(t.lastRequest?.data, { chatGuid: "c", messageGuid: "m", partIndex: 0 });
-    t.connected = false;
-    await assert.rejects(() => sender.deleteMessage({ chatGuid: "c", messageGuid: "m" }), /requires the Private API/);
-});
 
 test("sendMultipart sends send-multipart with the parts and returns the GUID ack", async () => {
     const t = new FakeTransport();

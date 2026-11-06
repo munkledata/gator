@@ -360,7 +360,6 @@ export function composeBackendOperationRuntime(
             rcsProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch()
         },
         handle: { imessageAvailability: privateApi.imessageAvailability },
-        icloud: { sender },
         imessageAccount: { accountStatus: privateApi.imessageAccountStatus },
         imessageAlias: { aliasChanger: privateApi.imessageAliasChanger },
         contactOperations: contacts.operations,

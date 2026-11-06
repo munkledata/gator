@@ -2,7 +2,6 @@ import { withDeviceScopes, type Operation } from "./Operation";
 import { buildActionOperations, type ActionOperationDeps } from "./operations/actionOperations";
 import { buildCoreOperations, type CoreOperationDeps } from "./operations/coreOperations";
 import { buildHandleOperations, type HandleOperationDeps } from "./operations/handleOperations";
-import { buildIcloudOperations, type IcloudOperationDeps } from "./operations/icloudOperations";
 import { buildIMessageAccountOperations, type IMessageAccountOperationDeps } from "./operations/imessageAccountOperations";
 import { buildIMessageAliasOperations, type IMessageAliasOperationDeps } from "./operations/imessageAliasOperations";
 import { buildReadOperations, type ReadOperationDeps } from "./operations/readOperations";
@@ -28,7 +27,6 @@ export interface OperationRegistryCompositionOptions {
     // every test would still pass.
     action: ActionOperationDeps & Required<Pick<ActionOperationDeps, "rcsCache">>;
     handle: HandleOperationDeps;
-    icloud: IcloudOperationDeps;
     imessageAccount: IMessageAccountOperationDeps;
     imessageAlias: IMessageAliasOperationDeps;
     contactOperations: readonly Operation[];
@@ -63,7 +61,6 @@ export function composeOperationRegistry(options: OperationRegistryCompositionOp
             .registerAll(withDeviceScopes(options.statsOperations, ["messages:read"]))
             .registerAll(withDeviceScopes(buildActionOperations(options.action), ["messages:write"]))
             .registerAll(withDeviceScopes(buildHandleOperations(options.handle), ["messages:read"]))
-            .registerAll(withDeviceScopes(buildIcloudOperations(options.icloud), ["messages:write"]))
             .registerAll(buildIMessageAccountOperations(options.imessageAccount))
             .registerAll(buildIMessageAliasOperations(options.imessageAlias))
             .registerAll(withDeviceScopes(options.contactOperations, ["personal-data:read"]))

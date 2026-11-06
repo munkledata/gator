@@ -64,7 +64,6 @@ import {
     IMESSAGE_GROUP_LEAVE_ERRORS,
     ReadResultSchema,
     UnreadResultSchema,
-    DeletedResultSchema,
     UNSUPPORTED_RCS_ACTION_ERRORS,
     actionOperationErrors,
     UnsupportedRcsActionError
@@ -162,8 +161,7 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
     const {
         messagingGateway,
         setIMessageReadState,
-        requirePerformedMessagingMutation,
-        requirePerformedIMessageOnlyMutation
+        requirePerformedMessagingMutation
     } = helpers;
     return [
         defineContractOperation({
@@ -557,21 +555,6 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
                     await setIMessageReadState(input.guid, false);
                 }
                 return { unread: true as const };
-            }
-        }),
-        // ── Retired destructive Private API compatibility routes ────────────
-        defineContractOperation({
-            name: "delete-chat",
-            method: "DELETE",
-            path: "/api/v1/chat/:guid",
-            auth: true,
-            input: z.object({ guid: z.string().min(1) }),
-            outputSchema: DeletedResultSchema,
-            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["delete-chat"]],
-            summary: "Retired Private API compatibility route for deleting an iMessage chat",
-            handler: async (_ctx, input) => {
-                requirePerformedIMessageOnlyMutation(await messagingGateway.deleteChat(input.guid));
-                return { deleted: true as const };
             }
         })
     ];

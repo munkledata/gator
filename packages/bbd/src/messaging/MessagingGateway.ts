@@ -117,8 +117,6 @@ export interface IMessageMutationTransport {
         partIndex?: number;
     }): Promise<MessagingSendResult>;
     unsendMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void>;
-    deleteChat(chatGuid: string): Promise<void>;
-    deleteMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void>;
 }
 
 export interface RcsMutationTransport {
@@ -200,9 +198,7 @@ export type UnsupportedRcsActionName =
     | "edit-message"
     | "unsend-message"
     | "leave-chat"
-    | "remove-group-icon"
-    | "delete-chat"
-    | "delete-message";
+    | "remove-group-icon";
 
 type IMessageOnlyActionName = Exclude<
     UnsupportedRcsActionName,
@@ -331,12 +327,6 @@ export interface MessagingGateway {
         partIndex?: number;
     }): Promise<MessagingEditResult>;
     unsendMessage(input: {
-        chatGuid: string;
-        messageGuid: string;
-        partIndex?: number;
-    }): Promise<MessagingIMessageOnlyResult>;
-    deleteChat(chatGuid: string): Promise<MessagingIMessageOnlyResult>;
-    deleteMessage(input: {
         chatGuid: string;
         messageGuid: string;
         partIndex?: number;
@@ -998,20 +988,6 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             const unsupported = unsupportedIMessageOnly(input.chatGuid, "unsend-message", input.messageGuid);
             if (unsupported) return unsupported;
             await deps.imessageTransport().unsendMessage(input);
-            return { kind: "performed", transport: "imessage" };
-        },
-
-        async deleteChat(chatGuid) {
-            const unsupported = unsupportedIMessageOnly(chatGuid, "delete-chat");
-            if (unsupported) return unsupported;
-            await deps.imessageTransport().deleteChat(chatGuid);
-            return { kind: "performed", transport: "imessage" };
-        },
-
-        async deleteMessage(input) {
-            const unsupported = unsupportedIMessageOnly(input.chatGuid, "delete-message", input.messageGuid);
-            if (unsupported) return unsupported;
-            await deps.imessageTransport().deleteMessage(input);
             return { kind: "performed", transport: "imessage" };
         }
     };

@@ -794,30 +794,6 @@ export class MessageSender {
         await this.#privateApi("mark-chat-unread", { chatGuid });
     }
 
-    /**
-     * Permanently delete an entire chat from Messages. Helper: `delete-chat` {chatGuid}.
-     * DESTRUCTIVE and Private-API-only — no AppleScript path, no undo. The helper deletes the
-     * IMChat; the removal lands in chat.db, which the app re-syncs authoritatively.
-     */
-    async deleteChat(chatGuid: string): Promise<void> {
-        await this.#privateApi("delete-chat", { chatGuid });
-    }
-
-    /**
-     * Delete a single message from a conversation. Helper: `delete-message`
-     * {chatGuid, messageGuid, partIndex}. DESTRUCTIVE and Private-API-only. Distinct from
-     * {@link unsendMessage} (which RETRACTS a recently-sent message for everyone); this removes the
-     * message locally. NOTE: the bundled helper dylib's support for this command is UNVERIFIED — if
-     * it lacks it, the helper's error surfaces to the caller rather than a silent success.
-     */
-    async deleteMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void> {
-        await this.#privateApi("delete-message", {
-            chatGuid: input.chatGuid,
-            messageGuid: input.messageGuid,
-            partIndex: input.partIndex ?? 0
-        });
-    }
-
     async editMessage(input: {
         chatGuid: string;
         messageGuid: string;
@@ -875,39 +851,6 @@ export class MessageSender {
             if (error instanceof PrivateApiTransportError) throw error;
             throw unknownDispatchError(error);
         }
-    }
-
-    /**
-     * Read the signed-in iMessage/iCloud account: Apple ID, display name, the active
-     * send-from alias, and the phone/email aliases (incl. the Apple-vetted subset the
-     * user may send from). The helper replies with the account dict nested under `data`,
-     * so it surfaces via `TransportResponse.data` (snake_case keys: apple_id/account_name/
-     * active_alias/aliases/vetted_aliases[{Alias}]/login_status_message). Returned RAW —
-     * the icloud operation normalizes it to the app's camelCase `AccountInfo` shape.
-     */
-    async getAccountInfo(): Promise<Record<string, unknown>> {
-        const action = "get-account-info";
-        if (!this.#transport.isConnected()) {
-            throw new Error(`"${action}" requires the Private API (helper not connected)`);
-        }
-        const res = await this.#transport.send({ action, data: {} });
-        if (res.error) throw new Error(res.error);
-        return res.data ?? res.extra ?? {};
-    }
-
-    /**
-     * Set which Apple-vetted alias new iMessage chats are sent FROM. The helper action is
-     * `modify-active-alias` with `{ alias }`; the reply carries no meaningful payload (just
-     * an ack), so we surface only success/failure. Callers should validate `alias` against
-     * the account's vetted aliases first — the icloud operation does.
-     */
-    async setActiveAlias(alias: string): Promise<void> {
-        const action = "modify-active-alias";
-        if (!this.#transport.isConnected()) {
-            throw new Error(`"${action}" requires the Private API (helper not connected)`);
-        }
-        const res = await this.#transport.send({ action, data: { alias } });
-        if (res.error) throw new Error(res.error);
     }
 }
 

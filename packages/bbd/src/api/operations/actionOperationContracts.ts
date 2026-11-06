@@ -660,9 +660,7 @@ export const UNSUPPORTED_RCS_ACTION_ERRORS = {
     "edit-message": UNSUPPORTED_RCS_MUTATION_ERROR,
     "unsend-message": UNSUPPORTED_RCS_MUTATION_ERROR,
     "leave-chat": UNSUPPORTED_RCS_MUTATION_ERROR,
-    "remove-group-icon": UNSUPPORTED_RCS_MUTATION_ERROR,
-    "delete-chat": UNSUPPORTED_RCS_MUTATION_ERROR,
-    "delete-message": UNSUPPORTED_RCS_MUTATION_ERROR
+    "remove-group-icon": UNSUPPORTED_RCS_MUTATION_ERROR
 } as const satisfies Record<UnsupportedRcsActionName, OperationErrorContract>;
 
 const RCS_UNAVAILABLE_OPERATION_ERROR = {

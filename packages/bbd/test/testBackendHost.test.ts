@@ -1617,19 +1617,6 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 httpInput: { tempGuid: "remove-icon-no-dispatch" },
                 socketInput: { guid: rcsChatGuid, tempGuid: "remove-icon-no-dispatch" },
                 detail: "This action is not supported for RCS."
-            },
-            {
-                operation: { name: "delete-chat", method: "DELETE", path: "/api/v1/chat/:guid" },
-                url: `/api/v1/chat/${encodedRcsChatGuid}`,
-                socketInput: { guid: rcsChatGuid },
-                detail: "This action is not supported for RCS."
-            },
-            {
-                operation: { name: "delete-message", method: "DELETE", path: "/api/v1/message/:guid" },
-                url: `/api/v1/message/${encodedSyntheticMessageGuid}`,
-                httpInput: { chatGuid: rcsChatGuid },
-                socketInput: { guid: syntheticMessageGuid, chatGuid: rcsChatGuid },
-                detail: "This action is not supported for RCS."
             }
         ];
         assert.deepEqual(
@@ -1639,9 +1626,7 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 "mark-chat-unread",
                 "edit-message",
                 "unsend-message",
-                "remove-group-icon",
-                "delete-chat",
-                "delete-message"
+                "remove-group-icon"
             ],
             "the complete permanently unsupported RCS action group is covered"
         );

@@ -1,10 +1,5 @@
-/**
- * The operations that change a message already sent: edit, unsend, remote-delete and the retired
- * delete-message. There are two builders because buildActionOperations keeps the published order, in
- * which delete-message is the last action operation.
- */
+/** The operations that change a message already sent: edit, unsend and remote-delete. */
 import { z } from "zod";
-import { MESSAGE_PART_INDEX_MAX } from "@bluebubbles/protocol";
 import { defineContractOperation, type Operation } from "../Operation";
 import { isRcsChatGuid } from "../../rcs/rcsMapping";
 import { isRcsMessageTargetGuid } from "../../rcs/rcsProviderIdentity";
@@ -32,7 +27,6 @@ import {
     IMESSAGE_REMOTE_DELETE_ERRORS,
     UnsentResultSchema,
     IMessageRemoteDeleteResultSchema,
-    DeletedResultSchema,
     UNSUPPORTED_RCS_ACTION_ERRORS,
     UnsupportedRcsActionError
 } from "./actionOperationContracts";
@@ -217,35 +211,3 @@ export function buildMessageChangeOperations(deps: ActionOperationDeps, helpers:
     ];
 }
 
-/** The retired delete-message compatibility route, the last action operation in the published order. */
-export function buildRetiredMessageDeleteOperations(helpers: ActionHelpers): Operation[] {
-    const { messagingGateway, requirePerformedIMessageOnlyMutation } = helpers;
-    return [
-        defineContractOperation({
-            name: "delete-message",
-            method: "DELETE",
-            path: "/api/v1/message/:guid",
-            auth: true,
-            // chatGuid remains required by the frozen legacy route contract.
-            // The client sends it in the body or as ?chatGuid= — the router merges both into input.
-            input: z.object({
-                guid: z.string().min(1),
-                chatGuid: z.string().min(1),
-                partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional()
-            }),
-            outputSchema: DeletedResultSchema,
-            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["delete-message"]],
-            summary: "Retired Private API compatibility route for deleting an iMessage message",
-            handler: async (_ctx, input) => {
-                requirePerformedIMessageOnlyMutation(
-                    await messagingGateway.deleteMessage({
-                        chatGuid: input.chatGuid,
-                        messageGuid: input.guid,
-                        partIndex: input.partIndex
-                    })
-                );
-                return { deleted: true as const };
-            }
-        })
-    ];
-}
