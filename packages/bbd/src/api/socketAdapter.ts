@@ -4,7 +4,6 @@ import type { OperationRegistry } from "./registry";
 import { createInternalErrorEnvelope, executeOperation, type AuthConfig } from "./execute";
 import {
     authorizeDevicePrincipal,
-    checkApiCredential,
     checkApiCredentialAsync,
     clientIpForRateLimit,
     isLoopbackAddress,
@@ -323,25 +322,16 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                 return;
             }
             let decision: Awaited<ReturnType<typeof checkApiCredentialAsync>>;
-            const verifySharedPassword = deps.auth.verifySharedPassword;
             try {
-                decision = verifySharedPassword
-                    ? await checkApiCredentialAsync(
-                          credential.value,
-                          deps.auth.password,
-                          rateKey,
-                          deps.auth.rateLimiter,
-                          deps.auth.deviceCredentials,
-                          false,
-                          verifySharedPassword
-                      )
-                    : checkApiCredential(
-                          credential.value,
-                          deps.auth.password,
-                          rateKey,
-                          deps.auth.rateLimiter,
-                          deps.auth.deviceCredentials
-                      );
+                decision = await checkApiCredentialAsync(
+                    credential.value,
+                    deps.auth.password,
+                    rateKey,
+                    deps.auth.rateLimiter,
+                    deps.auth.deviceCredentials,
+                    false,
+                    deps.auth.verifySharedPassword
+                );
             } catch (error) {
                 // The scoped-device verifier performs a SQLite read and last-used write. A storage
                 // failure is an unavailable authentication authority, never permission to fall

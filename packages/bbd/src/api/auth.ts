@@ -273,40 +273,9 @@ export function checkPasswordAuth(
  * valid device out. Device sign-in also neither spends nor clears that address's shared-password
  * guess budget, so a lost phone's revoked bearer cannot be used to unlock password guessing. The
  * exact device-token namespace is reserved: an unknown or revoked device bearer fails closed instead
- * of falling through to shared-password authority. Other values retain the legacy password path.
- */
-export function checkApiCredential(
-    presented: string | undefined,
-    password: string,
-    key: string,
-    rateLimiter?: RateLimiter,
-    deviceCredentials?: DeviceCredentialAuthority,
-    allowRevokedSelfRevocation = false
-): ApiCredentialAuthResult {
-    const device = deviceCredentials?.authenticate(presented);
-    if (device) {
-        return { result: "ok", principal: { kind: "device", ...device } };
-    }
-    if (allowRevokedSelfRevocation) {
-        const revokedDevice = deviceCredentials?.authenticateForSelfRevocation?.(presented);
-        if (revokedDevice) {
-            return {
-                result: "ok",
-                principal: { kind: "device", ...revokedDevice, revocationOnly: true }
-            };
-        }
-    }
-    if (isDeviceCredentialToken(presented)) return { result: "unauthorized" };
-    const passwordResult = checkPasswordAuth(presented, password, key, rateLimiter);
-    return passwordResult === "ok"
-        ? { result: "ok", principal: { kind: "shared-password" } }
-        : { result: passwordResult };
-}
-
-/**
- * Async production variant of {@link checkApiCredential}. Device credentials remain the fast,
- * first-priority authority. Shared-password candidates use the versioned slow verifier when one
- * is configured; the plaintext comparison remains only as the explicit runtime/test fallback.
+ * of falling through to shared-password authority. Shared-password candidates use the versioned
+ * slow verifier when one is configured; the plaintext comparison remains only as the explicit
+ * runtime/test fallback.
  */
 export async function checkApiCredentialAsync(
     presented: string | undefined,

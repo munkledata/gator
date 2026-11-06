@@ -106,7 +106,7 @@ function mountedSocketConnections(
     logger: Logger,
     auth: { password: string; localToken?: string; rateLimiter?: RateLimiter },
     registry: OperationRegistry = new OperationRegistry().register(authProbe)
-): (options: Parameters<typeof fakeSocketIo>[0]) => ReturnType<typeof fakeSocketIo> {
+): (options: Parameters<typeof fakeSocketIo>[0]) => Promise<ReturnType<typeof fakeSocketIo>> {
     let connect: ((socket: unknown) => void) | undefined;
     let middleware: (socket: unknown, next: (error?: Error & { data?: unknown }) => void) => void;
     const io = {
@@ -118,15 +118,21 @@ function mountedSocketConnections(
         }
     } as unknown as Server;
     mountSocket(io, registry, { logger, auth });
-    return options => {
+    return async options => {
         assert.ok(connect, "Socket.IO connection handler must be mounted");
         const peer = fakeSocketIo(options);
         middleware(peer.socket, error => {
             if (error) peer.emitted.push({ event: "connect_error", data: error.data });
             else connect!(peer.socket);
         });
+        await settle();
         return peer;
     };
+}
+
+/** The handshake decision is awaited inside the middleware; let it settle before asserting. */
+async function settle(): Promise<void> {
+    await new Promise<void>(resolve => setImmediate(resolve));
 }
 
 async function callSocket(
@@ -158,6 +164,7 @@ test("auth.password is the normal socket credential and emits no deprecation war
     const peer = fakeSocketIo({ id: "supported-auth", auth: { password } });
 
     mountSocket(peer.io, new OperationRegistry().register(authProbe), { logger, auth: { password } });
+    await settle();
 
     assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM]);
     assert.deepEqual(peer.disconnectCalls, []);
@@ -165,7 +172,7 @@ test("auth.password is the normal socket credential and emits no deprecation war
     assert.deepEqual(logger.calls, [], "the supported auth.password transport is not deprecated");
 });
 
-test("deprecated socket query and shared-password auth aliases are permanently rejected with safe warnings", () => {
+test("deprecated socket query and shared-password auth aliases are permanently rejected with safe warnings", async () => {
     const logger = new CapturingLogger();
     const password = "SOCKET_DEPRECATED_SOURCE_PASSWORD_CANARY_5f4a";
     const connect = mountedSocketConnections(logger, {
@@ -185,7 +192,7 @@ test("deprecated socket query and shared-password auth aliases are permanently r
         for (let repetition = 0; repetition < 3; repetition += 1) {
             const id = `SOCKET_DEPRECATED_ID_CANARY_${source.expected}_${repetition}`;
             privateIds.push(id);
-            const peer = connect({
+            const peer = await connect({
                 id,
                 auth: "auth" in source ? source.auth : undefined,
                 query: "query" in source ? source.query : undefined
@@ -210,12 +217,12 @@ test("deprecated socket query and shared-password auth aliases are permanently r
         assert.equal(retained.includes(canary), false, `deprecation telemetry leaked ${canary}`);
     }
 
-    const supported = connect({ id: "supported-after-retired-attempts", auth: { password } });
+    const supported = await connect({ id: "supported-after-retired-attempts", auth: { password } });
     assert.deepEqual(supported.joinedRooms, [AUTHED_ROOM], "retired aliases cannot spend the password budget");
     assert.deepEqual(supported.disconnectCalls, []);
 });
 
-test("auth.password keeps precedence while retired Socket.IO query aliases are observed and ignored", () => {
+test("auth.password keeps precedence while retired Socket.IO query aliases are observed and ignored", async () => {
     const password = "SOCKET_QUERY_DISABLED_PASSWORD_CANARY_c653";
     const logger = new CapturingLogger();
     const connect = mountedSocketConnections(logger, { password });
@@ -224,7 +231,7 @@ test("auth.password keeps precedence while retired Socket.IO query aliases are o
     for (const key of ["password", "token", "guid"] as const) {
         const id = `SOCKET_QUERY_IGNORED_ID_CANARY_${key}`;
         privateIds.push(id);
-        const peer = connect({ id, auth: { password }, query: { [key]: `retired-${password}` } });
+        const peer = await connect({ id, auth: { password }, query: { [key]: `retired-${password}` } });
         assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM], key);
         assert.deepEqual(peer.disconnectCalls, [], key);
     }
@@ -239,17 +246,17 @@ test("auth.password keeps precedence while retired Socket.IO query aliases are o
     assertReviewedLogs(logger, [password, ...privateIds]);
 });
 
-test("an invalid auth-object credential cannot downgrade to a correct query credential", () => {
+test("an invalid auth-object credential cannot downgrade to a correct query credential", async () => {
     const logger = new CapturingLogger();
     const password = "SOCKET_NO_DOWNGRADE_PASSWORD_CANARY_75c9";
     const connect = mountedSocketConnections(logger, { password });
 
-    const malformed = connect({
+    const malformed = await connect({
         id: "invalid-auth-object",
         auth: { password: 42 },
         query: { password }
     });
-    const wrong = connect({
+    const wrong = await connect({
         id: "wrong-auth-object",
         auth: { password: "wrong-password" },
         query: { password }
@@ -291,6 +298,7 @@ test("an authenticated socket reuses its handshake decision and ignores event pa
     };
     const peer = fakeSocketIo({ id: "captured-credential", auth: { password: oldPassword } });
     mountSocket(peer.io, new OperationRegistry().register(operation), { logger, auth });
+    await settle();
     assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM]);
 
     configuredPassword = newPassword;
@@ -310,16 +318,16 @@ test("an authenticated socket reuses its handshake decision and ignores event pa
     assert.equal(handled, 2);
 });
 
-test("local admin capability is rejected by every Socket.IO transport", () => {
+test("local admin capability is rejected by every Socket.IO transport", async () => {
     const logger = new CapturingLogger();
     const password = "SOCKET_LOCAL_AUTH_PASSWORD_CANARY_899a";
     const localToken = "SOCKET_LOCAL_AUTH_TOKEN_CANARY_6243";
     const connect = mountedSocketConnections(logger, { password, localToken });
 
-    const authOnly = connect({ id: "local-auth-object", auth: { localAuth: localToken } });
+    const authOnly = await connect({ id: "local-auth-object", auth: { localAuth: localToken } });
 
-    const queryOnly = connect({ id: "local-auth-query", query: { localAuth: localToken } });
-    const headerOnly = connect({
+    const queryOnly = await connect({ id: "local-auth-query", query: { localAuth: localToken } });
+    const headerOnly = await connect({
         id: "local-auth-header",
         headers: { "x-bbd-local-auth": localToken }
     });
@@ -328,7 +336,7 @@ test("local admin capability is rejected by every Socket.IO transport", () => {
         assert.deepEqual(peer.disconnectCalls, []);
     }
 
-    const passwordWithQueryToken = connect({
+    const passwordWithQueryToken = await connect({
         id: "local-auth-query-with-password",
         auth: { password },
         query: { localAuth: localToken }
@@ -340,7 +348,7 @@ test("local admin capability is rejected by every Socket.IO transport", () => {
     );
 });
 
-test("socket authentication rejection retains only its closed result", () => {
+test("socket authentication rejection retains only its closed result", async () => {
     const logger = new CapturingLogger();
     const configuredPassword = "SOCKET_CONFIGURED_PASSWORD_CANARY_4f9d";
     const presentedCredential = "SOCKET_PRESENTED_CREDENTIAL_CANARY_d21b";
@@ -355,6 +363,7 @@ test("socket authentication rejection retains only its closed result", () => {
         headers: { "x-forwarded-for": rateKey, "x-private-path": privateHeaderPath }
     });
     mountSocket(unauthorized.io, new OperationRegistry(), { logger, auth });
+    await settle();
 
     const locked = fakeSocketIo({
         id: "SOCKET_ID_LOCKED_CANARY_70ab",
@@ -362,6 +371,7 @@ test("socket authentication rejection retains only its closed result", () => {
         headers: { "x-forwarded-for": rateKey, "x-private-path": privateHeaderPath }
     });
     mountSocket(locked.io, new OperationRegistry(), { logger, auth });
+    await settle();
 
     assert.deepEqual(unauthorized.emitted, [
         { event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }
@@ -403,7 +413,7 @@ test("socket authentication rejection retains only its closed result", () => {
     ]);
 });
 
-test("socket credential authority failures return a generic correlated error and disconnect", () => {
+test("socket credential authority failures return a generic correlated error and disconnect", async () => {
     const logger = new CapturingLogger();
     const token = `bbd_device_v1_${"A".repeat(43)}`;
     const privatePath = "/Users/private/SOCKET_AUTH_STORE_PATH_CANARY_9ff2/config.db";
@@ -434,6 +444,7 @@ test("socket credential authority failures return a generic correlated error and
             }
         })
     );
+    await settle();
 
     assert.deepEqual(transport.joinedRooms, []);
     assert.deepEqual(Object.keys(transport.handlers), []);
@@ -529,6 +540,7 @@ test("socket handler failures return a generic correlated error without retainin
         logger,
         auth: { password }
     });
+    await settle();
 
     assert.deepEqual(transport.joinedRooms, [AUTHED_ROOM]);
     assert.ok(transport.handlers[event], "the exact code-owned event remains mounted");

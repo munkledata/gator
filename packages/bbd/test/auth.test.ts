@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
     authorizeDevicePrincipal,
-    checkApiCredential,
     checkApiCredentialAsync,
     checkPasswordAuth,
     safeEqual,
@@ -83,7 +82,7 @@ test("explicitly presented password values retain failure, reset, and lockout se
     );
 });
 
-test("reserved device bearers never fall through to shared-password authority", () => {
+test("reserved device bearers never fall through to shared-password authority", async () => {
     const token = `bbd_device_v1_${"A".repeat(43)}`;
     const limiter = new TrackingRateLimiter(1, 1_000, () => 0);
     const deviceCredentials = {
@@ -91,14 +90,14 @@ test("reserved device bearers never fall through to shared-password authority", 
         authorize: () => ({ result: "unauthorized" as const })
     };
 
-    assert.deepEqual(checkApiCredential(token, token, "client", limiter, deviceCredentials), {
+    assert.deepEqual(await checkApiCredentialAsync(token, token, "client", limiter, deviceCredentials), {
         result: "unauthorized"
     });
     assert.deepEqual(limiter.calls, [], "device bearer failures do not enter the password limiter");
-    assert.deepEqual(checkApiCredential("legacy-password", "legacy-password", "client", limiter, deviceCredentials), {
-        result: "ok",
-        principal: { kind: "shared-password" }
-    });
+    assert.deepEqual(
+        await checkApiCredentialAsync("legacy-password", "legacy-password", "client", limiter, deviceCredentials),
+        { result: "ok", principal: { kind: "shared-password" } }
+    );
     assert.throws(
         () =>
             composeBackendAccess({
@@ -145,7 +144,7 @@ test("the async shared-password authority is fail-closed and keeps device tokens
     assert.deepEqual(candidates, ["correct", "wrong"], "reserved device bearers never reach the password verifier");
 });
 
-test("a revoked bearer is admitted only by the explicit self-revocation gate", () => {
+test("a revoked bearer is admitted only by the explicit self-revocation gate", async () => {
     const token = `bbd_device_v1_${"R".repeat(43)}`;
     const deviceCredentials = {
         authenticate: () => null,
@@ -161,10 +160,10 @@ test("a revoked bearer is admitted only by the explicit self-revocation gate", (
         authorizeForSelfRevocation: () => ({ result: "ok" as const })
     };
 
-    assert.deepEqual(checkApiCredential(token, "password", "client", undefined, deviceCredentials), {
+    assert.deepEqual(await checkApiCredentialAsync(token, "password", "client", undefined, deviceCredentials), {
         result: "unauthorized"
     });
-    const admitted = checkApiCredential(token, "password", "client", undefined, deviceCredentials, true);
+    const admitted = await checkApiCredentialAsync(token, "password", "client", undefined, deviceCredentials, true);
     assert.equal(admitted.result, "ok");
     assert.equal(
         admitted.result === "ok" && admitted.principal.kind === "device" && admitted.principal.revocationOnly,
@@ -196,8 +195,11 @@ test("a device bearer, valid or revoked, never clears a shared-password lockout"
     };
     const passwordNeverAccepted = async () => "unauthorized" as const;
 
-    assert.equal(checkApiCredential(valid, "secret", "client", limiter, deviceCredentials).result, "ok");
-    assert.equal(checkApiCredential(revoked, "secret", "client", limiter, deviceCredentials, true).result, "ok");
+    assert.equal((await checkApiCredentialAsync(valid, "secret", "client", limiter, deviceCredentials)).result, "ok");
+    assert.equal(
+        (await checkApiCredentialAsync(revoked, "secret", "client", limiter, deviceCredentials, true)).result,
+        "ok"
+    );
     assert.equal(
         (
             await checkApiCredentialAsync(
