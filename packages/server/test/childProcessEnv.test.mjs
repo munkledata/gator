@@ -122,16 +122,9 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
         ) {
             return "daemon-child-allowlist";
         }
-        if (
-            ts.isCallExpression(parent) &&
-            parent.expression.getText(mainFile) === "buildGatorPrivacyEraseExternalLaunch" &&
-            parent.arguments.at(-1) === node
-        ) {
-            return "privacy-erase-child-allowlist";
-        }
         return `unreviewed:${parent.getText(mainFile)}`;
     });
-    assert.deepEqual(processEnvironmentUses.sort(), ["daemon-child-allowlist", "privacy-erase-child-allowlist"]);
+    assert.deepEqual(processEnvironmentUses, ["daemon-child-allowlist"]);
 
     const forks = collect(
         mainFile,

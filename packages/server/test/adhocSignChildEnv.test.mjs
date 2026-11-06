@@ -106,7 +106,6 @@ function childProcessInventory(file, source = readFileSync(file, "utf8")) {
     const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
     const directBindings = new Map();
     const namespaces = new Set();
-    const variableInitializers = new Map();
     const isChildProcessModule = value => value === "child_process" || value === "node:child_process";
 
     const requiredChildProcessModule = expression =>
@@ -129,9 +128,6 @@ function childProcessInventory(file, source = readFileSync(file, "utf8")) {
         if (ts.isVariableDeclaration(node)) {
             const declaration = node;
             const initializer = declaration.initializer;
-            if (initializer && ts.isIdentifier(declaration.name)) {
-                variableInitializers.set(declaration.name.text, initializer);
-            }
             if (initializer && requiredChildProcessModule(initializer)) {
                 if (ts.isIdentifier(declaration.name)) namespaces.add(declaration.name.text);
             } else if (
@@ -171,23 +167,6 @@ function childProcessInventory(file, source = readFileSync(file, "utf8")) {
                 return "minimal-inline";
             }
         }
-        const options = node.arguments.at(-1);
-        if (
-            options &&
-            ts.isPropertyAccessExpression(options) &&
-            options.name.text === "options" &&
-            ts.isIdentifier(options.expression)
-        ) {
-            const initializer = variableInitializers.get(options.expression.text);
-            if (
-                initializer &&
-                ts.isCallExpression(initializer) &&
-                initializer.expression.getText(sourceFile) === "buildGatorPrivacyEraseExternalLaunch" &&
-                initializer.arguments.at(-1)?.getText(sourceFile) === "process.env"
-            ) {
-                return "minimal-via-privacy-erase-builder";
-            }
-        }
         return "missing";
     };
     const visit = node => {
@@ -220,47 +199,6 @@ function childProcessInventory(file, source = readFileSync(file, "utf8")) {
     };
 }
 
-function assertPrivacyEraseBuilderUsesMinimalEnvironment() {
-    const file = path.join(serverRoot, "src/privacyErase.ts");
-    const source = readFileSync(file, "utf8");
-    const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-    let builder = null;
-    const visit = node => {
-        if (ts.isFunctionDeclaration(node) && node.name?.text === "buildGatorPrivacyEraseExternalLaunch") {
-            assert.equal(builder, null, "privacy-erasure launch builder must have one definition");
-            builder = node;
-        }
-        ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
-    assert.ok(builder?.body, "privacy-erasure launch builder must remain discoverable");
-    assert.equal(builder.parameters.at(-1)?.initializer?.getText(sourceFile), "process.env");
-
-    const returnStatement = builder.body.statements.find(statement => ts.isReturnStatement(statement));
-    assert.ok(returnStatement?.expression && ts.isCallExpression(returnStatement.expression));
-    assert.equal(returnStatement.expression.expression.getText(sourceFile), "Object.freeze");
-    const launchObject = returnStatement.expression.arguments[0];
-    assert.ok(launchObject && ts.isObjectLiteralExpression(launchObject));
-    const optionsProperty = launchObject.properties.find(
-        property => ts.isPropertyAssignment(property) && property.name.getText(sourceFile) === "options"
-    );
-    assert.ok(optionsProperty && ts.isPropertyAssignment(optionsProperty));
-    assert.ok(ts.isCallExpression(optionsProperty.initializer));
-    assert.equal(optionsProperty.initializer.expression.getText(sourceFile), "Object.freeze");
-    const optionsObject = optionsProperty.initializer.arguments[0];
-    assert.ok(optionsObject && ts.isObjectLiteralExpression(optionsObject));
-    const environmentProperty = optionsObject.properties.find(
-        property => ts.isPropertyAssignment(property) && property.name.getText(sourceFile) === "env"
-    );
-    assert.ok(environmentProperty && ts.isPropertyAssignment(environmentProperty));
-    assert.ok(ts.isCallExpression(environmentProperty.initializer));
-    assert.equal(environmentProperty.initializer.expression.getText(sourceFile), "Object.freeze");
-    const allowlist = environmentProperty.initializer.arguments[0];
-    assert.ok(allowlist && ts.isCallExpression(allowlist));
-    assert.equal(allowlist.expression.getText(sourceFile), "minimalChildProcessEnv");
-    assert.equal(allowlist.arguments[0]?.getText(sourceFile), "environment");
-}
-
 test("child-process inventory recognizes nested, namespaced, aliased, and inline calls", () => {
     const fixture = childProcessInventory(
         "inventory-fixture.ts",
@@ -290,7 +228,6 @@ test("child-process inventory recognizes nested, namespaced, aliased, and inline
 });
 
 test("direct Node child-process inventory cannot grow without an explicit review", () => {
-    assertPrivacyEraseBuilderUsesMinimalEnvironment();
     const inventory = [];
     for (const root of [path.join(serverRoot, "src"), path.join(serverRoot, "scripts")]) {
         for (const file of sourceFiles(root)) {
@@ -309,11 +246,10 @@ test("direct Node child-process inventory cannot grow without an explicit review
     assert.deepEqual(inventory, [
         {
             file: "src/main.ts",
-            imports: ["execFile", "execFileSync", "spawn"],
+            imports: ["execFile", "execFileSync"],
             calls: [
                 { method: "execFile", environment: "minimal-inline" },
-                { method: "execFileSync", environment: "minimal-inline" },
-                { method: "spawn", environment: "minimal-via-privacy-erase-builder" }
+                { method: "execFileSync", environment: "minimal-inline" }
             ]
         },
         {

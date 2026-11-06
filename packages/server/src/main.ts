@@ -29,7 +29,7 @@ import path from "path";
 import fs from "fs";
 import { userInfo } from "node:os";
 import { randomBytes } from "crypto";
-import { execFile, execFileSync, spawn } from "child_process";
+import { execFile, execFileSync } from "child_process";
 import {
     createDaemonPrivacyEraseShutdownRequest,
     DAEMON_STARTUP_PARTS,
@@ -55,13 +55,10 @@ import {
     waitForBackendExitForConfigurationReset
 } from "./configurationReset";
 import {
+    beginGatorPrivacyErase,
     buildGatorPrivacyErasePlan,
-    buildGatorPrivacyEraseExternalLaunch,
-    commitGatorPrivacyErase,
-    hasCommittedGatorPrivacyErase,
+    finishGatorPrivacyErase,
     hasPrivacyEraseMarkerCandidate,
-    preflightGatorPrivacyErase,
-    prepareCommittedGatorPrivacyEraseForExternalCompletion,
     PrivacyEraseError,
     type GatorPrivacyErasePlan
 } from "./privacyErase";
@@ -113,8 +110,8 @@ app.setPath("userData", path.join(app.getPath("appData"), "gator-server"));
 app.setName("Gator");
 
 // Capture Electron's process-owned storage roots once, before any renderer or daemon exists. The
-// privacy eraser accepts no renderer/config/environment paths and validates these against its fixed
-// Gator allowlist again before deleting anything.
+// privacy erase accepts no renderer/config/environment paths and checks these against its fixed
+// Gator allowlist before anything is renamed or deleted.
 const capturedGatorPrivacyErasePaths = Object.freeze({
     homePath: app.getPath("home"),
     appDataPath: app.getPath("appData"),
@@ -848,82 +845,6 @@ async function closeElectronDataWritersForPrivacyErase(): Promise<void> {
     }
 }
 
-function privacyEraseScriptPath(): string {
-    const candidate = app.isPackaged
-        ? path.join(process.resourcesPath, "appResources", "privacy-erase.sh")
-        : path.resolve(__dirname, "..", "appResources", "privacy-erase.sh");
-    try {
-        const stats = fs.lstatSync(candidate);
-        if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1) throw new Error();
-        return candidate;
-    } catch {
-        throw new PrivacyEraseError("filesystem");
-    }
-}
-
-function capturedElectronProcessIds(): string {
-    const helperPids = new Set<number>();
-    try {
-        for (const metric of app.getAppMetrics()) {
-            if (Number.isSafeInteger(metric.pid) && metric.pid > 1 && metric.pid !== process.pid) {
-                helperPids.add(metric.pid);
-            }
-        }
-    } catch {
-        throw new PrivacyEraseError("shutdown");
-    }
-    // Parent first: only after it is gone do we wait for the exact helper set it captured.
-    const values = [process.pid, ...[...helperPids].sort((left, right) => left - right)];
-    if (values.length === 0 || values.some(pid => !Number.isSafeInteger(pid) || pid <= 1)) {
-        throw new PrivacyEraseError("shutdown");
-    }
-    return values.join(",");
-}
-
-function launchPostElectronPrivacyEraser(plan: GatorPrivacyErasePlan, markerSha256: string): Promise<void> {
-    const script = privacyEraseScriptPath();
-    const observedPids = capturedElectronProcessIds();
-    const launch = buildGatorPrivacyEraseExternalLaunch(
-        script,
-        observedPids,
-        markerSha256,
-        plan.homePath,
-        app.getPath("temp"),
-        process.env
-    );
-    return new Promise<void>((resolve, reject) => {
-        let child;
-        try {
-            child = spawn(launch.command, [...launch.args], launch.options);
-        } catch {
-            reject(new PrivacyEraseError("filesystem"));
-            return;
-        }
-        let settled = false;
-        const failLaunch = (): void => {
-            if (settled) return;
-            settled = true;
-            reject(new PrivacyEraseError("filesystem"));
-        };
-        child.once("error", failLaunch);
-        child.once("spawn", () => {
-            if (settled) return;
-            settled = true;
-            child.removeListener("error", failLaunch);
-            child.unref();
-            resolve();
-        });
-    });
-}
-
-async function handOffCommittedPrivacyErase(plan: GatorPrivacyErasePlan): Promise<void> {
-    const markerSha256 = await prepareCommittedGatorPrivacyEraseForExternalCompletion(plan);
-    await launchPostElectronPrivacyEraser(plan, markerSha256);
-    // The detached eraser waits for this browser process and every currently observed helper PID.
-    // It alone removes the marker after fixed-root and Keychain absence checks succeed.
-    app.exit(0);
-}
-
 function requestStrictBackendShutdown(
     authority: BackendAuthoritySnapshot,
     timeoutMs: number
@@ -1006,10 +927,11 @@ async function performNativeConfirmedPrivacyErase(authority: BackendAuthoritySna
     try {
         const plan = getGatorPrivacyErasePlan();
         await requestStrictBackendShutdown(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
-        const snapshot = await preflightGatorPrivacyErase(plan);
-        await commitGatorPrivacyErase(plan, snapshot);
         await closeElectronDataWritersForPrivacyErase();
-        await handOffCommittedPrivacyErase(plan);
+        await beginGatorPrivacyErase(plan);
+        // Electron's helpers may still hold files under the renamed roots. The tombstones are
+        // purged at the next launch, when no Gator process is left.
+        app.exit(0);
     } catch (error) {
         const failure = error instanceof PrivacyEraseError ? error : new PrivacyEraseError("filesystem");
         try {
@@ -1022,24 +944,18 @@ async function performNativeConfirmedPrivacyErase(authority: BackendAuthoritySna
     }
 }
 
-/** Resume only a durable erase that already crossed the native-confirmation commit point. */
-async function resumeCommittedPrivacyEraseAtStartup(): Promise<boolean> {
+/**
+ * Finish an erase a previous run began. While the marker exists, the tombstones are purged and the
+ * marker cleared before anything else starts, and Gator then opens as a new install. True only when
+ * that failed and the app is exiting. A missing marker is every ordinary launch and never fences
+ * startup, whatever else the filesystem looks like.
+ */
+async function privacyEraseFencesStartup(): Promise<boolean> {
     const plan = getGatorPrivacyErasePlan();
-    // No marker and no staged marker means no erase was ever committed, which is every ordinary
-    // launch. Only when one exists is a failing identity check below meaningful; without this, a
-    // relocated or re-owned ~/Library made every launch claim an erase was pending and exit.
     if (!(await hasPrivacyEraseMarkerCandidate(plan))) return false;
-    let committed: boolean;
     try {
-        committed = await hasCommittedGatorPrivacyErase(plan);
-    } catch {
-        committed = true;
-    }
-    if (!committed) return false;
-    isQuitting = true;
-    try {
-        await preflightGatorPrivacyErase(plan);
-        await handOffCommittedPrivacyErase(plan);
+        await finishGatorPrivacyErase(plan);
+        return false;
     } catch (error) {
         const failure = error instanceof PrivacyEraseError ? error : new PrivacyEraseError("filesystem");
         try {
@@ -1048,8 +964,8 @@ async function resumeCommittedPrivacyEraseAtStartup(): Promise<boolean> {
             // Startup remains fenced and exits without creating a replacement daemon.
         }
         app.exit(1);
+        return true;
     }
-    return true;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1264,7 +1180,7 @@ function registerRendererBridgeHandlers(): void {
                         shutdownStarted = true;
                         isQuitting = true;
                         // This existing protocol only drains services and returns a matching
-                        // receipt. None of the privacy-erase deletion/commit steps are called.
+                        // receipt. None of the privacy-erase steps are called.
                         await requestStrictBackendShutdown(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
                     },
                     exit: () => app.exit(0)
@@ -1440,7 +1356,7 @@ if (!app.requestSingleInstanceLock()) {
     app.whenReady().then(async () => {
         try {
             getGatorPrivacyErasePlan();
-            if (await resumeCommittedPrivacyEraseAtStartup()) return;
+            if (await privacyEraseFencesStartup()) return;
             installRendererSessionBoundary();
             installRendererPermissionPolicy();
             Menu.setApplicationMenu(buildApplicationMenu());

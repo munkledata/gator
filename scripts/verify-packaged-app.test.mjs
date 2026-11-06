@@ -46,7 +46,6 @@ const FIXTURE_APP_UNPACKED_NATIVE_FILES = [
     "node_modules/node-mac-permissions/build/Release/permissions.node"
 ].sort();
 const FIXTURE_APP_UNPACKED_NATIVE_FILE_SET = new Set(FIXTURE_APP_UNPACKED_NATIVE_FILES);
-const PRIVACY_ERASE_RESOURCE = "Contents/Resources/appResources/privacy-erase.sh";
 const SQLITE_PROBE_RESULT = JSON.stringify({
     schemaVersion: 1,
     trees: [
@@ -2219,24 +2218,6 @@ test("packaging smoke verification rejects an app missing a native runtime", () 
     assert.throws(
         () => verifyPackagedApp(root, { run: signatureOnlyRun }),
         /better-sqlite3\/prebuilds\/darwin-arm64\.node/
-    );
-});
-
-test("packaging smoke requires the non-executable privacy eraser resource", () => {
-    const { root, app } = fakePackage();
-    const privacyEraser = path.join(app, PRIVACY_ERASE_RESOURCE);
-
-    assert.ok(REQUIRED_FILES.includes(PRIVACY_ERASE_RESOURCE));
-    assert.equal(
-        fs.statSync(privacyEraser).mode & 0o100,
-        0,
-        "the privacy eraser is data for the absolute zsh launcher, not a directly executable runtime"
-    );
-    fs.rmSync(privacyEraser);
-
-    assert.throws(
-        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
-        /missing a regular required file: .*privacy-erase\.sh/
     );
 });
 

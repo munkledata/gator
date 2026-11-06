@@ -259,7 +259,6 @@ export const REQUIRED_FILES = [
     ...Object.values(NATIVE_BUNDLED_LICENSE_POLICIES)
         .flat()
         .map(policy => `Contents/Resources/appResources/${policy.packagedPath}`),
-    "Contents/Resources/appResources/privacy-erase.sh",
     ...REQUIRED_ELECTRON_RESOURCE_FILES,
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/vk_swiftshader_icd.json",
     "Contents/Frameworks/Gator Helper.app/Contents/Info.plist",
