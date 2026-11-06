@@ -1297,24 +1297,29 @@ force. No automatic event pruning is enabled. Protocol details, recovery limits,
 local-admin cleanup boundary are in [SYNCHRONIZATION.md](SYNCHRONIZATION.md).
 
 **Erase All Local Gator Data is a separate destructive action.** It uses a native macOS confirmation,
-strictly stops the daemon, closes the renderer/session writers, commits and stages the fixed erase
-set, and launches a detached fixed-path eraser. That eraser gives the captured Electron browser and
-helper process IDs one five-minute exit window, then fails with the durable marker retained if any
-remain. Only after they are gone does it remove this closed allowlist:
+strictly stops the daemon, closes the renderer/session writers, and then runs in two steps. Step one,
+in the quitting app: write a pending marker
+(`~/Library/Application Support/.gator-server.privacy-erase-pending-v1`), rename every target to a
+tombstone beside it (`.<name>.gator-privacy-erase-pending-v1`), delete the exact accounts owned by
+Keychain service `com.gator.server`, and quit. Step two, at the next launch while the marker exists:
+delete the tombstones, delete the Keychain items again, clear the marker, and start as a new install.
+The targets are a closed allowlist built from Electron's own paths and fixed macOS conventions:
 Gator's `gator-server` application-state root; its logs, session/crash/preferences/cache data; the
-exact `bluebubbles-helper/uploads/gator-server` staging child and only the exact, identity-frozen
-legacy `gator-upload-*`/`gator-icon-*` version-4 UUID children present when the durable marker was
-committed (never their shared parent and never a later matching-looking child); the built-in
-`~/Library/LaunchAgents/com.gator.server.plist`; and the exact accounts owned by Keychain service
-`com.gator.server`. A durable pending marker makes the operation monotonic: if the process stops or
-the login Keychain is locked, Gator will not start a replacement daemon and will resume the same
-bounded erase when reopened. The marker is removed only after the detached eraser rechecks the
-filesystem and Keychain; Gator quits instead of returning to first-run setup.
+exact `bluebubbles-helper/uploads/gator-server` staging child and the legacy
+`gator-upload-*`/`gator-icon-*` version-4 UUID children of the shared helper folders (never the
+shared parents themselves); and the built-in `~/Library/LaunchAgents/com.gator.server.plist`.
+Renaming moves a symbolic link itself and deletion never follows one, so a link left in a Gator
+folder cannot pull another location into the erase. Another process running as the same macOS user
+is not something the erase defends against (owner decision, November 2026).
 
-A crash while the staging marker itself is being written can leave a malformed or partial marker.
-Startup treats that as a fail-closed condition: it does not start the daemon or guess the frozen
-deletion set, and automatic recovery may be impossible. Preserve the marker and tombstones and use
-operator review; do not delete, replace, or hand-edit them merely to make Gator start.
+If step one stops before the marker is written (for example the daemon did not confirm a clean stop,
+or the login Keychain cannot be read), nothing has been deleted and the dialog says so. If it stops
+afterwards (a crash, or a locked Keychain), the marker remains and the next launch finishes the same
+erase before any daemon starts; if that also fails, Gator shows the same fixed dialog and quits
+without starting a daemon, and the marker and remaining tombstones stay for the next attempt. Unlock
+the login Keychain for Keychain failures. Filesystem failures need a look at permissions and disk
+health; the shared Messages helper folder sits inside the Messages container, which Full Disk Access
+covers.
 
 The erase deliberately preserves Apple Messages, Contacts, and Find My data; macOS TCC privacy
 grants such as Full Disk Access, Contacts, and Automation (revoke those separately in System
@@ -1346,20 +1351,8 @@ but a crash or power loss could have left an old randomized directory whose owne
 proved without risking another application's data. The built-in erase therefore preserves such
 unprovable legacy OS-temp remnants; inspect them only through a separately reviewed forensic cleanup.
 
-If erasure stops before the durable marker is created, no local-data deletion begins; a common cause
-is failure to prove that every daemon service and owned child process stopped. If a marker was
-committed, each launch remains fenced from starting a replacement daemon and retries the same frozen
-erase. Unlock the login Keychain for Keychain-stage failures. Filesystem or marker-stage failures need
-operator review of ownership, permissions, and disk health; do not rename or replace the marker or
-its tombstones by hand. The post-Electron eraser records only a fixed `GatorPrivacyErase` result/stage
-in the macOS unified log; it never logs a path, account value, or secret.
-
-This is logical application-level deletion, not forensic block erasure. The parent pins and repeatedly
-checks directory/file identities, rejects symlinks and unexpected mounts or hard links, and stages
-owned roots by same-parent rename. After every captured Gator process exits, the separate eraser uses
-only its fixed target list and rechecks absence before removing the marker. These checks
-substantially narrow, but cannot eliminate, a malicious same-user pathname swap in the final kernel
-call.
+This is logical application-level deletion, not forensic block erasure. The erase writes no log; a
+failure shows only the fixed dialog text, never a path, account value, or secret.
 
 ## Built-in self-signed TLS certificate compatibility
 
@@ -1420,7 +1413,7 @@ headless entrypoint, so a new process cannot prove that another process is not u
 Age, name, contents, or PID alone are not sufficient ownership proof.
 
 The full Gator privacy erase removes the owned user-data root, including both scratch locations, only
-after the captured daemon/process ownership checks settle. Do not recursively delete a discovered
+after the daemon has confirmed a clean stop. Do not recursively delete a discovered
 directory while Gator may be running. A future automatic reaper first needs one process-wide
 data-root lease plus verified existing-child-directory open/removal primitives; until then, retaining
 an owner-only crash remnant is safer than deleting another process's live certificate work.
