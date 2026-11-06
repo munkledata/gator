@@ -220,36 +220,75 @@ const uiDir = (): string => (app.isPackaged ? path.join(process.resourcesPath, "
 const appResourcesDir = (): string =>
     app.isPackaged ? path.join(process.resourcesPath, "appResources") : path.resolve(__dirname, "../appResources");
 
+/**
+ * One bundled native payload the shell refused to hand to the daemon: its name relative to
+ * appResources and the reason code. Never its absolute path, which would carry the user name into
+ * the startup error log and the dashboard alert.
+ */
+interface NativeIntegrityRejection {
+    payload: string;
+    code: string;
+}
+
+/** Record a rejection for the startup error log and for the daemon's dashboard alert. */
+const recordNativeIntegrityRejection = (
+    rejections: NativeIntegrityRejection[],
+    payload: string,
+    error: unknown
+): void => {
+    const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
+    rejections.push({ payload, code });
+    logStartupError(`native-integrity: rejected ${payload} (${code})`);
+};
+
+/** The daemon's BBD_NATIVE_INTEGRITY_REJECTED value: `name (CODE)` entries separated by commas. */
+const nativeIntegrityRejectionsEnvValue = (rejections: readonly NativeIntegrityRejection[]): string =>
+    rejections.map(rejection => `${rejection.payload} (${rejection.code})`).join(",");
+
 const verifiedBundledBinary = (
     verification: NativeBinaryVerificationGeneration,
     resourcesRoot: string,
-    relative: string
+    relative: string,
+    rejections: NativeIntegrityRejection[]
 ): string | undefined => {
     const binary = path.join(resourcesRoot, relative);
     try {
         verification.verifyNativeBinary(binary);
         return binary;
     } catch (error) {
-        const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
-        logStartupError(`native-integrity: rejected ${relative} (${code})`);
+        recordNativeIntegrityRejection(rejections, relative, error);
         return undefined;
     }
 };
 
 /** Resolve the supported bundled ARM64 zrok binary. Other architectures receive no runtime path. */
-const zrokBinPath = (verification: NativeBinaryVerificationGeneration, resourcesRoot: string): string | undefined => {
-    if (process.arch !== "arm64") return undefined;
-    return verifiedBundledBinary(verification, resourcesRoot, path.join("macos", "daemons", "zrok", "arm64", "zrok"));
-};
-
-/** Resolve the supported bundled ARM64 gator-rcs sidecar. Other architectures receive no runtime
- * path. The daemon owns this binary directly so strict shutdown can prove the sidecar exited. */
-const rcsBinPath = (verification: NativeBinaryVerificationGeneration, resourcesRoot: string): string | undefined => {
+const zrokBinPath = (
+    verification: NativeBinaryVerificationGeneration,
+    resourcesRoot: string,
+    rejections: NativeIntegrityRejection[]
+): string | undefined => {
     if (process.arch !== "arm64") return undefined;
     return verifiedBundledBinary(
         verification,
         resourcesRoot,
-        path.join("macos", "daemons", "gator-rcs", "arm64", "gator-rcs")
+        path.join("macos", "daemons", "zrok", "arm64", "zrok"),
+        rejections
+    );
+};
+
+/** Resolve the supported bundled ARM64 gator-rcs sidecar. Other architectures receive no runtime
+ * path. The daemon owns this binary directly so strict shutdown can prove the sidecar exited. */
+const rcsBinPath = (
+    verification: NativeBinaryVerificationGeneration,
+    resourcesRoot: string,
+    rejections: NativeIntegrityRejection[]
+): string | undefined => {
+    if (process.arch !== "arm64") return undefined;
+    return verifiedBundledBinary(
+        verification,
+        resourcesRoot,
+        path.join("macos", "daemons", "gator-rcs", "arm64", "gator-rcs"),
+        rejections
     );
 };
 
@@ -257,13 +296,15 @@ const rcsBinPath = (verification: NativeBinaryVerificationGeneration, resourcesR
  * no path. The daemon runs it only inside its deny-by-default sandbox (appleToolSandbox.ts). */
 const videoPosterBinPath = (
     verification: NativeBinaryVerificationGeneration,
-    resourcesRoot: string
+    resourcesRoot: string,
+    rejections: NativeIntegrityRejection[]
 ): string | undefined => {
     if (process.arch !== "arm64") return undefined;
     return verifiedBundledBinary(
         verification,
         resourcesRoot,
-        path.join("macos", "tools", "gator-video-poster", "arm64", "gator-video-poster")
+        path.join("macos", "tools", "gator-video-poster", "arm64", "gator-video-poster"),
+        rejections
     );
 };
 
@@ -279,6 +320,8 @@ interface VerifiedBundledNativeResources {
         path: string;
         sha256: string;
     };
+    /** Payloads that failed verification for this fork; the daemon shows them on the dashboard. */
+    rejections: NativeIntegrityRejection[];
 }
 
 const MINIMUM_MESSAGES_HELPER_MACOS_MAJOR = 26;
@@ -318,7 +361,8 @@ const isSystemIntegrityProtectionDisabled = (): boolean => {
 /** Resolve only the reviewed Messages helper and bind its verified path to its manifest digest. */
 const messagesHelperResource = (
     verification: NativeBinaryVerificationGeneration,
-    resourcesRoot: string
+    resourcesRoot: string,
+    rejections: NativeIntegrityRejection[]
 ): VerifiedBundledNativeResources["messagesHelper"] => {
     if (!MESSAGES_HELPER_RUNTIME_ENABLED) return undefined;
     if (process.platform !== "darwin" || process.arch !== "arm64") return undefined;
@@ -328,39 +372,43 @@ const messagesHelperResource = (
 
     // Admission permits a load attempt; only the daemon's authenticated connection proves that
     // this host loaded the helper. Boot arguments are not an application-level prerequisite.
-    const helperPath = path.join(resourcesRoot, "private-api", "macos11", "BlueBubblesHelper.dylib");
+    const helperRelative = path.join("private-api", "macos11", "BlueBubblesHelper.dylib");
+    const helperPath = path.join(resourcesRoot, helperRelative);
     try {
         const entry = verification.verifyPrivateApiHelper(helperPath);
         return { path: helperPath, sha256: entry.sha256 };
     } catch (error) {
-        const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
-        logStartupError(`native-integrity: rejected private-api/macos11/BlueBubblesHelper.dylib (${code})`);
+        recordNativeIntegrityRejection(rejections, helperRelative, error);
         return undefined;
     }
 };
 
-/** Verify every native capability against one immutable manifest snapshot for this daemon child. */
+/**
+ * Verify every native capability against one immutable manifest snapshot for this daemon child.
+ * Whatever fails is skipped and listed in `rejections`, so the daemon can say so on the dashboard.
+ */
 const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
     const resourcesRoot = appResourcesDir();
+    const rejections: NativeIntegrityRejection[] = [];
     let verification: NativeBinaryVerificationGeneration;
     try {
         verification = createNativeBinaryVerificationGeneration(
             path.join(resourcesRoot, "native-binary-manifest.json")
         );
     } catch (error) {
-        const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
-        logStartupError(`native-integrity: rejected manifest (${code})`);
-        return {};
+        recordNativeIntegrityRejection(rejections, "manifest", error);
+        return { rejections };
     }
 
     return {
-        zrokBinary: zrokBinPath(verification, resourcesRoot),
-        rcsBinary: rcsBinPath(verification, resourcesRoot),
-        videoPosterBinary: videoPosterBinPath(verification, resourcesRoot),
-        messagesHelper: messagesHelperResource(verification, resourcesRoot),
+        zrokBinary: zrokBinPath(verification, resourcesRoot, rejections),
+        rcsBinary: rcsBinPath(verification, resourcesRoot, rejections),
+        videoPosterBinary: videoPosterBinPath(verification, resourcesRoot, rejections),
+        messagesHelper: messagesHelperResource(verification, resourcesRoot, rejections),
         // There is deliberately no generic-native fallback here. This handoff remains absent until
         // a separate link-only FaceTime artifact profile is fully pinned and packaged.
-        faceTimeNarrowHelper: undefined
+        faceTimeNarrowHelper: undefined,
+        rejections
     };
 };
 
@@ -386,7 +434,7 @@ function forkBackend(): Promise<number> {
         backendAuthorityGeneration += 1;
         localAuthToken = randomBytes(32).toString("hex");
         uiSessionToken = randomBytes(32).toString("hex");
-        const { zrokBinary, rcsBinary, videoPosterBinary, messagesHelper, faceTimeNarrowHelper } =
+        const { zrokBinary, rcsBinary, videoPosterBinary, messagesHelper, faceTimeNarrowHelper, rejections } =
             verifiedBundledNativeResources();
         const requestAbortController = new AbortController();
         const child = utilityProcess.fork(entry, [], {
@@ -416,6 +464,11 @@ function forkBackend(): Promise<number> {
                           BBD_FACETIME_NARROW_HELPER_PATH: faceTimeNarrowHelper.path,
                           BBD_FACETIME_NARROW_HELPER_SHA256: faceTimeNarrowHelper.sha256
                       }
+                    : {}),
+                // Bundled payloads that failed verification for this fork, names and reason codes only,
+                // so the daemon can show them as a dashboard alert instead of silently lacking them.
+                ...(rejections.length > 0
+                    ? { BBD_NATIVE_INTEGRITY_REJECTED: nativeIntegrityRejectionsEnvValue(rejections) }
                     : {})
             })
         });

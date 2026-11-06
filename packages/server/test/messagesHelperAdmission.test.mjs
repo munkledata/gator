@@ -14,6 +14,7 @@ const selectors = new Set([
     "currentMacOSMajorVersion",
     "isSystemIntegrityProtectionDisabled",
     "messagesHelperResource",
+    "recordNativeIntegrityRejection",
     // Include the old policy when present so the regression also exercises the pre-fix source.
     "REQUIRED_MESSAGES_HELPER_BOOT_ARGS",
     "hasRequiredMessagesHelperBootArgs"
@@ -51,14 +52,26 @@ function admit(options = {}) {
         }
     };
     const resolve = vm.runInNewContext(`${compiled}\nmessagesHelperResource;`, context);
-    const result = resolve({
-        verifyPrivateApiHelper(helperPath) {
-            verifiedPaths.push(helperPath);
-            if (options.integrityError) throw new NativeBinaryIntegrityError("private verifier details");
-            return { sha256: "a".repeat(64) };
-        }
-    }, "/synthetic/appResources");
-    return { result: result && { ...result }, commands, verifiedPaths, diagnostics };
+    // The rejection list the fork hands the daemon (BBD_NATIVE_INTEGRITY_REJECTED).
+    const rejections = [];
+    const result = resolve(
+        {
+            verifyPrivateApiHelper(helperPath) {
+                verifiedPaths.push(helperPath);
+                if (options.integrityError) throw new NativeBinaryIntegrityError("private verifier details");
+                return { sha256: "a".repeat(64) };
+            }
+        },
+        "/synthetic/appResources",
+        rejections
+    );
+    return {
+        result: result && { ...result },
+        commands,
+        verifiedPaths,
+        diagnostics,
+        rejections: rejections.map(rejection => ({ ...rejection }))
+    };
 }
 
 for (const bootArgs of ["", "-arm64e_preview_abi ipc_control_port_options=0", "unrelated-setting=1"]) {
@@ -71,6 +84,7 @@ for (const bootArgs of ["", "-arm64e_preview_abi ipc_control_port_options=0", "u
         assert.deepEqual(result.commands, [["/usr/bin/csrutil", "status"]]);
         assert.deepEqual(result.verifiedPaths, [result.result.path]);
         assert.deepEqual(result.diagnostics, []);
+        assert.deepEqual(result.rejections, []);
     });
 }
 
@@ -107,4 +121,9 @@ test("macOS 26 retains admission and rejected helper integrity never produces a 
     assert.deepEqual(rejected.diagnostics, [
         "native-integrity: rejected private-api/macos11/BlueBubblesHelper.dylib (HASH_MISMATCH)"
     ]);
+    assert.deepEqual(
+        rejected.rejections,
+        [{ payload: "private-api/macos11/BlueBubblesHelper.dylib", code: "HASH_MISMATCH" }],
+        "the daemon is told the payload name and code, never the path"
+    );
 });
