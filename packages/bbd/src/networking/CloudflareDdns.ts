@@ -9,6 +9,7 @@ import {
 } from "../config/cloudflareDdnsPolicy";
 import {
     discardOutboundResponse,
+    isPublicIpAddress,
     readBoundedResponseText,
     safeOutboundErrorCode,
     withOutboundTimeout,
@@ -204,23 +205,6 @@ type DdnsLifecyclePhase = "new" | "running" | "stopping" | "stopped";
 
 const CF_API = "https://api.cloudflare.com/client/v4";
 
-function isGloballyPublicIpv4(value: string): boolean {
-    if (isIP(value) !== 4) return false;
-    const octets = value.split(".").map(Number);
-    const [first, second, third] = octets as [number, number, number, number];
-
-    if (first === 0 || first === 10 || first === 127 || first >= 224) return false;
-    if (first === 100 && second >= 64 && second <= 127) return false;
-    if (first === 169 && second === 254) return false;
-    if (first === 172 && second >= 16 && second <= 31) return false;
-    if (first === 192 && second === 168) return false;
-    if (first === 192 && second === 0 && (third === 0 || third === 2)) return false;
-    if (first === 192 && second === 88 && third === 99) return false;
-    if (first === 198 && (second === 18 || second === 19)) return false;
-    if (first === 198 && second === 51 && third === 100) return false;
-    if (first === 203 && second === 0 && third === 113) return false;
-    return true;
-}
 
 function canonicalDnsName(value: string): string {
     return value.trim().replace(/\.$/, "").toLowerCase();
@@ -365,7 +349,7 @@ export class CloudflareDdns {
                 const data: unknown = JSON.parse(text);
                 const candidate = isRecord(data) ? ownValue(data, "ip") : undefined;
                 const ip = typeof candidate === "string" ? candidate.trim() : "";
-                if (isGloballyPublicIpv4(ip)) return ip;
+                if (isIP(ip) === 4 && isPublicIpAddress(ip)) return ip;
             }
         } catch {
             if (signal?.aborted) throw ddnsError("public_ip_lookup", "CANCELLED");
@@ -383,7 +367,7 @@ export class CloudflareDdns {
         }
         const m = txt.match(/^ip=(.+)$/m);
         const ip = m?.[1]?.trim() ?? "";
-        if (isGloballyPublicIpv4(ip)) return ip;
+        if (isIP(ip) === 4 && isPublicIpAddress(ip)) return ip;
         throw ddnsError("public_ip_lookup", "INVALID_RESPONSE");
     }
 
