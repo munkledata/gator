@@ -78,7 +78,6 @@ import {
 import {
     MAX_BRIDGE_RESPONSE_BYTES,
     applyRendererSessionHeader,
-    createGenerationScopedSingleFlight,
     daemonOrigin,
     isBoundedBridgePayload,
     isExactEmptyBridgeRecord,
@@ -89,8 +88,6 @@ import {
     nativeConfirmationFor,
     parseDaemonLogMessage,
     readBoundedResponseBytes,
-    runAuthorityBoundTask,
-    runPrivilegedRequestWithDeadline,
     stripRendererSessionHeader,
     type BridgeHttpResponse,
     type PrivilegedCall,
@@ -154,8 +151,6 @@ let nativeConfirmationQueue: Promise<void> = Promise.resolve();
 let rendererLoadGeneration = 0;
 let backendAuthorityGeneration = 0;
 let backendRequestAbortController: AbortController | null = null;
-const keepAwakeReconcileTaskLease = createGenerationScopedSingleFlight<BridgeHttpResponse>();
-const autoStartReconcileTaskLease = createGenerationScopedSingleFlight<BridgeHttpResponse>();
 const PRIVACY_ERASE_BACKEND_TIMEOUT_MS = 180_000;
 let privacyEraseTask: Promise<void> | null = null;
 
@@ -1194,35 +1189,33 @@ async function proxyPrivilegedRequest(
     const target = new URL(routePath, origin);
     if (target.origin !== origin) throw new Error("privileged route denied");
 
-    return await runPrivilegedRequestWithDeadline(
-        expectedBackendAuthority.requestAbortController.signal,
-        async requestSignal => {
-            const hasBody = method === "POST" || method === "PUT";
-            const response = await net.fetch(target.toString(), {
-                method,
-                headers: {
-                    "x-bbd-local-auth": requestLocalAuthToken,
-                    ...(hasBody ? { "Content-Type": "application/json" } : {})
-                },
-                redirect: "error",
-                signal: requestSignal,
-                ...(hasBody ? { body: JSON.stringify(data ?? {}) } : {})
-            });
-            const lengthHeader = response.headers.get("content-length");
-            const declaredLength = lengthHeader === null ? null : Number(lengthHeader);
-            const bytes = await readBoundedResponseBytes(response.body, declaredLength, MAX_BRIDGE_RESPONSE_BYTES);
-            const text = new TextDecoder().decode(bytes);
-            let body: unknown = null;
-            if (text) {
-                try {
-                    body = JSON.parse(text) as unknown;
-                } catch {
-                    throw new Error("privileged response was not valid JSON");
-                }
-            }
-            return { status: response.status, body };
+    // No shell-side deadline or lease: a request that outlives its daemon generation is refused by
+    // the replacement daemon (its per-boot token differs), and the daemon's own socket timeout
+    // bounds a handler that never answers. The signal only drops transport to a daemon that is gone.
+    const hasBody = method === "POST" || method === "PUT";
+    const response = await net.fetch(target.toString(), {
+        method,
+        headers: {
+            "x-bbd-local-auth": requestLocalAuthToken,
+            ...(hasBody ? { "Content-Type": "application/json" } : {})
+        },
+        redirect: "error",
+        signal: expectedBackendAuthority.requestAbortController.signal,
+        ...(hasBody ? { body: JSON.stringify(data ?? {}) } : {})
+    });
+    const lengthHeader = response.headers.get("content-length");
+    const declaredLength = lengthHeader === null ? null : Number(lengthHeader);
+    const bytes = await readBoundedResponseBytes(response.body, declaredLength, MAX_BRIDGE_RESPONSE_BYTES);
+    const text = new TextDecoder().decode(bytes);
+    let body: unknown = null;
+    if (text) {
+        try {
+            body = JSON.parse(text) as unknown;
+        } catch {
+            throw new Error("privileged response was not valid JSON");
         }
-    );
+    }
+    return { status: response.status, body };
 }
 
 type ShellHandlerMap = {
@@ -1418,40 +1411,18 @@ function registerRendererBridgeHandlers(): void {
             throw new Error("admin route payload denied");
         }
         const call: PrivilegedCall = { kind: "admin-route", method, path: pathValue, data: request.data };
+        // The two reconcile routes take no input: refuse anything but an exact empty record.
         const isKeepAwakeReconcile = method === "POST" && pathValue === "/api/v1/admin/system/keep-awake/reconcile";
         const isAutoStartReconcile = method === "POST" && pathValue === "/api/v1/admin/system/auto-start/reconcile";
-        const reconcileTaskLease = isKeepAwakeReconcile
-            ? keepAwakeReconcileTaskLease
-            : isAutoStartReconcile
-              ? autoStartReconcileTaskLease
-              : null;
-        if (reconcileTaskLease && !isExactEmptyBridgeRecord(request.data)) {
+        if ((isKeepAwakeReconcile || isAutoStartReconcile) && !isExactEmptyBridgeRecord(request.data)) {
             throw new Error("admin route payload denied");
         }
+        // Capture the daemon's origin and token once, before the dialog. A call that spans a daemon
+        // restart fails on this snapshot, and its old per-boot token would get 401 anyway.
         const authority = captureBackendAuthority();
-        if (reconcileTaskLease) {
-            try {
-                return await reconcileTaskLease.run(authority.generation, () =>
-                    runAuthorityBoundTask({
-                        assertAuthority: () => assertBackendAuthority(authority),
-                        confirm: () => confirmPrivilegedCall(event, call, authority),
-                        assertOwner: () => assertTrustedRenderer(event),
-                        perform: () => proxyPrivilegedRequest(method, pathValue, request.data, authority)
-                    })
-                );
-            } finally {
-                // A replacement renderer may wait on the same physical task, but it never inherits
-                // the initiating frame's authorization or any settlement from it.
-                assertBackendAuthority(authority);
-                assertTrustedRenderer(event);
-            }
-        }
-        return await runAuthorityBoundTask({
-            assertAuthority: () => assertBackendAuthority(authority),
-            confirm: () => confirmPrivilegedCall(event, call, authority),
-            assertOwner: () => assertTrustedRenderer(event),
-            perform: () => proxyPrivilegedRequest(method, pathValue, request.data, authority)
-        });
+        await confirmPrivilegedCall(event, call, authority);
+        assertTrustedRenderer(event);
+        return await proxyPrivilegedRequest(method, pathValue, request.data, authority);
     });
 }
 

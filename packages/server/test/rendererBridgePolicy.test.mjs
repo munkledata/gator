@@ -613,393 +613,6 @@ test("Auto Start reconciliation uses a static next-login outcome warning", () =>
     assert.doesNotMatch(JSON.stringify(confirmation), /PRIVATE_AUTO_START_CONFIRMATION_CANARY/);
 });
 
-function deferred() {
-    let resolve;
-    let reject;
-    const promise = new Promise((onResolve, onReject) => {
-        resolve = onResolve;
-        reject = onReject;
-    });
-    return { promise, resolve, reject };
-}
-
-test("privileged request deadline settles timeout, authority abort, and fast-success cleanup", async () => {
-    assert.equal(policy.PRIVILEGED_REQUEST_DEADLINE_MS, 15 * 60 * 1_000);
-    const controlledTimers = () => {
-        let timer = null;
-        let clearCalls = 0;
-        return {
-            timers: {
-                set(callback, timeoutMs) {
-                    timer = { callback, timeoutMs, active: true };
-                    return timer;
-                },
-                clear(handle) {
-                    assert.equal(handle, timer);
-                    clearCalls += 1;
-                    timer.active = false;
-                }
-            },
-            timeoutMs: () => timer?.timeoutMs,
-            clearCalls: () => clearCalls,
-            fire() {
-                if (!timer?.active) return false;
-                timer.active = false;
-                timer.callback();
-                return true;
-            }
-        };
-    };
-
-    const timeoutAuthority = new AbortController();
-    const timeoutPhysical = deferred();
-    const timeoutTimers = controlledTimers();
-    let timeoutSignal;
-    const timedOut = policy.runPrivilegedRequestWithDeadline(
-        timeoutAuthority.signal,
-        signal => {
-            timeoutSignal = signal;
-            return timeoutPhysical.promise;
-        },
-        timeoutTimers.timers
-    );
-    await Promise.resolve();
-    assert.equal(timeoutTimers.timeoutMs(), policy.PRIVILEGED_REQUEST_DEADLINE_MS);
-    assert.equal(timeoutTimers.fire(), true);
-    await assert.rejects(
-        timedOut,
-        error => error instanceof Error && error.message === policy.PRIVILEGED_REQUEST_TIMEOUT_MESSAGE
-    );
-    assert.equal(timeoutSignal.aborted, true, "the physical transport receives deadline cancellation");
-    assert.equal(timeoutTimers.clearCalls(), 1);
-    timeoutPhysical.reject(new Error("PRIVATE_LATE_PHYSICAL_FAILURE"));
-    await new Promise(resolve => setImmediate(resolve));
-
-    const privateAuthorityReason = "PRIVATE_AUTHORITY_ABORT_REASON";
-    const abortedAuthority = new AbortController();
-    const abortPhysical = deferred();
-    const abortTimers = controlledTimers();
-    let abortSignal;
-    const aborted = policy.runPrivilegedRequestWithDeadline(
-        abortedAuthority.signal,
-        signal => {
-            abortSignal = signal;
-            return abortPhysical.promise;
-        },
-        abortTimers.timers
-    );
-    await Promise.resolve();
-    abortedAuthority.abort(new Error(privateAuthorityReason));
-    await assert.rejects(
-        aborted,
-        error =>
-            error instanceof Error &&
-            error.message === "backend authority changed" &&
-            !error.message.includes(privateAuthorityReason)
-    );
-    assert.equal(abortSignal.aborted, true, "backend revocation reaches the physical transport");
-    assert.equal(abortTimers.clearCalls(), 1);
-    abortPhysical.resolve("late ignored authority result");
-
-    const successAuthority = new AbortController();
-    const successTimers = controlledTimers();
-    let successSignal;
-    assert.equal(
-        await policy.runPrivilegedRequestWithDeadline(
-            successAuthority.signal,
-            async signal => {
-                successSignal = signal;
-                return "completed";
-            },
-            successTimers.timers
-        ),
-        "completed"
-    );
-    assert.equal(successTimers.clearCalls(), 1);
-    assert.equal(successTimers.fire(), false, "successful settlement clears the deadline");
-    assert.equal(successSignal.aborted, false);
-});
-
-test("Keep Awake and Auto Start use independent physical-task leases", async () => {
-    const keepAwakeLease = policy.createGenerationScopedSingleFlight();
-    const autoStartLease = policy.createGenerationScopedSingleFlight();
-    const pending = deferred();
-    const starts = [];
-    const keepAwake = keepAwakeLease.run(1, async () => {
-        starts.push("keep-awake");
-        return await pending.promise;
-    });
-    const autoStart = autoStartLease.run(1, async () => {
-        starts.push("auto-start");
-        return await pending.promise;
-    });
-
-    assert.notEqual(keepAwake, autoStart, "different reconcile routes cannot share one physical task");
-    await Promise.resolve();
-    assert.deepEqual(starts, ["keep-awake", "auto-start"]);
-    pending.resolve("completed");
-    assert.equal(await keepAwake, "completed");
-    assert.equal(await autoStart, "completed");
-});
-
-test("reload-surviving task lease admits one same-generation physical attempt and releases on success", async () => {
-    const lease = policy.createGenerationScopedSingleFlight();
-    const pending = deferred();
-    let starts = 0;
-    const first = lease.run(1, async () => {
-        starts += 1;
-        return await pending.promise;
-    });
-    const joined = lease.run(1, async () => {
-        starts += 1;
-        return "duplicate";
-    });
-
-    assert.equal(first, joined, "same-generation callers share the exact pending promise");
-    assert.equal(starts, 0, "the lease is acquired before the physical task starts");
-    await Promise.resolve();
-    assert.equal(starts, 1);
-    const joinedAfterStart = lease.run(1, async () => {
-        starts += 1;
-        return "late duplicate";
-    });
-    assert.equal(joinedAfterStart, first, "a reload-time caller joins the already-running physical task");
-
-    pending.resolve("completed");
-    assert.equal(await first, "completed");
-    assert.equal(await joined, "completed");
-    assert.equal(await joinedAfterStart, "completed");
-
-    const retry = lease.run(1, async () => {
-        starts += 1;
-        return "retried";
-    });
-    assert.notEqual(retry, first, "settlement releases only the completed lease");
-    assert.equal(await retry, "retried");
-    assert.equal(starts, 2);
-});
-
-test("reload-surviving task lease releases rejected attempts for a deliberate retry", async () => {
-    const lease = policy.createGenerationScopedSingleFlight();
-    const pending = deferred();
-    const privateCanary = "PRIVATE_KEEP_AWAKE_TASK_FAILURE";
-    let starts = 0;
-    const first = lease.run(3, async () => {
-        starts += 1;
-        return await pending.promise;
-    });
-    const joined = lease.run(3, async () => {
-        starts += 1;
-        return "duplicate";
-    });
-
-    await Promise.resolve();
-    pending.reject(new Error(privateCanary));
-    await assert.rejects(first, error => error instanceof Error && error.message === privateCanary);
-    await assert.rejects(joined, error => error instanceof Error && error.message === privateCanary);
-
-    assert.equal(
-        await lease.run(3, async () => {
-            starts += 1;
-            return "fresh";
-        }),
-        "fresh"
-    );
-    assert.equal(starts, 2);
-});
-
-test("reload-surviving task lease fences backend generations and stale settlement", async () => {
-    const lease = policy.createGenerationScopedSingleFlight();
-    const oldPending = deferred();
-    const newPending = deferred();
-    const starts = [];
-    const oldTask = lease.run(7, async () => {
-        starts.push(7);
-        return await oldPending.promise;
-    });
-    await Promise.resolve();
-    const newTask = lease.run(8, async () => {
-        starts.push(8);
-        return await newPending.promise;
-    });
-    await Promise.resolve();
-
-    assert.deepEqual(starts, [7, 8], "a replacement backend does not adopt the old physical task");
-    await assert.rejects(async () => await lease.run(7, async () => "stale"), /stale task generation/);
-
-    oldPending.resolve("old completed");
-    assert.equal(await oldTask, "old completed");
-    const joinedNewTask = lease.run(8, async () => "duplicate newer task");
-    assert.equal(joinedNewTask, newTask, "old settlement cannot clear the newer generation's lease");
-
-    newPending.resolve("new completed");
-    assert.equal(await newTask, "new completed");
-    assert.equal(await joinedNewTask, "new completed");
-    assert.throws(() => lease.run(0, async () => "invalid"), /invalid task generation/);
-});
-
-test("reload-surviving task lease suppresses an older generation superseded before start", async () => {
-    const lease = policy.createGenerationScopedSingleFlight();
-    const starts = [];
-    const superseded = lease.run(9, async () => {
-        starts.push(9);
-        return "superseded";
-    });
-    const current = lease.run(10, async () => {
-        starts.push(10);
-        return "current";
-    });
-
-    await assert.rejects(superseded, /superseded task generation/);
-    assert.equal(await current, "current");
-    assert.deepEqual(starts, [10]);
-});
-
-test("authority-bound leased task loses owner during confirmation before any physical effect", async () => {
-    const lease = policy.createGenerationScopedSingleFlight();
-    let ownerTrusted = true;
-    let confirmations = 0;
-    let effects = 0;
-    const assertOwner = () => {
-        if (!ownerTrusted) throw new Error("renderer owner changed");
-    };
-    const first = lease.run(12, () =>
-        policy.runAuthorityBoundTask({
-            assertAuthority: () => undefined,
-            confirm: async () => {
-                confirmations += 1;
-                assertOwner();
-                await Promise.resolve();
-                ownerTrusted = false;
-                assertOwner();
-            },
-            assertOwner,
-            perform: async () => {
-                effects += 1;
-                return "applied";
-            }
-        })
-    );
-    const joined = lease.run(12, async () => "duplicate");
-
-    await assert.rejects(first, /renderer owner changed/);
-    await assert.rejects(joined, /renderer owner changed/);
-    assert.equal(confirmations, 1);
-    assert.equal(effects, 0, "lost confirmation ownership cannot reach the proxy effect");
-});
-
-test("authority-bound leased task rejects every waiter after owner loss following one physical effect", async () => {
-    const lease = policy.createGenerationScopedSingleFlight();
-    let ownerTrusted = true;
-    let effects = 0;
-    const assertOwner = () => {
-        if (!ownerTrusted) throw new Error("renderer owner changed");
-    };
-    const run = () =>
-        policy.runAuthorityBoundTask({
-            assertAuthority: () => undefined,
-            confirm: async () => undefined,
-            assertOwner,
-            perform: async () => {
-                effects += 1;
-                ownerTrusted = false;
-                return "possibly applied";
-            }
-        });
-    const first = lease.run(13, run);
-    const joined = lease.run(13, async () => "duplicate");
-
-    await assert.rejects(first, /renderer owner changed/);
-    await assert.rejects(joined, /renderer owner changed/);
-    assert.equal(effects, 1, "response loss cannot duplicate the admitted physical effect");
-
-    ownerTrusted = true;
-    assert.equal(
-        await lease.run(13, () =>
-            policy.runAuthorityBoundTask({
-                assertAuthority: () => undefined,
-                confirm: async () => undefined,
-                assertOwner,
-                perform: async () => {
-                    effects += 1;
-                    return "fresh retry";
-                }
-            })
-        ),
-        "fresh retry"
-    );
-    assert.equal(effects, 2, "a settled ambiguous attempt permits one deliberate fresh retry");
-});
-
-test("authority-bound task fences generation changes before and after its physical effect", async () => {
-    for (const changePhase of ["confirmation", "effect"]) {
-        let generation = 21;
-        let effects = 0;
-        const assertAuthority = () => {
-            if (generation !== 21) throw new Error("backend authority changed");
-        };
-        await assert.rejects(
-            policy.runAuthorityBoundTask({
-                assertAuthority,
-                confirm: async () => {
-                    if (changePhase === "confirmation") generation += 1;
-                },
-                assertOwner: () => undefined,
-                perform: async () => {
-                    effects += 1;
-                    if (changePhase === "effect") generation += 1;
-                    return "result";
-                }
-            }),
-            /backend authority changed/,
-            changePhase
-        );
-        assert.equal(effects, changePhase === "confirmation" ? 0 : 1, changePhase);
-    }
-});
-
-test("authority-bound task fences rejected settlements before propagating private failure detail", async () => {
-    const privateCanary = "PRIVATE_REJECTED_KEEP_AWAKE_TASK_CANARY";
-    for (const changePhase of ["confirmation", "effect"]) {
-        for (const changedFence of ["authority", "owner"]) {
-            let authorityCurrent = true;
-            let ownerCurrent = true;
-            let effects = 0;
-            const changeFence = () => {
-                if (changedFence === "authority") authorityCurrent = false;
-                else ownerCurrent = false;
-            };
-            await assert.rejects(
-                policy.runAuthorityBoundTask({
-                    assertAuthority: () => {
-                        if (!authorityCurrent) throw new Error("backend authority changed");
-                    },
-                    confirm: async () => {
-                        if (changePhase !== "confirmation") return;
-                        changeFence();
-                        throw new Error(privateCanary);
-                    },
-                    assertOwner: () => {
-                        if (!ownerCurrent) throw new Error("renderer owner changed");
-                    },
-                    perform: async () => {
-                        effects += 1;
-                        changeFence();
-                        throw new Error(privateCanary);
-                    }
-                }),
-                error =>
-                    error instanceof Error &&
-                    error.message ===
-                        (changedFence === "authority" ? "backend authority changed" : "renderer owner changed") &&
-                    !error.message.includes(privateCanary),
-                `${changePhase}/${changedFence}`
-            );
-            assert.equal(effects, changePhase === "confirmation" ? 0 : 1, `${changePhase}/${changedFence}`);
-        }
-    }
-});
-
 test("retired Private API enable attempts stay behind the generic fail-safe confirmation", () => {
     const expected = {
         title: "Confirm local administrator action",
@@ -1261,7 +874,7 @@ test("AST/source guards keep preload closed and server/UI inventories synchroniz
     const adminHandlerSource = ipcHandlerSource(mainSource, "main.ts", "RENDERER_BRIDGE_CHANNELS.adminRoute");
     assert.match(
         adminHandlerSource,
-        /const authority = captureBackendAuthority\(\);[\s\S]*return await runAuthorityBoundTask\(\{[\s\S]*assertAuthority: \(\) => assertBackendAuthority\(authority\),[\s\S]*confirm: \(\) => confirmPrivilegedCall\(event, call, authority\),[\s\S]*assertOwner: \(\) => assertTrustedRenderer\(event\),[\s\S]*perform: \(\) => proxyPrivilegedRequest\(method, pathValue, request\.data, authority\)/
+        /const authority = captureBackendAuthority\(\);\s*await confirmPrivilegedCall\(event, call, authority\);\s*assertTrustedRenderer\(event\);\s*return await proxyPrivilegedRequest\(method, pathValue, request\.data, authority\);/
     );
     assert.doesNotMatch(preloadSource, /process\.argv|bbd-local-auth|localAuth/);
     assert.doesNotMatch(uiSource, /x-bbd-local-auth|auth\.localAuth|bbShell\?*\.localAuth/);
@@ -1303,16 +916,12 @@ test("AST/source guards keep preload closed and server/UI inventories synchroniz
     });
 });
 
-test("main keeps both reconcile routes separate inside one backend authority and sender trust boundary", () => {
+test("main captures the backend authority once per admin call and sends the request with it", () => {
     const mainSource = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
     const forkStart = mainSource.indexOf("function forkBackend");
     const tokenStart = mainSource.indexOf("localAuthToken = randomBytes", forkStart);
     const generationStart = mainSource.indexOf("backendAuthorityGeneration += 1", forkStart);
     assert.ok(forkStart >= 0 && generationStart > forkStart && generationStart < tokenStart);
-    assert.match(
-        mainSource,
-        /const keepAwakeReconcileTaskLease = createGenerationScopedSingleFlight<BridgeHttpResponse>\(\);[\s\S]*const autoStartReconcileTaskLease = createGenerationScopedSingleFlight<BridgeHttpResponse>\(\);/
-    );
     assert.match(
         mainSource,
         /function invalidateBackendAuthority\(owner: UtilityProcess\)[\s\S]*if \(backend !== owner\) return false;[\s\S]*backend = null;[\s\S]*backendAuthorityGeneration \+= 1;[\s\S]*backendOrigin = null;[\s\S]*backendPort = null;[\s\S]*localAuthToken = "";[\s\S]*uiSessionToken = "";/
@@ -1337,37 +946,46 @@ test("main keeps both reconcile routes separate inside one backend authority and
         confirmation,
         /expectedBackendAuthority[\s\S]*assertCurrentBackendAuthority\(\);[\s\S]*assertTrustedRenderer\(event\);[\s\S]*assertCurrentBackendAuthority\(\);[\s\S]*dialog\.showMessageBox[\s\S]*assertCurrentBackendAuthority\(\);[\s\S]*assertTrustedRenderer\(event\);/
     );
+    // The proxy sends with the captured origin and token only; it never falls back to the live values.
     const proxy = mainSource.slice(proxyStart, mainSource.indexOf("registerRendererBridgeHandlers", proxyStart));
     assert.match(proxy, /expectedBackendAuthority: BackendAuthoritySnapshot/);
     assert.match(proxy, /assertBackendAuthority\(expectedBackendAuthority\)/);
     assert.match(proxy, /const origin = expectedBackendAuthority\.origin/);
     assert.match(proxy, /const requestLocalAuthToken = expectedBackendAuthority\.localAuthToken/);
-    assert.match(
-        proxy,
-        /runPrivilegedRequestWithDeadline\([\s\S]*expectedBackendAuthority\.requestAbortController\.signal,[\s\S]*async requestSignal =>[\s\S]*signal: requestSignal/
-    );
+    assert.match(proxy, /signal: expectedBackendAuthority\.requestAbortController\.signal/);
     assert.doesNotMatch(proxy, /\?\?\s*(?:backendOrigin|localAuthToken)/);
 
     const handler = ipcHandlerSource(mainSource, "main.ts", "RENDERER_BRIDGE_CHANNELS.adminRoute");
     assert.match(handler, /method === "POST" && pathValue === "\/api\/v1\/admin\/system\/keep-awake\/reconcile"/);
     assert.match(handler, /method === "POST" && pathValue === "\/api\/v1\/admin\/system\/auto-start\/reconcile"/);
-    assert.match(
-        handler,
-        /const reconcileTaskLease = isKeepAwakeReconcile[\s\S]*\? keepAwakeReconcileTaskLease[\s\S]*: isAutoStartReconcile[\s\S]*\? autoStartReconcileTaskLease[\s\S]*: null;/
+    const exactPayloadCheck = handler.indexOf(
+        "(isKeepAwakeReconcile || isAutoStartReconcile) && !isExactEmptyBridgeRecord(request.data)"
     );
-    assert.match(handler, /reconcileTaskLease && !isExactEmptyBridgeRecord\(request\.data\)/);
-    const exactPayloadCheck = handler.indexOf("reconcileTaskLease && !isExactEmptyBridgeRecord(request.data)");
-    const reconcilerAdmission = handler.indexOf("if (reconcileTaskLease) {");
+    const authorityCapture = handler.indexOf("const authority = captureBackendAuthority();");
     assert.ok(
-        exactPayloadCheck >= 0 && reconcilerAdmission > exactPayloadCheck,
-        "malformed no-input calls must fail before confirmation or task admission"
+        exactPayloadCheck >= 0 && authorityCapture > exactPayloadCheck,
+        "malformed no-input calls must fail before confirmation"
     );
     assert.match(
         handler,
-        /const authority = captureBackendAuthority\(\);[\s\S]*try \{[\s\S]*return await reconcileTaskLease\.run\([\s\S]*authority\.generation,[\s\S]*runAuthorityBoundTask\(\{[\s\S]*assertAuthority: \(\) => assertBackendAuthority\(authority\),[\s\S]*confirm: \(\) => confirmPrivilegedCall\(event, call, authority\),[\s\S]*assertOwner: \(\) => assertTrustedRenderer\(event\),[\s\S]*perform: \(\) => proxyPrivilegedRequest\(method, pathValue, request\.data, authority\)[\s\S]*\}\)[\s\S]*\);[\s\S]*\} finally \{[\s\S]*assertBackendAuthority\(authority\);[\s\S]*assertTrustedRenderer\(event\);/
+        /const authority = captureBackendAuthority\(\);\s*await confirmPrivilegedCall\(event, call, authority\);\s*assertTrustedRenderer\(event\);\s*return await proxyPrivilegedRequest\(method, pathValue, request\.data, authority\);/
     );
     assert.doesNotMatch(
         handler,
         /activeKeepAwakeReconcileTask|configuredEnabled|KeepAwakeRuntimeStatus|activeAutoStartReconcileTask|configuredMethod|AutoStartRuntimeStatus/
+    );
+
+    // Same-user leases and the shell-side deadline are gone: a request that outlives its daemon
+    // generation is refused by the replacement daemon, whose per-boot token differs.
+    for (const removed of [
+        "runAuthorityBoundTask",
+        "runPrivilegedRequestWithDeadline",
+        "createGenerationScopedSingleFlight"
+    ]) {
+        assert.equal(removed in policy, false, removed);
+    }
+    assert.doesNotMatch(
+        mainSource,
+        /runAuthorityBoundTask|runPrivilegedRequestWithDeadline|createGenerationScopedSingleFlight|ReconcileTaskLease|PRIVILEGED_REQUEST_DEADLINE/
     );
 });
