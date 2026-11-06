@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import fsp from "node:fs/promises";
 import {
@@ -22,6 +22,7 @@ import {
     symlinkSync,
     truncateSync,
     unlinkSync,
+    utimesSync,
     writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1184,5 +1185,33 @@ test("unsafe archived destinations fail closed without mutation or descriptor le
                 f.cleanup();
             }
         });
+    }
+});
+
+test("re-copying into an attachment folder that already exists removes its stale partial files", async () => {
+    const f = makeFixture();
+    try {
+        const copier = new AttachmentCopier(f.db, f.attRoot);
+        const manifest = emptyManifest();
+        await copier.copyNew(f.backupRoot, manifest);
+        const folder = path.join(f.backupRoot, "attachments", "ab", "cd");
+        const destination = path.join(folder, "photo.heic");
+        unlinkSync(destination);
+        const nowMs = Date.now();
+        const hourMs = 60 * 60 * 1000;
+        const old = new Date(nowMs - 2 * hourMs);
+        const stale = `.photo.heic.123.${randomUUID()}.partial`;
+        const fresh = `.photo.heic.456.${randomUUID()}.partial`;
+        writeFileSync(path.join(folder, stale), "cut short");
+        utimesSync(path.join(folder, stale), old, old);
+        writeFileSync(path.join(folder, fresh), "still being written");
+
+        const result = await copier.copyNew(f.backupRoot, manifest, { stalePartials: { maxAgeMs: hourMs, nowMs } });
+
+        assert.deepEqual(result, { copied: 1, bytesCopied: "heic-bytes".length, skipped: 1, missing: 1 });
+        assert.equal(readFileSync(destination, "utf8"), "heic-bytes");
+        assert.deepEqual(readdirSync(folder).sort(), [fresh, "photo.heic"].sort());
+    } finally {
+        f.cleanup();
     }
 });

@@ -24,10 +24,11 @@ import {
  * if Messages.app writes mid-copy, so the result is a single valid .db file with the
  * WAL merged in. A raw `cp` of a live WAL database can be torn — never do that.
  *
- * The snapshot is always written to LOCAL scratch space first, then copied into a random
- * partial file at the destination and renamed into place (destinationFs.ts). SQLite never
- * writes pages directly over a network mount (slow, and backup restarts would amplify it),
- * and a half-copied file on the destination never looks like a valid snapshot.
+ * The snapshot is always written to LOCAL scratch space first, checked with SQLite's
+ * `PRAGMA quick_check`, then copied into a random partial file at the destination and renamed
+ * into place (destinationFs.ts). SQLite never writes pages directly over a network mount (slow,
+ * and backup restarts would amplify it), a half-copied file on the destination never looks like
+ * a valid snapshot, and a snapshot that fails its check never reaches the destination.
  */
 export class ChatDbSnapshotter {
     readonly #chatDbPath: string;
@@ -55,7 +56,11 @@ export class ChatDbSnapshotter {
             await backupChatDb(this.#chatDbPath, localCopy);
             bytes = await copySnapshotFile(localCopy, destDir, name);
         } catch (error) {
-            if (localCopy) await removeQuietly(localCopy);
+            if (localCopy) {
+                await removeQuietly(localCopy);
+                await removeQuietly(`${localCopy}-wal`);
+                await removeQuietly(`${localCopy}-shm`);
+            }
             throw publicSnapshotError(error);
         }
         // The snapshot is saved; a local copy that cannot be removed is reported on its own.
@@ -73,9 +78,14 @@ const SNAPSHOT_OUTCOME_UNKNOWN_ERROR = "Messages database snapshot save outcome 
 const SNAPSHOT_CLEANUP_OUTCOME_UNKNOWN_ERROR =
     "Messages database snapshot was saved, but temporary-file cleanup could not be confirmed.";
 const SNAPSHOT_SOURCE_ENDED_ERROR = "Snapshot source ended before its size.";
+const SNAPSHOT_INTEGRITY_ERROR =
+    "The Messages database snapshot failed its integrity check, so it was not saved.";
 
 /** Gator could not open the Messages database, usually because Full Disk Access is missing. */
 export class SourceAccessError extends Error {}
+
+/** The fresh snapshot is not a sound SQLite database; nothing was written to the destination. */
+export class SnapshotIntegrityError extends Error {}
 
 async function backupChatDb(chatDbPath: string, localCopy: string): Promise<void> {
     let db: InstanceType<typeof Database>;
@@ -89,6 +99,29 @@ async function backupChatDb(chatDbPath: string, localCopy: string): Promise<void
     } finally {
         db.close();
     }
+    assertSnapshotIntact(localCopy);
+}
+
+/**
+ * Re-open the fresh local snapshot and run `PRAGMA quick_check` before anything reaches the
+ * destination, so a backup that reports success always holds a database that opens. The copy is
+ * in WAL mode like chat.db. This private scratch file is opened read-write on purpose: closing
+ * that connection removes the -wal/-shm companions a read-only open would leave behind, and
+ * quick_check itself writes nothing, so the bytes copied afterwards are the backup's own.
+ */
+function assertSnapshotIntact(localCopy: string): void {
+    let verdict: unknown;
+    try {
+        const copy = new Database(localCopy, { fileMustExist: true });
+        try {
+            verdict = copy.pragma("quick_check", { simple: true });
+        } finally {
+            copy.close();
+        }
+    } catch (error) {
+        throw withSafeErrorCode(new SnapshotIntegrityError(SNAPSHOT_INTEGRITY_ERROR), error);
+    }
+    if (verdict !== "ok") throw new SnapshotIntegrityError(SNAPSHOT_INTEGRITY_ERROR);
 }
 
 /** Copy the local snapshot into `destDir/name` through a partial file and return its size. */
@@ -114,7 +147,7 @@ function safeFileSize(size: bigint): number {
 }
 
 function publicSnapshotError(error: unknown): Error {
-    if (error instanceof SourceAccessError) return error;
+    if (error instanceof SourceAccessError || error instanceof SnapshotIntegrityError) return error;
     if (error instanceof WriteOutcomeUnknownError) {
         return withSafeErrorCode(new Error(SNAPSHOT_OUTCOME_UNKNOWN_ERROR), error);
     }

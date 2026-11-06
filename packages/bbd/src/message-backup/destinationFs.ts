@@ -55,6 +55,40 @@ export function partialName(targetName: string): string {
     return `.${targetName}.${process.pid}.${randomUUID()}.partial`;
 }
 
+/** Matches the names partialName() produces, and nothing else. */
+const PARTIAL_NAME_PATTERN = /^\..+\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.partial$/;
+
+/**
+ * Remove the partial files older than `maxAgeMs` from one folder (not its subfolders) and return
+ * how many went. A partial file is what a crash, a sleep or an unmount in the middle of a write
+ * leaves behind; nothing ever renames it, so it would hold its space forever. A younger one may
+ * belong to a write still in progress and stays. Only regular files are removed (lstat, so a link
+ * is never followed). Best effort: a folder that cannot be listed or a file that cannot be removed
+ * is skipped, never reported as a backup failure.
+ */
+export async function pruneStalePartials(directoryPath: string, maxAgeMs: number, nowMs: number): Promise<number> {
+    let names: string[];
+    try {
+        names = await fsp.readdir(directoryPath);
+    } catch {
+        return 0;
+    }
+    let removed = 0;
+    for (const name of names) {
+        if (!PARTIAL_NAME_PATTERN.test(name)) continue;
+        const filePath = path.join(directoryPath, name);
+        try {
+            const stats = await fsp.lstat(filePath);
+            if (!stats.isFile() || nowMs - stats.mtimeMs < maxAgeMs) continue;
+            await fsp.unlink(filePath);
+            removed++;
+        } catch {
+            // Gone already, or not removable: the next run tries again.
+        }
+    }
+    return removed;
+}
+
 /**
  * Open an existing file for reading without following links. O_NONBLOCK, so that a FIFO planted
  * at the name cannot block the open; it has no effect on a regular file.
@@ -93,15 +127,19 @@ export async function withFile<T>(handle: FileHandle, body: (handle: FileHandle)
 /**
  * Make sure `directoryPath` is a real folder, creating it when it is missing, and throw `error`
  * when something else is there. lstat reports a symbolic link as a link, never as the folder it
- * points to, so a link planted where a backup folder belongs is refused.
+ * points to, so a link planted where a backup folder belongs is refused. Returns true when the
+ * folder was already there.
  */
-export async function ensureRealDirectory(directoryPath: string, error: string): Promise<void> {
+export async function ensureRealDirectory(directoryPath: string, error: string): Promise<boolean> {
+    let existed = false;
     try {
         await fsp.mkdir(directoryPath);
     } catch (mkdirError) {
         if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+        existed = true;
     }
     if (!(await fsp.lstat(directoryPath)).isDirectory()) throw new Error(error);
+    return existed;
 }
 
 /** Write all of `bytes` at offset 0, repeating short writes until every byte is written. */

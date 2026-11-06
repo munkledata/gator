@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs, {
     existsSync,
     lstatSync,
@@ -14,6 +14,7 @@ import fs, {
     realpathSync,
     rmSync,
     symlinkSync,
+    utimesSync,
     writeFileSync
 } from "node:fs";
 import fsp from "node:fs/promises";
@@ -27,6 +28,7 @@ import {
     handleReader,
     hashExactly,
     openForRead,
+    pruneStalePartials,
     writeComplete,
     writeFileAtomically,
     WriteOutcomeUnknownError,
@@ -376,4 +378,45 @@ test("assertDirectChildName refuses folder parts and the special names", () => {
         assert.throws(() => assertDirectChildName(bad), rejectsWith("Backup file name must be one direct child."));
     }
     assert.doesNotThrow(() => assertDirectChildName("chat-2026.db"));
+});
+
+test("ensureRealDirectory reports whether the folder was already there", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gator-backup-dir-"));
+    try {
+        const folder = path.join(root, "attachments");
+        assert.equal(await ensureRealDirectory(folder, "not a folder"), false, "a new folder was made");
+        assert.equal(await ensureRealDirectory(folder, "not a folder"), true, "the second call finds it");
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("pruneStalePartials removes only partial files older than the limit, never links or folders", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gator-backup-partials-"));
+    try {
+        const dir = path.join(root, "snapshots");
+        const outside = path.join(root, "outside.txt");
+        mkdirSync(dir);
+        writeFileSync(outside, "keep");
+        const nowMs = Date.now();
+        const dayMs = 24 * 60 * 60 * 1000;
+        const old = new Date(nowMs - 2 * dayMs);
+        const stale = `.chat-1.db.123.${randomUUID()}.partial`;
+        const fresh = `.backup-info.json.456.${randomUUID()}.partial`;
+        const lookalike = ".notes.partial";
+        const staleFolder = `.folder.db.7.${randomUUID()}.partial`;
+        const staleLink = `.link.db.8.${randomUUID()}.partial`;
+        for (const name of [stale, fresh, lookalike, "chat-2.db"]) writeFileSync(path.join(dir, name), "x");
+        mkdirSync(path.join(dir, staleFolder));
+        symlinkSync(outside, path.join(dir, staleLink));
+        for (const name of [stale, lookalike, "chat-2.db", staleFolder]) utimesSync(path.join(dir, name), old, old);
+        fs.lutimesSync(path.join(dir, staleLink), old, old);
+
+        assert.equal(await pruneStalePartials(dir, dayMs, nowMs), 1);
+        assert.deepEqual(readdirSync(dir).sort(), [fresh, lookalike, staleFolder, staleLink, "chat-2.db"].sort());
+        assert.equal(readFileSync(outside, "utf8"), "keep", "a link is removed never, and never followed");
+        assert.equal(await pruneStalePartials(path.join(root, "missing"), dayMs, nowMs), 0);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
 });

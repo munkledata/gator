@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
@@ -13,6 +14,7 @@ import fs, {
     readdirSync,
     rmSync,
     symlinkSync,
+    utimesSync,
     writeFileSync
 } from "node:fs";
 import fsp from "node:fs/promises";
@@ -1887,10 +1889,12 @@ test("logging security: read connection close failures expose only safe metadata
     const closeError = makePrivateError("read connection close private failure");
     const originalClose = Database.prototype.close;
     let closeCalls = 0;
+    // The snapshot closes two connections first (the chat.db source and the integrity check of the
+    // copy), so the third close is the service's dedicated read connection.
     Database.prototype.close = function (this: InstanceType<typeof Database>) {
         const result = originalClose.call(this);
         closeCalls += 1;
-        if (closeCalls === 2) throw closeError;
+        if (closeCalls === 3) throw closeError;
         return result;
     };
 
@@ -1901,7 +1905,7 @@ test("logging security: read connection close failures expose only safe metadata
         const accepted = await service.runNow("manual");
         await accepted.completion;
         const [run] = await runStore.list();
-        assert.equal(closeCalls, 2, "the injected failure targets the service's dedicated read connection");
+        assert.equal(closeCalls, 3, "the injected failure targets the service's dedicated read connection");
         assert.equal(run!.status, "success", "a post-read close failure does not rewrite the completed outcome");
         assert.equal(events.at(-1)?.data.state, "success");
         assertReviewedLogs(
@@ -2562,3 +2566,101 @@ async function waitForIdle(service: MessageBackupService): Promise<void> {
     }
     throw new Error("backup never finished");
 }
+
+test("retention: a folder named like a snapshot is neither counted nor removed, and the run succeeds", async () => {
+    const f = makeFixture();
+    try {
+        let nowMs = 1_700_000_000_000;
+        const { service, runStore } = makeService(f, { settings: { retainSnapshots: 1 }, now: () => nowMs });
+        const snapshotsDir = path.join(f.dest, BACKUP_DIR_NAME, "snapshots");
+        mkdirSync(path.join(snapshotsDir, "chat-0000.db"), { recursive: true });
+        for (let i = 0; i < 2; i++) {
+            await completeManualBackup(service);
+            nowMs += 60_000;
+        }
+
+        assert.deepEqual(
+            (await runStore.list()).map(run => run.status),
+            ["success", "success"]
+        );
+        assert.ok(lstatSync(path.join(snapshotsDir, "chat-0000.db")).isDirectory());
+        assert.deepEqual(
+            readdirSync(snapshotsDir).filter(name => name !== "chat-0000.db"),
+            [messageBackupSnapshotName(1_700_000_000_000 + 60_000, "run-2")]
+        );
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("a run removes partial files older than one interval from the backup folders and keeps fresh ones", async () => {
+    const f = makeFixture();
+    try {
+        const capture = makeLogCapture();
+        const { service, runStore } = makeService(f, { logger: capture.logger });
+        const backupRoot = path.join(f.dest, BACKUP_DIR_NAME);
+        const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+        const stale = [backupRoot, path.join(backupRoot, "snapshots"), path.join(backupRoot, "conversations")].map(
+            folder => {
+                mkdirSync(folder, { recursive: true });
+                const partial = path.join(folder, `.left-behind.db.99.${randomUUID()}.partial`);
+                writeFileSync(partial, "cut short");
+                utimesSync(partial, old, old);
+                return partial;
+            }
+        );
+        const fresh = path.join(backupRoot, "snapshots", `.in-progress.db.98.${randomUUID()}.partial`);
+        writeFileSync(fresh, "still being written");
+
+        await completeManualBackup(service);
+
+        const [run] = await runStore.list();
+        assert.equal(run?.status, "success");
+        for (const partial of stale) assert.equal(existsSync(partial), false);
+        assert.equal(existsSync(fresh), true);
+        assert.ok(
+            capture.entries.some(
+                entry =>
+                    entry.level === "info" && entry.message === "message-backup: removed stale partial files; count=3"
+            )
+        );
+        for (const entry of capture.entries) assert.equal(entry.message.includes("left-behind"), false);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("a snapshot that fails its integrity check fails the run and logs only that reason", async () => {
+    const f = makeFixture();
+    try {
+        const bytes = readFileSync(f.chatDbPath);
+        const declared = bytes.readUInt16BE(16);
+        const pageSize = declared === 1 ? 65536 : declared;
+        bytes.fill(0xa5, pageSize, 2 * pageSize);
+        writeFileSync(f.chatDbPath, bytes);
+        const capture = makeLogCapture();
+        const { service, runStore, events } = makeService(f, { logger: capture.logger });
+
+        await completeManualBackup(service);
+
+        const [run] = await runStore.list();
+        assert.equal(run?.status, "failed");
+        assert.equal(run?.error, BACKUP_FAILURE_MESSAGE);
+        assert.equal(events.at(-1)?.data.error, BACKUP_FAILURE_MESSAGE);
+        assertReviewedLogs(
+            capture,
+            [
+                {
+                    level: "error",
+                    message:
+                        "message-backup: pipeline failed; trigger=manual; step=snapshot; reason=snapshot-integrity-check-failed"
+                }
+            ],
+            [f.root, f.chatDbPath, f.dest]
+        );
+        const snapshotsDir = path.join(f.dest, BACKUP_DIR_NAME, "snapshots");
+        assert.deepEqual(existsSync(snapshotsDir) ? readdirSync(snapshotsDir) : [], []);
+    } finally {
+        f.cleanup();
+    }
+});

@@ -11,6 +11,7 @@ import {
     hashExactly,
     isMissing,
     openForRead,
+    pruneStalePartials,
     withFile,
     writeFileAtomically,
     type FileHandle
@@ -20,6 +21,12 @@ import type { AttachmentCopyState, BackupManifest } from "./manifest";
 export interface CopyProgress {
     copied: number;
     total: number;
+}
+
+/** How old a leftover partial file must be before it is removed, and the time to measure from. */
+export interface StalePartialPolicy {
+    maxAgeMs: number;
+    nowMs: number;
 }
 
 export interface CopyResult {
@@ -84,6 +91,8 @@ export class AttachmentCopier {
             flush?: (m: BackupManifest) => Promise<void>;
             flushEvery?: number;
             onProgress?: (p: CopyProgress) => void;
+            /** Remove partial files this old from an attachment's folder before re-copying into it. */
+            stalePartials?: StalePartialPolicy;
         } = {}
     ): Promise<CopyResult> {
         const flushEvery = opts.flushEvery ?? 200;
@@ -106,7 +115,13 @@ export class AttachmentCopier {
             let failure: unknown;
             try {
                 destinationRoot ??= await attachmentsRootPath(backupRoot);
-                copied = await backUpAttachment(source, destinationRoot, rel, manifest.attachments[guid]);
+                copied = await backUpAttachment(
+                    source,
+                    destinationRoot,
+                    rel,
+                    manifest.attachments[guid],
+                    opts.stalePartials
+                );
             } catch (error) {
                 failure = error;
             }
@@ -175,7 +190,8 @@ async function backUpAttachment(
     source: OpenAttachmentLocation,
     destinationRoot: string,
     relativePath: string,
-    known: AttachmentCopyState | undefined
+    known: AttachmentCopyState | undefined,
+    stalePartials: StalePartialPolicy | undefined
 ): Promise<string | null> {
     const { components, fileName } = relativeDestinationParts(relativePath);
     if (
@@ -193,9 +209,15 @@ async function backUpAttachment(
     // Each folder on the way is made with a plain mkdir and must be a real folder, so a link
     // planted at any level cannot send the copy outside the root.
     let parent = destinationRoot;
+    let parentExisted = true;
     for (const component of components) {
         parent = path.join(parent, component);
-        await ensureRealDirectory(parent, ANCESTOR_ERROR);
+        parentExisted = await ensureRealDirectory(parent, ANCESTOR_ERROR);
+    }
+    // A copy that a crash or an unmount cut short left its partial file in this folder. Sweep only a
+    // folder that was already there, so a first full backup pays nothing for it.
+    if (stalePartials && parentExisted) {
+        await pruneStalePartials(parent, stalePartials.maxAgeMs, stalePartials.nowMs);
     }
     return writeFileAtomically(
         parent,

@@ -23,10 +23,11 @@ import {
     type BackupTrigger
 } from "./BackupRun";
 import { AttachmentCopier } from "./AttachmentCopier";
-import { ChatDbSnapshotter, SourceAccessError } from "./ChatDbSnapshotter";
+import { ChatDbSnapshotter, SnapshotIntegrityError, SourceAccessError } from "./ChatDbSnapshotter";
 import { ConversationExporter } from "./ConversationExporter";
 import { FolderMounter, SmbMounter, type Mounter } from "./SmbMounter";
 import { loadManifest, probeBackupDestination, saveBackupInfo, saveManifest } from "./manifest";
+import { pruneStalePartials } from "./destinationFs";
 
 /** The backup-relevant slice of config, read live before every tick/run. */
 export interface MessageBackupSettings {
@@ -671,6 +672,20 @@ export class MessageBackupService {
             const backupRoot = path.join(handle.root, BACKUP_DIR_NAME);
             step = "backup-folder";
             await fsp.mkdir(backupRoot, { recursive: true });
+            // Partial files that an earlier run left when it was cut short (crash, sleep, unmount)
+            // are never renamed, so remove the ones older than one backup interval. Attachment
+            // folders are swept by the copier as it writes into them.
+            const stalePartials = { maxAgeMs: intervalMs(settings.interval), nowMs: this.#now() };
+            let stalePartialsRemoved = 0;
+            for (const folder of [backupRoot, path.join(backupRoot, "snapshots"), path.join(backupRoot, "conversations")]) {
+                stalePartialsRemoved += await pruneStalePartials(folder, stalePartials.maxAgeMs, stalePartials.nowMs);
+            }
+            if (stalePartialsRemoved > 0) {
+                this.#logSafely(
+                    "info",
+                    () => `message-backup: removed stale partial files; count=${stalePartialsRemoved}`
+                );
+            }
             step = "manifest-load";
             const manifest = await loadManifest(backupRoot);
 
@@ -733,6 +748,7 @@ export class MessageBackupService {
             const copier = new AttachmentCopier(chatDb, this.#deps.attachmentRoot);
             let lastProgressEmit = 0;
             const copyResult = await copier.copyNew(backupRoot, manifest, {
+                stalePartials,
                 flush: m => saveManifest(backupRoot, m),
                 onProgress: p => {
                     const now = this.#now();
@@ -792,7 +808,9 @@ export class MessageBackupService {
                     `message-backup: pipeline failed; trigger=${trigger}; step=${step}; ` +
                     (e instanceof SourceAccessError
                         ? "reason=messages-database-unreadable"
-                        : formatSafeErrorMetadata(e))
+                        : e instanceof SnapshotIntegrityError
+                          ? "reason=snapshot-integrity-check-failed"
+                          : formatSafeErrorMetadata(e))
             );
             outcome = { status: "failed", error: BACKUP_FAILURE_MESSAGE };
             terminalEvent = {
@@ -870,13 +888,13 @@ export class MessageBackupService {
         } catch {
             return;
         }
-        const snapshots: string[] = [];
+        const candidates: string[] = [];
         let enumerationFailed = false;
         try {
             while (true) {
                 const entry = await directory.read();
                 if (!entry) break;
-                if (/^chat-.*\.db$/.test(entry.name)) snapshots.push(entry.name);
+                if (/^chat-.*\.db$/.test(entry.name)) candidates.push(entry.name);
             }
         } catch {
             enumerationFailed = true;
@@ -887,6 +905,19 @@ export class MessageBackupService {
             enumerationFailed = true;
         }
         if (enumerationFailed) return;
+
+        // Only regular files are snapshots. A folder or a link with a snapshot-like name is neither
+        // counted nor removed (removing a folder without `recursive` used to fail the whole run with
+        // EISDIR). lstat, not the directory entry's type, because some network filesystems report
+        // no entry types at all.
+        const snapshots: string[] = [];
+        for (const name of candidates) {
+            try {
+                if ((await fsp.lstat(path.join(snapshotsDir, name))).isFile()) snapshots.push(name);
+            } catch {
+                // Gone since it was listed: nothing to keep or remove.
+            }
+        }
 
         snapshots.sort();
         const excessCount = Math.trunc(Math.max(0, snapshots.length - Math.max(1, retain)));

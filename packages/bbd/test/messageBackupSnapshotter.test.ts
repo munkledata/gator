@@ -24,6 +24,16 @@ const SNAPSHOT_SAVE_ERROR = "Messages database snapshot could not be safely save
 const SNAPSHOT_OUTCOME_UNKNOWN_ERROR = "Messages database snapshot save outcome could not be confirmed.";
 const SNAPSHOT_CLEANUP_UNKNOWN_ERROR =
     "Messages database snapshot was saved, but temporary-file cleanup could not be confirmed.";
+const SNAPSHOT_INTEGRITY_ERROR = "The Messages database snapshot failed its integrity check, so it was not saved.";
+
+/** Overwrite one page of a closed SQLite file with garbage (page 2 is the first table's root). */
+function corruptPage(dbPath: string, page: number): void {
+    const bytes = readFileSync(dbPath);
+    const declared = bytes.readUInt16BE(16);
+    const pageSize = declared === 1 ? 65536 : declared;
+    bytes.fill(0xa5, (page - 1) * pageSize, page * pageSize);
+    writeFileSync(dbPath, bytes);
+}
 
 function makeDirs() {
     const root = mkdtempSync(path.join(tmpdir(), "gator-snapshot-"));
@@ -752,6 +762,26 @@ test("an early zero-byte source read fails closed and preserves the prior snapsh
         assert.deepEqual(randomSnapshotTemps(d.dest, name), []);
     } finally {
         mutableFsp.open = originalOpen;
+        d.cleanup();
+    }
+});
+
+test("a snapshot that fails SQLite's integrity check never reaches the destination", async () => {
+    const d = makeDirs();
+    try {
+        seedSource(d.src, 50);
+        corruptPage(d.src, 2);
+        const snap = new ChatDbSnapshotter(d.src, d.tmp);
+
+        await assert.rejects(
+            () => snap.snapshot(d.dest, "chat-bad.db"),
+            error => assertFixedError(error, SNAPSHOT_INTEGRITY_ERROR, d.root)
+        );
+
+        assert.equal(existsSync(path.join(d.dest, "chat-bad.db")), false);
+        assert.deepEqual(randomSnapshotTemps(d.dest, "chat-bad.db"), []);
+        assert.deepEqual(readdirSync(d.tmp), [], "the local copy and any -wal/-shm companions are removed");
+    } finally {
         d.cleanup();
     }
 });
