@@ -338,9 +338,9 @@ are identical (sha256 `57bb7de4…`, 16,980,354 bytes).
 
 Electron 42 reaches end of support on 2026-10-20. Gator moved from 42.11.10 straight to **Electron
 44.7.0** (Node 24.21.0, Chromium 152, native-module ABI 149), which is supported until **2027-03-02**;
-Electron 43 would have ended on 2027-01-05. The server package, the packager's `electronVersion`, the
-shell's Babel target (`electron: "44"`) and the packaged-app verifier pin the same exact version, and a
-root test checks that the package, the packager and the verifier agree. Electron 44 links ANGLE into
+Electron 43 would have ended on 2027-01-05. The server package, the packager's `electronVersion` and the
+packaged-app verifier pin the same exact version (the shell's esbuild target, `node24`, is the Node
+that Electron 44 embeds), and a root test checks that the package, the packager and the verifier agree. Electron 44 links ANGLE into
 the framework, so `libEGL.dylib` and `libGLESv2.dylib` are no longer in the bundle and the verifier
 no longer expects them. Its other breaking changes (the renderer clipboard API, login-item fields,
 Unity, and a macOS 13 floor below Gator's own 15.0) touch nothing Gator uses. Electron 43 makes the
@@ -379,6 +379,20 @@ The same eMudhra incident is GO-2026-6809 for the Go binaries (see "Go 1.26.10" 
 app-shim backport rewrote the native dialog and window code without changing ordinary windows, so the
 first deploy's check opens one native confirmation sheet and the folder picker. The framework gains
 one helper, `app_shim_loader`, which the packager signs without entitlements.
+
+### esbuild replaces webpack and Babel for the Electron shell (2026-11-06)
+
+Round 4 of the Nov 5 architecture review. The shell's two bundles (`dist/main.js`, `dist/preload.js`)
+are built by `packages/server/scripts/build.mjs` with esbuild `^0.28.1` (the release the UI workspace
+already pins): target `node24` (the Node that Electron 44 embeds), CommonJS output, no minification,
+no source maps in production. The bundling rule is unchanged: every bare import stays a runtime
+`require`, except the two workspace packages `@bluebubbles/admin-contract` and
+`@bluebubbles/protocol`, whose TypeScript is compiled into the bundle. Removed from the server
+package: webpack 5.110.2, webpack-cli, webpack-merge, webpack-node-externals, babel-loader,
+`@babel/core`, both Babel presets, the four decorator and class-field plugins (the shell has no
+decorators) and `@types/webpack-env`; the lockfile drops their subtree. The Babel 7 end-of-support
+item in the holds below is closed by the removal. `npm run build:equivalence` (two builds
+byte-identical) and `npm run package:smoke` (the packaged-app verifier) pass on the new build.
 
 ### mautrix-gmessages 0.2605.0 → 0.2610.0 (2026-11-06)
 
@@ -617,7 +631,7 @@ production dependency, not a development-only one: bbd bundles it into the daemo
 | ESLint / TypeScript-ESLint / Prettier   | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6                                   | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint.                                                 |
 | TypeScript                              | 5.6.3 exact in every compiling workspace                                                  | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only.                                                                                                                                                           |
 | SQLite/DOM type-test adapters           | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1                          | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests.               |
-| Babel / Webpack shell compiler          | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron target (44 since 2026-10-11). |
+| Electron shell bundler                  | esbuild `^0.28.1` (the release the UI workspace pins)                                     | Replaced Babel 7 + webpack 5 on 2026-11-06 (see "esbuild replaces webpack and Babel" above); one bundler now serves the shell and the dashboard. |
 | Electron packaging                      | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0           | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification.                                                                  |
 | Vite/Vitest/browser tools               | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1                         | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence.     |
 | jsdom                                   | 29.1.1                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
@@ -626,7 +640,7 @@ production dependency, not a development-only one: bbd bundles it into the daemo
 | Node ambient types                      | Node 24                                                                                   | Matches the repository runtime family. Move only with the supported runtime and clean-install/build matrix.                                                                                                                                                                |
 
 Prettier's automatic gate is deliberately limited to the root/shared lint and formatting
-configuration plus the changed main-process webpack configuration. The one root policy remains the
+configuration plus the main-process build script (`packages/server/scripts/build.mjs`). The one root policy remains the
 default when a maintainer explicitly formats another file, but this remediation does not normalize
 the existing product, test, or specialized release-script trees: doing so would bury substantive
 changes in an unrelated repository-wide whitespace and quote rewrite.
@@ -658,9 +672,8 @@ removed immediately under the zero-exception security policy above.
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
   "Electron 44 upgrade" above); Gator has pinned 44.10.0 since 2026-10-28, first shipped in 2.0.36 (see "Electron 44.10.0" above). Electron 44 support ends on **2027-03-02**; do not release an
   unsupported Electron line.
-- **Babel 7.29.7:** Babel 7 receives security fixes only through **June 2027**. Owner: release owner.
-  Migrate the complete shell compiler to Babel 8 before that deadline, accounting for its ESM-only
-  packages and changed target/module/configuration defaults rather than mixing Babel 7 and 8 plugins.
+- **Babel 7 and webpack 5:** removed from the shell build on 2026-11-06 (esbuild replaced them), so
+  the Babel 7 end-of-support deadline no longer applies.
 - **TypeScript 5.6.3:** the current TypeScript-ESLint peer range accepts TypeScript only below 6.1,
   while TypeScript 7.0 ships no programmatic API and directs tools such as TypeScript-ESLint to the
   TypeScript 6 compatibility package. Move through a tested TypeScript 6/tooling migration before
@@ -673,8 +686,7 @@ removed immediately under the zero-exception security policy above.
   was found. Its 7→8→9 migration remains coupled to the named UI accessibility/visual gate rather
   than being hidden in this security batch.
 
-Primary migration records: [Babel 8 release and Babel 7 support window](https://babeljs.io/blog/2026/06/16/8.0.0/),
-[Babel 8 migration guide](https://babeljs.io/docs/v8-migration),
+Primary migration records:
 [TypeScript 7 API transition](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/),
 [Vite 8 release](https://vite.dev/blog/announcing-vite8),
 [Vite 8 migration guide](https://vite.dev/guide/migration), and
