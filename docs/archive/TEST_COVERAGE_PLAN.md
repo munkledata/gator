@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves dated test-plan evidence.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 > **STATUS: COMPLETED.** Every task below (A1–A4, B1, C1–C4) has been executed. `protocol` and `ui`
 > now have full test suites and tooling, and all the named new test files exist. The "Current state

@@ -40,7 +40,7 @@ Supporting macOS procedures:
 
 The Private API helper and its dependent features are not permanently abandoned. Their safe
 restoration is tracked in
-[`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md). The exact feature list
+[`POST_REMEDIATION_PLAN_2026-09-18.md`](docs/archive/POST_REMEDIATION_PLAN_2026-09-18.md). The exact feature list
 for a production release must be written only after that work establishes what the candidate really
 supports. Release notes must not claim either that those features work or that they are permanently
 retired without fresh candidate evidence and an owner decision.

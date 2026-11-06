@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves the remediation evidence
 > recorded on 2026-07-30. For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](archive/REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 Companion to the findings report at
 [`SECURITY_AUDIT_2026-07-30.md`](archive/SECURITY_AUDIT_2026-07-30.md). This file covers the three

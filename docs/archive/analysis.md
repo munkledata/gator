@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves the dated fork analysis.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 **Scope:** `cleanup/unused-code-vite-node24` @ `a7da6fa9` vs. upstream
 `BlueBubblesApp/bluebubbles-server@master` (merge-base `95204ac1`).

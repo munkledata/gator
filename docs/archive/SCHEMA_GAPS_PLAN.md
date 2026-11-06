@@ -2,7 +2,7 @@
 
 > **Historical snapshot — superseded 2026-08-04.** This document preserves dated schema evidence.
 > For current priorities and open/closed status, use
-> [`REMEDIATION_PLAN_2026-08-03.md`](../../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
 
 > **STATUS (2026-07-16 evening): SERVER SIDE COMPLETE — all 7 phases implemented, tested, and
 > adversarially reviewed.** Commits: P1 `e81973f3`, P3 `9d4b44e1`, P7 `294cbaab`, P5 `054ba0ba`,
