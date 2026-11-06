@@ -1,0 +1,21 @@
+{
+  "description": "Known npm audit findings that npm run check:security accepts, each with an owner, a reason and an expiry date. The runtime audit (npm audit --omit=dev) never uses this list: any runtime finding fails. An entry past its expiry fails the check again until it is reviewed and extended or the package is fixed.",
+  "entries": [
+    {
+      "package": "glob",
+      "advisory": 1244013,
+      "severity": "moderate",
+      "reason": "Development-only: pulled in by electron-builder's dependency chain, never shipped or loaded by the application. No release inside the affected range is available; the owner chose on 2026-11-01 to wait for electron-builder 27.",
+      "owner": "munkledata",
+      "expires": "2027-01-15"
+    },
+    {
+      "package": "minimatch",
+      "advisory": 1244623,
+      "severity": "moderate",
+      "reason": "Development-only: pulled in by electron-builder's dependency chain, never shipped or loaded by the application. No release inside the affected range is available; the owner chose on 2026-11-01 to wait for electron-builder 27.",
+      "owner": "munkledata",
+      "expires": "2027-01-15"
+    }
+  ]
+}
