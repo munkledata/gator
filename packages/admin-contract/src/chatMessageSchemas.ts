@@ -53,7 +53,8 @@ export const AttachmentSchema = z
         height: z.number().finite().nullable(),
         width: z.number().finite().nullable(),
         emojiImageContentIdentifier: z.string().optional(),
-        emojiImageShortDescription: z.string().optional()
+        emojiImageShortDescription: z.string().optional(),
+        hasLivePhoto: z.literal(true).optional()
     })
     .strict();
 

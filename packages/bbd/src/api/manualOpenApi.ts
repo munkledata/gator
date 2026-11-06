@@ -366,6 +366,38 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         ]
     },
     {
+        operationId: "read-attachment-live-photo",
+        method: "GET",
+        path: "/api/v1/attachment/:guid/live",
+        summary: "Stream a Live Photo's motion clip",
+        description:
+            "Streams the motion clip of a Live Photo, asked for by the still image's GUID, as video/quicktime, or one byte range of it. Messages keeps the clip as a .MOV file beside the still with no attachment row of its own; it passes the same containment and file checks as any attachment. 404 means no clip: no such attachment, not a still image, not a Live Photo, or a clip that is missing or failed a check. The attachment list marks a Live Photo with hasLivePhoto. Offered while server info reports supports_live_photo. HEAD is not offered.",
+        security: "authenticated",
+        networkScope: "all-api-listeners",
+        parameters: [
+            attachmentGuidParameter(),
+            { name: "Range", in: "header", required: false, schema: z.string(), example: "bytes=0-1023" }
+        ],
+        responses: [
+            {
+                status: 200,
+                description: "The whole clip, with Content-Length.",
+                content: [{ mediaType: "video/quicktime", rawSchema: BinarySchema }]
+            },
+            {
+                status: 206,
+                description: "The requested byte range of the clip.",
+                content: [{ mediaType: "video/quicktime", rawSchema: BinarySchema }],
+                headers: {
+                    "Content-Range": { schema: { type: "string" } },
+                    "Accept-Ranges": { schema: { type: "string", enum: ["bytes"] } }
+                }
+            },
+            ...concealedReadErrors,
+            { status: 416, description: "The requested byte range is outside the clip." }
+        ]
+    },
+    {
         operationId: "upload-message-attachment",
         method: "POST",
         path: "/api/v1/message/attachment/upload",

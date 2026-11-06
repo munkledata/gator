@@ -68,14 +68,15 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
     /** Shared auth gate. Returns one verified descriptor, or null after sending the error reply. */
     const authorizeAndOpen = async (
         request: FastifyRequest,
-        reply: FastifyReply
+        reply: FastifyReply,
+        open: (guid: string) => OpenAttachmentLocation | null = guid => deps.streamer.openForRead(guid)
     ): Promise<OpenAttachmentLocation | null> => {
         const requestAuth = await authenticateFastifyRequest(request, deps.auth);
         // Collapse unauthorized into 404 (same as a missing attachment) so this route is NOT a
         // password oracle — an attacker can't tell "wrong password" from "no such guid" (audit F8).
         if (rejectFastifyAuth(reply, requestAuth, { concealUnauthorized: true })) return null;
         const guid = (request.params as { guid: string }).guid;
-        const location = deps.streamer.openForRead(guid);
+        const location = open(guid);
         if (!location) {
             reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
             return null;
@@ -216,6 +217,31 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
             } finally {
                 closeAttachment(location.fd);
             }
+        }
+    );
+
+    // Live Photo motion clip: the QuickTime movie Messages keeps beside a still (same base name,
+    // ".MOV", no attachment row of its own), asked for by the still's GUID. It goes through the same
+    // root containment and descriptor checks as any attachment. 404 means not found, not a Live
+    // Photo, or a clip that failed a check, so asking again will not help. Range is supported so a
+    // player can seek. HEAD is not offered: answering it would mean opening the clip, and the app
+    // never asks.
+    app.get(
+        "/api/v1/attachment/:guid/live",
+        {
+            exposeHeadRoute: false,
+            onSend: async (_request, reply, payload) => {
+                reply.header("Content-Security-Policy", ATTACHMENT_CONTENT_SECURITY_POLICY);
+                return payload;
+            }
+        },
+        async (request, reply) => {
+            applyAttachmentResponseHeaders(reply);
+
+            const location = await authorizeAndOpen(request, reply, guid => deps.streamer.openLivePhotoForRead(guid));
+            if (!location) return reply;
+
+            return sendWithRange(request, reply, location);
         }
     );
 

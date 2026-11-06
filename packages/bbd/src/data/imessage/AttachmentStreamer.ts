@@ -9,6 +9,9 @@ import { hasMessageAttachmentIdentity, hasRecoverableMessageIdentity, introspect
 // ownerOnlyFs/attachmentUploadRoutes. macOS rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW.
 const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 
+/** How a Live Photo's motion clip is described: Messages stores it as a QuickTime movie. */
+export const LIVE_PHOTO_CLIP_MIME_TYPE = "video/quicktime";
+
 export interface AttachmentLocation {
     path: string;
     mimeType: string | null;
@@ -132,7 +135,57 @@ export class AttachmentStreamer {
      * rather than the pathname, remains the authority for HTTP streaming and backup copying.
      */
     openForRead(guid: string): OpenAttachmentLocation | null {
-        const location = this.resolve(guid);
+        return this.#openVerified(this.resolve(guid));
+    }
+
+    /**
+     * The motion clip of a Live Photo. Messages stores it as a file beside the still, with the
+     * same base name and a ".MOV" extension, and gives it no attachment row of its own, so the
+     * still's GUID is the only handle. Returns the clip's checked real path, or null when the
+     * still has none. The clip passes the same containment check as any attachment.
+     */
+    livePhotoClipPath(stillPath: string): string | null {
+        const parsed = path.parse(stillPath);
+        if (parsed.ext.toLowerCase() === ".mov" || parsed.name.length === 0) return null;
+        const candidate = path.join(parsed.dir, `${parsed.name}.MOV`);
+        let real: string;
+        try {
+            // Most stills have no clip, and this runs for each one on every attachment list, so the
+            // common "no such file" answer must not cost a thrown error.
+            if (!fs.statSync(candidate, { throwIfNoEntry: false })) return null;
+            real = fs.realpathSync(candidate);
+        } catch {
+            return null;
+        }
+        if (real === stillPath || !real.startsWith(this.#root + path.sep)) return null;
+        try {
+            return fs.statSync(real).isFile() ? real : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /** Resolve a still image's Live Photo clip, described as the QuickTime movie it is. */
+    resolveLivePhoto(guid: string): AttachmentLocation | null {
+        const still = this.resolve(guid);
+        if (!still || !(still.mimeType ?? "").toLowerCase().startsWith("image/")) return null;
+        const clip = this.livePhotoClipPath(still.path);
+        if (!clip) return null;
+        const stillName = still.transferName ? path.parse(still.transferName).name : "";
+        return {
+            path: clip,
+            mimeType: LIVE_PHOTO_CLIP_MIME_TYPE,
+            transferName: `${stillName || path.parse(clip).name}.MOV`,
+            uti: "com.apple.quicktime-movie"
+        };
+    }
+
+    /** Open a still's Live Photo clip once, with the same descriptor checks as {@link openForRead}. */
+    openLivePhotoForRead(guid: string): OpenAttachmentLocation | null {
+        return this.#openVerified(this.resolveLivePhoto(guid));
+    }
+
+    #openVerified(location: AttachmentLocation | null): OpenAttachmentLocation | null {
         if (!location || typeof process.geteuid !== "function") return null;
 
         const noFollow = process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW;

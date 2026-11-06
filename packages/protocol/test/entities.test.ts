@@ -271,7 +271,7 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
     // literal is hard-coded true): supports_send_contact must be a REQUIRED boolean, never a string
     // or absent. Fails if the flag is renamed, dropped, or retyped.
     assertContract(`
-        import type { ServerInfoV1 } from "__ENTITIES__";
+        import type { AttachmentV1, ServerInfoV1 } from "__ENTITIES__";
         const flag: Pick<ServerInfoV1, "supports_send_contact"> = { supports_send_contact: true };
         void flag;
         // @ts-expect-error supports_send_contact must be a boolean, not a string
@@ -302,6 +302,20 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_video_poster must be a boolean when present
         const wrongVideoPosterType: Pick<ServerInfoV1, "supports_video_poster"> = { supports_video_poster: "yes" };
         void wrongVideoPosterType;
+        const livePhoto: Pick<ServerInfoV1, "supports_live_photo"> = { supports_live_photo: true };
+        void livePhoto;
+        const oldServerWithoutLivePhoto: Pick<ServerInfoV1, "supports_live_photo"> = {};
+        void oldServerWithoutLivePhoto;
+        // @ts-expect-error supports_live_photo must be a boolean when present
+        const wrongLivePhotoType: Pick<ServerInfoV1, "supports_live_photo"> = { supports_live_photo: "yes" };
+        void wrongLivePhotoType;
+        const liveStill: Pick<AttachmentV1, "hasLivePhoto"> = { hasLivePhoto: true };
+        void liveStill;
+        const ordinaryStill: Pick<AttachmentV1, "hasLivePhoto"> = {};
+        void ordinaryStill;
+        // @ts-expect-error hasLivePhoto is only ever present as true
+        const falseLivePhoto: Pick<AttachmentV1, "hasLivePhoto"> = { hasLivePhoto: false };
+        void falseLivePhoto;
         const messageSearch: Pick<ServerInfoV1, "supports_message_search"> = { supports_message_search: true };
         void messageSearch;
         // @ts-expect-error supports_message_search must be a boolean, not a string

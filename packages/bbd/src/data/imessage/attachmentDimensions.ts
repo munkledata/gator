@@ -8,6 +8,24 @@ const NO_ATTACHMENT_DIMENSION_FAILURE = Symbol("no-attachment-dimension-failure"
 /** Resolve an attachment GUID to its on-disk path (satisfied by {@link AttachmentStreamer}). */
 export interface AttachmentFileResolver {
     resolve(guid: string): { path: string; mimeType: string | null } | null;
+    /** The Live Photo clip beside a still, or null (satisfied by {@link AttachmentStreamer}). */
+    livePhotoClipPath?(stillPath: string): string | null;
+}
+
+/**
+ * How long a still with no Live Photo clip is believed before the clip is looked for again. The
+ * clip can finish downloading after the still, so "no clip" cannot be final, but looking on every
+ * list would cost one stat per plain photo per list.
+ */
+export const LIVE_PHOTO_RECHECK_MS = 60_000;
+
+/** A cached lookup: the still's checked path, its pixel size, and whether a clip was found. */
+interface DimensionEntry {
+    path: string;
+    dimensions: AttachmentDimensions;
+    livePhoto: boolean;
+    /** When the clip was last looked for and not found (unused once one is found). */
+    clipCheckedAt: number;
 }
 
 /** Read pixel dimensions from a file (satisfied by {@link ImageProcessor}). */
@@ -32,18 +50,20 @@ export interface DimensionReader {
 export class AttachmentDimensionService {
     readonly #resolver: AttachmentFileResolver;
     readonly #reader: DimensionReader;
-    readonly #cache = new Map<string, AttachmentDimensions>();
-    readonly #pending = new Map<string, Promise<AttachmentDimensions | null>>();
+    readonly #cache = new Map<string, DimensionEntry>();
+    readonly #pending = new Map<string, Promise<DimensionEntry | null>>();
     readonly #concurrency: number;
     readonly #maxCacheEntries: number;
+    readonly #now: () => number;
 
     constructor(
         resolver: AttachmentFileResolver,
         reader: DimensionReader,
-        opts?: { concurrency?: number; maxCacheEntries?: number }
+        opts?: { concurrency?: number; maxCacheEntries?: number; now?: () => number }
     ) {
         this.#resolver = resolver;
         this.#reader = reader;
+        this.#now = opts?.now ?? Date.now;
         this.#concurrency = Math.max(1, opts?.concurrency ?? 6);
         const maxCacheEntries = opts?.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES;
         this.#maxCacheEntries = Number.isSafeInteger(maxCacheEntries) && maxCacheEntries > 0
@@ -70,7 +90,7 @@ export class AttachmentDimensionService {
             if (!mime.startsWith("image/")) continue; // images only — never open non-image files
             const cached = this.#cached(guid);
             if (cached) {
-                result.set(guid, cached);
+                result.set(guid, this.#describe(cached));
                 continue;
             }
             misses.push(guid);
@@ -97,7 +117,7 @@ export class AttachmentDimensionService {
                         stopped = true;
                         return;
                     }
-                    if (!stopped && dims) result.set(guid, dims);
+                    if (!stopped && dims) result.set(guid, this.#describe(dims));
                 } catch (error) {
                     if (firstFailure === NO_ATTACHMENT_DIMENSION_FAILURE) firstFailure = error;
                     stopped = true;
@@ -112,7 +132,29 @@ export class AttachmentDimensionService {
         return result;
     }
 
-    #load(guid: string): Promise<AttachmentDimensions | null> {
+    /**
+     * The wire value for one entry. The clip is looked for once, inside the single-flight read. A
+     * clip, once found, stays (Messages never removes it apart from the attachment). "No clip" is
+     * looked at again at most once per {@link LIVE_PHOTO_RECHECK_MS}, because the clip can finish
+     * downloading after the still; that is one stat of a known path, never a database read.
+     */
+    #describe(entry: DimensionEntry): AttachmentDimensions {
+        if (!entry.livePhoto && this.#now() - entry.clipCheckedAt >= LIVE_PHOTO_RECHECK_MS) {
+            this.#checkClip(entry);
+        }
+        return entry.livePhoto ? { ...entry.dimensions, livePhoto: true } : entry.dimensions;
+    }
+
+    #checkClip(entry: DimensionEntry): void {
+        if (!this.#resolver.livePhotoClipPath) {
+            entry.clipCheckedAt = Number.POSITIVE_INFINITY; // this resolver never has clips
+            return;
+        }
+        entry.livePhoto = this.#resolver.livePhotoClipPath(entry.path) !== null;
+        entry.clipCheckedAt = this.#now();
+    }
+
+    #load(guid: string): Promise<DimensionEntry | null> {
         const cached = this.#cached(guid);
         if (cached) return Promise.resolve(cached);
 
@@ -132,7 +174,7 @@ export class AttachmentDimensionService {
         return pending;
     }
 
-    #cached(guid: string): AttachmentDimensions | undefined {
+    #cached(guid: string): DimensionEntry | undefined {
         const cached = this.#cache.get(guid);
         if (!cached) return undefined;
         this.#cache.delete(guid);
@@ -140,9 +182,9 @@ export class AttachmentDimensionService {
         return cached;
     }
 
-    #remember(guid: string, dimensions: AttachmentDimensions): void {
+    #remember(guid: string, entry: DimensionEntry): void {
         this.#cache.delete(guid);
-        this.#cache.set(guid, dimensions);
+        this.#cache.set(guid, entry);
         while (this.#cache.size > this.#maxCacheEntries) {
             const oldest = this.#cache.keys().next().value;
             if (oldest === undefined) return;
@@ -150,10 +192,14 @@ export class AttachmentDimensionService {
         }
     }
 
-    async #read(guid: string): Promise<AttachmentDimensions | null> {
+    async #read(guid: string): Promise<DimensionEntry | null> {
         const loc = this.#resolver.resolve(guid);
         if (!loc) return null;
-        return this.#reader.dimensions(loc.path);
+        const dimensions = await this.#reader.dimensions(loc.path);
+        if (!dimensions) return null;
+        const entry: DimensionEntry = { path: loc.path, dimensions, livePhoto: false, clipCheckedAt: 0 };
+        this.#checkClip(entry);
+        return entry;
     }
 }
 

@@ -71,6 +71,7 @@ const ServerInfoResultSchema = z
         supports_download_grants: z.boolean(),
         supports_url_preview_proxy: z.boolean(),
         supports_video_poster: z.boolean(),
+        supports_live_photo: z.boolean(),
         supports_rcs_text_with_attachment: z.boolean(),
         supports_imessage_text_with_attachment: z.boolean(),
         supports_imessage_availability: z.boolean(),
@@ -691,6 +692,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_download_grants: true,
                         supports_url_preview_proxy: true,
                         supports_video_poster: false,
+                        supports_live_photo: true,
                         supports_rcs_text_with_attachment: true,
                         supports_imessage_text_with_attachment: false,
                         supports_imessage_availability: false,
@@ -768,6 +770,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Video previews come from the bundled gator-video-poster, which runs sandboxed. The
                     // app asks for /attachment/:guid/poster only when this is true.
                     supports_video_poster: deps.supportsVideoPoster ?? false,
+                    // Live Photos: attachments carry hasLivePhoto, and /attachment/:guid/live streams
+                    // the clip. Plain file reads only, so every run supports it.
+                    supports_live_photo: true,
                     // The reviewed RCS sidecar's single /send-media mutation carries one media part
                     // plus optional text. Clients must also require the live `rcs` capability.
                     supports_rcs_text_with_attachment: true,

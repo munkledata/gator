@@ -376,6 +376,13 @@ export interface AttachmentV1 {
     emojiImageContentIdentifier?: string;
     /** Additive (macOS 15.1+): Genmoji natural-language description (alt text). Presence-driven — see above. */
     emojiImageShortDescription?: string;
+    /**
+     * Additive: present (always `true`) only on a still image that is a Live Photo, i.e. Messages
+     * kept its motion clip beside it. `GET /api/v1/attachment/:guid/live` streams that clip as
+     * video/quicktime. Omitted on every other attachment, and when the still's pixel size could not
+     * be read, so the wire stays byte-identical for them. Advertised by `supports_live_photo`.
+     */
+    hasLivePhoto?: true;
 }
 
 /** Header that binds a paged repair read to an active version-1 snapshot lease. */
@@ -441,6 +448,12 @@ export interface ServerInfoV1 {
      * Old servers omit this field, which clients must treat as false.
      */
     supports_video_poster?: boolean;
+    /**
+     * Additive: Live Photos. A still image that has a motion clip carries `hasLivePhoto: true`, and
+     * `GET /api/v1/attachment/:guid/live` (the still's GUID) streams the clip as video/quicktime,
+     * with Range. 404 means no clip: not a Live Photo, or the clip is missing or failed a check.
+     */
+    supports_live_photo?: boolean;
     /**
      * Additive: the streamed upload route can send one RCS media attachment and its text in one
      * transport mutation. Old servers omit this field, which clients must treat as false.

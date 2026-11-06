@@ -16,6 +16,8 @@ const bool = (v: unknown): boolean => v === 1 || v === true;
 export interface AttachmentDimensions {
     width: number;
     height: number;
+    /** A Live Photo: the still has a motion clip beside it (`GET /attachment/:guid/live`). */
+    livePhoto?: true;
 }
 
 /**
@@ -57,5 +59,7 @@ export function serializeAttachment(
     if (emojiId) out.emojiImageContentIdentifier = emojiId;
     const emojiDesc = str(row["emoji_image_short_description"]);
     if (emojiDesc) out.emojiImageShortDescription = emojiDesc;
+    // Live Photo: presence-driven like the Genmoji keys, so every other attachment is unchanged.
+    if (dims?.livePhoto === true) out.hasLivePhoto = true;
     return out;
 }
