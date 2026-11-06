@@ -123,12 +123,17 @@ export async function readStagedUploadFile(filePath: string, maxBytes: number, s
  * Remove staging folders older than `maxAgeMs`. iMessage handoffs outlive the HTTP response while
  * imagent copies the file to MMCS, so the age is generous and nothing younger is ever touched.
  * Only entries with the given prefix are considered; a symlink is unlinked, never followed.
+ *
+ * `onAged` runs for every folder past its window, whether or not it could be removed, so a
+ * handed-off folder's reserved bytes are given back even when the folder itself has to wait for a
+ * later sweep. Before that, a folder the sweep could not inspect kept its bytes reserved until the
+ * next restart.
  */
 export async function sweepOldStagingDirs(
     dir: string,
     prefix: StagingPrefix,
     maxAgeMs: number,
-    onRemoved?: (path: string) => Promise<void> | void,
+    onAged?: (path: string) => Promise<void> | void,
     removePath?: (path: string) => Promise<void>,
     maxEntries = DEFAULT_STAGING_SWEEP_BATCH_SIZE
 ): Promise<{ removed: number; failed: number }> {
@@ -148,21 +153,33 @@ export async function sweepOldStagingDirs(
         if (!name.startsWith(prefix)) continue;
         if (removed + failed >= removalLimit) break;
         const stagingPath = path.join(root.path, name);
+        let aged = true;
         try {
             const stats = await fs.lstat(stagingPath);
-            if (now - stats.mtimeMs <= maxAgeMs) continue;
+            aged = now - stats.mtimeMs > maxAgeMs;
+        } catch (error) {
+            // Gone between the listing and the stat: nothing to do. Anything else cannot be
+            // inspected, so treat it as aged and let the removal attempt report the problem.
+            if (isErrno(error, "ENOENT")) continue;
+        }
+        if (!aged) continue;
+        let cleaned = true;
+        try {
             if (removePath) {
                 await removePath(stagingPath);
             } else {
                 await fs.rm(stagingPath, { recursive: true, force: true });
             }
-            await onRemoved?.(stagingPath);
-            removed += 1;
-        } catch (error) {
-            // Gone between the listing and the stat: nothing to do.
-            if (isErrno(error, "ENOENT")) continue;
-            failed += 1;
+        } catch {
+            cleaned = false;
         }
+        try {
+            await onAged?.(stagingPath);
+        } catch {
+            cleaned = false;
+        }
+        if (cleaned) removed += 1;
+        else failed += 1;
     }
     return { removed, failed };
 }

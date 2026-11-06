@@ -343,7 +343,11 @@ export class UploadConcurrencyGate {
         if (previous) await previous();
     }
 
-    /** Called by the age sweep, only after it has removed a staging folder. */
+    /**
+     * Called by the age sweep for every folder past its window, removed or not. A folder it could not
+     * remove is tried again on the next tick; its bytes are given back now, so a handed-off folder
+     * that cannot be deleted does not hold quota until Gator restarts.
+     */
     async noteStagingPathCleaned(stagingPath: string): Promise<void> {
         const key = await canonicalStagingPath(stagingPath);
         const release = this.#deferredReleases.get(key);
@@ -465,7 +469,7 @@ export interface UploadStagingSweeperOptions {
  * Each sweep also runs the staging check that guards every attachment send. A failed check is
  * recorded in uploadsBlocked and re-checked on every tick; it never stops Gator from starting.
  * A folder the sweep cannot delete is only counted in the cleanup-incomplete warning and never
- * blocks uploads.
+ * blocks uploads; the bytes a handoff reserved for it are given back all the same.
  */
 export class UploadStagingSweeper {
     readonly #directory: string;
@@ -541,7 +545,7 @@ export class UploadStagingSweeper {
                     this.#directory,
                     prefix,
                     this.#maxAgeMs,
-                    async cleanedPath => await this.#uploadGate.noteStagingPathCleaned(cleanedPath),
+                    async agedPath => await this.#uploadGate.noteStagingPathCleaned(agedPath),
                     this.#removePath
                 );
                 failed += result.failed;

@@ -1095,6 +1095,57 @@ test("release waits for a growth still queued behind another upload's free-space
     }
 });
 
+test("the sweep gives back a handed-off reservation even when it cannot remove the aged folder", async () => {
+    const stagingDir = tmpDir();
+    const gate = new UploadConcurrencyGate({ minFreeBytes: 0, statDiskAvailableBytes: async () => 1024 * 1024 });
+    const stager = new SecureBufferedAttachmentStager(stagingDir, gate);
+    const sweeperLogger = new CapturingLogger();
+    let removable = false;
+    const sweeper = new UploadStagingSweeper({
+        directory: stagingDir,
+        maxAgeMs: 1_000,
+        uploadGate: gate,
+        logger: sweeperLogger,
+        removePath: async target => {
+            if (!removable) throw new Error("injected removal failure");
+            await fs.promises.rm(target, { recursive: true, force: true });
+        }
+    });
+    try {
+        // A contact card handed to Messages: its bytes stay reserved until the sweep is done with its folder.
+        const lease = await stager.stage("card.vcf", Buffer.from("BEGIN:VCARD"));
+        await lease.prepareForHandoff();
+        await lease.preserve();
+        const folder = path.dirname(lease.filePath);
+        assert.equal(gate.reservedBytes, Buffer.byteLength("BEGIN:VCARD"));
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(folder, old, old);
+
+        // The folder is past its window but cannot be removed. Its bytes used to stay reserved until
+        // a restart; now the sweep gives them back and leaves only the folder for a later try.
+        await sweeper.runOnce();
+        assert.equal(fs.existsSync(folder), true, "the folder that could not be removed stays");
+        assert.equal(gate.reservedBytes, 0, "its bytes no longer count against the quota");
+        assert.equal(gate.stagingObjectCount, 0);
+        assert.equal(sweeper.uploadsBlocked, false);
+        assert.equal(
+            assertUploadLogsSafe(sweeperLogger, [stagingDir]),
+            "warn:upload staging cleanup incomplete; failed_count=1; retry=pending"
+        );
+
+        // A later sweep removes the folder; nothing is released twice.
+        removable = true;
+        await sweeper.runOnce();
+        assert.equal(fs.existsSync(folder), false);
+        assert.equal(gate.reservedBytes, 0);
+        assert.equal(gate.stagingObjectCount, 0);
+        assert.equal(sweeperLogger.calls.length, 1, "the successful later sweep logs nothing");
+    } finally {
+        await sweeper.stop();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
 test("the sweeper tick releases a deferred reservation whose folder something else removed", async () => {
     const stagingDir = tmpDir();
     const gate = new UploadConcurrencyGate({ minFreeBytes: 0 });
