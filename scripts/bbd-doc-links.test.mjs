@@ -54,7 +54,7 @@ test("bbd architecture documentation stays aligned with listener, health, and tr
 
     assert.equal(
         operationModules.length,
-        31,
+        30,
         "README operation-module count must be reviewed after additions/removals"
     );
     assert.match(readme, /Fastify mounts all descriptors; Socket\.IO mounts the compatible subset/);
@@ -85,8 +85,7 @@ test("bbd architecture documentation stays aligned with listener, health, and tr
         "packages/bbd/src/host-platform/electron-adapter.ts",
         "packages/bbd/src/bootstrap/daemon.ts",
         "packages/bbd/src/core/logger.ts",
-        "packages/bbd/src/events.ts",
-        "packages/bbd/src/index.ts"
+        "packages/bbd/src/events.ts"
     ]) {
         assert.doesNotMatch(sourceAt(relative), staleClaims, `${relative} contains an obsolete architecture claim`);
     }

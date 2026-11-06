@@ -6,9 +6,6 @@
   "type": "module",
   "description": "bbd — the headless BlueBubbles/Gator daemon: unified API (Fastify + Socket.IO), iMessage read/write paths, scheduler, notifications (FCM/WebPush), networking (DDNS/zrok/TLS), private-API transport, FindMy, RCS bridge, webhooks, and backups. Forked as a child process by the @bluebubbles/server Electron shell.",
   "main": "./dist/main.cjs",
-  "exports": {
-    ".": "./src/index.ts"
-  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node ../../scripts/ensure-node-sqlite3.mjs && npm run test:unit && npm run test:keychain",
