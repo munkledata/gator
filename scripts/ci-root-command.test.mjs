@@ -64,8 +64,8 @@ const reviewedWorkspaceScripts = new Map([
         "packages/server/package.json",
         {
             test: "node --test test/*.test.mjs",
-            build: "npm run typecheck && export NODE_ENV=production && webpack --config ./scripts/webpack.main.prod.config.js",
-            start: "npm run rebuild && export NODE_ENV=development && webpack --config ./scripts/webpack.main.config.js && electron ./dist/main.js",
+            build: "npm run typecheck && export NODE_ENV=production && node ./scripts/build.mjs",
+            start: "npm run rebuild && export NODE_ENV=development && node ./scripts/build.mjs && electron ./dist/main.js",
             typecheck: "tsc --noEmit",
             lint: "eslint src test",
             dist: "npm run rebuild && npm run build && electron-builder build --mac --publish never --config ./scripts/electron-builder-config.js",

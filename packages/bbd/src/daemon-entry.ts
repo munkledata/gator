@@ -14,7 +14,7 @@ import { receiveDaemonPrivateBootstrap, type StructuralParentPort } from "./boot
 /**
  * The entry the Electron shell forks with `utilityProcess.fork()`. It runs the bbd
  * backend in its own Node process (so the ESM bbd never has to interleave with the
- * CJS webpack-bundled Electron main). The shell injects non-secret host paths through
+ * CJS esbuild-bundled Electron main). The shell injects non-secret host paths through
  * an allowlisted environment and sends its two per-child capabilities through a
  * dedicated, one-shot MessagePort. Port/password environment values are optional
  * headless/test overrides; normal packaged runs read them from `config.db`. On boot
