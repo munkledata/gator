@@ -380,6 +380,24 @@ app-shim backport rewrote the native dialog and window code without changing ord
 first deploy's check opens one native confirmation sheet and the folder picker. The framework gains
 one helper, `app_shim_loader`, which the packager signs without entitlements.
 
+### mautrix-gmessages 0.2605.0 → 0.2610.0 (2026-11-06)
+
+Round 3 of the Nov 5 architecture review. Upstream's monthly releases 0.2608, 0.2609 and 0.2610 bring,
+in `libgm`, contexts and hard timeouts on every phone request, more automatic resyncing when the
+connection stalls, handling of the phone's push-throttle state, retries for message acknowledgements,
+streamed media downloads, re-pairing with existing cookies by tapping the emoji on the phone, and the
+UUID-shaped temporary id the native app uses for sends. The "upgrade to 0.2608 first" note on 0.2608
+was withdrawn by upstream (its stable-identifier migration was cancelled) and concerned the bridge's
+database, which Gator does not use, so both modules moved straight to 0.2610.0. The companions the
+graph requires: `go.mau.fi/util` 0.9.9 → 0.11.0, `golang.org/x/exp` (2026-10-14 snapshot) and
+`google.golang.org/protobuf` 1.36.11 → 1.36.12. The sidecar port: every `libgm` call now takes a
+context (a per-call deadline for requests; a background context for the connection the library keeps
+open), the client is built with dial and TLS-handshake timeouts only (a response timeout would cut the
+long poll), and media downloads are read with a 128 MiB ceiling. `govulncheck` v1.6.0 with the pinned
+Go 1.26.10 reports 0 vulnerabilities affecting either module (only GO-2026-5932, `openpgp`, uncalled,
+remains). gator-rcs was rebuilt with the manifest's recipe; two builds are identical
+(sha256 `10b40f36…`, 14,177,266 bytes).
+
 ### Fastify 5.12.8 and @fastify/multipart 10.1.7 (2026-11-05)
 
 Both were published on 2026-11-02 with denial-of-service fixes:
@@ -628,7 +646,7 @@ packer emits multiple identical files at one deduplicated offset.
 | Go toolchain                  | 1.26.10 in both modules  | Current Go 1.26 patch, required for GO-2026-6809 (see "Go 1.26.10 — GO-2026-6809" above). Go 1.26 receives fixes until Go 1.28 is released.                                            |
 | `github.com/google/uuid`      | 1.6.0 in both modules    | Current; keep.                                                                                                                                                                         |
 | `github.com/rs/zerolog`       | 1.35.1 in both modules   | Current; its Go floor is satisfied by the declared Go 1.26 baseline.                                                                                                                   |
-| `go.mau.fi/mautrix-gmessages` | 0.2605.0 in both modules | Supported pre-1.0 hold. Upstream requires reaching 0.2608 before later upgrades; move both modules together with RCS send, receive, media, avatar, and session compatibility evidence. |
+| `go.mau.fi/mautrix-gmessages` | 0.2610.0 in both modules | Current monthly release (moved 2026-11-06, see below). Move both modules together; Dependabot watches `gomod`; verify with the step 10 RCS sends after every bump. |
 | `golang.org/x/sys`            | 0.49.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
 | `x/text`, `x/net`, `x/crypto` | 0.43.0 / 0.62.0 / 0.58.0 | Both module graphs use the coordinated releases required by `x/net` 0.62.0 (GO-2026-6860, GO-2026-6866); GO-2026-6303 no longer applies to the retained module version.                |
 

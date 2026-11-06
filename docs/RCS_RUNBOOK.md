@@ -184,7 +184,7 @@ train (tagged ~mid-month). The bridge pins a specific version. To bump:
 
 ```bash
 cd packages/rcs-sidecar
-go get -u go.mau.fi/mautrix-gmessages@latest   # or a specific tag, e.g. @v0.2605.0
+go get -u go.mau.fi/mautrix-gmessages@latest   # or a specific tag, e.g. @v0.2610.0
 go mod tidy
 go build ./... && go vet ./...
 ```
