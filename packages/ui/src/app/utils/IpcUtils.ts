@@ -164,7 +164,7 @@ export const openAppLocation = (): Promise<void> => invokeShellAction('open-app-
 
 export const restartViaTerminal = (): Promise<void> => invokeShellAction('restart-via-terminal');
 
-export const restartServices = (): Promise<void> => invokeShellAction('hot-restart');
+export const restartServices = (): Promise<void> => invokeShellAction('full-restart');
 
 export const fullRestart = (): Promise<void> => invokeShellAction('full-restart');
 

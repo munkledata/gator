@@ -11,7 +11,6 @@ export const ADMIN_SHELL_CHANNEL_VALUES = Object.freeze([
     "open-automation-preferences",
     "open-notification-preferences",
     "restart-via-terminal",
-    "hot-restart",
     "full-restart",
     "reset-app",
     "erase-all-local-data",
@@ -81,7 +80,6 @@ export const ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES = Object.freeze([
     "open-automation-preferences",
     "open-notification-preferences",
     "restart-via-terminal",
-    "hot-restart",
     "full-restart"
 ] as const satisfies readonly AdminShellChannel[]);
 
@@ -105,7 +103,6 @@ export interface AdminShellResultByChannel {
     "open-automation-preferences": void;
     "open-notification-preferences": void;
     "restart-via-terminal": void;
-    "hot-restart": void;
     "full-restart": void;
     "reset-app": AdminShellResetAppResult;
     "erase-all-local-data": AdminShellEraseLocalDataResult;
@@ -124,7 +121,6 @@ export interface AdminShellInputByChannel {
     "open-automation-preferences": undefined;
     "open-notification-preferences": undefined;
     "restart-via-terminal": undefined;
-    "hot-restart": undefined;
     "full-restart": undefined;
     "reset-app": undefined;
     "erase-all-local-data": undefined;

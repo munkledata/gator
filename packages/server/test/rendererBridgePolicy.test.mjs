@@ -56,7 +56,6 @@ const expectedShellChannels = [
     "open-automation-preferences",
     "open-notification-preferences",
     "restart-via-terminal",
-    "hot-restart",
     "full-restart",
     "reset-app",
     "erase-all-local-data",
@@ -1106,10 +1105,10 @@ test("configuration reset states its exact boundary instead of claiming to erase
             "keys, exported message-backup files, and Gator's Keychain data key. This cannot be undone.",
         confirmLabel: "Reset configuration and restart"
     });
-    assert.deepEqual(policy.nativeConfirmationFor({ kind: "shell", channel: "hot-restart" }), {
+    assert.deepEqual(policy.nativeConfirmationFor({ kind: "shell", channel: "full-restart" }), {
         title: "Confirm local administrator action",
         message: "Allow this administrator action?",
-        detail: "Gator is about to hot-restart. Continue only if you initiated this action.",
+        detail: "Gator is about to full-restart. Continue only if you initiated this action.",
         confirmLabel: "Continue"
     });
 });

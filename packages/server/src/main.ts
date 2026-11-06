@@ -1275,7 +1275,6 @@ function registerRendererBridgeHandlers(): void {
         },
         "get-binary-path": () => app.getPath("exe"),
         "restart-via-terminal": restartInTerminal,
-        "hot-restart": relaunch,
         "full-restart": relaunch,
         "reset-app": async () => {
             // Suppress crash-respawn while the reset waits for a real daemon exit. A failed reset
@@ -1341,7 +1340,7 @@ function registerRendererBridgeHandlers(): void {
         assertTrustedRenderer(event);
         // Dialog serialization does not serialize the subsequent async lifecycle work.
         if ((terminalRestartTask || isQuitting) && request.channel !== "restart-via-terminal" &&
-            ["hot-restart", "full-restart", "reset-app", "erase-all-local-data"].includes(request.channel)) {
+            ["full-restart", "reset-app", "erase-all-local-data"].includes(request.channel)) {
             throw new Error("Gator lifecycle action is already in progress");
         }
         return invokeShellHandler(

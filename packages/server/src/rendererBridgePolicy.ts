@@ -569,7 +569,6 @@ export interface NativeConfirmation {
 
 const CONFIRM_SHELL = new Set<ShellChannel>([
     "restart-via-terminal",
-    "hot-restart",
     "full-restart",
     "reset-app",
     "erase-all-local-data"
