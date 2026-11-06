@@ -135,6 +135,8 @@ interface SendLinkingCounts {
     linked: number;
     unmatched: number;
     unrecorded: number;
+    /** Frames of our own messages that carried the tmpID we minted (RcsCacheStore.echoedTmpIds). */
+    echoed: number;
 }
 
 interface UnclassifiedRcsMessagesPage {
@@ -494,6 +496,7 @@ export class RcsListener implements Service {
     /** When the hour of the send-linking line began, and the cache's counts at that time. */
     #sendLinkingWindowStart: number;
     #sendLinkingAtWindowStart: SendLinkingCounts;
+    #firstEchoReported = false;
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
@@ -1079,6 +1082,7 @@ export class RcsListener implements Service {
         let changed: boolean;
         try {
             ({ isNew, changed } = this.#deps.cache.upsertMessage(msg));
+            this.#reportFirstEcho();
         } catch (e) {
             this.#deps.logger.error(`rcs-listener: cache message upsert failed; ${formatSafeErrorMetadata(e)}`);
             // A terminal exact-v2 frame remains authoritative even when SQLite is unavailable.
@@ -1293,13 +1297,33 @@ export class RcsListener implements Service {
         return true;
     }
 
+    /**
+     * Once per process, the first time Google's copy of one of our messages carried the tmpID we
+     * minted: the answer to whether Google echoes the shape in use (round 3 of the Nov 2026 review).
+     */
+    #reportFirstEcho(): void {
+        if (this.#firstEchoReported) return;
+        try {
+            const cache = this.#deps.cache;
+            if (cacheCount(() => cache.echoedTmpIds) === 0) return;
+            this.#firstEchoReported = true;
+            const shape = typeof cache.lastEchoedTmpIdShape === "string" ? cache.lastEchoedTmpIdShape : "unknown";
+            this.#deps.logger.warn(
+                `rcs: Google echoed our tmp id for the first time since start; shape=${shape}; sends with that shape link by id`
+            );
+        } catch {
+            // Never costs the stream line it was checked on.
+        }
+    }
+
     /** The cache's send-linking counts since start; a count that cannot be read is 0. */
     #sendLinkingCounts(): SendLinkingCounts {
         const cache = this.#deps.cache;
         return {
             linked: cacheCount(() => cache.linkedCopies),
             unmatched: cacheCount(() => cache.unmatchedCopies),
-            unrecorded: cacheCount(() => cache.unrecordedSends)
+            unrecorded: cacheCount(() => cache.unrecordedSends),
+            echoed: cacheCount(() => cache.echoedTmpIds)
         };
     }
 
@@ -1325,11 +1349,12 @@ export class RcsListener implements Service {
             const linked = retainedLogCount(counts.linked - before.linked);
             const unmatched = retainedLogCount(counts.unmatched - before.unmatched);
             const unrecorded = retainedLogCount(counts.unrecorded - before.unrecorded);
+            const echoed = retainedLogCount(counts.echoed - before.echoed);
             this.#sendLinkingWindowStart = now;
             this.#sendLinkingAtWindowStart = counts;
-            if (linked === 0 && unmatched === 0 && unrecorded === 0) return;
+            if (linked === 0 && unmatched === 0 && unrecorded === 0 && echoed === 0) return;
             this.#deps.logger.warn(
-                `rcs: send linking in the last hour: linked=${linked} unmatched=${unmatched} unrecorded=${unrecorded}` +
+                `rcs: send linking in the last hour: linked=${linked} unmatched=${unmatched} unrecorded=${unrecorded} echoed=${echoed}` +
                     (unrecorded > 0 ? "; unrecorded sends may show twice in the app" : "")
             );
         } catch {

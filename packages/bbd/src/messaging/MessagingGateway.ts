@@ -20,7 +20,7 @@ import {
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
 import {
     createRcsAttemptCorrelation,
-    isRcsShortTmpId,
+    isRcsOwnTmpId,
     RCS_SEND_ATTEMPT_REPLAY_TTL_MS,
     type RcsSendContent
 } from "../rcs/rcsAttemptCorrelation";
@@ -390,7 +390,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         try {
             const minted = deps.mintRcsShortTmpId?.({ providerEpoch, conversationId, correlation: envelope, content });
             // An empty tmpID would let the sidecar choose its own, and the attempt would be lost.
-            return isRcsShortTmpId(minted) ? minted : undefined;
+            return isRcsOwnTmpId(minted) ? minted : undefined;
         } catch {
             return undefined;
         }

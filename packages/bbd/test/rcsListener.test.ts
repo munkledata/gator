@@ -1,3 +1,7 @@
+// These tests pin the short tmp id shape (`tmp_` and 12 digits), which stays supported; the UUID
+// shape that new sends mint by default since 2.0.51 has its own test ("echoed our tmp id" below).
+process.env.BBD_RCS_SHORT_TMP_ID = "1";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -4668,6 +4672,63 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
     }
 });
 
+test("RcsListener: the first frame that carries a tmp id we minted is reported once, with its shape", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-echo-"));
+    const attempt = "63636363-6363-4636-8636-636363636363";
+    // The UUID shape new sends mint since 2.0.51; fixed here so the frame can name it.
+    const echoedId = "7f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+    const now = Date.now();
+    const capture = makeRcsLogCapture();
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-echo",
+                text: "Echoed",
+                tmpID: echoedId,
+                senderIsMe: true,
+                sender: "me",
+                phoneID: "test-phone",
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE",
+                timestampMs: now
+            })
+        ],
+        dir,
+        capture.logger,
+        cache => {
+            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
+            const minted = cache.mintOutboundTmpId(
+                {
+                    providerEpoch: PROVIDER_EPOCH,
+                    conversationId: "conv1",
+                    correlation: createRcsAttemptCorrelation("temp-echo", attempt, 1).wireTmpId,
+                    content: { text: "Echoed" }
+                },
+                () => echoedId
+            );
+            assert.equal(minted, echoedId);
+        }
+    );
+    try {
+        await waitFor(() => h.emitted.filter(entry => entry.event === "new-message").length === 1);
+        const copy = h.emitted.find(entry => entry.event === "new-message")?.data as Record<string, unknown>;
+        assert.equal(copy["tempGuid"], "temp-echo", "the echoed id restored the send's exact attempt");
+        assert.equal(copy["attemptGuid"], attempt);
+        const echoLines = capture.entries.filter(entry => entry.message.startsWith("rcs: Google echoed"));
+        assert.deepEqual(
+            echoLines.map(entry => entry.message),
+            ["rcs: Google echoed our tmp id for the first time since start; shape=uuid; sends with that shape link by id"]
+        );
+        assert.ok(
+            !echoLines[0]?.message.includes(echoedId),
+            "the line names the shape, never the id"
+        );
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener: a swept copy of an app send fans out with the send's ids", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-swept-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -4855,7 +4916,7 @@ test("RcsListener: sends that could not be recorded for linking are counted in a
         unrecordedSend();
         assert.deepEqual(await lineAt(30), [], "not before the hour is up");
         const first =
-            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2; unrecorded sends may show twice in the app";
+            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2 echoed=0; unrecorded sends may show twice in the app";
         assert.deepEqual(await lineAt(60), [first]);
 
         unrecordedSend();
@@ -4869,7 +4930,7 @@ test("RcsListener: sends that could not be recorded for linking are counted in a
         cache.openOutboundSendRecord("tmp_000000000001");
         assert.deepEqual(await lineAt(90), [first], "at most one an hour");
         const second =
-            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2; unrecorded sends may show twice in the app";
+            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2 echoed=0; unrecorded sends may show twice in the app";
         assert.deepEqual(await lineAt(121), [first, second]);
         assert.deepEqual(await lineAt(190), [first, second], "an hour with none says nothing");
 
@@ -4880,7 +4941,7 @@ test("RcsListener: sends that could not be recorded for linking are counted in a
         assert.deepEqual(await lineAt(160), [
             first,
             second,
-            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=1; unrecorded sends may show twice in the app"
+            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=1 echoed=0; unrecorded sends may show twice in the app"
         ]);
 
         const warnings = capture.entries.filter(entry => entry.message.startsWith("rcs: "));
@@ -5064,7 +5125,7 @@ test("RcsListener: the hourly send-linking line counts our own messages that lin
         assert.equal(cache.getOutboundAttempt("out-caption", "test-phone"), undefined);
         assert.equal(cache.getOutboundAttempt("out-text", "test-phone"), undefined);
         assert.equal(cache.getOutboundAttempt("out-picture", "test-phone")?.tempGuid, "temp-look-picture");
-        const firstHour = "rcs: send linking in the last hour: linked=2 unmatched=3 unrecorded=0";
+        const firstHour = "rcs: send linking in the last hour: linked=2 unmatched=3 unrecorded=0 echoed=0";
         assert.deepEqual(await feedAt(60), [firstHour]);
         // A later frame of a stored message never counts again.
         assert.deepEqual(await feedAt(90, own("out-phone", "Typed on the phone", delivered)), [firstHour]);
@@ -5073,7 +5134,7 @@ test("RcsListener: the hourly send-linking line counts our own messages that lin
         assert.deepEqual(await feedAt(150), [firstHour], "at most one line an hour");
         assert.deepEqual(await feedAt(181), [
             firstHour,
-            "rcs: send linking in the last hour: linked=0 unmatched=1 unrecorded=0"
+            "rcs: send linking in the last hour: linked=0 unmatched=1 unrecorded=0 echoed=0"
         ]);
 
         const written = capture.entries.filter(entry => entry.message.startsWith("rcs: "));

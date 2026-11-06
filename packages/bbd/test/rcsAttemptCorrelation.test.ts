@@ -150,3 +150,29 @@ test("a file's kind is only its broad type, whatever the exact type", () => {
         assert.equal(rcsMediaKind(mimeType), kind, mimeType);
     }
 });
+
+test("own tmp ids: the UUID shape is the default, the short shape stays on request, envelopes are neither", async () => {
+    const { defaultRcsTmpIdShape, isRcsOwnTmpId, isRcsShortTmpId, mintRcsOwnTmpId, rcsTmpIdShape } = await import(
+        "../src/rcs/rcsAttemptCorrelation"
+    );
+    assert.equal(defaultRcsTmpIdShape({}), "uuid", "nothing set: the shape the native app uses");
+    assert.equal(defaultRcsTmpIdShape({ BBD_RCS_SHORT_TMP_ID: "1" }), "short", "the escape hatch");
+    assert.equal(defaultRcsTmpIdShape({ BBD_RCS_SHORT_TMP_ID: "yes" }), "uuid", "only the exact value 1 switches");
+
+    const uuid = mintRcsOwnTmpId("uuid");
+    assert.match(uuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(rcsTmpIdShape(uuid), "uuid");
+    assert.ok(isRcsOwnTmpId(uuid));
+    assert.ok(!isRcsShortTmpId(uuid), "a UUID is not the short shape");
+
+    const short = mintRcsOwnTmpId("short");
+    assert.match(short, /^tmp_[0-9]{12}$/);
+    assert.equal(rcsTmpIdShape(short), "short");
+    assert.ok(isRcsOwnTmpId(short) && isRcsShortTmpId(short));
+
+    for (const other of ["gator-attempt-v2:abc:1:x", "tmp_123", "", 42, undefined, null, "TMP_000000000001"]) {
+        assert.equal(rcsTmpIdShape(other), undefined, `${String(other)} is not a shape Gator mints`);
+        assert.ok(!isRcsOwnTmpId(other));
+    }
+    assert.ok(isRcsOwnTmpId(uuid.toUpperCase()), "Google may return the UUID in capitals");
+});

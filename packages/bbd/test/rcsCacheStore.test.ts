@@ -1,3 +1,7 @@
+// These tests pin the short tmp id shape (`tmp_` and 12 digits), which stays supported; the UUID
+// shape that new sends mint by default since 2.0.51 has its own tests ("uuid tmp id" below).
+process.env.BBD_RCS_SHORT_TMP_ID = "1";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -6,6 +10,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { getTableColumns, getTableName } from "drizzle-orm";
+import { mintRcsOwnTmpId, rcsTmpIdShape } from "../src/rcs/rcsAttemptCorrelation";
 import { RcsCacheStore, reportSkippedClearTables, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
 import {
     createRcsAttemptCorrelation,
@@ -3638,6 +3643,40 @@ test("a short tmp id echo restores the exact attempt it was minted for", () => {
         const exact = { tempGuid: "temp-short", attemptGuid: SHORT_ATTEMPT, clientAttemptGeneration: 3 };
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), exact);
         assert.deepEqual(store.getMessage("m1")?.outboundAttempt, exact);
+    });
+});
+
+test("a uuid tmp id echo restores the exact attempt it was minted for, and is counted as echoed", () => {
+    withBoundStore(store => {
+        const created = createRcsAttemptCorrelation("temp-uuid", SHORT_ATTEMPT, 3);
+        const tmpId = store.mintOutboundTmpId(
+            { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId },
+            () => mintRcsOwnTmpId("uuid")
+        );
+        assert.equal(rcsTmpIdShape(tmpId), "uuid", "the wire id has the native app's shape");
+        assert.equal(store.echoedTmpIds, 0);
+
+        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
+
+        const exact = { tempGuid: "temp-uuid", attemptGuid: SHORT_ATTEMPT, clientAttemptGeneration: 3 };
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), exact);
+        assert.deepEqual(store.getMessage("m1")?.outboundAttempt, exact);
+        assert.equal(store.echoedTmpIds, 1, "Google's copy carried the id we minted");
+        assert.equal(store.lastEchoedTmpIdShape, "uuid");
+        assert.equal(store.linkedCopies, 1, "an echo counts as a linked copy too");
+
+        // A second frame of the same message is not another echo.
+        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
+        assert.equal(store.echoedTmpIds, 1);
+    });
+});
+
+test("a uuid tmp id this server never minted links nothing and counts no echo", () => {
+    withBoundStore(store => {
+        store.upsertMessage(msg({ tmpID: mintRcsOwnTmpId("uuid"), phoneID: "phone-A" }));
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
+        assert.equal(store.echoedTmpIds, 0);
+        assert.equal(store.lastEchoedTmpIdShape, undefined);
     });
 });
 

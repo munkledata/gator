@@ -121,19 +121,54 @@ export function createRcsAttemptCorrelation(
     };
 }
 
+/** The UUID shape libgm (since v0.2608) and the native app use for an outbound send's temporary id. */
+const RCS_UUID_TMP_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 /** Whether a tmpID has Google's own short shape (`tmp_` and 12 digits). */
 export function isRcsShortTmpId(value: unknown): value is `tmp_${string}` {
     return typeof value === "string" && RCS_SHORT_TMP_ID_PATTERN.test(value);
 }
 
+/** The shapes of tmpID Gator mints for its own sends. */
+export type RcsTmpIdShape = "short" | "uuid";
+
+/** Which shape a tmpID has, or undefined for one Gator never mints (an attempt envelope, say). */
+export function rcsTmpIdShape(value: unknown): RcsTmpIdShape | undefined {
+    if (typeof value !== "string") return undefined;
+    if (RCS_SHORT_TMP_ID_PATTERN.test(value)) return "short";
+    if (RCS_UUID_TMP_ID_PATTERN.test(value)) return "uuid";
+    return undefined;
+}
+
+/** Whether a tmpID is one of Gator's own: the short shape or the UUID shape, never an envelope. */
+export function isRcsOwnTmpId(value: unknown): value is string {
+    return rcsTmpIdShape(value) !== undefined;
+}
+
 /**
- * A fresh Google-shaped tmpID for one outbound send. The server sends this and keeps the envelope it
- * stands for in the RCS cache (see RcsCacheStore.mintOutboundTmpId). Google does not echo it on the
+ * The shape new sends mint. Since 2.0.51 (the round 3 experiment of the Nov 2026 architecture
+ * review) that is the UUID shape the native app uses, which Google may echo back; setting
+ * BBD_RCS_SHORT_TMP_ID=1 in the daemon's environment restores the short shape.
+ */
+export function defaultRcsTmpIdShape(env: NodeJS.ProcessEnv = process.env): RcsTmpIdShape {
+    return env.BBD_RCS_SHORT_TMP_ID === "1" ? "short" : "uuid";
+}
+
+/**
+ * A fresh short Google-shaped tmpID for one outbound send. Google does not echo this shape on the
  * frames bbd sees (Gator 2.0.36, 2026-10-28), so the cache links Google's copy of the message to the
  * send by content instead; a frame that does carry one still resolves to its exact attempt.
  */
 export function mintRcsShortTmpId(): string {
     return `tmp_${randomInt(0, RCS_SHORT_TMP_ID_SPACE).toString().padStart(12, "0")}`;
+}
+
+/**
+ * A fresh tmpID of the configured shape for one outbound send. The server sends it and keeps the
+ * envelope it stands for in the RCS cache (see RcsCacheStore.mintOutboundTmpId).
+ */
+export function mintRcsOwnTmpId(shape: RcsTmpIdShape = defaultRcsTmpIdShape()): string {
+    return shape === "short" ? mintRcsShortTmpId() : randomUUID();
 }
 
 /** The broad kind of file an RCS send carries. */

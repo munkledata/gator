@@ -27,8 +27,10 @@ import { classifyRcsSidecarMessageCore, RCS_MESSAGE_STATUSES } from "./rcsMessag
 import { statusRank } from "./rcsGap";
 import {
     exactRcsAttemptCorrelation,
-    isRcsShortTmpId,
-    mintRcsShortTmpId,
+    isRcsOwnTmpId,
+    mintRcsOwnTmpId,
+    type RcsTmpIdShape,
+    rcsTmpIdShape,
     parseRcsAttemptCorrelation,
     rcsContentKey,
     rcsMediaKind,
@@ -723,6 +725,9 @@ export class RcsCacheStore {
      * read by unrecordedSends (the hourly send-linking line) and the health detail.
      */
     #shortTmpIdFallbacks = 0;
+    /** Our own messages since start whose frame carried the tmpID we minted (see upsertMessage). */
+    #echoedTmpIds = 0;
+    #lastEchoedTmpIdShape: RcsTmpIdShape | undefined;
     /** RCS sends since start whose record could not be opened or closed (see openOutboundSendRecord). */
     #sendRecordFailures = 0;
     /** Our own messages since start that linked to their send when first stored (see linkedCopies). */
@@ -1025,10 +1030,13 @@ export class RcsCacheStore {
                 // made elsewhere, and a message already stored is never linked again.
                 lookup = this.#claimSendRecord(msg);
                 incomingWire = lookup?.correlation;
-            } else if (senderIsMe && existing == null && incomingWire !== undefined && isRcsShortTmpId(msg.tmpID)) {
-                // Should Google ever return our short tmpID, the send it names is taken as well, so a
-                // look-alike without one never takes that send too.
+            } else if (senderIsMe && existing == null && incomingWire !== undefined && isRcsOwnTmpId(msg.tmpID)) {
+                // Google returned our own tmpID: the send it names is taken as well, so a look-alike
+                // without one never takes that send too. Counted, so the hourly send-linking line and
+                // the first-echo line can show whether Google echoes the shape we mint.
                 this.#markSendRecordTaken(msg.tmpID);
+                this.#echoedTmpIds += 1;
+                this.#lastEchoedTmpIdShape = rcsTmpIdShape(msg.tmpID);
                 lookup = { correlation: incomingWire };
             }
             const incomingCorrelation =
@@ -1390,7 +1398,7 @@ export class RcsCacheStore {
      */
     mintOutboundTmpId(
         input: { providerEpoch: string; conversationId: string; correlation: string; content?: RcsSendContent },
-        mint: () => string = mintRcsShortTmpId
+        mint: () => string = mintRcsOwnTmpId
     ): string | undefined {
         if (
             !isRcsProviderEpoch(input.providerEpoch) ||
@@ -1416,7 +1424,7 @@ export class RcsCacheStore {
                 const record = sendRecordColumns(input.content, createdAt);
                 for (let attempt = 0; attempt < OUTBOUND_TMP_ID_MINT_TRIES; attempt++) {
                     const tmpId = mint();
-                    if (!isRcsShortTmpId(tmpId)) {
+                    if (!isRcsOwnTmpId(tmpId)) {
                         this.#shortTmpIdFallbacks += 1;
                         return undefined;
                     }
@@ -1463,7 +1471,7 @@ export class RcsCacheStore {
      * Fail-soft: a failure is counted (see unrecordedSends) and never fails the send.
      */
     openOutboundSendRecord(tmpId: string): void {
-        if (!isRcsShortTmpId(tmpId)) return;
+        if (!isRcsOwnTmpId(tmpId)) return;
         try {
             this.#sqlite
                 .prepare(
@@ -1486,7 +1494,7 @@ export class RcsCacheStore {
      * like openOutboundSendRecord: a failure returns false.
      */
     closeOutboundSendRecord(tmpId: string): boolean {
-        if (!isRcsShortTmpId(tmpId)) return false;
+        if (!isRcsOwnTmpId(tmpId)) return false;
         try {
             const records = [tmpId, `${tmpId}${CAPTION_RECORD_SUFFIX}`];
             const states = this.#sqlite
@@ -1524,6 +1532,16 @@ export class RcsCacheStore {
         return this.#linkedCopies;
     }
 
+    /** Our own messages since start whose frame carried the tmpID Gator minted for the send. */
+    get echoedTmpIds(): number {
+        return this.#echoedTmpIds;
+    }
+
+    /** The shape of the last echoed tmpID, for the first-echo log line. */
+    get lastEchoedTmpIdShape(): RcsTmpIdShape | undefined {
+        return this.#lastEchoedTmpIdShape;
+    }
+
     /**
      * Our own messages since start that passed every check for linking when first stored (see
      * #claimSendRecord) but found no send: none fit, both a text's record and a file's did, or the
@@ -1545,7 +1563,7 @@ export class RcsCacheStore {
         conversationId: string,
         frameProviderEpoch?: string
     ): string | undefined {
-        if (!isRcsShortTmpId(tmpId)) return tmpId;
+        if (!isRcsOwnTmpId(tmpId)) return tmpId;
         const inTransaction = this.#sqlite.inTransaction;
         try {
             const correlation = this.#sqlite
