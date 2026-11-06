@@ -908,7 +908,7 @@ test("server-info reports iMessage read state only through its independent live 
     }
 });
 
-test("get-config keeps password auth and returns only its strict reviewed public projection", async () => {
+test("get-config refuses the shared password, answers the dashboard, and returns only its strict reviewed public projection", async () => {
     const privateValues = [
         "PRIVATE_PASSWORD_CANARY",
         "PRIVATE_CLOUDFLARE_CANARY",
@@ -971,12 +971,20 @@ test("get-config keeps password auth and returns only its strict reviewed public
         "the migration does not make config public"
     );
 
-    const response = await executeOperation(
+    const sharedPassword = await executeOperation(
         operation,
         { input: {}, credential: "shared-password" },
         { logger: quietLogger },
         auth
     );
+    assert.equal(sharedPassword.status, 403, "the shared password authenticates but may not read configuration");
+    assert.equal(sharedPassword.error?.type, "dashboard_only");
+    assert.equal(
+        (await executeOperation(snapshotOperation, { input: {}, credential: "shared-password" }, { logger: quietLogger }, auth))
+            .error?.type,
+        "dashboard_only"
+    );
+    const response = await executeOperation(operation, { input: {}, trusted: true }, { logger: quietLogger }, auth);
 
     assert.equal(response.status, 200);
     const data = response.data as Record<string, unknown>;
@@ -1034,7 +1042,7 @@ test("get-config keeps password auth and returns only its strict reviewed public
     ).find(item => item.name === "get-config")!;
     const requiredResponse = await executeOperation(
         requiredOperation,
-        { input: {}, credential: "shared-password" },
+        { input: {}, trusted: true },
         { logger: quietLogger },
         auth
     );
@@ -1058,7 +1066,7 @@ test("get-config preserves historical aliases except when canonical proxy state 
     const operation = contractOperations(store).find(item => item.name === "get-config")!;
     const response = await executeOperation(
         operation,
-        { input: {}, credential: "shared-password" },
+        { input: {}, trusted: true },
         { logger: quietLogger },
         auth
     );
@@ -1077,7 +1085,7 @@ test("get-config preserves historical aliases except when canonical proxy state 
     )!;
     const aliasOnlyResponse = await executeOperation(
         aliasOnlyOperation,
-        { input: {}, credential: "shared-password" },
+        { input: {}, trusted: true },
         { logger: quietLogger },
         auth
     );
@@ -1118,7 +1126,7 @@ test("get-config contains malformed stored output without logging its canary", a
         sink: (_level, line) => logs.push(line)
     });
 
-    const response = await executeOperation(operation, { input: {}, credential: "shared-password" }, { logger }, auth);
+    const response = await executeOperation(operation, { input: {}, trusted: true }, { logger }, auth);
 
     assert.equal(response.status, 500);
     assert.equal(response.data, undefined);

@@ -729,8 +729,19 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         // Loopback IP alone is NOT trusted (audit S1).
         // (the request above already came from 127.0.0.1 and still got 401)
 
-        // Correct password (Bearer header) -> 200, secrets stripped.
-        const withPw = await fetch(`${base}/api/v1/config`, { headers: { authorization: "Bearer smoke-pass-123" } });
+        // Correct password (Bearer header) -> 200 on the phone-facing probe; the configuration read is
+        // dashboard-only (403 dashboard_only) because it carries paths, share addresses and hostnames.
+        const infoWithPw = await fetch(`${base}/api/v1/server/info`, {
+            headers: { authorization: "Bearer smoke-pass-123" }
+        });
+        assert.equal(infoWithPw.status, 200);
+        const configWithPw = await fetch(`${base}/api/v1/config`, {
+            headers: { authorization: "Bearer smoke-pass-123" }
+        });
+        assert.equal(configWithPw.status, 403);
+        assert.equal(((await configWithPw.json()) as { error?: { type?: string } }).error?.type, "dashboard_only");
+        // The dashboard's local-admin token reads it with secrets stripped.
+        const withPw = await fetch(`${base}/api/v1/config`, { headers: { "x-bbd-local-auth": "smoke-local-token" } });
         assert.equal(withPw.status, 200);
         const cfg = (await withPw.json()) as { data: Record<string, unknown> };
         assert.equal(cfg.data.password, undefined, "password not leaked");
@@ -769,7 +780,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             assert.equal((await rejected.text()).includes(privateCanary), false, `${key} write is not reflected`);
         }
         const configAfterRejectedIdentityWrites = await fetch(`${base}/api/v1/config`, {
-            headers: { authorization: "Bearer smoke-pass-123" }
+            headers: { "x-bbd-local-auth": "smoke-local-token" }
         });
         assert.equal(configAfterRejectedIdentityWrites.status, 200);
         assert.deepEqual(
@@ -793,7 +804,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             imessageAccount: { status: "unavailable" }
         });
         const configAfterIdentityResponse = await fetch(`${base}/api/v1/config`, {
-            headers: { authorization: "Bearer smoke-pass-123" }
+            headers: { "x-bbd-local-auth": "smoke-local-token" }
         });
         assert.equal(configAfterIdentityResponse.status, 200);
         const configAfterIdentity = ((await configAfterIdentityResponse.json()) as { data: Record<string, unknown> })
@@ -1104,7 +1115,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             restartRequired: true
         });
         const durableLanConfig = await fetch(`${base}/api/v1/config`, {
-            headers: { authorization: "Bearer smoke-pass-123" }
+            headers: { "x-bbd-local-auth": "smoke-local-token" }
         });
         const durableLanData = ((await durableLanConfig.json()) as { data: Record<string, unknown> }).data;
         assert.equal(durableLanData.serverAddress, "http://192.168.50.12:1234");
@@ -1736,6 +1747,7 @@ test("canonical public Zrok intent erases stale reserved fields and still target
             messagesDir: path.join(dir, "no-messages"),
             port: 0,
             password: "zrok-server-address-pass",
+            localAuthToken: "zrok-server-address-local",
             zrokBinPath,
             secretStore: secrets,
             logger: capture.logger
@@ -1746,7 +1758,7 @@ test("canonical public Zrok intent erases stale reserved fields and still target
         let projected: Record<string, unknown> | undefined;
         do {
             const response = await fetch(configUrl, {
-                headers: { authorization: "Bearer zrok-server-address-pass" }
+                headers: { "x-bbd-local-auth": "zrok-server-address-local" }
             });
             assert.equal(response.status, 200);
             projected = ((await response.json()) as { data: Record<string, unknown> }).data;
@@ -2020,7 +2032,7 @@ test("tunnel-provider alias remains projection-only until a canonical save and r
             "x-bbd-local-auth": localAuthToken
         };
         const readConfig = async (): Promise<Record<string, unknown>> => {
-            const response = await fetch(`${base}/api/v1/config`, { headers: passwordHeaders });
+            const response = await fetch(`${base}/api/v1/config`, { headers: localHeaders });
             assert.equal(response.status, 200);
             return ((await response.json()) as { data: Record<string, unknown> }).data;
         };
@@ -2326,7 +2338,7 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
             "x-bbd-local-auth": localAuthToken
         };
         const readConfig = async (): Promise<Record<string, unknown>> => {
-            const response = await fetch(`${base}/api/v1/config`, { headers: passwordHeaders });
+            const response = await fetch(`${base}/api/v1/config`, { headers: localHeaders });
             assert.equal(response.status, 200);
             return ((await response.json()) as { data: Record<string, unknown> }).data;
         };
@@ -3184,13 +3196,12 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         });
 
         let base = `http://127.0.0.1:${running.port}`;
-        const passwordHeaders = { authorization: `Bearer ${password}` };
         const localHeaders = {
             "content-type": "application/json",
             "x-bbd-local-auth": localAuthToken
         };
         const readConfig = async (): Promise<Record<string, unknown>> => {
-            const response = await fetch(`${base}/api/v1/config`, { headers: passwordHeaders });
+            const response = await fetch(`${base}/api/v1/config`, { headers: localHeaders });
             assert.equal(response.status, 200);
             return ((await response.json()) as { data: Record<string, unknown> }).data;
         };
@@ -3489,9 +3500,7 @@ test("auto-start aliases stay subordinate to the live method through an isolated
             "content-type": "application/json",
             "x-bbd-local-auth": localAuthToken
         };
-        const before = await fetch(`${base}/api/v1/config`, {
-            headers: { authorization: `Bearer ${password}` }
-        });
+        const before = await fetch(`${base}/api/v1/config`, { headers: localHeaders });
         assert.equal(before.status, 200);
         const beforeConfig = ((await before.json()) as { data: Record<string, unknown> }).data;
         assert.equal(beforeConfig.autoStart, false, "alias-only boot retains the canonical default");
@@ -3699,7 +3708,7 @@ test("Messages and FaceTime Private API alias migrations preserve runtime author
             "x-bbd-local-auth": localAuthToken
         };
         const readConfig = async (): Promise<Record<string, unknown>> => {
-            const response = await fetch(`${base}/api/v1/config`, { headers: passwordHeaders });
+            const response = await fetch(`${base}/api/v1/config`, { headers: localHeaders });
             assert.equal(response.status, 200);
             return ((await response.json()) as { data: Record<string, unknown> }).data;
         };
@@ -3933,7 +3942,7 @@ test("Messages and FaceTime Private API alias migrations preserve runtime author
             logger: silent
         });
         const restartedBase = `http://127.0.0.1:${running.port}`;
-        const restartedConfigResponse = await fetch(`${restartedBase}/api/v1/config`, { headers: passwordHeaders });
+        const restartedConfigResponse = await fetch(`${restartedBase}/api/v1/config`, { headers: localHeaders });
         assert.equal(restartedConfigResponse.status, 200);
         const restartedConfig = ((await restartedConfigResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(restartedConfig.enablePrivateApi, false, "restart reloads the canonical Messages disable");
@@ -5029,7 +5038,7 @@ test("composition root permanently rejects query auth while Bearer and Socket au
         });
         await waitFor(() => supportedSocket?.connected === true, "Socket.IO auth-object client did not connect");
         const socketConfig = await new Promise<{ status: number }>(resolve => {
-            supportedSocket!.emit("get-config", {}, resolve);
+            supportedSocket!.emit("server-info", {}, resolve);
         });
         assert.equal(socketConfig.status, 200, "Socket.IO auth.password remains the supported credential transport");
     } finally {
@@ -5060,7 +5069,8 @@ test("rotating the password takes effect immediately on the running daemon (no r
     let oldPasswordSocket: ReturnType<typeof io> | undefined;
     try {
         const base = `http://127.0.0.1:${running.port}`;
-        const get = (pw: string) => fetch(`${base}/api/v1/config`, { headers: { authorization: `Bearer ${pw}` } });
+        const get = (pw: string) =>
+            fetch(`${base}/api/v1/server/info`, { headers: { authorization: `Bearer ${pw}` } });
 
         assert.equal((await get("original-pass-123")).status, 200, "original password works");
         oldPasswordSocket = io(base, {
@@ -5071,7 +5081,7 @@ test("rotating the password takes effect immediately on the running daemon (no r
         });
         await waitFor(() => oldPasswordSocket?.connected === true, "old-password Socket.IO client did not connect");
         const socketConfig = await new Promise<{ status: number }>(resolve => {
-            oldPasswordSocket!.emit("get-config", {}, resolve);
+            oldPasswordSocket!.emit("server-info", {}, resolve);
         });
         assert.equal(socketConfig.status, 200, "the pre-rotation socket has shared-password authority");
 
@@ -5321,7 +5331,7 @@ test(
 
                     if (fixture.name === "blank-domain-fallback") {
                         const configBeforeSave = await fetch(`http://127.0.0.1:${running.port}/api/v1/config`, {
-                            headers: { authorization: "Bearer smoke-pass-123" }
+                            headers: { "x-bbd-local-auth": `tls-identity-${fixture.name}` }
                         });
                         const beforeData = (await configBeforeSave.json()) as { data: Record<string, unknown> };
                         assert.equal(configBeforeSave.status, 200);
@@ -5408,7 +5418,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
         assert.equal(rejected.status, 400, "a malformed live-shell write is rejected at the typed boundary");
         assert.equal((await rejected.text()).includes(malformedCanary), false, "the invalid value is not reflected");
         assert.deepEqual(pushed, [], "a rejected Hide Dock write sends no live shell callback");
-        const stillAuthenticated = await fetch(`${base}/api/v1/config`, {
+        const stillAuthenticated = await fetch(`${base}/api/v1/server/info`, {
             headers: { authorization: "Bearer smoke-pass-123" }
         });
         assert.equal(stillAuthenticated.status, 200, "the mixed password change remains uncommitted");
@@ -5458,7 +5468,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
             "a refused Auto Lock write sends nothing to the host"
         );
         const afterAutoLock = await fetch(`${base}/api/v1/config`, {
-            headers: { authorization: "Bearer smoke-pass-123" }
+            headers: { "x-bbd-local-auth": "smoke-local-token" }
         });
         assert.equal(afterAutoLock.status, 200);
         const afterAutoLockConfig = ((await afterAutoLock.json()) as { data: Record<string, unknown> }).data;

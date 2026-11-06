@@ -690,22 +690,39 @@ test("unexpected HTTP handler errors are generic and correlate with one safe loc
     await app.close();
 });
 
-test("auth-gated route: 401 without password, 200 with; config strips secrets", async () => {
+test("auth-gated route: 401 without password, 200 with; the config read is dashboard-only", async () => {
     const { registry } = setup();
     const app = fastifyApp(registry);
     // A remote caller needs the password.
     assert.equal(
-        (await app.inject({ method: "GET", url: "/api/v1/config", remoteAddress: "203.0.113.5" })).statusCode,
+        (await app.inject({ method: "GET", url: "/api/v1/server/info", remoteAddress: "203.0.113.5" })).statusCode,
         401
     );
     const ok = await app.inject({
+        method: "GET",
+        url: "/api/v1/server/info",
+        headers: { authorization: `Bearer ${PASSWORD}` },
+        remoteAddress: "203.0.113.5"
+    });
+    assert.equal(ok.statusCode, 200);
+    // The password authenticates, but the configuration read belongs to the dashboard: it carries
+    // file paths, share addresses and hostnames a phone never needs.
+    const dashboardOnly = await app.inject({
         method: "GET",
         url: "/api/v1/config",
         headers: { authorization: `Bearer ${PASSWORD}` },
         remoteAddress: "203.0.113.5"
     });
-    assert.equal(ok.statusCode, 200);
-    assert.equal(ok.json().data.password, undefined, "password not leaked");
+    assert.equal(dashboardOnly.statusCode, 403);
+    assert.equal(dashboardOnly.json().error?.type, "dashboard_only");
+    const local = await app.inject({
+        method: "GET",
+        url: "/api/v1/config",
+        headers: { "x-bbd-local-auth": LOCAL_TOKEN },
+        remoteAddress: "127.0.0.1"
+    });
+    assert.equal(local.statusCode, 200);
+    assert.equal(local.json().data.password, undefined, "password not leaked");
     await app.close();
 });
 
@@ -2506,10 +2523,16 @@ function fakeSocketIo(handshake: Record<string, unknown>) {
     };
 }
 
+/** The handshake decision is awaited inside the middleware; let it settle before asserting. */
+async function settle(): Promise<void> {
+    await new Promise<void>(resolve => setImmediate(resolve));
+}
+
 test("Socket.IO adapter routes through the same core and acks the envelope", async () => {
     const { registry } = setup();
     const t = fakeSocketIo({ auth: { password: PASSWORD } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD } });
+    await settle();
     assert.deepEqual([...t.joinedRooms], [AUTHED_ROOM], "a password socket joins only the normal broadcast room");
 
     const acked = await new Promise<{ status: number; data?: unknown }>(resolve => {
@@ -2554,6 +2577,7 @@ test("Socket.IO never reads event payload credential accessors during authentica
         logger,
         auth: { password: PASSWORD, localToken: LOCAL_TOKEN }
     });
+    await settle();
     const payload = {};
     Object.defineProperty(payload, "password", {
         get: () => {
@@ -2573,16 +2597,17 @@ test("Socket.IO never reads event payload credential accessors during authentica
     assert.equal(`${JSON.stringify(acked)}\n${calls.join("\n")}`.includes(privateCanary), false);
 });
 
-test("Socket.IO connection without a credential is disconnected and never joins the room (audit S6)", () => {
+test("Socket.IO connection without a credential is disconnected and never joins the room (audit S6)", async () => {
     const { registry } = setup();
     const t = fakeSocketIo({ query: {} });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD } });
+    await settle();
     assert.equal(t.disconnected, false);
     assert.equal(t.joinedRooms.size, 0, "rejected socket never joins a broadcast room");
     assert.equal(t.handlers["ping"], undefined, "no op handlers registered for a rejected socket");
 });
 
-test("Socket.IO handshakes without credentials cannot consume or reveal the password lockout budget", () => {
+test("Socket.IO handshakes without credentials cannot consume or reveal the password lockout budget", async () => {
     const { registry } = setup();
     const limiter = new RateLimiter(1, 60_000);
     const deps = { logger: silent, auth: { password: PASSWORD, rateLimiter: limiter } };
@@ -2590,17 +2615,20 @@ test("Socket.IO handshakes without credentials cannot consume or reveal the pass
     for (let i = 0; i < 3; i++) {
         const anonymous = fakeSocketIo({});
         mountSocket(anonymous.fakeIo as never, registry, deps);
+        await settle();
         assert.equal(anonymous.disconnected, false);
         assert.deepEqual(anonymous.emitted, [{ event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }]);
     }
 
     const succeedsAfterAnonymousTraffic = fakeSocketIo({ auth: { password: PASSWORD } });
     mountSocket(succeedsAfterAnonymousTraffic.fakeIo as never, registry, deps);
+    await settle();
     assert.equal(succeedsAfterAnonymousTraffic.disconnected, false);
     assert.deepEqual([...succeedsAfterAnonymousTraffic.joinedRooms], [AUTHED_ROOM]);
 
     const explicitFailure = fakeSocketIo({ auth: { password: "wrong" } });
     mountSocket(explicitFailure.fakeIo as never, registry, deps);
+    await settle();
     assert.equal(explicitFailure.disconnected, false);
     assert.deepEqual(explicitFailure.emitted, [
         { event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }
@@ -2608,6 +2636,7 @@ test("Socket.IO handshakes without credentials cannot consume or reveal the pass
 
     const anonymousWhileLocked = fakeSocketIo({});
     mountSocket(anonymousWhileLocked.fakeIo as never, registry, deps);
+    await settle();
     assert.deepEqual(
         anonymousWhileLocked.emitted,
         [{ event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }],
@@ -2616,15 +2645,17 @@ test("Socket.IO handshakes without credentials cannot consume or reveal the pass
 
     const locked = fakeSocketIo({ auth: { password: PASSWORD } });
     mountSocket(locked.fakeIo as never, registry, deps);
+    await settle();
     assert.equal(locked.disconnected, false);
     assert.deepEqual(locked.emitted, [{ event: "connect_error", data: { message: "too many failed attempts", code: "AUTH_RATE_LIMITED", retryAfterMs: 60_000 } }]);
     assert.equal(locked.joinedRooms.size, 0);
 });
 
-test("Socket.IO rejects the local-admin token as a credential (audit S1)", () => {
+test("Socket.IO rejects the local-admin token as a credential (audit S1)", async () => {
     const { registry } = setup();
     const t = fakeSocketIo({ auth: { localAuth: LOCAL_TOKEN } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    await settle();
     assert.equal(t.disconnected, false);
     assert.deepEqual([...t.joinedRooms], [], "the REST-only admin capability never authenticates a socket");
 });
@@ -2660,6 +2691,7 @@ test("Socket.IO: a password-only client is REFUSED adminOnly ops (regression: so
     // Password in the handshake, but NO local token => the connection is authenticated, NOT trusted.
     const t = fakeSocketIo({ auth: { password: PASSWORD } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    await settle();
     assert.deepEqual(
         [...t.joinedRooms],
         [AUTHED_ROOM],
@@ -2676,10 +2708,11 @@ test("Socket.IO: a password-only client is REFUSED adminOnly ops (regression: so
     assert.deepEqual(user.data, { didUser: true });
 });
 
-test("Socket.IO: the local admin token cannot open adminOnly ops", () => {
+test("Socket.IO: the local admin token cannot open adminOnly ops", async () => {
     const registry = new OperationRegistry().registerAll([adminOnlyOp, plainAuthOp]);
     const t = fakeSocketIo({ auth: { localAuth: LOCAL_TOKEN } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    await settle();
     assert.equal(t.disconnected, false);
     assert.equal(t.handlers["admin-thing"], undefined);
 });
@@ -2703,6 +2736,7 @@ test("Socket.IO: ops under /api/v1/admin/ are not mounted as socket events at al
     // Even an authenticated password socket gets no admin event — admin is REST-only.
     const t = fakeSocketIo({ auth: { password: PASSWORD } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    await settle();
     assert.ok(t.joinedRooms.has(AUTHED_ROOM));
     assert.equal(
         t.handlers["admin-update-config"],

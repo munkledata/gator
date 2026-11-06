@@ -2416,7 +2416,7 @@ test("the real backend closes the final five dual-transport operation residuals"
         socket = await connectSocket(host);
 
         const readEnvelopes = new Map<string, unknown>();
-        for (const operation of [environmentOperation, capabilityOperation, snapshotOperation]) {
+        for (const operation of [environmentOperation, capabilityOperation]) {
             const httpEnvelope = await callHttp(host, operation);
             const socketEnvelope = await callSocket(socket, operation);
             assert.deepEqual(
@@ -2426,6 +2426,20 @@ test("the real backend closes the final five dual-transport operation residuals"
             );
             readEnvelopes.set(operation.name, httpEnvelope);
         }
+        // The configuration snapshot is dashboard-only: the shared password gets the identical 403 on
+        // both transports, and the dashboard's local-admin token reads it over HTTP.
+        const deniedSnapshotResponse = await host.fetch(snapshotOperation.path);
+        assert.equal(deniedSnapshotResponse.status, 403, "get-config-snapshot refuses the shared password");
+        const deniedSnapshotEnvelope = (await deniedSnapshotResponse.json()) as { error?: { type?: string } };
+        assert.equal(deniedSnapshotEnvelope.error?.type, "dashboard_only");
+        assert.deepEqual(
+            await callSocket(socket, snapshotOperation),
+            deniedSnapshotEnvelope,
+            `${snapshotOperation.name} returns the exact same HTTP and Socket.IO envelope`
+        );
+        const snapshotResponse = await host.fetch(snapshotOperation.path, {}, "local-admin");
+        assert.equal(snapshotResponse.status, 200, "get-config-snapshot HTTP status");
+        readEnvelopes.set(snapshotOperation.name, await snapshotResponse.json());
 
         const environmentEnvelope = readEnvelopes.get(environmentOperation.name) as {
             status: number;
@@ -2896,7 +2910,7 @@ test("the real backend covers the six remaining Socket.IO operation residuals sa
         }
         assert.equal(fcmProviderCalls, 0, "device registration performs no provider delivery work");
 
-        const configBeforeRcsResponse = await host.fetch(AdminDashboardOperations.getConfig.path);
+        const configBeforeRcsResponse = await host.fetch(AdminDashboardOperations.getConfig.path, {}, "local-admin");
         assert.equal(configBeforeRcsResponse.status, 200);
         const configBeforeRcsEnvelope = (await configBeforeRcsResponse.json()) as {
             data: { rcsEnabled: boolean };
