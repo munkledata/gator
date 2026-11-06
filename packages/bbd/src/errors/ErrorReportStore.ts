@@ -735,7 +735,7 @@ export class ErrorReportStore {
       throw new Error("error-report sample exceeds category byte limit");
     }
 
-    let existing = Buffer.alloc(0);
+    let existing: Buffer = Buffer.alloc(0);
     if (sourceFile !== null) {
       const existingBytes = ownerOnlyFileSize(
         this.categoriesDir,

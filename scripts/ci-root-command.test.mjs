@@ -12,7 +12,7 @@ const contractWorkspacePackages = new Map([
         "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.test.json --noEmit"
     ]
 ]);
-const reviewedTypeScriptVersion = "5.6.3";
+const reviewedTypeScriptVersion = "5.9.3";
 const reviewedArmPackageSmoke =
     "npm run build-ui && npm run build-bbd && npm run -w @bluebubbles/server rebuild && " +
     "npm run -w @bluebubbles/server build && (cd packages/server && " +
@@ -304,14 +304,14 @@ test("contract workspace tool ownership rejects compiler removal, range drift, a
     delete missingCompiler.devDependencies.typescript;
     assert.throws(
         () => assertDirectContractTools(missingCompiler, "tsc --noEmit"),
-        /must declare TypeScript 5\.6\.3 directly/
+        /must declare TypeScript 5\.9\.3 directly/
     );
 
     const rangedCompiler = structuredClone(declared);
-    rangedCompiler.devDependencies.typescript = "^5.6.3";
+    rangedCompiler.devDependencies.typescript = "^5.9.3";
     assert.throws(
         () => assertDirectContractTools(rangedCompiler, "tsc --noEmit"),
-        /must declare TypeScript 5\.6\.3 directly/
+        /must declare TypeScript 5\.9\.3 directly/
     );
 
     const noOpTypecheck = structuredClone(declared);
