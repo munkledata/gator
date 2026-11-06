@@ -1,7 +1,7 @@
-import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type { Logger } from "../core/logger";
+import { appendOwnerOnlyFile, ensureOwnerOnlyDirectory, ownerOnlyFileStats } from "../core/ownerOnlyFs";
 import type {
     IdempotencyPersistence,
     IdempotencyReserveResult,
@@ -77,40 +77,6 @@ export type IdempotencyReplayValueGuard = (
     context: IdempotencyReplayValueContext
 ) => boolean;
 
-function errno(error: unknown, code: string): boolean {
-    return error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === code;
-}
-
-function prepareOwnerOnlyDatabaseFile(dbPath: string): { fd: number; identity: fs.Stats } {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-    let fd: number;
-    try {
-        fd = fs.openSync(dbPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
-    } catch (error) {
-        if (!errno(error, "EEXIST")) throw error;
-        fd = fs.openSync(dbPath, fs.constants.O_RDWR | noFollow);
-    }
-
-    try {
-        const identity = fs.fstatSync(fd);
-        if (!identity.isFile() || identity.nlink !== 1) {
-            throw new Error("send idempotency database must be a regular single-link file");
-        }
-        // Apply this before SQLite can create a journal or write schema contents. This also repairs
-        // an older database created under a permissive umask.
-        fs.fchmodSync(fd, 0o600);
-        return { fd, identity };
-    } catch (error) {
-        fs.closeSync(fd);
-        throw error;
-    }
-}
-
-function sameFile(left: fs.Stats, right: fs.Stats): boolean {
-    return left.dev === right.dev && left.ino === right.ino;
-}
-
 /**
  * Crash-safe, bounded send tombstones in a dedicated SQLite database. The database contains only
  * an idempotency key, request fingerprint, send result metadata, success expiry, and the time of
@@ -132,30 +98,23 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
         this.#now = options.now ?? Date.now;
         this.#logger = options.logger;
         this.#fileName = path.basename(dbPath);
-        const prepared = prepareOwnerOnlyDatabaseFile(dbPath);
-        let sqlite: Database.Database | undefined;
+        // Make the directory and file owner-only before SQLite can create a permissive file or
+        // journal. This also repairs an older database created under a permissive umask and rejects
+        // a symlink or hardlink in place of the database.
+        const directory = ensureOwnerOnlyDirectory(path.dirname(dbPath));
+        if (ownerOnlyFileStats(directory, this.#fileName) === null) {
+            appendOwnerOnlyFile(directory, this.#fileName, Buffer.alloc(0));
+        }
+        const sqlite = new Database(path.join(directory.path, this.#fileName));
         try {
-            sqlite = new Database(dbPath);
-            const openedIdentity = fs.statSync(dbPath);
-            if (!sameFile(prepared.identity, openedIdentity)) {
-                throw new Error("send idempotency database path changed while it was being opened");
-            }
             this.#sqlite = sqlite;
             this.#sqlite.pragma("journal_mode = DELETE");
             this.#sqlite.pragma("synchronous = FULL");
             this.#sqlite.pragma("busy_timeout = 5000");
             this.#initializeSchema();
-
-            const finalIdentity = fs.statSync(dbPath);
-            if (!sameFile(prepared.identity, finalIdentity)) {
-                throw new Error("send idempotency database path changed during initialization");
-            }
-            fs.fchmodSync(prepared.fd, 0o600);
         } catch (error) {
-            sqlite?.close();
+            sqlite.close();
             throw error;
-        } finally {
-            fs.closeSync(prepared.fd);
         }
     }
 

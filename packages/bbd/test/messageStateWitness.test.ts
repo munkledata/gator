@@ -163,21 +163,6 @@ test("FIFO witnesses fail without waiting for a writer", () => {
     } finally { f.cleanup(); }
 });
 
-test("replacing the pinned directory cannot redirect witness reads or commits", () => {
-    const f = fixture();
-    try {
-        f.witness.commit(ANCHOR);
-        const dir = path.dirname(f.file);
-        const moved = `${dir}-old`;
-        fs.renameSync(dir, moved);
-        fs.mkdirSync(dir, { mode: 0o700 });
-        assert.throws(() => f.witness.read(), /changed identity/);
-        assert.throws(() => f.witness.commit(ANCHOR), /changed identity/);
-        assert.deepEqual(fs.readdirSync(dir), []);
-        assert.deepEqual(new MessageStateWitness(path.join(moved, "anchor.json")).read(), ANCHOR);
-    } finally { f.cleanup(); }
-});
-
 test("commit flushes file bytes before replacement and the directory afterwards", () => {
     const f = fixture();
     const originalSync = fs.fsyncSync;

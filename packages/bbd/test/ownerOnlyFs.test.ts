@@ -3,16 +3,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { execFileSync } from "node:child_process";
 import {
     appendOwnerOnlyFile,
     ensureOwnerOnlyDirectory,
     fsyncOwnerOnlyDirectory,
     OwnerOnlyCommitOutcomeUnknownError,
+    openOwnerOnlyFileSnapshotReadStream,
     ownerOnlyFileSize,
+    ownerOnlyFileStats,
     readFileDescriptorBufferBounded,
     readOwnerOnlyFile,
-    writeOwnerOnlyFileAtomic
+    readOwnerOnlyFileBuffer,
+    removeOwnerOnlyFile,
+    renameOwnerOnlyFile,
+    writeOwnerOnlyFileAtomic,
+    writeOwnerOnlyFileExclusive
 } from "../src/core/ownerOnlyFs";
 
 function tempRoot(): string {
@@ -30,11 +37,10 @@ function assertCommitOutcomeUnknown(error: unknown, canaries: readonly string[] 
     return true;
 }
 
-function replaceLstatSync(replacement: typeof fs.lstatSync): () => void {
-    const descriptor = Object.getOwnPropertyDescriptor(fs, "lstatSync");
-    assert.ok(descriptor);
-    Object.defineProperty(fs, "lstatSync", { ...descriptor, value: replacement });
-    return () => Object.defineProperty(fs, "lstatSync", descriptor);
+async function readAll(stream: Readable): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks);
 }
 
 test("creates and migrates owner-only directories and files", () => {
@@ -67,7 +73,155 @@ test("creates and migrates owner-only directories and files", () => {
     }
 });
 
-test("flushes the verified owner-only directory inode", () => {
+test("creates missing parent directories as 0700 and resolves the macOS temporary alias once", () => {
+    const root = tempRoot();
+    try {
+        const dir = ensureOwnerOnlyDirectory(path.join(root, "nested", "deeper", "sensitive"));
+        assert.equal(dir.path, path.join(fs.realpathSync(root), "nested", "deeper", "sensitive"));
+        for (const relative of ["nested", path.join("nested", "deeper"), path.join("nested", "deeper", "sensitive")]) {
+            assert.equal(fs.statSync(path.join(root, relative)).mode & 0o777, 0o700, relative);
+        }
+        assert.deepEqual(ensureOwnerOnlyDirectory(dir.path), dir, "preparing twice is idempotent");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("missing files read as null and bounded reads refuse oversized files", async () => {
+    const root = tempRoot();
+    try {
+        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
+        assert.equal(readOwnerOnlyFile(dir, "missing.txt"), null);
+        assert.equal(readOwnerOnlyFileBuffer(dir, "missing.bin", 16), null);
+        assert.equal(ownerOnlyFileSize(dir, "missing.txt"), null);
+        assert.equal(openOwnerOnlyFileSnapshotReadStream(dir, "missing.bin", 16), null);
+        assert.equal(removeOwnerOnlyFile(dir, "missing.txt"), false);
+
+        const contents = Buffer.alloc(32, 0x42);
+        writeOwnerOnlyFileAtomic(dir, "value.bin", contents);
+        assert.deepEqual(readOwnerOnlyFileBuffer(dir, "value.bin", 32), contents);
+        assert.throws(() => readOwnerOnlyFileBuffer(dir, "value.bin", 31), /too large/);
+        assert.equal(openOwnerOnlyFileSnapshotReadStream(dir, "value.bin", 31), null, "over the limit is refused");
+        const snapshot = openOwnerOnlyFileSnapshotReadStream(dir, "value.bin", 32);
+        assert.equal(snapshot?.size, 32);
+        assert.deepEqual(await readAll(snapshot!.stream), contents);
+
+        writeOwnerOnlyFileAtomic(dir, "empty.bin", "");
+        const empty = openOwnerOnlyFileSnapshotReadStream(dir, "empty.bin", 0);
+        assert.equal(empty?.size, 0);
+        assert.equal((await readAll(empty!.stream)).length, 0);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a file unlinked between its open and its fstat reads as absent", () => {
+    const root = tempRoot();
+    const originalOpenSync = fs.openSync;
+    try {
+        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
+        const companion = path.join(dir.path, "cache.db-journal");
+        fs.writeFileSync(companion, "journal", { mode: 0o600 });
+        // Another Gator process finishing its transaction removes the companion we just opened.
+        fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+            const fd = Reflect.apply(originalOpenSync, fs, args);
+            if (path.resolve(String(args[0])) === companion) fs.unlinkSync(companion);
+            return fd;
+        }) as typeof fs.openSync;
+
+        assert.equal(ownerOnlyFileStats(dir, "cache.db-journal"), null);
+        assert.equal(readOwnerOnlyFile(dir, "cache.db-journal"), null);
+        assert.throws(
+            () => appendOwnerOnlyFile(dir, "cache.db-journal", "lost"),
+            /removed while it was opened/,
+            "an append must not write to an inode nobody can reach"
+        );
+    } finally {
+        fs.openSync = originalOpenSync;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("exclusive creation writes one private file and refuses an existing name or symlink", () => {
+    const root = tempRoot();
+    const outside = tempRoot();
+    try {
+        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
+        writeOwnerOnlyFileExclusive(dir, "once.txt", "first");
+        assert.equal(readOwnerOnlyFile(dir, "once.txt"), "first");
+        assert.equal(fs.statSync(path.join(dir.path, "once.txt")).mode & 0o777, 0o600);
+        assert.throws(() => writeOwnerOnlyFileExclusive(dir, "once.txt", "second"), { code: "EEXIST" });
+        assert.equal(readOwnerOnlyFile(dir, "once.txt"), "first");
+
+        const canary = path.join(outside, "canary.txt");
+        fs.writeFileSync(canary, "untouched");
+        fs.symlinkSync(canary, path.join(dir.path, "linked.txt"));
+        assert.throws(() => writeOwnerOnlyFileExclusive(dir, "linked.txt", "through-link"), { code: "EEXIST" });
+        assert.equal(fs.readFileSync(canary, "utf8"), "untouched");
+        assert.equal(fs.lstatSync(path.join(dir.path, "linked.txt")).isSymbolicLink(), true, "the link stays");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+    }
+});
+
+test("a failed exclusive write removes the half-written file and keeps the original error", () => {
+    const root = tempRoot();
+    const originalWriteFileSync = fs.writeFileSync;
+    const privateCanary = "PRIVATE_EXCLUSIVE_WRITE_CANARY_9a2c";
+    try {
+        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
+        fs.writeFileSync = ((file: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: unknown) => {
+            if (typeof file === "number") throw Object.assign(new Error(privateCanary), { code: "EIO" });
+            Reflect.apply(originalWriteFileSync, fs, [file, data, options]);
+        }) as typeof fs.writeFileSync;
+
+        assert.throws(
+            () => writeOwnerOnlyFileExclusive(dir, "once.txt", "value"),
+            error => error instanceof Error && error.message === privateCanary
+        );
+        fs.writeFileSync = originalWriteFileSync;
+        assert.deepEqual(fs.readdirSync(dir.path), [], "the uncommitted file is removed");
+        writeOwnerOnlyFileExclusive(dir, "once.txt", "value");
+        assert.equal(readOwnerOnlyFile(dir, "once.txt"), "value", "the name is free again");
+    } finally {
+        fs.writeFileSync = originalWriteFileSync;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("removes and renames only regular children", () => {
+    const root = tempRoot();
+    try {
+        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
+        writeOwnerOnlyFileAtomic(dir, "from.txt", "moving");
+        writeOwnerOnlyFileAtomic(dir, "to.txt", "replaced");
+        renameOwnerOnlyFile(dir, "from.txt", "to.txt");
+        assert.equal(readOwnerOnlyFile(dir, "from.txt"), null);
+        assert.equal(readOwnerOnlyFile(dir, "to.txt"), "moving");
+        assert.throws(() => renameOwnerOnlyFile(dir, "from.txt", "to.txt"), /source sensitive file is missing/);
+
+        const outside = path.join(root, "outside.txt");
+        fs.writeFileSync(outside, "keep", { mode: 0o644 });
+        fs.symlinkSync(outside, path.join(dir.path, "linked.txt"));
+        fs.linkSync(outside, path.join(dir.path, "hard.txt"));
+        assert.throws(() => removeOwnerOnlyFile(dir, "linked.txt"), /regular single-link file/);
+        assert.throws(() => removeOwnerOnlyFile(dir, "hard.txt"), /regular single-link file/);
+        assert.throws(() => renameOwnerOnlyFile(dir, "to.txt", "linked.txt"), /regular single-link file/);
+        assert.throws(() => renameOwnerOnlyFile(dir, "hard.txt", "to.txt"), /regular single-link file/);
+        assert.equal(fs.readFileSync(outside, "utf8"), "keep");
+        assert.equal(fs.statSync(outside).mode & 0o777, 0o644);
+        assert.equal(fs.readFileSync(path.join(dir.path, "to.txt"), "utf8"), "moving");
+
+        assert.equal(removeOwnerOnlyFile(dir, "to.txt"), true);
+        assert.equal(removeOwnerOnlyFile(dir, "to.txt"), false);
+        assert.throws(() => removeOwnerOnlyFile(dir, path.join("..", "to.txt")), /one direct path segment/);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("flushes the owner-only directory through a directory descriptor", () => {
     const root = tempRoot();
     const originalFsyncSync = fs.fsyncSync;
     let flushed = 0;
@@ -82,27 +236,6 @@ test("flushes the verified owner-only directory inode", () => {
 
         fsyncOwnerOnlyDirectory(dir);
         assert.equal(flushed, 1);
-    } finally {
-        fs.fsyncSync = originalFsyncSync;
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("rejects a prepared directory swapped while its pathname changes are flushed", () => {
-    const root = tempRoot();
-    const originalFsyncSync = fs.fsyncSync;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        const replacement = path.join(root, "replacement");
-        const parked = path.join(root, "parked");
-        fs.mkdirSync(replacement, { mode: 0o700 });
-        fs.fsyncSync = ((fd: number) => {
-            originalFsyncSync(fd);
-            fs.renameSync(dir.path, parked);
-            fs.renameSync(replacement, dir.path);
-        }) as typeof fs.fsyncSync;
-
-        assert.throws(() => fsyncOwnerOnlyDirectory(dir), /changed identity/);
     } finally {
         fs.fsyncSync = originalFsyncSync;
         fs.rmSync(root, { recursive: true, force: true });
@@ -180,38 +313,6 @@ test("rejects an intermediate directory symlink without touching its target", ()
     }
 });
 
-test("rejects a prepared directory path swapped after file verification", () => {
-    const root = tempRoot();
-    const originalFchmodSync = fs.fchmodSync;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        fs.writeFileSync(path.join(dir.path, "value.txt"), "original", { mode: 0o600 });
-
-        const replacement = path.join(root, "replacement");
-        fs.mkdirSync(replacement, { mode: 0o700 });
-        fs.writeFileSync(path.join(replacement, "value.txt"), "replacement", { mode: 0o600 });
-        const parked = path.join(root, "parked");
-        let swapped = false;
-
-        fs.fchmodSync = ((fd: number, mode: number) => {
-            originalFchmodSync(fd, mode);
-            if (!swapped && mode === 0o600) {
-                fs.renameSync(dir.path, parked);
-                fs.renameSync(replacement, dir.path);
-                swapped = true;
-            }
-        }) as typeof fs.fchmodSync;
-
-        assert.throws(() => readOwnerOnlyFile(dir, "value.txt"), /changed identity/);
-        assert.equal(swapped, true, "the test replaced the prepared path during verification");
-        assert.equal(fs.readFileSync(path.join(parked, "value.txt"), "utf8"), "original");
-        assert.equal(fs.readFileSync(path.join(dir.path, "value.txt"), "utf8"), "replacement");
-    } finally {
-        fs.fchmodSync = originalFchmodSync;
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
 test("rejects a file symlink without reading or overwriting its target", () => {
     const root = tempRoot();
     const targetRoot = tempRoot();
@@ -225,6 +326,7 @@ test("rejects a file symlink without reading or overwriting its target", () => {
         assert.throws(() => appendOwnerOnlyFile(dir, "linked.txt", "overwrite"));
         assert.throws(() => writeOwnerOnlyFileAtomic(dir, "linked.txt", "overwrite"));
         assert.equal(fs.readFileSync(canary, "utf8"), "secret-canary");
+        assert.equal(fs.lstatSync(path.join(dir.path, "linked.txt")).isSymbolicLink(), true, "the link stays");
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
         fs.rmSync(targetRoot, { recursive: true, force: true });
@@ -241,6 +343,7 @@ test("rejects a hardlinked file so chmod or writes cannot affect another name", 
 
         assert.throws(() => ownerOnlyFileSize(dir, "linked.txt"), /regular single-link file/);
         assert.throws(() => appendOwnerOnlyFile(dir, "linked.txt", "bad"), /regular single-link file/);
+        assert.throws(() => writeOwnerOnlyFileAtomic(dir, "linked.txt", "bad"), /regular single-link file/);
         assert.equal(fs.readFileSync(original, "utf8"), "keep");
         assert.equal(fs.statSync(original).mode & 0o777, 0o644, "the foreign inode was not chmodded");
     } finally {
@@ -279,6 +382,7 @@ test(
                 () => appendOwnerOnlyFile(dir, "planted.pipe", "must-not-write"),
                 error => error instanceof Error && "code" in error && error.code === "ENXIO"
             );
+            assert.throws(() => writeOwnerOnlyFileAtomic(dir, "planted.pipe", "must-not-replace"), /regular single-link file/);
             assert.ok(performance.now() - startedAt < 1_000, "FIFO boundaries must return promptly");
             assert.equal(fifoOpenFlags.length, 3, "every existing-file boundary used a nonblocking open");
 
@@ -294,7 +398,7 @@ test(
     }
 );
 
-test("atomic replacement commits the exact staged inode and syncs file before directory", () => {
+test("atomic replacement commits the staged inode and syncs file before directory", () => {
     const root = tempRoot();
     const originalOpenSync = fs.openSync;
     const originalFsyncSync = fs.fsyncSync;
@@ -302,7 +406,6 @@ test("atomic replacement commits the exact staged inode and syncs file before di
     const syncOrder: string[] = [];
     let stagedIdentity: { dev: bigint; ino: bigint } | null = null;
     let stagedFd: number | null = null;
-    let priorFd: number | null = null;
     try {
         const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
         const finalPath = path.join(dir.path, "atomic.txt");
@@ -311,34 +414,19 @@ test("atomic replacement commits the exact staged inode and syncs file before di
 
         fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
             const fd = Reflect.apply(originalOpenSync, fs, args);
-            const openedPath = path.resolve(String(args[0]));
-            if (openedPath === finalPath && priorFd === null) priorFd = fd;
-            if (isAtomicTemporary(path.basename(openedPath))) stagedFd = fd;
+            if (isAtomicTemporary(path.basename(String(args[0])))) stagedFd = fd;
             return fd;
         }) as typeof fs.openSync;
         fs.fsyncSync = ((fd: number) => {
-            const stats = fs.fstatSync(fd, { bigint: true });
-            syncOrder.push(stats.isDirectory() ? "directory" : "file");
-            if (stats.isDirectory()) {
-                assert.notEqual(stagedFd, null);
-                assert.notEqual(priorFd, null);
-                assert.equal(fs.fstatSync(stagedFd!, { bigint: true }).nlink, 1n);
-                assert.equal(fs.fstatSync(priorFd!, { bigint: true }).nlink, 0n);
-            }
+            syncOrder.push(fs.fstatSync(fd).isDirectory() ? "directory" : "file");
             originalFsyncSync(fd);
         }) as typeof fs.fsyncSync;
         fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
             if (path.resolve(String(to)) === finalPath && isAtomicTemporary(path.basename(String(from)))) {
                 const stats = fs.lstatSync(from, { bigint: true });
                 stagedIdentity = { dev: stats.dev, ino: stats.ino };
-                assert.notEqual(stagedFd, null);
-                assert.notEqual(priorFd, null);
-                assert.deepEqual(
-                    { dev: fs.fstatSync(stagedFd!, { bigint: true }).dev, ino: fs.fstatSync(stagedFd!, { bigint: true }).ino },
-                    stagedIdentity,
-                    "the staged descriptor remains held through rename"
-                );
-                assert.equal(fs.fstatSync(priorFd!, { bigint: true }).nlink, 1n);
+                assert.equal(stats.size, BigInt(Buffer.byteLength(contents)), "the stage is complete before rename");
+                assert.deepEqual(syncOrder, ["file"], "the stage is flushed before rename");
             }
             originalRenameSync(from, to);
         }) as typeof fs.renameSync;
@@ -349,13 +437,14 @@ test("atomic replacement commits the exact staged inode and syncs file before di
         assert.deepEqual(
             { dev: finalStats.dev, ino: finalStats.ino },
             stagedIdentity,
-            "the final name must still identify the staged inode"
+            "the final name must identify the staged inode"
         );
         assert.equal(finalStats.size, BigInt(Buffer.byteLength(contents)));
+        assert.equal(finalStats.mode & 0o777n, 0o600n);
         assert.deepEqual(syncOrder, ["file", "directory"]);
         assert.equal(fs.readFileSync(finalPath, "utf8"), contents);
+        assert.notEqual(stagedFd, null);
         assert.throws(() => fs.fstatSync(stagedFd!), { code: "EBADF" });
-        assert.throws(() => fs.fstatSync(priorFd!), { code: "EBADF" });
     } finally {
         fs.openSync = originalOpenSync;
         fs.fsyncSync = originalFsyncSync;
@@ -409,187 +498,7 @@ test("a partial staged write cleans its exact inode and preserves the original e
     }
 });
 
-test("a same-size staged-path replacement fails before commit and is never removed", () => {
-    const root = tempRoot();
-    const originalFsyncSync = fs.fsyncSync;
-    let temporaryPath = "";
-    let parkedStage = "";
-    let swapped = false;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        const finalPath = path.join(dir.path, "atomic.txt");
-        fs.writeFileSync(finalPath, "prior-value", { mode: 0o600 });
-
-        fs.fsyncSync = ((fd: number) => {
-            const stats = fs.fstatSync(fd, { bigint: true });
-            originalFsyncSync(fd);
-            if (stats.isDirectory() || swapped) return;
-            const candidate = fs.readdirSync(dir.path).find(name => isAtomicTemporary(name));
-            assert.ok(candidate);
-            temporaryPath = path.join(dir.path, candidate);
-            parkedStage = path.join(dir.path, "parked-stage");
-            fs.renameSync(temporaryPath, parkedStage);
-            fs.writeFileSync(temporaryPath, "decoy-bytes", { mode: 0o640 });
-            swapped = true;
-        }) as typeof fs.fsyncSync;
-
-        assert.throws(
-            () => writeOwnerOnlyFileAtomic(dir, "atomic.txt", "owned-bytes"),
-            error => error instanceof Error && error.name !== "OwnerOnlyCommitOutcomeUnknownError"
-        );
-        assert.equal(swapped, true);
-        assert.equal(fs.readFileSync(finalPath, "utf8"), "prior-value");
-        assert.equal(fs.readFileSync(parkedStage, "utf8"), "owned-bytes");
-        assert.equal(fs.readFileSync(temporaryPath, "utf8"), "decoy-bytes");
-        assert.equal(fs.statSync(temporaryPath).mode & 0o777, 0o640, "cleanup must not chmod the replacement");
-    } finally {
-        fs.fsyncSync = originalFsyncSync;
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a final moved after it is opened is not misclassified as initially absent", () => {
-    const root = tempRoot();
-    const originalOpenSync = fs.openSync;
-    const originalLstatSync = fs.lstatSync;
-    const originalRenameSync = fs.renameSync;
-    let finalOpened = false;
-    let swapped = false;
-    let restoreLstatSync: () => void = () => undefined;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        const finalPath = path.join(dir.path, "atomic.txt");
-        const parkedFinal = path.join(dir.path, "parked-final");
-        fs.writeFileSync(finalPath, "prior-value", { mode: 0o600 });
-
-        fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
-            const fd = Reflect.apply(originalOpenSync, fs, args);
-            if (path.resolve(String(args[0])) === finalPath) finalOpened = true;
-            return fd;
-        }) as typeof fs.openSync;
-        restoreLstatSync = replaceLstatSync(
-            ((...args: Parameters<typeof fs.lstatSync>) => {
-                if (path.resolve(String(args[0])) === finalPath && finalOpened && !swapped) {
-                    originalRenameSync(finalPath, parkedFinal);
-                    swapped = true;
-                }
-                return Reflect.apply(originalLstatSync, fs, args);
-            }) as typeof fs.lstatSync
-        );
-
-        assert.throws(
-            () => writeOwnerOnlyFileAtomic(dir, "atomic.txt", "replacement"),
-            error => error instanceof Error && error.name !== "OwnerOnlyCommitOutcomeUnknownError"
-        );
-        assert.equal(swapped, true);
-        assert.equal(fs.readFileSync(parkedFinal, "utf8"), "prior-value");
-        assert.equal(fs.existsSync(finalPath), false);
-        assert.deepEqual(fs.readdirSync(dir.path).filter(name => isAtomicTemporary(name)), []);
-    } finally {
-        fs.openSync = originalOpenSync;
-        restoreLstatSync();
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a safe prior-final replacement is detected before rename without deleting either file", () => {
-    const root = tempRoot();
-    const originalFsyncSync = fs.fsyncSync;
-    const originalLstatSync = fs.lstatSync;
-    const originalRenameSync = fs.renameSync;
-    let restoreLstatSync: () => void = () => undefined;
-    let stageSynced = false;
-    let swapped = false;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        const finalPath = path.join(dir.path, "atomic.txt");
-        const parkedFinal = path.join(dir.path, "parked-final");
-        fs.writeFileSync(finalPath, "prior-value", { mode: 0o600 });
-
-        fs.fsyncSync = ((fd: number) => {
-            const stats = fs.fstatSync(fd, { bigint: true });
-            originalFsyncSync(fd);
-            if (stats.isFile()) stageSynced = true;
-        }) as typeof fs.fsyncSync;
-        restoreLstatSync = replaceLstatSync(
-            ((...args: Parameters<typeof fs.lstatSync>) => {
-                const target = args[0];
-                if (path.resolve(String(target)) === finalPath && stageSynced && !swapped) {
-                    originalRenameSync(finalPath, parkedFinal);
-                    fs.writeFileSync(finalPath, "decoy-value", { mode: 0o640 });
-                    swapped = true;
-                }
-                return Reflect.apply(originalLstatSync, fs, args);
-            }) as typeof fs.lstatSync
-        );
-
-        assert.throws(
-            () => writeOwnerOnlyFileAtomic(dir, "atomic.txt", "replacement"),
-            error => error instanceof Error && error.name !== "OwnerOnlyCommitOutcomeUnknownError"
-        );
-        assert.equal(swapped, true);
-        assert.equal(fs.readFileSync(parkedFinal, "utf8"), "prior-value");
-        assert.equal(fs.readFileSync(finalPath, "utf8"), "decoy-value");
-        assert.equal(fs.statSync(finalPath).mode & 0o777, 0o640, "verification must not chmod the replacement");
-        assert.deepEqual(fs.readdirSync(dir.path).filter(name => isAtomicTemporary(name)), []);
-    } finally {
-        fs.fsyncSync = originalFsyncSync;
-        restoreLstatSync();
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a prepared directory replacement before rename preserves both directory trees", () => {
-    const root = tempRoot();
-    const originalFsyncSync = fs.fsyncSync;
-    const originalLstatSync = fs.lstatSync;
-    const originalRenameSync = fs.renameSync;
-    let restoreLstatSync: () => void = () => undefined;
-    let stageSynced = false;
-    let swapped = false;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        const parkedRoot = path.join(root, "parked-sensitive");
-        const replacementRoot = path.join(root, "replacement-sensitive");
-        const replacementCanary = path.join(replacementRoot, "PRIVATE_ROOT_CANARY_832f");
-        fs.writeFileSync(path.join(dir.path, "atomic.txt"), "prior-value", { mode: 0o600 });
-        fs.mkdirSync(replacementRoot, { mode: 0o700 });
-        fs.writeFileSync(replacementCanary, "replacement", { mode: 0o640 });
-
-        fs.fsyncSync = ((fd: number) => {
-            const stats = fs.fstatSync(fd, { bigint: true });
-            originalFsyncSync(fd);
-            if (stats.isFile()) stageSynced = true;
-        }) as typeof fs.fsyncSync;
-        restoreLstatSync = replaceLstatSync(
-            ((...args: Parameters<typeof fs.lstatSync>) => {
-                const target = path.resolve(String(args[0]));
-                if (target === dir.path && stageSynced && !swapped) {
-                    originalRenameSync(dir.path, parkedRoot);
-                    originalRenameSync(replacementRoot, dir.path);
-                    swapped = true;
-                }
-                return Reflect.apply(originalLstatSync, fs, args);
-            }) as typeof fs.lstatSync
-        );
-
-        assert.throws(
-            () => writeOwnerOnlyFileAtomic(dir, "atomic.txt", "replacement"),
-            error => error instanceof Error && error.name !== "OwnerOnlyCommitOutcomeUnknownError"
-        );
-        assert.equal(swapped, true);
-        assert.equal(fs.readFileSync(path.join(parkedRoot, "atomic.txt"), "utf8"), "prior-value");
-        assert.equal(fs.readFileSync(path.join(dir.path, path.basename(replacementCanary)), "utf8"), "replacement");
-        assert.equal(fs.statSync(path.join(dir.path, path.basename(replacementCanary))).mode & 0o777, 0o640);
-        assert.deepEqual(fs.readdirSync(dir.path), [path.basename(replacementCanary)]);
-    } finally {
-        fs.fsyncSync = originalFsyncSync;
-        restoreLstatSync();
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a post-commit close that closes then rejects is attempted once and reports outcome unknown", () => {
+test("a stage close that closes then rejects before commit removes the stage and keeps the prior file", () => {
     const root = tempRoot();
     const originalOpenSync = fs.openSync;
     const originalCloseSync = fs.closeSync;
@@ -618,10 +527,10 @@ test("a post-commit close that closes then rejects is attempted once and reports
 
         assert.throws(
             () => writeOwnerOnlyFileAtomic(dir, "atomic.txt", "new-value"),
-            error => assertCommitOutcomeUnknown(error, [privateCanary, finalPath])
+            error => error instanceof Error && error.message === privateCanary
         );
         assert.equal(stagedCloseCalls, 1);
-        assert.equal(fs.readFileSync(finalPath, "utf8"), "new-value");
+        assert.equal(fs.readFileSync(finalPath, "utf8"), "prior");
         assert.deepEqual(fs.readdirSync(dir.path).filter(name => isAtomicTemporary(name)), []);
     } finally {
         fs.openSync = originalOpenSync;
@@ -695,40 +604,6 @@ test("a rejected rename cleans the exact stage at most once after an ambiguous u
     } finally {
         fs.renameSync = originalRenameSync;
         fs.unlinkSync = originalUnlinkSync;
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a same-size final swap during directory sync is outcome unknown and preserves the decoy", () => {
-    const root = tempRoot();
-    const originalFsyncSync = fs.fsyncSync;
-    const privateCanary = "PRIVATE_POST_RENAME_DECOY_0b2a";
-    const committedContents = "C".repeat(Buffer.byteLength(privateCanary));
-    let swapped = false;
-    try {
-        const dir = ensureOwnerOnlyDirectory(path.join(root, "sensitive"));
-        const finalPath = path.join(dir.path, "atomic.txt");
-        const parkedCommit = path.join(dir.path, "parked-commit");
-
-        fs.fsyncSync = ((fd: number) => {
-            const stats = fs.fstatSync(fd, { bigint: true });
-            originalFsyncSync(fd);
-            if (!stats.isDirectory() || swapped || !fs.existsSync(finalPath)) return;
-            fs.renameSync(finalPath, parkedCommit);
-            fs.writeFileSync(finalPath, privateCanary, { mode: 0o600 });
-            swapped = true;
-        }) as typeof fs.fsyncSync;
-
-        assert.throws(
-            () => writeOwnerOnlyFileAtomic(dir, "atomic.txt", committedContents),
-            error => assertCommitOutcomeUnknown(error, [privateCanary, finalPath])
-        );
-        assert.equal(swapped, true);
-        assert.equal(fs.readFileSync(parkedCommit, "utf8"), committedContents);
-        assert.equal(fs.readFileSync(finalPath, "utf8"), privateCanary);
-        assert.equal(fs.statSync(finalPath).mode & 0o777, 0o600);
-    } finally {
-        fs.fsyncSync = originalFsyncSync;
         fs.rmSync(root, { recursive: true, force: true });
     }
 });

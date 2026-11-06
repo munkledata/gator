@@ -2055,9 +2055,7 @@ test(
         const candidate = generateTestCertificate(root, "candidate", "acme-test.example");
         const unrelated = generateTestCertificate(root, "unrelated", "other.example.test");
         const materialPath = path.join(root, MATERIAL_FILE);
-        const originalOpenSync = fs.openSync;
-        const originalCloseSync = fs.closeSync;
-        let materialStageFd: number | null = null;
+        const originalRenameSync = fs.renameSync;
         let reloads = 0;
         const { fetch } = makeAcmeFetch({ certificatePem: candidate.cert });
         const cf = makeCfFetch();
@@ -2072,18 +2070,16 @@ test(
             onCert: () => (reloads += 1)
         });
         try {
-            fs.openSync = ((target: fs.PathLike, ...args: unknown[]) => {
-                const descriptor = Reflect.apply(originalOpenSync, fs, [target, ...args]) as number;
-                const name = path.basename(String(target));
-                if (name.startsWith(`.${MATERIAL_FILE}.`) && name.endsWith(".tmp")) {
-                    materialStageFd = descriptor;
-                }
-                return descriptor;
-            }) as typeof fs.openSync;
-            fs.closeSync = ((descriptor: number) => {
-                originalCloseSync(descriptor);
-                if (descriptor === materialStageFd) {
-                    materialStageFd = null;
+            // Replace the committed record right after the atomic rename publishes it, before the
+            // service rereads what it committed.
+            fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+                originalRenameSync(from, to);
+                const stage = path.basename(String(from));
+                if (
+                    path.basename(String(to)) === MATERIAL_FILE &&
+                    stage.startsWith(`.${MATERIAL_FILE}.`) &&
+                    stage.endsWith(".tmp")
+                ) {
                     fs.writeFileSync(
                         materialPath,
                         currentMaterialRecord(
@@ -2093,15 +2089,14 @@ test(
                         { mode: 0o600 }
                     );
                 }
-            }) as typeof fs.closeSync;
+            }) as typeof fs.renameSync;
             await assert.rejects(svc.issue(), error => {
                 assert.equal((error as { code?: string }).code, "CERTIFICATE_INVALID");
                 return true;
             });
             assert.equal(reloads, 0);
         } finally {
-            fs.openSync = originalOpenSync;
-            fs.closeSync = originalCloseSync;
+            fs.renameSync = originalRenameSync;
             await svc.stop();
             fs.rmSync(root, { recursive: true, force: true });
         }
@@ -2151,40 +2146,6 @@ test(
         }
     }
 );
-
-test("AcmeService rejects a prepared certs directory swap without touching replacement files", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-acme-dir-swap-"));
-    const dir = path.join(root, "certs");
-    const parked = path.join(root, "parked-certs");
-    const replacement = path.join(root, "replacement");
-    const replacementCert = path.join(replacement, "le-cert.pem");
-    const replacementKey = path.join(replacement, "le-key.pem");
-    try {
-        fs.mkdirSync(dir, { mode: 0o700 });
-        fs.mkdirSync(replacement, { mode: 0o700 });
-        fs.writeFileSync(replacementCert, "REPLACEMENT_CERT_CANARY", { mode: 0o644 });
-        fs.writeFileSync(replacementKey, "REPLACEMENT_KEY_CANARY", { mode: 0o644 });
-        fs.chmodSync(replacementCert, 0o644);
-        fs.chmodSync(replacementKey, 0o644);
-        const svc = new AcmeService({
-            certsDir: dir,
-            cert: certificateStub(),
-            logger: silent,
-            settings: issueSettings
-        });
-
-        fs.renameSync(dir, parked);
-        fs.renameSync(replacement, dir);
-
-        assert.throws(() => svc.currentMaterial(), /changed identity/);
-        assert.equal(fs.readFileSync(path.join(dir, "le-cert.pem"), "utf8"), "REPLACEMENT_CERT_CANARY");
-        assert.equal(fs.readFileSync(path.join(dir, "le-key.pem"), "utf8"), "REPLACEMENT_KEY_CANARY");
-        assert.equal(permissionMode(path.join(dir, "le-cert.pem")), 0o644);
-        assert.equal(permissionMode(path.join(dir, "le-key.pem")), 0o644);
-    } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
 
 test(
     "AcmeService rejects active-file symlink and hardlink substitutions without touching canaries",

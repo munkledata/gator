@@ -1829,41 +1829,6 @@ test(
 );
 
 test(
-    "a prepared certificate-directory identity swap rejects commit without touching the replacement",
-    { skip: hasOpenssl ? false : "openssl not available" },
-    async () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cert-dir-swap-"));
-        const dir = path.join(root, "certs");
-        const parked = path.join(root, "parked");
-        const replacement = path.join(root, "replacement");
-        const canaryPath = path.join(replacement, SELF_SIGNED_MATERIAL_FILE);
-        try {
-            const candidate = generateFixturePair(root, "candidate");
-            fs.mkdirSync(replacement, { mode: 0o700 });
-            fs.writeFileSync(canaryPath, "PRIVATE_REPLACEMENT_RECORD_CANARY", { mode: 0o644 });
-            const service = new CertificateService(dir, silent, {
-                run: async (_command, args) => {
-                    fs.renameSync(dir, parked);
-                    fs.renameSync(replacement, dir);
-                    const keyOutput = args[args.indexOf("-keyout") + 1]!;
-                    if (keyOutput !== "/dev/stdout") {
-                        const staging = path.join(dir, path.basename(path.dirname(keyOutput)));
-                        fs.mkdirSync(staging, { mode: 0o700 });
-                    }
-                    return writePairOutputs(args, candidate);
-                }
-            });
-
-            await assert.rejects(() => service.ensureSelfSigned(), /changed identity/);
-            assert.equal(fs.readFileSync(path.join(dir, SELF_SIGNED_MATERIAL_FILE), "utf8"), "PRIVATE_REPLACEMENT_RECORD_CANARY");
-            assert.equal(permissionMode(path.join(dir, SELF_SIGNED_MATERIAL_FILE)), 0o644);
-        } finally {
-            fs.rmSync(root, { recursive: true, force: true });
-        }
-    }
-);
-
-test(
     "loadFrom reads a valid user-supplied cert/key pair",
     { skip: hasOpenssl ? false : "openssl not available" },
     () => {

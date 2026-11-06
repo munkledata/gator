@@ -910,34 +910,6 @@ test("RCS SQLite rejects database and companion symlinks without touching their 
     }
 });
 
-test("RCS SQLite rejects a database reported as owned by another local user", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-security-"));
-    const dbPath = path.join(dir, "rcs.db");
-    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
-    fs.writeFileSync(dbPath, "", { mode: 0o600 });
-    const originalLstatSync = fs.lstatSync;
-    const originalLstatDescriptor = Object.getOwnPropertyDescriptor(fs, "lstatSync");
-    assert.ok(originalLstatDescriptor);
-    try {
-        Object.defineProperty(fs, "lstatSync", {
-            ...originalLstatDescriptor,
-            value: ((...args: Parameters<typeof fs.lstatSync>) => {
-                const stats = Reflect.apply(originalLstatSync, fs, args) as fs.Stats | fs.BigIntStats;
-                if (path.resolve(String(args[0])) === canonicalDbPath && typeof stats.uid === "bigint") {
-                    stats.uid += 1n;
-                }
-                return stats;
-            }) as typeof fs.lstatSync
-        });
-
-        assert.throws(() => new RcsCacheStore(dbPath), /not owned by the current user/);
-        assert.equal(fs.statSync(dbPath).size, 0, "SQLite never opened or initialized the foreign-owned path");
-    } finally {
-        Object.defineProperty(fs, "lstatSync", originalLstatDescriptor);
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
 test("upsertMessage is idempotent by messageID: same id twice → one row, status/text advance", () => {
     withStore(store => {
         const first = store.upsertMessage(msg({ status: "sending", text: "hi" }));

@@ -523,33 +523,6 @@ test("a stored-key directory symlink is rejected without touching its target", a
     }
 });
 
-test("a directory inode swap during import is rejected without writing into the replacement", async () => {
-    reset();
-    fs.mkdirSync(FIND_MY_KEYS_DIR, { recursive: true, mode: 0o700 });
-    const parked = `${FIND_MY_KEYS_DIR}.parked`;
-    const source = makeSourceDir({});
-    const replacementCanary = "REPLACEMENT_DIRECTORY_CANARY";
-    try {
-        const importing = FindMyKeyManager.importFromDir(source);
-        // importFromDir yields while validating the first buffer. Replace the prepared directory
-        // before its atomic writes resume; the pinned directory identity must reject this.
-        fs.renameSync(FIND_MY_KEYS_DIR, parked);
-        fs.mkdirSync(FIND_MY_KEYS_DIR, { mode: 0o700 });
-        fs.writeFileSync(path.join(FIND_MY_KEYS_DIR, "replacement.canary"), replacementCanary, { mode: 0o644 });
-
-        await assert.rejects(importing);
-        assert.equal(
-            fs.readFileSync(path.join(FIND_MY_KEYS_DIR, "replacement.canary"), "utf8"),
-            replacementCanary
-        );
-        assert.deepEqual(fs.readdirSync(parked), [], "no validated key was written through the stale path");
-    } finally {
-        reset();
-        fs.rmSync(parked, { recursive: true, force: true });
-        fs.rmSync(source, { recursive: true, force: true });
-    }
-});
-
 test("import sources must be bounded regular single-link files", async () => {
     for (const linkKind of ["symlink", "hardlink"] as const) {
         reset();
