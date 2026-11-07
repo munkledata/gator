@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ACCEPTED_CONFIG_PATCH_KEYS } from "@bluebubbles/admin-contract";
+import { ACCEPTED_CONFIG_PATCH_KEYS, CONFIG_PATCH_KEY_FAMILIES } from "@bluebubbles/admin-contract";
 import {
     ConfigSchema,
     CURRENT_CONFIG_SCHEMA_VERSION,
@@ -15,6 +15,7 @@ import {
     CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS,
     CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS
 } from "../src/config/cloudflareDdnsPolicy";
+import { CONFIG_ALIAS_FIXTURES, PRODUCTION_CONFIG_ROW_KEYS, productionShapedConfigRow } from "./fixtures/configSpellings";
 
 test("FCM is the default push provider", () => {
     assert.equal(DEFAULT_CONFIG.notifications.defaultProvider, "fcm");
@@ -119,98 +120,6 @@ test("socket-port alias is optional, strictly typed, and tombstones normalize to
         /socketPort/,
         "a malformed canonical port remains a boot error even beside a valid alias"
     );
-});
-
-test("persisted socket-port repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_SOCKET_PORT_SCHEMA_CANARY";
-    const base = {
-        configSchemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
-        setupState: "complete" as const,
-        serverAddress: "https://unchanged.example.test"
-    };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: number;
-        expectedAlias?: number;
-    }> = [
-        {
-            name: "healthy alias-only lower boundary",
-            patch: { socket_port: 1 },
-            expectedCanonical: 1234,
-            expectedAlias: 1
-        },
-        {
-            name: "healthy alias-only ordinary port",
-            patch: { socket_port: 4321 },
-            expectedCanonical: 1234,
-            expectedAlias: 4321
-        },
-        {
-            name: "healthy alias-only upper boundary",
-            patch: { socket_port: 65_535 },
-            expectedCanonical: 1234,
-            expectedAlias: 65_535
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { socketPort: 4321, socket_port: 5678 },
-            expectedCanonical: 4321,
-            expectedAlias: 5678
-        },
-        {
-            name: "healthy reverse alias-first collision",
-            patch: { socket_port: 4321, socketPort: 5678 },
-            expectedCanonical: 5678,
-            expectedAlias: 4321
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { socket_port: { marker: canary } },
-            expectedCanonical: 1234
-        },
-        {
-            name: "malformed alias-only numeric string",
-            patch: { socket_port: "4321" },
-            expectedCanonical: 1234
-        },
-        {
-            name: "malformed alias-only retired UI typo maximum",
-            patch: { socket_port: 65_635 },
-            expectedCanonical: 1234
-        },
-        {
-            name: "healthy canonical survives malformed fractional alias",
-            patch: { socketPort: 4321, socket_port: 5678.5 },
-            expectedCanonical: 4321
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.serverAddress, base.serverAddress, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(migrated.socketPort, fixture.expectedCanonical, `${fixture.name}: canonical port`);
-        assert.equal(
-            Object.hasOwn(migrated, "socket_port"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.socket_port, fixture.expectedAlias, `${fixture.name}: alias port`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("schema metadata is required on current payload objects rather than silently field-defaulted", () => {
@@ -436,7 +345,7 @@ test("direct config boundaries reject accessors and proxy traps without executin
     assert.equal(getterCalls, 0, "top-level accessors are inspected but never invoked");
 });
 
-test("persisted final compatibility cleanup preserves metadata and Zrok enablement but discards retired credentials", () => {
+test("persisted metadata, secret and Zrok enablement aliases are dropped, and retired credentials discarded", () => {
     const cloudflareAliasCanary = "PERSISTED_CLOUDFLARE_ALIAS_CANARY";
     const smbAliasCanary = "PERSISTED_SMB_ALIAS_CANARY";
     const input = {
@@ -456,13 +365,13 @@ test("persisted final compatibility cleanup preserves metadata and Zrok enableme
     const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
 
     assert.deepEqual(input, before, "migration does not mutate the source object");
-    assert.equal(migrated.config_schema_version, 1, "healthy version metadata remains projection-only");
-    assert.equal(migrated.setup_state, "required", "healthy setup metadata remains projection-only");
+    assert.equal(Object.hasOwn(migrated, "config_schema_version"), false, "the version metadata alias is dropped");
+    assert.equal(Object.hasOwn(migrated, "setup_state"), false, "the setup metadata alias is dropped");
     assert.equal(migrated.setupState, "complete", "the canonical setup decision remains authoritative");
     assert.equal(Object.hasOwn(migrated, "cloudflare_ddns_api_token"), false);
     assert.equal(Object.hasOwn(migrated, "message_backup_smb_password"), false);
     assert.equal(migrated.enableZrok, true, "canonical Zrok enablement remains exact");
-    assert.equal(migrated.enable_zrok, false, "legacy Zrok enablement remains exact");
+    assert.equal(Object.hasOwn(migrated, "enable_zrok"), false, "the Zrok enablement alias is dropped");
     assert.equal(Object.hasOwn(migrated, "zrokToken"), false, "canonical Zrok token is retired");
     assert.equal(Object.hasOwn(migrated, "zrok_token"), false, "legacy Zrok token is retired");
     assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false);
@@ -485,22 +394,22 @@ test("persisted final compatibility cleanup preserves metadata and Zrok enableme
     assert.equal(malformedMetadata.setupState, "complete", "canonical setup remains authoritative");
 });
 
-test("malformed persisted active Zrok enablement fails without mutating the recovery payload", () => {
-    const fixtures: ReadonlyArray<readonly [string, unknown]> = [
-        ["enableZrok", "true"],
-        ["enable_zrok", 1]
-    ];
+test("a malformed persisted enableZrok stops the load, while a malformed enable_zrok alias is dropped", () => {
+    const input = { ...DEFAULT_CONFIG, setupState: "complete" as const, enableZrok: "true" };
+    const before = structuredClone(input);
+    assert.throws(
+        () => migrateConfigPayload(input, "persisted"),
+        /enableZrok/,
+        "active malformed state remains a recoverable boot error"
+    );
+    assert.deepEqual(input, before, "failed migration leaves the source byte-shape unchanged");
 
-    for (const [key, value] of fixtures) {
-        const input = { ...DEFAULT_CONFIG, setupState: "complete" as const, [key]: value };
-        const before = structuredClone(input);
-        assert.throws(
-            () => migrateConfigPayload(input, "persisted"),
-            new RegExp(key),
-            `${key}: active malformed state remains a recoverable boot error`
-        );
-        assert.deepEqual(input, before, `${key}: failed migration leaves the source byte-shape unchanged`);
-    }
+    const aliasInput = { ...DEFAULT_CONFIG, setupState: "complete" as const, enable_zrok: 1 };
+    const aliasBefore = structuredClone(aliasInput);
+    const migrated = migrateConfigPayload(aliasInput, "persisted") as Record<string, unknown>;
+    assert.deepEqual(aliasInput, aliasBefore, "the load does not change its input");
+    assert.equal(Object.hasOwn(migrated, "enable_zrok"), false, "the malformed alias is dropped");
+    assert.equal(Object.hasOwn(migrated, "enableZrok"), false, "and never copied, so Zrok stays off");
 });
 
 test("persisted retired Zrok tokens are removed regardless of their historical value shape", () => {
@@ -638,7 +547,7 @@ test("start-via-terminal spellings are optional booleans and tombstones normaliz
     }
 });
 
-test("persisted start-via-terminal repair is leaf-local and preserves healthy collisions", () => {
+test("persisted start-via-terminal repair is leaf-local and drops the snake_case alias", () => {
     const canary = "PERSISTED_START_VIA_TERMINAL_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
     const fixtures: Array<{
@@ -654,27 +563,27 @@ test("persisted start-via-terminal repair is leaf-local and preserves healthy co
         {
             name: "legacy-only value",
             patch: { start_via_terminal: false },
-            expected: { start_via_terminal: false }
+            expected: {}
         },
         {
             name: "same-value duplicate",
             patch: { startViaTerminal: true, start_via_terminal: true },
-            expected: { startViaTerminal: true, start_via_terminal: true }
+            expected: { startViaTerminal: true }
         },
         {
             name: "canonical true and legacy false collision",
             patch: { startViaTerminal: true, start_via_terminal: false },
-            expected: { startViaTerminal: true, start_via_terminal: false }
+            expected: { startViaTerminal: true }
         },
         {
             name: "canonical false and legacy true collision",
             patch: { startViaTerminal: false, start_via_terminal: true },
-            expected: { startViaTerminal: false, start_via_terminal: true }
+            expected: { startViaTerminal: false }
         },
         {
             name: "malformed canonical with healthy legacy sibling",
             patch: { startViaTerminal: { marker: canary }, start_via_terminal: false },
-            expected: { start_via_terminal: false }
+            expected: {}
         },
         {
             name: "healthy canonical with malformed legacy sibling",
@@ -873,7 +782,7 @@ test("custom-certificate spellings are optional booleans and tombstones normaliz
     }
 });
 
-test("persisted custom-certificate repair is leaf-local and preserves healthy collisions", () => {
+test("persisted custom-certificate repair is leaf-local and drops the snake_case alias", () => {
     const canary = "PERSISTED_USE_CUSTOM_CERTIFICATE_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
     const fixtures: Array<{
@@ -889,27 +798,27 @@ test("persisted custom-certificate repair is leaf-local and preserves healthy co
         {
             name: "legacy-only value",
             patch: { use_custom_certificate: false },
-            expected: { use_custom_certificate: false }
+            expected: {}
         },
         {
             name: "same-value duplicate",
             patch: { useCustomCertificate: true, use_custom_certificate: true },
-            expected: { useCustomCertificate: true, use_custom_certificate: true }
+            expected: { useCustomCertificate: true }
         },
         {
             name: "opposing healthy collision",
             patch: { useCustomCertificate: true, use_custom_certificate: false },
-            expected: { useCustomCertificate: true, use_custom_certificate: false }
+            expected: { useCustomCertificate: true }
         },
         {
             name: "reverse opposing healthy collision",
             patch: { useCustomCertificate: false, use_custom_certificate: true },
-            expected: { useCustomCertificate: false, use_custom_certificate: true }
+            expected: { useCustomCertificate: false }
         },
         {
             name: "malformed canonical with healthy legacy sibling",
             patch: { useCustomCertificate: { marker: canary }, use_custom_certificate: false },
-            expected: { use_custom_certificate: false }
+            expected: {}
         },
         {
             name: "healthy canonical with malformed legacy sibling",
@@ -1008,7 +917,7 @@ test("Hide Dock spellings are optional booleans and tombstones normalize to abse
     }
 });
 
-test("persisted Hide Dock repair is leaf-local and preserves healthy collisions", () => {
+test("persisted Hide Dock repair is leaf-local and drops the snake_case alias", () => {
     const canary = "PERSISTED_HIDE_DOCK_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
     const fixtures: Array<{
@@ -1024,27 +933,27 @@ test("persisted Hide Dock repair is leaf-local and preserves healthy collisions"
         {
             name: "legacy-only value",
             patch: { hide_dock_icon: false },
-            expected: { hide_dock_icon: false }
+            expected: {}
         },
         {
             name: "same-value duplicate",
             patch: { hideDockIcon: true, hide_dock_icon: true },
-            expected: { hideDockIcon: true, hide_dock_icon: true }
+            expected: { hideDockIcon: true }
         },
         {
             name: "opposing healthy collision",
             patch: { hideDockIcon: true, hide_dock_icon: false },
-            expected: { hideDockIcon: true, hide_dock_icon: false }
+            expected: { hideDockIcon: true }
         },
         {
             name: "reverse opposing healthy collision",
             patch: { hideDockIcon: false, hide_dock_icon: true },
-            expected: { hideDockIcon: false, hide_dock_icon: true }
+            expected: { hideDockIcon: false }
         },
         {
             name: "malformed canonical with healthy legacy sibling",
             patch: { hideDockIcon: { marker: canary }, hide_dock_icon: false },
-            expected: { hide_dock_icon: false }
+            expected: {}
         },
         {
             name: "healthy canonical with malformed legacy sibling",
@@ -1143,7 +1052,7 @@ test("start-minimized spellings are optional booleans and tombstones normalize t
     }
 });
 
-test("persisted start-minimized repair is leaf-local and preserves healthy collisions", () => {
+test("persisted start-minimized repair is leaf-local and drops the snake_case alias", () => {
     const canary = "PERSISTED_START_MINIMIZED_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
     const fixtures: Array<{
@@ -1159,27 +1068,27 @@ test("persisted start-minimized repair is leaf-local and preserves healthy colli
         {
             name: "legacy-only value",
             patch: { start_minimized: false },
-            expected: { start_minimized: false }
+            expected: {}
         },
         {
             name: "same-value duplicate",
             patch: { startMinimized: true, start_minimized: true },
-            expected: { startMinimized: true, start_minimized: true }
+            expected: { startMinimized: true }
         },
         {
             name: "opposing healthy collision",
             patch: { startMinimized: true, start_minimized: false },
-            expected: { startMinimized: true, start_minimized: false }
+            expected: { startMinimized: true }
         },
         {
             name: "reverse opposing healthy collision",
             patch: { startMinimized: false, start_minimized: true },
-            expected: { startMinimized: false, start_minimized: true }
+            expected: { startMinimized: false }
         },
         {
             name: "malformed canonical with healthy legacy sibling",
             patch: { startMinimized: { marker: canary }, start_minimized: false },
-            expected: { start_minimized: false }
+            expected: {}
         },
         {
             name: "healthy canonical with malformed legacy sibling",
@@ -1286,7 +1195,7 @@ test("FaceTime-calling spellings are optional booleans and tombstones normalize 
     }
 });
 
-test("persisted FaceTime-calling repair is leaf-local and preserves healthy collisions", () => {
+test("persisted FaceTime-calling repair is leaf-local and drops the snake_case alias", () => {
     const canary = "PERSISTED_FACETIME_CALLING_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
     const fixtures: Array<{
@@ -1302,27 +1211,27 @@ test("persisted FaceTime-calling repair is leaf-local and preserves healthy coll
         {
             name: "legacy-only value",
             patch: { facetime_calling: false },
-            expected: { facetime_calling: false }
+            expected: {}
         },
         {
             name: "same-value duplicate",
             patch: { facetimeCalling: true, facetime_calling: true },
-            expected: { facetimeCalling: true, facetime_calling: true }
+            expected: { facetimeCalling: true }
         },
         {
             name: "opposing healthy collision",
             patch: { facetimeCalling: true, facetime_calling: false },
-            expected: { facetimeCalling: true, facetime_calling: false }
+            expected: { facetimeCalling: true }
         },
         {
             name: "reverse opposing healthy collision",
             patch: { facetimeCalling: false, facetime_calling: true },
-            expected: { facetimeCalling: false, facetime_calling: true }
+            expected: { facetimeCalling: false }
         },
         {
             name: "malformed canonical with healthy legacy sibling",
             patch: { facetimeCalling: { marker: canary }, facetime_calling: false },
-            expected: { facetime_calling: false }
+            expected: {}
         },
         {
             name: "healthy canonical with malformed legacy sibling",
@@ -1449,84 +1358,6 @@ test("logging snake aliases are optional booleans and tombstones normalize to ab
     }
 });
 
-test("persisted logging alias repair is leaf-local and preserves healthy collisions", () => {
-    const specs = [
-        { label: "persist logs", canonical: "persistLogs", alias: "persist_logs" },
-        {
-            label: "error-log ingestion",
-            canonical: "errorLogIngestionEnabled",
-            alias: "error_log_ingestion_enabled"
-        }
-    ] as const;
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-
-    for (const spec of specs) {
-        const canary = `PERSISTED_${spec.alias.toUpperCase()}_SCHEMA_CANARY`;
-        const fixtures: Array<{
-            name: string;
-            patch: Record<string, unknown>;
-            expectedCanonical: boolean;
-            expectedAlias?: boolean;
-        }> = [
-            {
-                name: "healthy alias-only true",
-                patch: { [spec.alias]: true },
-                expectedCanonical: false,
-                expectedAlias: true
-            },
-            {
-                name: "healthy opposing collision",
-                patch: { [spec.canonical]: true, [spec.alias]: false },
-                expectedCanonical: true,
-                expectedAlias: false
-            },
-            {
-                name: "healthy reverse collision",
-                patch: { [spec.canonical]: false, [spec.alias]: true },
-                expectedCanonical: false,
-                expectedAlias: true
-            },
-            {
-                name: "malformed alias-only value",
-                patch: { [spec.alias]: { marker: canary } },
-                expectedCanonical: false
-            },
-            {
-                name: "healthy canonical survives malformed alias",
-                patch: { [spec.canonical]: true, [spec.alias]: [canary] },
-                expectedCanonical: true
-            }
-        ];
-
-        for (const fixture of fixtures) {
-            const input = { ...base, ...fixture.patch };
-            const before = structuredClone(input);
-            const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-            const context = `${spec.label}/${fixture.name}`;
-
-            assert.deepEqual(input, before, `${context}: migration does not mutate its input`);
-            assert.equal(migrated.configSchemaVersion, 1, `${context}: schema version stays at 1`);
-            assert.equal(migrated.setupState, "complete", `${context}: setup state survives`);
-            assert.equal(migrated.socketPort, 4321, `${context}: unrelated state survives`);
-            assert.equal(migrated[spec.canonical], fixture.expectedCanonical, `${context}: canonical value`);
-            assert.equal(
-                Object.hasOwn(migrated, spec.alias),
-                fixture.expectedAlias !== undefined,
-                `${context}: alias presence`
-            );
-            if (fixture.expectedAlias !== undefined) {
-                assert.equal(migrated[spec.alias], fixture.expectedAlias, `${context}: alias value`);
-            }
-            assert.equal(JSON.stringify(migrated).includes(canary), false, `${context}: poison is discarded`);
-            assert.deepEqual(
-                migrateConfigPayload(migrated, "persisted"),
-                migrated,
-                `${context}: repair is idempotent`
-            );
-        }
-    }
-});
-
 test("auto-caffeinate alias is an optional boolean and tombstones normalize to absence", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -1585,72 +1416,6 @@ test("auto-caffeinate alias is an optional boolean and tombstones normalize to a
         /autoCaffeinate/,
         "malformed canonical runtime authority remains a boot error"
     );
-});
-
-test("persisted auto-caffeinate alias repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_AUTO_CAFFEINATE_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only true",
-            patch: { auto_caffeinate: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { autoCaffeinate: true, auto_caffeinate: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { autoCaffeinate: false, auto_caffeinate: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { auto_caffeinate: { marker: canary } },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { autoCaffeinate: true, auto_caffeinate: [canary] },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.autoCaffeinate, fixture.expectedCanonical, `${fixture.name}: canonical value`);
-        assert.equal(
-            Object.hasOwn(migrated, "auto_caffeinate"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.auto_caffeinate, fixture.expectedAlias, `${fixture.name}: alias value`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("message-backup enabled spellings share the exact boolean policy", () => {
@@ -1756,126 +1521,6 @@ test("message-backup enabled spellings share the exact boolean policy", () => {
     }
 });
 
-test("persisted message-backup enabled repair is leaf-local, immutable, and idempotent", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_ENABLED_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321
-    } as Record<string, unknown>;
-    delete base.messageBackupEnabled;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only true",
-            patch: { message_backup_enabled: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only false",
-            patch: { message_backup_enabled: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { messageBackupEnabled: true, message_backup_enabled: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy reverse-order collision",
-            patch: { message_backup_enabled: true, messageBackupEnabled: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { message_backup_enabled: canary },
-            expectedCanonical: false
-        },
-        {
-            name: "malformed alias-only number",
-            patch: { message_backup_enabled: 1 },
-            expectedCanonical: false
-        },
-        {
-            name: "malformed alias-only null",
-            patch: { message_backup_enabled: null },
-            expectedCanonical: false
-        },
-        {
-            name: "malformed alias-only array",
-            patch: { message_backup_enabled: [canary] },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: {
-                messageBackupEnabled: true,
-                message_backup_enabled: { marker: canary }
-            },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.messageBackupEnabled,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical enablement`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_enabled"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.message_backup_enabled,
-                fixture.expectedAlias,
-                `${fixture.name}: alias enablement`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        messageBackupEnabled: "true",
-        message_backup_enabled: true
-    };
-    const beforeMalformedCanonical = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /messageBackupEnabled/,
-        "a malformed canonical value remains a boot error even beside a healthy alias"
-    );
-    assert.deepEqual(
-        malformedCanonical,
-        beforeMalformedCanonical,
-        "strict canonical rejection does not mutate its input"
-    );
-});
-
 test("message-backup destination-type alias is optional, exact, and tombstones normalize to absence", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -1967,91 +1612,6 @@ test("message-backup destination-type alias is optional, exact, and tombstones n
         /messageBackupDestinationType/,
         "malformed canonical runtime destination remains a boot error"
     );
-});
-
-test("persisted message-backup destination-type repair is leaf-local, immutable, and idempotent", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_DESTINATION_TYPE_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321
-    } as Record<string, unknown>;
-    delete base.messageBackupDestinationType;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: "folder" | "smb";
-        expectedAlias?: "folder" | "smb";
-    }> = [
-        {
-            name: "healthy alias-only folder",
-            patch: { message_backup_destination_type: "folder" },
-            expectedCanonical: "folder",
-            expectedAlias: "folder"
-        },
-        {
-            name: "healthy alias-only smb",
-            patch: { message_backup_destination_type: "smb" },
-            expectedCanonical: "folder",
-            expectedAlias: "smb"
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { messageBackupDestinationType: "smb", message_backup_destination_type: "folder" },
-            expectedCanonical: "smb",
-            expectedAlias: "folder"
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { messageBackupDestinationType: "folder", message_backup_destination_type: "smb" },
-            expectedCanonical: "folder",
-            expectedAlias: "smb"
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { message_backup_destination_type: canary },
-            expectedCanonical: "folder"
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { messageBackupDestinationType: "smb", message_backup_destination_type: { marker: canary } },
-            expectedCanonical: "smb"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.messageBackupDestinationType,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical destination`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_destination_type"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.message_backup_destination_type,
-                fixture.expectedAlias,
-                `${fixture.name}: alias destination`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("message-backup folder-path spellings share an exact unbounded string policy", () => {
@@ -2159,105 +1719,6 @@ test("message-backup folder-path spellings share an exact unbounded string polic
         "a malformed canonical path remains a boot error even beside a healthy alias"
     );
     assert.deepEqual(malformedCanonical, before, "strict canonical rejection does not mutate its input");
-});
-
-test("persisted message-backup folder-path repair is leaf-local, immutable, and idempotent", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_FOLDER_PATH_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321
-    } as Record<string, unknown>;
-    delete base.messageBackupFolderPath;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy empty alias-only path",
-            patch: { message_backup_folder_path: "" },
-            expectedCanonical: "",
-            expectedAlias: ""
-        },
-        {
-            name: "healthy unusual alias-only path",
-            patch: { message_backup_folder_path: "  ../蓝色气泡/backup  " },
-            expectedCanonical: "",
-            expectedAlias: "  ../蓝色气泡/backup  "
-        },
-        {
-            name: "healthy opposing collision",
-            patch: {
-                messageBackupFolderPath: "/canonical/backup",
-                message_backup_folder_path: "~/legacy/backup"
-            },
-            expectedCanonical: "/canonical/backup",
-            expectedAlias: "~/legacy/backup"
-        },
-        {
-            name: "healthy reverse-order collision",
-            patch: {
-                message_backup_folder_path: "../legacy/reverse",
-                messageBackupFolderPath: "/canonical/reverse"
-            },
-            expectedCanonical: "/canonical/reverse",
-            expectedAlias: "../legacy/reverse"
-        },
-        {
-            name: "malformed alias-only object",
-            patch: { message_backup_folder_path: { marker: canary } },
-            expectedCanonical: ""
-        },
-        {
-            name: "malformed alias-only array",
-            patch: { message_backup_folder_path: [canary] },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: {
-                messageBackupFolderPath: "/canonical/survives",
-                message_backup_folder_path: { marker: canary }
-            },
-            expectedCanonical: "/canonical/survives"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.messageBackupFolderPath,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical path`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_folder_path"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.message_backup_folder_path,
-                fixture.expectedAlias,
-                `${fixture.name}: alias path`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("message-backup SMB URL spellings share the exact unbounded string storage policy", () => {
@@ -2395,139 +1856,6 @@ test("message-backup SMB URL spellings share the exact unbounded string storage 
     }
 });
 
-test("persisted message-backup SMB URL repair is leaf-local, immutable, and idempotent", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_SMB_URL_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321
-    } as Record<string, unknown>;
-    delete base.messageBackupSmbUrl;
-    const longUrl = "smb://legacy.example/" + "archive/".repeat(1024) + "終";
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy empty alias-only URL",
-            patch: { message_backup_smb_url: "" },
-            expectedCanonical: "",
-            expectedAlias: ""
-        },
-        {
-            name: "healthy unusual alias-only URL",
-            patch: { message_backup_smb_url: " \tSMB://旧主机/共享\n " },
-            expectedCanonical: "",
-            expectedAlias: " \tSMB://旧主机/共享\n "
-        },
-        {
-            name: "healthy credential-bearing alias remains a string",
-            patch: { message_backup_smb_url: "smb://legacy-user:legacy-password@nas/share?old=1#fragment" },
-            expectedCanonical: "",
-            expectedAlias: "smb://legacy-user:legacy-password@nas/share?old=1#fragment"
-        },
-        {
-            name: "healthy long alias-only URL",
-            patch: { message_backup_smb_url: longUrl },
-            expectedCanonical: "",
-            expectedAlias: longUrl
-        },
-        {
-            name: "healthy opposing collision",
-            patch: {
-                messageBackupSmbUrl: "smb://canonical.example/share",
-                message_backup_smb_url: "//legacy.example/share"
-            },
-            expectedCanonical: "smb://canonical.example/share",
-            expectedAlias: "//legacy.example/share"
-        },
-        {
-            name: "healthy reverse-order collision",
-            patch: {
-                message_backup_smb_url: "https://legacy.example/not-smb",
-                messageBackupSmbUrl: "smb://[canonical-malformed"
-            },
-            expectedCanonical: "smb://[canonical-malformed",
-            expectedAlias: "https://legacy.example/not-smb"
-        },
-        {
-            name: "malformed alias-only null",
-            patch: { message_backup_smb_url: null },
-            expectedCanonical: ""
-        },
-        {
-            name: "malformed alias-only number",
-            patch: { message_backup_smb_url: 42 },
-            expectedCanonical: ""
-        },
-        {
-            name: "malformed alias-only boolean",
-            patch: { message_backup_smb_url: true },
-            expectedCanonical: ""
-        },
-        {
-            name: "malformed alias-only array",
-            patch: { message_backup_smb_url: [canary] },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: {
-                messageBackupSmbUrl: "smb://canonical.example/survives",
-                message_backup_smb_url: { marker: canary }
-            },
-            expectedCanonical: "smb://canonical.example/survives"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, fixture.name + ": migration does not mutate its input");
-        assert.equal(migrated.configSchemaVersion, 1, fixture.name + ": schema version stays at 1");
-        assert.equal(migrated.setupState, "complete", fixture.name + ": setup state survives");
-        assert.equal(migrated.socketPort, 4321, fixture.name + ": unrelated state survives");
-        assert.equal(migrated.messageBackupSmbUrl, fixture.expectedCanonical, fixture.name + ": canonical URL");
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_smb_url"),
-            fixture.expectedAlias !== undefined,
-            fixture.name + ": alias presence"
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.message_backup_smb_url, fixture.expectedAlias, fixture.name + ": alias URL");
-        }
-        if (fixture.expectedAlias === undefined) {
-            assert.equal(JSON.stringify(migrated).includes(canary), false, fixture.name + ": poison is discarded");
-        }
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            fixture.name + ": repair is idempotent"
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        messageBackupSmbUrl: { marker: canary },
-        message_backup_smb_url: "smb://healthy-legacy.example/share"
-    };
-    const beforeMalformedCanonical = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /messageBackupSmbUrl/,
-        "a malformed canonical URL remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(
-        malformedCanonical,
-        beforeMalformedCanonical,
-        "strict canonical rejection does not mutate its input"
-    );
-});
-
 test("message-backup SMB username alias is optional, string-typed, and tombstones normalize to absence", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -2596,89 +1924,6 @@ test("message-backup SMB username alias is optional, string-typed, and tombstone
     );
 });
 
-test("persisted message-backup SMB username repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_SMB_USERNAME_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy alias-only username",
-            patch: { message_backup_smb_username: "  legacy user  " },
-            expectedCanonical: "",
-            expectedAlias: "  legacy user  "
-        },
-        {
-            name: "healthy opposing collision",
-            patch: {
-                messageBackupSmbUsername: "canonical-user",
-                message_backup_smb_username: "legacy-user"
-            },
-            expectedCanonical: "canonical-user",
-            expectedAlias: "legacy-user"
-        },
-        {
-            name: "healthy reverse collision",
-            patch: {
-                messageBackupSmbUsername: "other-canonical-user",
-                message_backup_smb_username: "other-legacy-user"
-            },
-            expectedCanonical: "other-canonical-user",
-            expectedAlias: "other-legacy-user"
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { message_backup_smb_username: { marker: canary } },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: {
-                messageBackupSmbUsername: "canonical-user",
-                message_backup_smb_username: { marker: canary }
-            },
-            expectedCanonical: "canonical-user"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.messageBackupSmbUsername,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical username`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_smb_username"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.message_backup_smb_username,
-                fixture.expectedAlias,
-                `${fixture.name}: alias username`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-});
-
 test("message-backup interval alias is optional, strict, and tombstones normalize to absence", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -2745,80 +1990,6 @@ test("message-backup interval alias is optional, strict, and tombstones normaliz
         /messageBackupInterval/,
         "malformed canonical runtime cadence remains a boot error"
     );
-});
-
-test("persisted message-backup interval repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_INTERVAL_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: "hourly" | "daily" | "weekly";
-        expectedAlias?: "hourly" | "daily" | "weekly";
-    }> = [
-        {
-            name: "healthy alias-only hourly",
-            patch: { message_backup_interval: "hourly" },
-            expectedCanonical: "daily",
-            expectedAlias: "hourly"
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { messageBackupInterval: "weekly", message_backup_interval: "hourly" },
-            expectedCanonical: "weekly",
-            expectedAlias: "hourly"
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { messageBackupInterval: "hourly", message_backup_interval: "weekly" },
-            expectedCanonical: "hourly",
-            expectedAlias: "weekly"
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { message_backup_interval: canary },
-            expectedCanonical: "daily"
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { messageBackupInterval: "weekly", message_backup_interval: { marker: canary } },
-            expectedCanonical: "weekly"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.messageBackupInterval,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical cadence`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_interval"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.message_backup_interval,
-                fixture.expectedAlias,
-                `${fixture.name}: alias cadence`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("message-backup retain-snapshots spellings share the exact positive-integer policy", () => {
@@ -2910,83 +2081,6 @@ test("message-backup retain-snapshots spellings share the exact positive-integer
     );
 });
 
-test("persisted message-backup retention repair is leaf-local, immutable, and idempotent", () => {
-    const canary = "PERSISTED_MESSAGE_BACKUP_RETENTION_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: number;
-        expectedAlias?: number;
-    }> = [
-        {
-            name: "healthy alias-only retention",
-            patch: { message_backup_retain_snapshots: 12 },
-            expectedCanonical: 7,
-            expectedAlias: 12
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { messageBackupRetainSnapshots: 9, message_backup_retain_snapshots: 3 },
-            expectedCanonical: 9,
-            expectedAlias: 3
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { messageBackupRetainSnapshots: 2, message_backup_retain_snapshots: 8 },
-            expectedCanonical: 2,
-            expectedAlias: 8
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { message_backup_retain_snapshots: { marker: canary } },
-            expectedCanonical: 7
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: {
-                messageBackupRetainSnapshots: 11,
-                message_backup_retain_snapshots: { marker: canary }
-            },
-            expectedCanonical: 11
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.messageBackupRetainSnapshots,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical retention`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "message_backup_retain_snapshots"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.message_backup_retain_snapshots,
-                fixture.expectedAlias,
-                `${fixture.name}: alias retention`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-});
-
 test("ACME email alias is optional, open-string typed, and tombstones normalize to absence", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the ACME email alias does not bump the payload version");
     const absent = parseConfig({}) as Record<string, unknown>;
@@ -3043,72 +2137,6 @@ test("ACME email alias is optional, open-string typed, and tombstones normalize 
     );
 });
 
-test("persisted ACME email repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_ACME_EMAIL_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy alias-only email",
-            patch: { acme_email: "  legacy@example.com  " },
-            expectedCanonical: "",
-            expectedAlias: "  legacy@example.com  "
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { acmeEmail: "canonical@example.com", acme_email: "legacy@example.com" },
-            expectedCanonical: "canonical@example.com",
-            expectedAlias: "legacy@example.com"
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { acmeEmail: "other-canonical", acme_email: "other-legacy" },
-            expectedCanonical: "other-canonical",
-            expectedAlias: "other-legacy"
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { acme_email: { marker: canary } },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { acmeEmail: "canonical@example.com", acme_email: { marker: canary } },
-            expectedCanonical: "canonical@example.com"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.acmeEmail, fixture.expectedCanonical, `${fixture.name}: canonical email`);
-        assert.equal(
-            Object.hasOwn(migrated, "acme_email"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.acme_email, fixture.expectedAlias, `${fixture.name}: alias email`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-});
-
 test("ACME staging alias is optional, boolean-typed, and tombstones normalize to absence", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the ACME staging alias does not bump the payload version");
     const absent = parseConfig({}) as Record<string, unknown>;
@@ -3153,78 +2181,6 @@ test("ACME staging alias is optional, boolean-typed, and tombstones normalize to
         /acmeStaging/,
         "malformed canonical directory selection remains a boot error"
     );
-});
-
-test("persisted ACME staging repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_ACME_STAGING_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only true",
-            patch: { acme_staging: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only false",
-            patch: { acme_staging: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { acmeStaging: true, acme_staging: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { acmeStaging: false, acme_staging: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { acme_staging: { marker: canary } },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { acmeStaging: true, acme_staging: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.acmeStaging, fixture.expectedCanonical, `${fixture.name}: canonical selection`);
-        assert.equal(
-            Object.hasOwn(migrated, "acme_staging"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.acme_staging, fixture.expectedAlias, `${fixture.name}: alias selection`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("Cloudflare DDNS enabled alias is optional, boolean-typed, and tombstones normalize to absence", () => {
@@ -3281,78 +2237,6 @@ test("Cloudflare DDNS enabled alias is optional, boolean-typed, and tombstones n
         /cloudflareDdnsEnabled/,
         "malformed canonical enablement remains a boot error"
     );
-});
-
-test("persisted Cloudflare DDNS enabled repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_CLOUDFLARE_DDNS_ENABLED_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only true",
-            patch: { cloudflare_ddns_enabled: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only false",
-            patch: { cloudflare_ddns_enabled: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { cloudflareDdnsEnabled: true, cloudflare_ddns_enabled: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { cloudflareDdnsEnabled: false, cloudflare_ddns_enabled: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { cloudflare_ddns_enabled: { marker: canary } },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { cloudflareDdnsEnabled: true, cloudflare_ddns_enabled: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.cloudflareDdnsEnabled, fixture.expectedCanonical, `${fixture.name}: canonical state`);
-        assert.equal(
-            Object.hasOwn(migrated, "cloudflare_ddns_enabled"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.cloudflare_ddns_enabled, fixture.expectedAlias, `${fixture.name}: alias state`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("Cloudflare DDNS record alias is optional, open-string typed, and tombstones normalize to absence", () => {
@@ -3413,93 +2297,6 @@ test("Cloudflare DDNS record alias is optional, open-string typed, and tombstone
         /cloudflareDdnsRecord/,
         "malformed canonical record remains a boot error"
     );
-});
-
-test("persisted Cloudflare DDNS record repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_CLOUDFLARE_DDNS_RECORD_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy alias-only empty record",
-            patch: { cloudflare_ddns_record: "" },
-            expectedCanonical: "",
-            expectedAlias: ""
-        },
-        {
-            name: "healthy alias-only whitespace record",
-            patch: { cloudflare_ddns_record: "   " },
-            expectedCanonical: "",
-            expectedAlias: "   "
-        },
-        {
-            name: "healthy alias-only mixed-case trailing-dot record",
-            patch: { cloudflare_ddns_record: "MiXeD.Example.COM." },
-            expectedCanonical: "",
-            expectedAlias: "MiXeD.Example.COM."
-        },
-        {
-            name: "healthy opposing collision",
-            patch: {
-                cloudflareDdnsRecord: "canonical.example.com",
-                cloudflare_ddns_record: "legacy.example.com"
-            },
-            expectedCanonical: "canonical.example.com",
-            expectedAlias: "legacy.example.com"
-        },
-        {
-            name: "healthy reverse collision",
-            patch: {
-                cloudflareDdnsRecord: "other-canonical.example.com",
-                cloudflare_ddns_record: "Other-Legacy.Example.COM."
-            },
-            expectedCanonical: "other-canonical.example.com",
-            expectedAlias: "Other-Legacy.Example.COM."
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { cloudflare_ddns_record: { marker: canary } },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: {
-                cloudflareDdnsRecord: "canonical.example.com",
-                cloudflare_ddns_record: { marker: canary }
-            },
-            expectedCanonical: "canonical.example.com"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.cloudflareDdnsRecord, fixture.expectedCanonical, `${fixture.name}: canonical record`);
-        assert.equal(
-            Object.hasOwn(migrated, "cloudflare_ddns_record"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.cloudflare_ddns_record, fixture.expectedAlias, `${fixture.name}: alias record`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("Cloudflare DDNS zone alias is optional, open-string typed, and tombstones normalize to absence", () => {
@@ -3587,101 +2384,6 @@ test("Cloudflare DDNS zone alias is optional, open-string typed, and tombstones 
     }
 });
 
-test("persisted Cloudflare DDNS zone repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_CLOUDFLARE_DDNS_ZONE_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321
-    } as Record<string, unknown>;
-    delete base.cloudflareDdnsZone;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy alias-only empty zone",
-            patch: { cloudflare_ddns_zone: "" },
-            expectedCanonical: "",
-            expectedAlias: ""
-        },
-        {
-            name: "healthy alias-only exact zone",
-            patch: { cloudflare_ddns_zone: "  MiXeD.Example.COM.  " },
-            expectedCanonical: "",
-            expectedAlias: "  MiXeD.Example.COM.  "
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: {
-                cloudflareDdnsZone: "canonical.example.com",
-                cloudflare_ddns_zone: "legacy.example.com"
-            },
-            expectedCanonical: "canonical.example.com",
-            expectedAlias: "legacy.example.com"
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: {
-                cloudflare_ddns_zone: "other-legacy.example.com",
-                cloudflareDdnsZone: "other-canonical.example.com"
-            },
-            expectedCanonical: "other-canonical.example.com",
-            expectedAlias: "other-legacy.example.com"
-        },
-        {
-            name: "malformed alias-only null",
-            patch: { cloudflare_ddns_zone: null },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: {
-                cloudflareDdnsZone: "canonical.example.com",
-                cloudflare_ddns_zone: { marker: canary }
-            },
-            expectedCanonical: "canonical.example.com"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.cloudflareDdnsZone, fixture.expectedCanonical, `${fixture.name}: canonical zone`);
-        assert.equal(
-            Object.hasOwn(migrated, "cloudflare_ddns_zone"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.cloudflare_ddns_zone, fixture.expectedAlias, `${fixture.name}: exact alias zone`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: malformed leaf is discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: repair is idempotent`);
-    }
-
-    const malformedCanonical = {
-        ...base,
-        cloudflareDdnsZone: { marker: canary },
-        cloudflare_ddns_zone: "legacy.example.com"
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /cloudflareDdnsZone/,
-        "malformed canonical zone remains a boot error"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves the caller input unchanged");
-});
-
 test("Cloudflare DDNS proxied alias is optional, boolean-typed, and tombstones normalize to absence", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -3736,78 +2438,6 @@ test("Cloudflare DDNS proxied alias is optional, boolean-typed, and tombstones n
         /cloudflareDdnsProxied/,
         "malformed canonical proxy mode remains a boot error"
     );
-});
-
-test("persisted Cloudflare DDNS proxied repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_CLOUDFLARE_DDNS_PROXIED_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only true",
-            patch: { cloudflare_ddns_proxied: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only false",
-            patch: { cloudflare_ddns_proxied: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { cloudflareDdnsProxied: true, cloudflare_ddns_proxied: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { cloudflareDdnsProxied: false, cloudflare_ddns_proxied: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { cloudflare_ddns_proxied: { marker: canary } },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { cloudflareDdnsProxied: true, cloudflare_ddns_proxied: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.cloudflareDdnsProxied, fixture.expectedCanonical, `${fixture.name}: canonical mode`);
-        assert.equal(
-            Object.hasOwn(migrated, "cloudflare_ddns_proxied"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.cloudflare_ddns_proxied, fixture.expectedAlias, `${fixture.name}: alias mode`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
 });
 
 test("Cloudflare DDNS interval alias is optional, bounded, and tombstones normalize to absence", () => {
@@ -3902,88 +2532,6 @@ test("Cloudflare DDNS interval alias is optional, bounded, and tombstones normal
     );
 });
 
-test("persisted Cloudflare DDNS interval repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_CLOUDFLARE_DDNS_INTERVAL_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: number;
-        expectedAlias?: number;
-    }> = [
-        {
-            name: "healthy alias-only minimum",
-            patch: { cloudflare_ddns_interval_seconds: CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS },
-            expectedCanonical: CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS,
-            expectedAlias: CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { cloudflareDdnsIntervalSeconds: 600, cloudflare_ddns_interval_seconds: 60 },
-            expectedCanonical: 600,
-            expectedAlias: 60
-        },
-        {
-            name: "healthy reverse collision",
-            patch: {
-                cloudflareDdnsIntervalSeconds: CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS,
-                cloudflare_ddns_interval_seconds: CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS
-            },
-            expectedCanonical: CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS,
-            expectedAlias: CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS
-        },
-        {
-            name: "malformed alias-only object",
-            patch: { cloudflare_ddns_interval_seconds: { marker: canary } },
-            expectedCanonical: CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS
-        },
-        {
-            name: "malformed alias-only historical low value",
-            patch: { cloudflare_ddns_interval_seconds: CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS - 1 },
-            expectedCanonical: CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { cloudflareDdnsIntervalSeconds: 600, cloudflare_ddns_interval_seconds: 60.5 },
-            expectedCanonical: 600
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.cloudflareDdnsIntervalSeconds,
-            fixture.expectedCanonical,
-            `${fixture.name}: canonical cadence`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "cloudflare_ddns_interval_seconds"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.cloudflare_ddns_interval_seconds,
-                fixture.expectedAlias,
-                `${fixture.name}: alias cadence`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-});
-
 test("RCS discovery cadence spellings share the strict unbounded positive-integer policy", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -4064,127 +2612,6 @@ test("RCS discovery cadence spellings share the strict unbounded positive-intege
             );
         }
     }
-});
-
-test("persisted RCS discovery alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_RCS_DISCOVERY_MINUTES_SCHEMA_CANARY";
-    const veryLargeMinutes = Number.MAX_SAFE_INTEGER;
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321
-    } as Record<string, unknown>;
-    delete base.rcsDiscoveryMinutes;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: number;
-        expectedAlias?: number;
-    }> = [
-        {
-            name: "healthy alias-only minimum",
-            patch: { rcs_discovery_minutes: 1 },
-            expectedCanonical: 5,
-            expectedAlias: 1
-        },
-        {
-            name: "healthy alias-only very large integer",
-            patch: { rcs_discovery_minutes: veryLargeMinutes },
-            expectedCanonical: 5,
-            expectedAlias: veryLargeMinutes
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { rcsDiscoveryMinutes: 7, rcs_discovery_minutes: 1 },
-            expectedCanonical: 7,
-            expectedAlias: 1
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { rcs_discovery_minutes: veryLargeMinutes, rcsDiscoveryMinutes: 9 },
-            expectedCanonical: 9,
-            expectedAlias: veryLargeMinutes
-        },
-        {
-            name: "malformed alias-only zero",
-            patch: { rcs_discovery_minutes: 0 },
-            expectedCanonical: 5
-        },
-        {
-            name: "malformed alias-only negative",
-            patch: { rcs_discovery_minutes: -1 },
-            expectedCanonical: 5
-        },
-        {
-            name: "malformed alias-only fraction",
-            patch: { rcs_discovery_minutes: 1.5 },
-            expectedCanonical: 5
-        },
-        {
-            name: "malformed alias-only numeric string",
-            patch: { rcs_discovery_minutes: "5" },
-            expectedCanonical: 5
-        },
-        {
-            name: "malformed alias-only NaN",
-            patch: { rcs_discovery_minutes: Number.NaN },
-            expectedCanonical: 5
-        },
-        {
-            name: "malformed alias-only infinity",
-            patch: { rcs_discovery_minutes: Number.POSITIVE_INFINITY },
-            expectedCanonical: 5
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { rcsDiscoveryMinutes: 11, rcs_discovery_minutes: { marker: canary } },
-            expectedCanonical: 11
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(
-            migrated.rcsReconcileEnabled,
-            DEFAULT_CONFIG.rcsReconcileEnabled,
-            `${fixture.name}: repair keeps the configured reconciliation value`
-        );
-        assert.equal(migrated.rcsDiscoveryMinutes, fixture.expectedCanonical, `${fixture.name}: canonical cadence`);
-        assert.equal(
-            Object.hasOwn(migrated, "rcs_discovery_minutes"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.rcs_discovery_minutes, fixture.expectedAlias, `${fixture.name}: alias cadence`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        rcsDiscoveryMinutes: 0,
-        rcs_discovery_minutes: 1
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /rcsDiscoveryMinutes/,
-        "a malformed canonical cadence remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
 });
 
 test("Messages Private API spellings share the strict boolean policy", () => {
@@ -4276,107 +2703,6 @@ test("Messages Private API spellings share the strict boolean policy", () => {
     }
 });
 
-test("persisted Messages Private API alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_ENABLE_PRIVATE_API_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.enablePrivateApi;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only enabled",
-            patch: { enable_private_api: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only disabled",
-            patch: { enable_private_api: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { enablePrivateApi: true, enable_private_api: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { enable_private_api: true, enablePrivateApi: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { enable_private_api: "true" },
-            expectedCanonical: false
-        },
-        {
-            name: "malformed alias-only number",
-            patch: { enable_private_api: 1 },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { enablePrivateApi: true, enable_private_api: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.enablePrivateApi, fixture.expectedCanonical, `${fixture.name}: canonical helper gate`);
-        assert.equal(
-            Object.hasOwn(migrated, "enable_private_api"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.enable_private_api,
-                fixture.expectedAlias,
-                `${fixture.name}: exact historical alias`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        enablePrivateApi: "true",
-        enable_private_api: true
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /enablePrivateApi/,
-        "a malformed canonical helper gate remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
-});
-
 test("FaceTime Private API spellings share the strict boolean policy", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -4466,107 +2792,6 @@ test("FaceTime Private API spellings share the strict boolean policy", () => {
     }
 });
 
-test("persisted FaceTime Private API alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_ENABLE_FT_PRIVATE_API_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.enableFtPrivateApi;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only enabled",
-            patch: { enable_ft_private_api: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only disabled",
-            patch: { enable_ft_private_api: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { enableFtPrivateApi: true, enable_ft_private_api: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { enable_ft_private_api: true, enableFtPrivateApi: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { enable_ft_private_api: "true" },
-            expectedCanonical: false
-        },
-        {
-            name: "malformed alias-only number",
-            patch: { enable_ft_private_api: 1 },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { enableFtPrivateApi: true, enable_ft_private_api: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.enableFtPrivateApi, fixture.expectedCanonical, `${fixture.name}: canonical helper gate`);
-        assert.equal(
-            Object.hasOwn(migrated, "enable_ft_private_api"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(
-                migrated.enable_ft_private_api,
-                fixture.expectedAlias,
-                `${fixture.name}: exact historical alias`
-            );
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        enableFtPrivateApi: "true",
-        enable_ft_private_api: true
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /enableFtPrivateApi/,
-        "a malformed canonical helper gate remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
-});
-
 test("tunnel-provider spellings preserve distinct exact current and legacy policies", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the tunnel alias does not bump the payload version");
     const absent = parseConfig({}) as Record<string, unknown>;
@@ -4649,94 +2874,6 @@ test("tunnel-provider spellings preserve distinct exact current and legacy polic
     }
 });
 
-test("persisted tunnel-provider alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_TUNNEL_PROVIDER_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.tunnelProvider;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: "zrok" | "lan" | "none";
-        expectedAlias?: "cloudflare" | "zrok" | "lan" | "none";
-    }> = [
-        ...(["cloudflare", "zrok", "lan", "none"] as const).map(value => ({
-            name: `healthy alias-only ${value}`,
-            patch: { tunnel_provider: value },
-            expectedCanonical: "none" as const,
-            expectedAlias: value
-        })),
-        {
-            name: "healthy canonical-first collision",
-            patch: { tunnelProvider: "zrok", tunnel_provider: "cloudflare" },
-            expectedCanonical: "zrok",
-            expectedAlias: "cloudflare"
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { tunnel_provider: "lan", tunnelProvider: "none" },
-            expectedCanonical: "none",
-            expectedAlias: "lan"
-        },
-        {
-            name: "retired canonical cloudflare is coerced only on the canonical leaf",
-            patch: { tunnelProvider: "cloudflare", tunnel_provider: "zrok" },
-            expectedCanonical: "none",
-            expectedAlias: "zrok"
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { tunnel_provider: "ngrok" },
-            expectedCanonical: "none"
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { tunnelProvider: "lan", tunnel_provider: { marker: canary } },
-            expectedCanonical: "lan"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.tunnelProvider, fixture.expectedCanonical, `${fixture.name}: canonical provider`);
-        assert.equal(
-            Object.hasOwn(migrated, "tunnel_provider"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.tunnel_provider, fixture.expectedAlias, `${fixture.name}: exact alias`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: idempotent`);
-    }
-
-    const malformedCanonical = {
-        ...base,
-        tunnelProvider: "wireguard",
-        tunnel_provider: "zrok"
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /tunnelProvider/,
-        "a malformed canonical provider remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
-});
-
 test("TLS enablement spellings share the strict boolean policy without granting alias authority", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the TLS alias does not bump the payload version");
     const absent = parseConfig({}) as Record<string, unknown>;
@@ -4804,94 +2941,6 @@ test("TLS enablement spellings share the strict boolean policy without granting 
             );
         }
     }
-});
-
-test("persisted TLS enablement alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_TLS_ENABLED_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.tlsEnabled;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only enabled",
-            patch: { tls_enabled: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only disabled",
-            patch: { tls_enabled: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { tlsEnabled: true, tls_enabled: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { tls_enabled: true, tlsEnabled: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { tls_enabled: "true" },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { tlsEnabled: true, tls_enabled: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.tlsEnabled, fixture.expectedCanonical, `${fixture.name}: canonical gate`);
-        assert.equal(
-            Object.hasOwn(migrated, "tls_enabled"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.tls_enabled, fixture.expectedAlias, `${fixture.name}: exact alias`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: idempotent`);
-    }
-
-    const malformedCanonical = {
-        ...base,
-        tlsEnabled: "true",
-        tls_enabled: true
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /tlsEnabled/,
-        "a malformed canonical listener gate remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
 });
 
 test("TLS port spellings share the exact listener-port policy without granting alias authority", () => {
@@ -4970,133 +3019,6 @@ test("TLS port spellings share the exact listener-port policy without granting a
     }
 });
 
-test("persisted TLS-port alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_TLS_PORT_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.tlsPort;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: number;
-        expectedAlias?: number;
-    }> = [
-        {
-            name: "healthy alias-only lower boundary",
-            patch: { tls_port: 1 },
-            expectedCanonical: 1235,
-            expectedAlias: 1
-        },
-        {
-            name: "healthy alias-only ordinary port",
-            patch: { tls_port: 8443 },
-            expectedCanonical: 1235,
-            expectedAlias: 8443
-        },
-        {
-            name: "healthy alias-only upper boundary",
-            patch: { tls_port: 65_535 },
-            expectedCanonical: 1235,
-            expectedAlias: 65_535
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { tlsPort: 8443, tls_port: 9443 },
-            expectedCanonical: 8443,
-            expectedAlias: 9443
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { tls_port: 9443, tlsPort: 8443 },
-            expectedCanonical: 8443,
-            expectedAlias: 9443
-        },
-        {
-            name: "persisted alias tombstone",
-            patch: { tls_port: undefined },
-            expectedCanonical: 1235
-        },
-        {
-            name: "malformed alias-only numeric string",
-            patch: { tls_port: "8443" },
-            expectedCanonical: 1235
-        },
-        {
-            name: "malformed alias-only upper overflow",
-            patch: { tls_port: 65_536 },
-            expectedCanonical: 1235
-        },
-        {
-            name: "malformed alias-only NaN",
-            patch: { tls_port: Number.NaN },
-            expectedCanonical: 1235
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { tlsPort: 8443, tls_port: { marker: canary } },
-            expectedCanonical: 8443
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const rawBytesBefore = JSON.stringify(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(JSON.stringify(input), rawBytesBefore, `${fixture.name}: caller JSON bytes remain stable`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated listener state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.tlsPort, fixture.expectedCanonical, `${fixture.name}: canonical TLS port`);
-        assert.equal(
-            Object.hasOwn(migrated, "tls_port"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.tls_port, fixture.expectedAlias, `${fixture.name}: alias stays byte-exact`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: idempotent`);
-    }
-
-    for (const fixture of [
-        { name: "numeric string", value: "8443" },
-        { name: "zero", value: 0 },
-        { name: "positive infinity", value: Number.POSITIVE_INFINITY }
-    ] as const) {
-        const malformedCanonical = {
-            ...base,
-            tlsPort: fixture.value,
-            tls_port: 8443
-        };
-        const malformedCanonicalBefore = structuredClone(malformedCanonical);
-        const malformedCanonicalBytes = JSON.stringify(malformedCanonical);
-        assert.throws(
-            () => migrateConfigPayload(malformedCanonical, "persisted"),
-            /tlsPort/,
-            `${fixture.name}: malformed canonical port remains a boot error beside a healthy alias`
-        );
-        assert.deepEqual(
-            malformedCanonical,
-            malformedCanonicalBefore,
-            `${fixture.name}: canonical failure leaves caller input unchanged`
-        );
-        assert.equal(
-            JSON.stringify(malformedCanonical),
-            malformedCanonicalBytes,
-            `${fixture.name}: rejected caller JSON bytes remain stable`
-        );
-    }
-});
-
 test("TLS mode spellings share the exact certificate-source policy without granting alias authority", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the TLS-mode alias does not bump the payload version");
     const absent = parseConfig({}) as Record<string, unknown>;
@@ -5171,120 +3093,6 @@ test("TLS mode spellings share the exact certificate-source policy without grant
                 `${key} ${fixture.name}: malformed fresh value is rejected rather than repaired`
             );
         }
-    }
-});
-
-test("persisted TLS-mode alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_TLS_MODE_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.tlsMode;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: "self-signed" | "letsencrypt" | "custom";
-        expectedAlias?: "self-signed" | "letsencrypt" | "custom";
-    }> = [
-        {
-            name: "healthy alias-only default label",
-            patch: { tls_mode: "self-signed" },
-            expectedCanonical: "self-signed",
-            expectedAlias: "self-signed"
-        },
-        {
-            name: "healthy alias-only ACME label",
-            patch: { tls_mode: "letsencrypt" },
-            expectedCanonical: "self-signed",
-            expectedAlias: "letsencrypt"
-        },
-        {
-            name: "healthy alias-only custom label",
-            patch: { tls_mode: "custom" },
-            expectedCanonical: "self-signed",
-            expectedAlias: "custom"
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { tlsMode: "custom", tls_mode: "letsencrypt" },
-            expectedCanonical: "custom",
-            expectedAlias: "letsencrypt"
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { tls_mode: "letsencrypt", tlsMode: "custom" },
-            expectedCanonical: "custom",
-            expectedAlias: "letsencrypt"
-        },
-        {
-            name: "persisted alias tombstone",
-            patch: { tls_mode: undefined },
-            expectedCanonical: "self-signed"
-        },
-        {
-            name: "malformed alias-only case variant",
-            patch: { tls_mode: "Self-signed" },
-            expectedCanonical: "self-signed"
-        },
-        {
-            name: "malformed alias-only nearby spelling",
-            patch: { tls_mode: "lets-encrypt" },
-            expectedCanonical: "self-signed"
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { tlsMode: "custom", tls_mode: { marker: canary } },
-            expectedCanonical: "custom"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated listener state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.tlsMode, fixture.expectedCanonical, `${fixture.name}: canonical TLS mode`);
-        assert.equal(
-            Object.hasOwn(migrated, "tls_mode"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.tls_mode, fixture.expectedAlias, `${fixture.name}: alias stays exact`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: idempotent`);
-    }
-
-    for (const fixture of [
-        { name: "case variant", value: "Self-signed" },
-        { name: "nearby spelling", value: "lets-encrypt" },
-        { name: "object", value: { mode: "custom" } }
-    ] as const) {
-        const malformedCanonical = {
-            ...base,
-            tlsMode: fixture.value,
-            tls_mode: "custom"
-        };
-        const malformedCanonicalBefore = structuredClone(malformedCanonical);
-        assert.throws(
-            () => migrateConfigPayload(malformedCanonical, "persisted"),
-            /tlsMode/,
-            `${fixture.name}: malformed canonical mode remains a boot error beside a healthy alias`
-        );
-        assert.deepEqual(
-            malformedCanonical,
-            malformedCanonicalBefore,
-            `${fixture.name}: canonical failure leaves caller input unchanged`
-        );
     }
 });
 
@@ -5416,169 +3224,6 @@ test("TLS certificate/key path spellings share an exact open-string policy witho
     }
 });
 
-test("persisted TLS certificate/key path alias repair is clone-first, independent, and idempotent", () => {
-    const certCanary = "PERSISTED_TLS_CERT_PATH_SCHEMA_CANARY";
-    const keyCanary = "PERSISTED_TLS_KEY_PATH_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.tlsCertPath;
-    delete base.tlsKeyPath;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCertCanonical: string;
-        expectedKeyCanonical: string;
-        expectedCertAlias?: string;
-        expectedKeyAlias?: string;
-    }> = [
-        {
-            name: "healthy certificate alias alone",
-            patch: { tls_cert_path: "/legacy/cert.pem" },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: "",
-            expectedCertAlias: "/legacy/cert.pem"
-        },
-        {
-            name: "healthy key alias alone",
-            patch: { tls_key_path: "/legacy/key.pem" },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: "",
-            expectedKeyAlias: "/legacy/key.pem"
-        },
-        {
-            name: "healthy aliases remain independent and exact",
-            patch: { tls_cert_path: " /legacy/cert.pem ", tls_key_path: "relative/key.pem\n" },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: "",
-            expectedCertAlias: " /legacy/cert.pem ",
-            expectedKeyAlias: "relative/key.pem\n"
-        },
-        {
-            name: "healthy canonical and alias collisions",
-            patch: {
-                tlsCertPath: "/canonical/cert.pem",
-                tls_cert_path: "/legacy/cert.pem",
-                tlsKeyPath: "/canonical/key.pem",
-                tls_key_path: "/legacy/key.pem"
-            },
-            expectedCertCanonical: "/canonical/cert.pem",
-            expectedKeyCanonical: "/canonical/key.pem",
-            expectedCertAlias: "/legacy/cert.pem",
-            expectedKeyAlias: "/legacy/key.pem"
-        },
-        {
-            name: "persisted alias tombstones",
-            patch: { tls_cert_path: undefined, tls_key_path: undefined },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: ""
-        },
-        {
-            name: "malformed certificate alias does not remove healthy key alias",
-            patch: { tls_cert_path: { marker: certCanary }, tls_key_path: "/legacy/key.pem" },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: "",
-            expectedKeyAlias: "/legacy/key.pem"
-        },
-        {
-            name: "malformed key alias does not remove healthy certificate alias",
-            patch: { tls_cert_path: "/legacy/cert.pem", tls_key_path: { marker: keyCanary } },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: "",
-            expectedCertAlias: "/legacy/cert.pem"
-        },
-        {
-            name: "both malformed aliases are independently discarded",
-            patch: { tls_cert_path: 123, tls_key_path: { marker: keyCanary } },
-            expectedCertCanonical: "",
-            expectedKeyCanonical: ""
-        },
-        {
-            name: "healthy canonicals survive malformed aliases",
-            patch: {
-                tlsCertPath: "/canonical/cert.pem",
-                tls_cert_path: { marker: certCanary },
-                tlsKeyPath: "/canonical/key.pem",
-                tls_key_path: { marker: keyCanary }
-            },
-            expectedCertCanonical: "/canonical/cert.pem",
-            expectedKeyCanonical: "/canonical/key.pem"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const rawBytesBefore = JSON.stringify(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(JSON.stringify(input), rawBytesBefore, `${fixture.name}: caller JSON bytes remain stable`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated listener state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.tlsCertPath, fixture.expectedCertCanonical, `${fixture.name}: canonical cert path`);
-        assert.equal(migrated.tlsKeyPath, fixture.expectedKeyCanonical, `${fixture.name}: canonical key path`);
-        assert.equal(
-            Object.hasOwn(migrated, "tls_cert_path"),
-            fixture.expectedCertAlias !== undefined,
-            `${fixture.name}: certificate alias presence`
-        );
-        assert.equal(
-            Object.hasOwn(migrated, "tls_key_path"),
-            fixture.expectedKeyAlias !== undefined,
-            `${fixture.name}: key alias presence`
-        );
-        if (fixture.expectedCertAlias !== undefined) {
-            assert.equal(migrated.tls_cert_path, fixture.expectedCertAlias, `${fixture.name}: cert alias stays exact`);
-        }
-        if (fixture.expectedKeyAlias !== undefined) {
-            assert.equal(migrated.tls_key_path, fixture.expectedKeyAlias, `${fixture.name}: key alias stays exact`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(certCanary), false, `${fixture.name}: cert poison discarded`);
-        assert.equal(JSON.stringify(migrated).includes(keyCanary), false, `${fixture.name}: key poison discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: idempotent`);
-    }
-
-    for (const field of [
-        { canonical: "tlsCertPath", alias: "tls_cert_path", otherAlias: "tls_key_path" },
-        { canonical: "tlsKeyPath", alias: "tls_key_path", otherAlias: "tls_cert_path" }
-    ] as const) {
-        for (const fixture of [
-            { name: "number", value: 123 },
-            { name: "object", value: { path: "/canonical.pem" } }
-        ] as const) {
-            const malformedCanonical = {
-                ...base,
-                [field.canonical]: fixture.value,
-                [field.alias]: "/healthy/alias.pem",
-                [field.otherAlias]: "/healthy/other-alias.pem"
-            };
-            const malformedCanonicalBefore = structuredClone(malformedCanonical);
-            const malformedCanonicalBytes = JSON.stringify(malformedCanonical);
-            assert.throws(
-                () => migrateConfigPayload(malformedCanonical, "persisted"),
-                new RegExp(field.canonical),
-                `${field.canonical} ${fixture.name}: malformed canonical remains a boot error`
-            );
-            assert.deepEqual(
-                malformedCanonical,
-                malformedCanonicalBefore,
-                `${field.canonical} ${fixture.name}: failure leaves caller input unchanged`
-            );
-            assert.equal(
-                JSON.stringify(malformedCanonical),
-                malformedCanonicalBytes,
-                `${field.canonical} ${fixture.name}: rejected caller JSON bytes remain stable`
-            );
-        }
-    }
-});
-
 test("RCS reconciliation gate spellings share the strict boolean policy", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -5652,103 +3297,6 @@ test("RCS reconciliation gate spellings share the strict boolean policy", () => 
     }
 });
 
-test("persisted RCS reconciliation alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_RCS_RECONCILE_ENABLED_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        rcsDiscoveryMinutes: 17
-    } as Record<string, unknown>;
-    delete base.rcsReconcileEnabled;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only enabled",
-            patch: { rcs_reconcile_enabled: true },
-            expectedCanonical: true,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only disabled",
-            patch: { rcs_reconcile_enabled: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { rcsReconcileEnabled: true, rcs_reconcile_enabled: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { rcs_reconcile_enabled: true, rcsReconcileEnabled: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { rcs_reconcile_enabled: "true" },
-            expectedCanonical: true
-        },
-        {
-            name: "malformed alias-only number",
-            patch: { rcs_reconcile_enabled: 1 },
-            expectedCanonical: true
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { rcsReconcileEnabled: true, rcs_reconcile_enabled: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.rcsDiscoveryMinutes, 17, `${fixture.name}: discovery cadence survives`);
-        assert.equal(migrated.rcsReconcileEnabled, fixture.expectedCanonical, `${fixture.name}: canonical gate`);
-        assert.equal(
-            Object.hasOwn(migrated, "rcs_reconcile_enabled"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.rcs_reconcile_enabled, fixture.expectedAlias, `${fixture.name}: alias gate`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        rcsReconcileEnabled: "true",
-        rcs_reconcile_enabled: true
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /rcsReconcileEnabled/,
-        "a malformed canonical gate remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
-});
-
 test("Open Find My startup alias is optional, boolean-typed, and tombstones normalize to absence", () => {
     assert.equal(
         CURRENT_CONFIG_SCHEMA_VERSION,
@@ -5815,79 +3363,7 @@ test("Open Find My startup alias is optional, boolean-typed, and tombstones norm
     );
 });
 
-test("persisted Open Find My startup repair is leaf-local and preserves healthy collisions", () => {
-    const canary = "PERSISTED_OPEN_FINDMY_ON_STARTUP_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only true",
-            patch: { open_findmy_on_startup: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only false",
-            patch: { open_findmy_on_startup: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy opposing collision",
-            patch: { openFindmyOnStartup: true, open_findmy_on_startup: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy reverse collision",
-            patch: { open_findmy_on_startup: true, openFindmyOnStartup: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only value",
-            patch: { open_findmy_on_startup: { marker: canary } },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: { openFindmyOnStartup: true, open_findmy_on_startup: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        assert.equal(migrated.openFindmyOnStartup, fixture.expectedCanonical, `${fixture.name}: canonical state`);
-        assert.equal(
-            Object.hasOwn(migrated, "open_findmy_on_startup"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.open_findmy_on_startup, fixture.expectedAlias, `${fixture.name}: alias state`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-});
-
-test("persisted proxy corruption is discarded fail-closed and canonical values retire healthy aliases", () => {
+test("persisted proxy corruption is discarded fail-closed and an alias-only value moves to proxyService", () => {
     const canary = "PERSISTED_PROXY_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete", socketPort: 4321 };
     const fixtures: Array<{
@@ -5918,7 +3394,7 @@ test("persisted proxy corruption is discarded fail-closed and canonical values r
         {
             name: "valid legacy-only value",
             patch: { proxy_service: "Dynamic DNS" },
-            expected: { proxy_service: "Dynamic DNS" }
+            expected: { proxyService: "Dynamic DNS" }
         },
         {
             name: "healthy collision including explicit null",
@@ -6167,91 +3643,6 @@ test("auto-start toggle spellings share the strict boolean policy without changi
     }
 });
 
-test("persisted auto-start alias repair is clone-first, leaf-local, and preserves method migration", () => {
-    const canary = "PERSISTED_AUTO_START_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.autoStart;
-    delete base.autoStartMethod;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedMethod: "unset" | "login-item";
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only enabled",
-            patch: { auto_start: true },
-            expectedCanonical: false,
-            expectedMethod: "unset",
-            expectedAlias: true
-        },
-        {
-            name: "healthy canonical migration with alias collision",
-            patch: { autoStart: true, auto_start: false },
-            expectedCanonical: true,
-            expectedMethod: "login-item",
-            expectedAlias: false
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { auto_start: "true" },
-            expectedCanonical: false,
-            expectedMethod: "unset"
-        },
-        {
-            name: "canonical migration survives malformed alias",
-            patch: { autoStart: true, auto_start: { marker: canary } },
-            expectedCanonical: true,
-            expectedMethod: "login-item"
-        },
-        {
-            name: "explicit method survives malformed alias",
-            patch: { autoStartMethod: "login-item", auto_start: { marker: canary } },
-            expectedCanonical: false,
-            expectedMethod: "login-item"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.autoStart, fixture.expectedCanonical, `${fixture.name}: canonical toggle`);
-        assert.equal(migrated.autoStartMethod, fixture.expectedMethod, `${fixture.name}: host method`);
-        assert.equal(
-            Object.hasOwn(migrated, "auto_start"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.auto_start, fixture.expectedAlias, `${fixture.name}: exact alias`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: idempotent repair`);
-    }
-
-    const malformedCanonical = { ...base, autoStart: "true", auto_start: true };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /autoStart/,
-        "a malformed canonical toggle remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
-});
-
 test("auto-start method aliases preserve the four shipped values without gaining host authority", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the method alias does not bump the payload version");
 
@@ -6306,47 +3697,6 @@ test("auto-start method aliases preserve the four shipped values without gaining
             `canonical ${String(value)} keeps the existing fail-safe coercion`
         );
     }
-});
-
-test("persisted malformed auto_start_method repair is clone-first, leaf-local, and idempotent", () => {
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.autoStartMethod;
-    const canary = "AUTO_START_METHOD_PERSISTED_REPAIR_CANARY";
-
-    for (const value of ["unset", "login-item", "none", "launch-agent"] as const) {
-        const input = { ...base, auto_start_method: value };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-        assert.deepEqual(input, before, `${value}: migration does not mutate its input`);
-        assert.equal(migrated.auto_start_method, value, `${value}: healthy alias stays exact`);
-        assert.equal(migrated.autoStartMethod, "unset", `${value}: healthy alias stays non-authoritative`);
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${value}: migration is idempotent`);
-    }
-
-    for (const value of ["launchd", true, 1, null, ["login-item"], { marker: canary }]) {
-        const input = { ...base, auto_start_method: value };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-        assert.deepEqual(input, before, "malformed repair does not mutate its input");
-        assert.equal(Object.hasOwn(migrated, "auto_start_method"), false, "only the malformed alias is removed");
-        assert.equal(migrated.autoStartMethod, "unset", "canonical default remains host authority");
-        assert.equal(migrated.socketPort, 4321, "typed sibling survives");
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, "unknown sibling is isolated");
-        assert.equal(JSON.stringify(migrated).includes(canary), false, "malformed private data is discarded");
-        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, "repair is idempotent");
-    }
-
-    const canonicalLegacy = { ...base, autoStartMethod: "launch-agent", auto_start_method: { marker: canary } };
-    const canonicalLegacyBefore = structuredClone(canonicalLegacy);
-    const migratedCanonical = migrateConfigPayload(canonicalLegacy, "persisted") as Record<string, unknown>;
-    assert.deepEqual(canonicalLegacy, canonicalLegacyBefore, "canonical coercion leaves caller input unchanged");
-    assert.equal(migratedCanonical.autoStartMethod, "login-item", "canonical legacy method still migrates");
-    assert.equal(Object.hasOwn(migratedCanonical, "auto_start_method"), false, "malformed alias is local repair");
 });
 
 test("the FCM service account round-trips through the schema", () => {
@@ -6441,129 +3791,6 @@ test("server-address spellings share the exact open-string storage policy", () =
     }
 });
 
-test("persisted server-address alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_SERVER_ADDRESS_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.serverAddress;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: string;
-        expectedAlias?: string;
-    }> = [
-        {
-            name: "healthy alias-only empty string",
-            patch: { server_address: "" },
-            expectedCanonical: "",
-            expectedAlias: ""
-        },
-        {
-            name: "healthy alias-only whitespace",
-            patch: { server_address: "   " },
-            expectedCanonical: "",
-            expectedAlias: "   "
-        },
-        {
-            name: "healthy alias-only userinfo URL",
-            patch: { server_address: "https://user:password@legacy.example.test/private" },
-            expectedCanonical: "",
-            expectedAlias: "https://user:password@legacy.example.test/private"
-        },
-        {
-            name: "healthy alias-only FTP URL",
-            patch: { server_address: "ftp://legacy.example.test/archive" },
-            expectedCanonical: "",
-            expectedAlias: "ftp://legacy.example.test/archive"
-        },
-        {
-            name: "healthy alias-only control string",
-            patch: { server_address: "control\u0000\naddress" },
-            expectedCanonical: "",
-            expectedAlias: "control\u0000\naddress"
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: {
-                serverAddress: "https://canonical.example.test",
-                server_address: "ftp://legacy.example.test/archive"
-            },
-            expectedCanonical: "https://canonical.example.test",
-            expectedAlias: "ftp://legacy.example.test/archive"
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: {
-                server_address: "https://user:password@legacy.example.test/private",
-                serverAddress: "https://other-canonical.example.test"
-            },
-            expectedCanonical: "https://other-canonical.example.test",
-            expectedAlias: "https://user:password@legacy.example.test/private"
-        },
-        {
-            name: "malformed alias-only object",
-            patch: { server_address: { marker: canary } },
-            expectedCanonical: ""
-        },
-        {
-            name: "healthy canonical survives malformed alias",
-            patch: {
-                serverAddress: "https://canonical.example.test",
-                server_address: { marker: canary }
-            },
-            expectedCanonical: "https://canonical.example.test"
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: repair does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.serverAddress, fixture.expectedCanonical, `${fixture.name}: canonical address`);
-        assert.equal(
-            Object.hasOwn(migrated, "server_address"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.server_address, fixture.expectedAlias, `${fixture.name}: exact historical alias`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: malformed alias is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        serverAddress: { marker: canary },
-        server_address: "ftp://legacy.example.test/archive"
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /serverAddress/,
-        "malformed canonical authority remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(
-        malformedCanonical,
-        malformedCanonicalBefore,
-        "canonical failure leaves the caller's recovery payload unchanged"
-    );
-});
-
 test("FCM encryption spellings share the strict boolean policy", () => {
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the FCM encryption alias does not bump the payload version");
     const absent = parseConfig({}) as Record<string, unknown>;
@@ -6628,103 +3855,6 @@ test("FCM encryption spellings share the strict boolean policy", () => {
             );
         }
     }
-});
-
-test("persisted FCM encryption alias repair is clone-first, leaf-local, and idempotent", () => {
-    const canary = "PERSISTED_ENCRYPT_COMS_SCHEMA_CANARY";
-    const base = {
-        ...DEFAULT_CONFIG,
-        setupState: "complete" as const,
-        socketPort: 4321,
-        unrelated_passthrough: { remains: "exact" }
-    } as Record<string, unknown>;
-    delete base.encryptComs;
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expectedCanonical: boolean;
-        expectedAlias?: boolean;
-    }> = [
-        {
-            name: "healthy alias-only enabled",
-            patch: { encrypt_coms: true },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "healthy alias-only disabled",
-            patch: { encrypt_coms: false },
-            expectedCanonical: false,
-            expectedAlias: false
-        },
-        {
-            name: "healthy canonical-first collision",
-            patch: { encryptComs: true, encrypt_coms: false },
-            expectedCanonical: true,
-            expectedAlias: false
-        },
-        {
-            name: "healthy alias-first collision",
-            patch: { encrypt_coms: true, encryptComs: false },
-            expectedCanonical: false,
-            expectedAlias: true
-        },
-        {
-            name: "malformed alias-only string",
-            patch: { encrypt_coms: "true" },
-            expectedCanonical: false
-        },
-        {
-            name: "malformed alias-only number",
-            patch: { encrypt_coms: 1 },
-            expectedCanonical: false
-        },
-        {
-            name: "healthy canonical survives malformed alias object",
-            patch: { encryptComs: true, encrypt_coms: { marker: canary } },
-            expectedCanonical: true
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-        assert.equal(migrated.setupState, "complete", `${fixture.name}: setup state survives`);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated typed state survives`);
-        assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
-        assert.equal(migrated.encryptComs, fixture.expectedCanonical, `${fixture.name}: canonical gate`);
-        assert.equal(
-            Object.hasOwn(migrated, "encrypt_coms"),
-            fixture.expectedAlias !== undefined,
-            `${fixture.name}: alias presence`
-        );
-        if (fixture.expectedAlias !== undefined) {
-            assert.equal(migrated.encrypt_coms, fixture.expectedAlias, `${fixture.name}: alias gate`);
-        }
-        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: poison is discarded`);
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-
-    const malformedCanonical = {
-        ...base,
-        encryptComs: "true",
-        encrypt_coms: true
-    };
-    const malformedCanonicalBefore = structuredClone(malformedCanonical);
-    assert.throws(
-        () => migrateConfigPayload(malformedCanonical, "persisted"),
-        /encryptComs/,
-        "a malformed canonical gate remains a boot error beside a healthy alias"
-    );
-    assert.deepEqual(malformedCanonical, malformedCanonicalBefore, "canonical failure leaves caller input unchanged");
 });
 
 const productIndependentAliasFixtures: ReadonlyArray<{
@@ -6829,67 +3959,6 @@ test("ARCH-04 product-independent aliases share strict storage typing without ga
                 );
             }
         }
-    }
-});
-
-test("ARCH-04 product-independent alias repair is clone-first, leaf-local, and idempotent", () => {
-    for (const fixture of productIndependentAliasFixtures) {
-        const base = {
-            ...DEFAULT_CONFIG,
-            setupState: "complete" as const,
-            socketPort: 4321,
-            unrelated_passthrough: { remains: "exact" }
-        } as Record<string, unknown>;
-        delete base[fixture.canonicalKey];
-
-        const healthyInput = { ...base, [fixture.aliasKey]: fixture.aliasValue };
-        const healthyBefore = structuredClone(healthyInput);
-        const healthy = migrateConfigPayload(healthyInput, "persisted") as Record<string, unknown>;
-        assert.deepEqual(healthyInput, healthyBefore, `${fixture.label}: healthy load does not mutate input`);
-        assert.equal(healthy[fixture.canonicalKey], fixture.canonicalDefault, `${fixture.label}: default authority`);
-        assert.equal(healthy[fixture.aliasKey], fixture.aliasValue, `${fixture.label}: healthy alias survives exactly`);
-        assert.deepEqual(
-            migrateConfigPayload(healthy, "persisted"),
-            healthy,
-            `${fixture.label}: healthy migration is idempotent`
-        );
-
-        for (const malformed of fixture.malformedValues) {
-            const malformedInput = { ...base, [fixture.aliasKey]: malformed };
-            const malformedBefore = structuredClone(malformedInput);
-            const repaired = migrateConfigPayload(malformedInput, "persisted") as Record<string, unknown>;
-            assert.deepEqual(malformedInput, malformedBefore, `${fixture.label}: repair does not mutate input`);
-            assert.equal(repaired[fixture.canonicalKey], fixture.canonicalDefault, `${fixture.label}: default restored`);
-            assert.equal(
-                Object.hasOwn(repaired, fixture.aliasKey),
-                false,
-                `${fixture.label}: malformed persisted alias is removed locally`
-            );
-            assert.equal(repaired.socketPort, 4321, `${fixture.label}: unrelated typed state survives`);
-            assert.equal(Object.hasOwn(repaired, "unrelated_passthrough"), false, `${fixture.label}: unknown is isolated`);
-            assert.deepEqual(
-                migrateConfigPayload(repaired, "persisted"),
-                repaired,
-                `${fixture.label}: repaired payload is idempotent`
-            );
-        }
-
-        const malformedCanonical = {
-            ...base,
-            [fixture.canonicalKey]: fixture.malformedValues[0],
-            [fixture.aliasKey]: fixture.aliasValue
-        };
-        const malformedCanonicalBefore = structuredClone(malformedCanonical);
-        assert.throws(
-            () => migrateConfigPayload(malformedCanonical, "persisted"),
-            new RegExp(fixture.canonicalKey),
-            `${fixture.label}: malformed canonical authority remains fatal beside a healthy alias`
-        );
-        assert.deepEqual(
-            malformedCanonical,
-            malformedCanonicalBefore,
-            `${fixture.label}: canonical failure leaves the recovery payload unchanged`
-        );
     }
 });
 
@@ -7090,11 +4159,11 @@ test("persisted reserved-name, true, or malformed Zrok intent fails closed with 
             assert.equal(Object.hasOwn(migrated, key), false, `${fixture.name}: ${key} is erased`);
         }
         assert.equal(migrated.tunnelProvider, "none", `${fixture.name}: Zrok provider is disabled`);
-        assert.notEqual(migrated.tunnel_provider, "zrok", `${fixture.name}: provider alias cannot re-enable Zrok`);
         assert.equal(migrated.enableZrok, false, `${fixture.name}: canonical admission is disabled`);
-        assert.equal(migrated.enable_zrok, false, `${fixture.name}: legacy admission is disabled`);
         assert.equal(migrated.proxyService, null, `${fixture.name}: Zrok dashboard selection is cleared`);
-        assert.notEqual(migrated.proxy_service, "Zrok", `${fixture.name}: dashboard alias cannot restore Zrok`);
+        for (const alias of ["tunnel_provider", "enable_zrok", "proxy_service"] as const) {
+            assert.equal(Object.hasOwn(migrated, alias), false, `${fixture.name}: ${alias} is removed, not rewritten`);
+        }
         assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
         assert.deepEqual(
             migrateConfigPayload(migrated, "persisted"),
@@ -7120,11 +4189,11 @@ test("blocked retired Zrok intent preserves explicit canonical LAN and non-Zrok 
     const migrated = migrateConfigPayload(source, "persisted") as Record<string, unknown>;
 
     assert.equal(migrated.tunnelProvider, "lan", "explicit canonical LAN provider remains authoritative");
-    assert.notEqual(migrated.tunnel_provider, "zrok", "the stale Zrok provider alias is neutralized");
+    assert.equal(Object.hasOwn(migrated, "tunnel_provider"), false, "the stale Zrok provider alias is removed");
     assert.equal(migrated.proxyService, "lan-url", "explicit canonical LAN proxy selection remains authoritative");
-    assert.notEqual(migrated.proxy_service, "Zrok", "the stale Zrok proxy alias is neutralized");
+    assert.equal(Object.hasOwn(migrated, "proxy_service"), false, "the stale Zrok proxy alias is removed");
     assert.equal(migrated.enableZrok, false, "canonical Zrok admission is disabled");
-    assert.equal(migrated.enable_zrok, false, "legacy Zrok admission is disabled");
+    assert.equal(Object.hasOwn(migrated, "enable_zrok"), false, "the Zrok admission alias is removed");
     for (const key of [
         "zrokReserveTunnel",
         "zrok_reserve_tunnel",
@@ -7252,7 +4321,7 @@ test("RCS ping cadence admits exactly 1..239 and caps only persisted canonical o
     assert.deepEqual(migrateConfigPayload(repaired, "persisted"), repaired, "canonical repair is idempotent");
 });
 
-test("a persisted load drops any malformed optional field, except the two Zrok enablement spellings", () => {
+test("a persisted load drops any malformed optional field, except enableZrok", () => {
     // Optional fields are the accepted config keys that the fully defaulted config leaves unset.
     const optionalKeys = ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !Object.hasOwn(DEFAULT_CONFIG, key));
     assert.equal(optionalKeys.length, 58, "the schema's optional fields; update this count when adding one");
@@ -7261,9 +4330,9 @@ test("a persisted load drops any malformed optional field, except the two Zrok e
     const expected = migrateConfigPayload(base, "persisted");
     for (const key of optionalKeys) {
         const input = { ...base, [key]: { malformed: true } };
-        if (key === "enableZrok" || key === "enable_zrok") {
-            // Both spellings still feed composeZrok's on/off decision (enableZrok ?? enable_zrok), so a
-            // bad stored value stops the load instead of being dropped.
+        if (key === "enableZrok") {
+            // composeZrok's on/off decision reads this value, so a bad stored value stops the load instead
+            // of being dropped. A malformed enable_zrok alias is dropped like every other alias.
             assert.throws(() => migrateConfigPayload(input, "persisted"), new RegExp(key), `${key}: load fails`);
         } else {
             assert.deepEqual(
@@ -7272,5 +4341,273 @@ test("a persisted load drops any malformed optional field, except the two Zrok e
                 `${key}: only the malformed field is dropped`
             );
         }
+    }
+});
+
+// A persisted load leaves one spelling for every setting (round 7 step B). The fixtures in
+// fixtures/configSpellings.ts list every alias and the camelCase-only shape production stores.
+
+test("the alias fixtures name the contract's 50 snake_case spellings with valid sample values", () => {
+    const contractAliases = CONFIG_PATCH_KEY_FAMILIES.flatMap(family =>
+        family.alias === null ? [] : [`${family.alias}->${family.canonical}`]
+    ).sort();
+    const fixtureAliases = CONFIG_ALIAS_FIXTURES.map(fixture => `${fixture.alias}->${fixture.canonical}`).sort();
+    assert.equal(fixtureAliases.length, 50);
+    assert.deepEqual(fixtureAliases, contractAliases);
+    assert.deepEqual(
+        CONFIG_ALIAS_FIXTURES.filter(fixture => fixture.rule === "copy").map(fixture => fixture.alias),
+        ["proxy_service", "enable_zrok"],
+        "only the two aliases the runtime obeyed are ever copied"
+    );
+
+    // The rows the collapse tests start from. A copied or kept alias must be visible against them.
+    const base: Record<string, unknown> = { ...DEFAULT_CONFIG, setupState: "complete" };
+    for (const fixture of CONFIG_ALIAS_FIXTURES) {
+        const withAlias = { ...DEFAULT_CONFIG, [fixture.alias]: fixture.aliasValue };
+        const withCanonical = { ...DEFAULT_CONFIG, [fixture.canonical]: fixture.canonicalValue };
+        assert.equal(parseConfigSafe(withAlias).success, true, `${fixture.alias}: valid sample`);
+        assert.equal(parseConfigSafe(withCanonical).success, true, `${fixture.canonical}: valid sample`);
+        // Version 1 is the only valid schema version, so its two samples cannot differ.
+        if (fixture.alias === "config_schema_version") continue;
+        assert.notDeepEqual(fixture.aliasValue, base[fixture.canonical], `${fixture.alias}: differs from the row`);
+        assert.notDeepEqual(fixture.aliasValue, fixture.canonicalValue, `${fixture.alias}: differs from camelCase`);
+    }
+});
+
+test("a persisted load leaves one spelling for every setting that has a snake_case alias", () => {
+    const canary = "PERSISTED_SNAKE_CASE_ALIAS_CANARY";
+    const base: Record<string, unknown> = { ...DEFAULT_CONFIG, setupState: "complete", socketPort: 2345 };
+    for (const fixture of CONFIG_ALIAS_FIXTURES) {
+        const withoutCanonical = { ...base };
+        // A version-1 row must hold setupState, so that alias is only tested next to it.
+        if (fixture.canonical !== "setupState") delete withoutCanonical[fixture.canonical];
+        const withCanonical = { ...base, [fixture.canonical]: fixture.canonicalValue };
+        const cases: Array<{ name: string; row: Record<string, unknown>; loadsLike: Record<string, unknown> }> = [
+            {
+                name: "alias only",
+                row: { ...withoutCanonical, [fixture.alias]: fixture.aliasValue },
+                loadsLike:
+                    fixture.rule === "copy"
+                        ? { ...withoutCanonical, [fixture.canonical]: fixture.aliasValue }
+                        : withoutCanonical
+            },
+            {
+                name: "both spellings",
+                row: { ...withCanonical, [fixture.alias]: fixture.aliasValue },
+                loadsLike: withCanonical
+            },
+            {
+                name: "malformed alias only",
+                row: { ...withoutCanonical, [fixture.alias]: { marker: canary } },
+                loadsLike: withoutCanonical
+            },
+            {
+                name: "malformed alias next to the camelCase value",
+                row: { ...withCanonical, [fixture.alias]: [canary] },
+                loadsLike: withCanonical
+            }
+        ];
+
+        for (const { name, row, loadsLike } of cases) {
+            const label = `${fixture.alias} (${name})`;
+            const before = structuredClone(row);
+            const migrated = migrateConfigPayload(row, "persisted") as Record<string, unknown>;
+
+            assert.deepEqual(row, before, `${label}: the load does not change its input`);
+            assert.deepEqual(migrated, migrateConfigPayload(loadsLike, "persisted"), `${label}: one spelling is left`);
+            assert.deepEqual(Object.keys(migrated).filter(key => key.includes("_")), [], `${label}: no alias is left`);
+            assert.equal(JSON.stringify(migrated).includes(canary), false, `${label}: the malformed value is gone`);
+            assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${label}: second load`);
+        }
+    }
+});
+
+test("a production-shaped persisted row of 45 camelCase keys loads byte-identical", () => {
+    const row = productionShapedConfigRow();
+    assert.deepEqual(Object.keys(row).sort(), [...PRODUCTION_CONFIG_ROW_KEYS].sort(), "the 45 stored key names");
+    assert.equal(Object.keys(row).length, 45);
+
+    const raw = JSON.stringify(row);
+    const migrated = migrateConfigPayloadWithUnknownFields(JSON.parse(raw), "persisted");
+    assert.equal(JSON.stringify(migrated.config), raw, "the load changes no key, value or key order");
+    assert.deepEqual(migrated.quarantinedUnknownFields, {}, "nothing goes to the quarantine");
+});
+
+test("a fresh install and the default config hold no snake_case key", () => {
+    const fresh = migrateConfigPayloadWithUnknownFields(undefined, "fresh");
+    for (const config of [fresh.config, DEFAULT_CONFIG, parseConfig({})] as Array<Record<string, unknown>>) {
+        assert.deepEqual(Object.keys(config).filter(key => key.includes("_")), []);
+    }
+    assert.equal(fresh.config.setupState, "required", "a fresh install still asks for setup");
+});
+
+test("a version-0 row keeps tutorial_is_done as setup input, where the snake_case value still wins", () => {
+    const fixtures = [
+        ["snake false beats camel true", { tutorialIsDone: true, tutorial_is_done: false }, "required"],
+        ["snake true beats camel false", { tutorialIsDone: false, tutorial_is_done: true }, "complete"],
+        ["snake only", { tutorial_is_done: false }, "required"],
+        ["camel only", { tutorialIsDone: false }, "required"],
+        ["malformed snake falls back to camel", { tutorialIsDone: false, tutorial_is_done: "no" }, "required"],
+        ["no flag means an established install", {}, "complete"]
+    ] as const;
+    for (const [name, tutorial, setupState] of fixtures) {
+        const row: Record<string, unknown> = { socketPort: 2345, ...tutorial };
+        const migrated = migrateConfigPayload(row, "persisted") as Record<string, unknown>;
+        assert.equal(migrated.configSchemaVersion, 1, `${name}: the row becomes version 1`);
+        assert.equal(migrated.setupState, setupState, `${name}: setup decision`);
+        assert.equal(migrated.socketPort, 2345, `${name}: other settings survive`);
+        assert.equal(Object.hasOwn(migrated, "tutorial_is_done"), false, `${name}: snake flag removed`);
+        assert.equal(Object.hasOwn(migrated, "tutorialIsDone"), false, `${name}: camel flag removed`);
+        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${name}: second load`);
+    }
+
+    const current = migrateConfigPayload(
+        { ...DEFAULT_CONFIG, setupState: "complete", tutorial_is_done: false },
+        "persisted"
+    ) as Record<string, unknown>;
+    assert.equal(current.setupState, "complete", "in a version-1 row the flag cannot reverse setupState");
+    assert.equal(Object.hasOwn(current, "tutorial_is_done"), false, "and it is deleted");
+});
+
+test("proxy_service and enable_zrok move to their missing camelCase key, and never next to an existing one", () => {
+    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
+    const fixtures: Array<{ name: string; patch: Record<string, unknown>; expected: Record<string, unknown> }> = [
+        { name: "alias-only LAN proxy", patch: { proxy_service: "lan-url" }, expected: { proxyService: "lan-url" } },
+        { name: "alias-only null proxy", patch: { proxy_service: null }, expected: { proxyService: null } },
+        { name: "alias-only malformed proxy", patch: { proxy_service: ["lan-url"] }, expected: {} },
+        {
+            name: "camelCase proxy wins",
+            patch: { proxyService: "Synthetic Proxy Label", proxy_service: "lan-url" },
+            expected: { proxyService: "Synthetic Proxy Label" }
+        },
+        {
+            name: "camelCase null still wins",
+            patch: { proxyService: null, proxy_service: "lan-url" },
+            expected: { proxyService: null }
+        },
+        {
+            name: "a malformed camelCase proxy is removed without exposing the LAN alias",
+            patch: { proxyService: { marker: "x" }, proxy_service: "lan-url" },
+            expected: {}
+        },
+        { name: "alias-only Zrok on", patch: { enable_zrok: true }, expected: { enableZrok: true } },
+        { name: "alias-only Zrok off", patch: { enable_zrok: false }, expected: { enableZrok: false } },
+        {
+            name: "camelCase Zrok wins",
+            patch: { enableZrok: false, enable_zrok: true },
+            expected: { enableZrok: false }
+        }
+    ];
+    for (const fixture of fixtures) {
+        const migrated = migrateConfigPayload({ ...base, ...fixture.patch }, "persisted") as Record<string, unknown>;
+        for (const key of ["proxyService", "proxy_service", "enableZrok", "enable_zrok"]) {
+            assert.equal(Object.hasOwn(migrated, key), Object.hasOwn(fixture.expected, key), `${fixture.name}: ${key}`);
+            if (Object.hasOwn(fixture.expected, key)) assert.equal(migrated[key], fixture.expected[key], fixture.name);
+        }
+        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: second load`);
+    }
+
+    for (const value of ["true", 1, null, { on: true }]) {
+        const migrated = migrateConfigPayload({ ...base, enable_zrok: value }, "persisted") as Record<string, unknown>;
+        assert.equal(Object.hasOwn(migrated, "enableZrok"), false, `${String(value)}: a malformed alias is dropped`);
+        assert.equal(Object.hasOwn(migrated, "enable_zrok"), false, `${String(value)}: and does not stop the load`);
+    }
+    assert.throws(
+        () => migrateConfigPayload({ ...base, enableZrok: "true", enable_zrok: true }, "persisted"),
+        /enableZrok/,
+        "a malformed camelCase enableZrok still stops the load; the alias is no fallback"
+    );
+});
+
+test("alias-only rows: proxy and Zrok values are kept, display-only values are dropped", () => {
+    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
+    const proxy = migrateConfigPayload({ ...base, proxy_service: "lan-url" }, "persisted");
+    assert.equal(proxy.proxyService, "lan-url", "the LAN listener choice survives");
+    const zrok = migrateConfigPayload({ ...base, enable_zrok: true }, "persisted");
+    assert.equal(zrok.enableZrok, true, "the Zrok share choice survives");
+
+    const dock = migrateConfigPayload({ ...base, hide_dock_icon: true }, "persisted");
+    assert.equal(Object.hasOwn(dock, "hideDockIcon"), false, "the Dock icon setting stays unset, as the shell saw it");
+    assert.equal(Object.hasOwn(dock, "hide_dock_icon"), false);
+    const reconcile = migrateConfigPayload({ ...base, rcs_reconcile_enabled: false }, "persisted");
+    assert.equal(reconcile.rcsReconcileEnabled, true, "the reconciler keeps its default, as it already ran");
+    assert.equal(Object.hasOwn(reconcile, "rcs_reconcile_enabled"), false);
+});
+
+test("the two secret aliases are deleted and never reach the camelCase value", () => {
+    const fixtures = [
+        ["cloudflare_ddns_api_token", "cloudflareDdnsApiToken", "SYNTHETIC_ALIAS_DDNS_TOKEN_CANARY"],
+        ["message_backup_smb_password", "messageBackupSmbPassword", "SYNTHETIC_ALIAS_SMB_PASSWORD_CANARY"]
+    ] as const;
+    for (const [alias, canonical, canary] of fixtures) {
+        const aliasOnly = migrateConfigPayload(
+            { ...DEFAULT_CONFIG, setupState: "complete", [alias]: canary },
+            "persisted"
+        ) as Record<string, unknown>;
+        assert.equal(aliasOnly[canonical], "", `${alias}: the camelCase value keeps its empty default`);
+        assert.equal(Object.hasOwn(aliasOnly, alias), false, `${alias}: the alias is deleted`);
+        assert.equal(JSON.stringify(aliasOnly).includes(canary), false, `${alias}: the secret is gone`);
+
+        const both = migrateConfigPayload(
+            { ...DEFAULT_CONFIG, setupState: "complete", [canonical]: "SYNTHETIC_CAMEL_SECRET", [alias]: canary },
+            "persisted"
+        ) as Record<string, unknown>;
+        assert.equal(both[canonical], "SYNTHETIC_CAMEL_SECRET", `${alias}: the camelCase value is untouched`);
+        assert.equal(JSON.stringify(both).includes(canary), false, `${alias}: the alias secret is gone`);
+    }
+});
+
+test("the retired-Zrok cleanup writes camelCase only, so a load never writes an alias back", () => {
+    const fixtures: Array<{ name: string; row: Record<string, unknown> }> = [
+        {
+            name: "aliases only",
+            row: { tunnel_provider: "zrok", enable_zrok: true, proxy_service: "Zrok", zrok_reserve_tunnel: true }
+        },
+        {
+            name: "camelCase only",
+            row: { tunnelProvider: "zrok", enableZrok: true, proxyService: "Zrok", zrokReservedName: "name" }
+        },
+        {
+            name: "both spellings",
+            row: {
+                tunnelProvider: "zrok",
+                tunnel_provider: "zrok",
+                enableZrok: true,
+                enable_zrok: true,
+                proxyService: "Zrok",
+                proxy_service: "Zrok",
+                zrok_reserved_name: "name"
+            }
+        }
+    ];
+    for (const fixture of fixtures) {
+        const migrated = migrateConfigPayload(
+            { ...DEFAULT_CONFIG, setupState: "complete", ...fixture.row },
+            "persisted"
+        ) as Record<string, unknown>;
+        assert.equal(migrated.tunnelProvider, "none", `${fixture.name}: Zrok is no longer the tunnel`);
+        assert.equal(migrated.enableZrok, false, `${fixture.name}: Zrok admission is off`);
+        assert.equal(migrated.proxyService, null, `${fixture.name}: the Zrok label is cleared`);
+        assert.deepEqual(Object.keys(migrated).filter(key => key.includes("_")), [], `${fixture.name}: no alias`);
+        assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, `${fixture.name}: second load`);
+    }
+});
+
+test("a malformed stored camelCase value still stops the load, even next to a valid alias", () => {
+    const base: Record<string, unknown> = { ...DEFAULT_CONFIG, setupState: "complete" };
+    const aliasByCanonical = new Map(CONFIG_ALIAS_FIXTURES.map(fixture => [fixture.canonical, fixture]));
+    // notifications ignores unknown inner keys and coerceLegacy resets an unknown autoStartMethod to "unset".
+    const keys = Object.keys(DEFAULT_CONFIG).filter(key => key !== "notifications" && key !== "autoStartMethod");
+    assert.equal(keys.length, 42);
+    for (const key of keys) {
+        const alias = aliasByCanonical.get(key);
+        const row = { ...base, [key]: { malformed: true }, ...(alias ? { [alias.alias]: alias.aliasValue } : {}) };
+        const before = structuredClone(row);
+        assert.throws(
+            () => migrateConfigPayload(row, "persisted"),
+            key === "configSchemaVersion" ? Error : new RegExp(key),
+            `${key}: a malformed value stops the load`
+        );
+        assert.deepEqual(row, before, `${key}: the failed load leaves its input unchanged`);
     }
 });

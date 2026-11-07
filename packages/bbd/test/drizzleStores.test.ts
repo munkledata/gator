@@ -21,7 +21,7 @@ import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { SecretStorageUnavailableError, VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
 import { unwrap, wrap } from "../src/data/config-db/secretEnvelope";
 import { createConsoleLogger } from "../src/core/logger";
-import { DEFAULT_CONFIG, migrateConfigPayload } from "../src/config/configSchema";
+import { DEFAULT_CONFIG } from "../src/config/configSchema";
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 
 const silentLogger = createConsoleLogger("drizzle-store-test", { level: "fatal" });
@@ -2298,7 +2298,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards a genuine TLS-enable alias tombstone",
+    "the real Drizzle-backed vault drops a stored alias-only TLS-enable value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
         const seeded = (await seedingStore.setConfig({ tls_enabled: true })) as unknown as Record<string, unknown>;
@@ -2320,9 +2320,9 @@ test(
         const secrets = new InMemorySecretStore();
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
         assert.equal(vaulted.getConfig().tlsEnabled, false, "the canonical listener gate stays off");
-        assert.equal(vaulted.getConfig().tls_enabled, true, "the genuine alias-only value remains exact");
+        assert.equal(Object.hasOwn(vaulted.getConfig(), "tls_enabled"), false, "the load drops the alias-only value");
         assert.equal(inner.getConfig().tlsEnabled, false, "the inner canonical listener gate stays off");
-        assert.equal(inner.getConfig().tls_enabled, true, "the inner alias remains exact");
+        assert.equal(Object.hasOwn(inner.getConfig(), "tls_enabled"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
             tlsEnabled: true,
@@ -2368,7 +2368,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards a genuine TLS-port alias tombstone",
+    "the real Drizzle-backed vault drops a stored alias-only TLS-port value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
         const seeded = (await seedingStore.setConfig({ tls_port: 8443 })) as unknown as Record<string, unknown>;
@@ -2390,9 +2390,9 @@ test(
         const secrets = new InMemorySecretStore();
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
         assert.equal(vaulted.getConfig().tlsPort, 1235, "the canonical listener port keeps its default");
-        assert.equal(vaulted.getConfig().tls_port, 8443, "the genuine alias-only value remains exact");
+        assert.equal(Object.hasOwn(vaulted.getConfig(), "tls_port"), false, "the load drops the alias-only value");
         assert.equal(inner.getConfig().tlsPort, 1235, "the inner canonical listener port keeps its default");
-        assert.equal(inner.getConfig().tls_port, 8443, "the inner alias remains exact");
+        assert.equal(Object.hasOwn(inner.getConfig(), "tls_port"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
             tlsPort: 9443,
@@ -2438,7 +2438,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards a genuine TLS-mode alias tombstone",
+    "the real Drizzle-backed vault drops a stored alias-only TLS-mode value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
         const seeded = (await seedingStore.setConfig({ tls_mode: "letsencrypt" })) as unknown as Record<
@@ -2463,9 +2463,9 @@ test(
         const secrets = new InMemorySecretStore();
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
         assert.equal(vaulted.getConfig().tlsMode, "self-signed", "the canonical certificate mode keeps its default");
-        assert.equal(vaulted.getConfig().tls_mode, "letsencrypt", "the genuine alias-only value remains exact");
+        assert.equal(Object.hasOwn(vaulted.getConfig(), "tls_mode"), false, "the load drops the alias-only value");
         assert.equal(inner.getConfig().tlsMode, "self-signed", "the inner canonical mode keeps its default");
-        assert.equal(inner.getConfig().tls_mode, "letsencrypt", "the inner alias remains exact");
+        assert.equal(Object.hasOwn(inner.getConfig(), "tls_mode"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
             tlsMode: "custom",
@@ -2511,7 +2511,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards genuine TLS certificate-path alias tombstones",
+    "the real Drizzle-backed vault drops stored alias-only TLS certificate paths and saves the canonical paths",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
         const seeded = (await seedingStore.setConfig({
@@ -2541,8 +2541,8 @@ test(
         for (const config of [vaulted.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
             assert.equal(config.tlsCertPath, "", "the canonical certificate path keeps its default");
             assert.equal(config.tlsKeyPath, "", "the canonical key path keeps its default");
-            assert.equal(config.tls_cert_path, "  ../legacy/Certificate File.pem  ", "the cert alias remains exact");
-            assert.equal(config.tls_key_path, "../legacy/Private Key.pem\n", "the key alias remains exact");
+            assert.equal(Object.hasOwn(config, "tls_cert_path"), false, "the load drops the cert alias");
+            assert.equal(Object.hasOwn(config, "tls_key_path"), false, "the load drops the key alias");
         }
 
         const nextCertPath = "  ./current/Certificate File.pem  ";
@@ -2668,7 +2668,7 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                         fixture.defaultValue,
                         "alias-only load keeps the canonical default"
                     );
-                    assert.deepEqual(config[fixture.aliasKey], fixture.aliasValue, "healthy alias stays exact");
+                    assert.equal(Object.hasOwn(config, fixture.aliasKey), false, "the load drops the alias-only value");
                 }
 
                 const password = `DRIZZLE_${fixture.aliasKey.toUpperCase()}_TOMBSTONE_PASSWORD_CANARY`;
@@ -2868,7 +2868,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards a genuine tunnel-provider alias tombstone",
+    "the real Drizzle-backed vault drops a stored alias-only tunnel-provider value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
         const seeded = (await seedingStore.setConfig({ tunnel_provider: "zrok" })) as unknown as Record<
@@ -2893,9 +2893,9 @@ test(
         const secrets = new InMemorySecretStore();
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
         assert.equal(vaulted.getConfig().tunnelProvider, "none", "the canonical runtime provider stays off");
-        assert.equal(vaulted.getConfig().tunnel_provider, "zrok", "the genuine alias-only value remains exact");
+        assert.equal(Object.hasOwn(vaulted.getConfig(), "tunnel_provider"), false, "the load drops the alias");
         assert.equal(inner.getConfig().tunnelProvider, "none", "the inner canonical provider stays off");
-        assert.equal(inner.getConfig().tunnel_provider, "zrok", "the inner alias remains exact");
+        assert.equal(Object.hasOwn(inner.getConfig(), "tunnel_provider"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
             tunnelProvider: "lan",
@@ -3109,74 +3109,50 @@ test(
 test(
     "the real Drizzle-backed vault atomically forwards compatibility tombstones with a secret rotation",
     withDb(async (dbPath, database) => {
-        new DrizzleConfigStore(database.connection);
         const historicalServerAddress = "  ftp://user:password@legacy.example.test/archive\u0000\n  ";
-        const seeded = migrateConfigPayload(
-            {
-                ...DEFAULT_CONFIG,
-                setupState: "complete",
-                socket_port: 6543,
-                server_address: historicalServerAddress,
-                proxy_service: "lan-url",
-                start_via_terminal: false,
-                useCustomCertificate: true,
-                use_custom_certificate: false,
-                hide_dock_icon: false,
-                start_minimized: false,
-                facetime_calling: false,
-                enable_private_api: true,
-                enable_ft_private_api: true,
-                tunnel_provider: "cloudflare",
-                auto_caffeinate: true,
-                auto_start: true,
-                auto_start_method: "launch-agent",
-                encrypt_coms: true,
-                message_backup_enabled: true,
-                message_backup_destination_type: "smb",
-                message_backup_folder_path: "/legacy/folder/path",
-                message_backup_smb_url: "  //legacy-nas/Backup Folder/  ",
-                message_backup_smb_username: "legacy-user",
-                message_backup_interval: "hourly",
-                message_backup_retain_snapshots: 2,
-                acme_email: "legacy@example.com",
-                acme_staging: true,
-                cloudflare_ddns_enabled: true,
-                cloudflare_ddns_record: "  Legacy.Record.EXAMPLE.  ",
-                cloudflare_ddns_zone: "  Legacy.Zone.EXAMPLE.  ",
-                cloudflare_ddns_proxied: true,
-                cloudflare_ddns_interval_seconds: 60,
-                rcs_discovery_minutes: 1,
-                rcs_reconcile_enabled: true,
-                open_findmy_on_startup: true,
-                persist_logs: true,
-                error_log_ingestion_enabled: true
-            },
-            "persisted"
-        );
-        // Keep these historical rows genuinely alias-only. Loading may restore their canonical
-        // defaults, but it must not promote any healthy compatibility value into runtime state.
-        const aliasOnlySeed = seeded as unknown as Record<string, unknown>;
-        delete aliasOnlySeed.serverAddress;
-        delete aliasOnlySeed.enablePrivateApi;
-        delete aliasOnlySeed.enableFtPrivateApi;
-        delete aliasOnlySeed.tunnelProvider;
-        delete aliasOnlySeed.autoStart;
-        delete aliasOnlySeed.autoStartMethod;
-        delete aliasOnlySeed.encryptComs;
-        delete aliasOnlySeed.messageBackupEnabled;
-        delete aliasOnlySeed.messageBackupDestinationType;
-        delete aliasOnlySeed.messageBackupFolderPath;
-        delete aliasOnlySeed.messageBackupSmbUrl;
-        delete aliasOnlySeed.messageBackupRetainSnapshots;
-        delete aliasOnlySeed.cloudflareDdnsZone;
-        delete aliasOnlySeed.rcsDiscoveryMinutes;
-        delete aliasOnlySeed.rcsReconcileEnabled;
-        database.connection.sqlite
-            .prepare("UPDATE config SET value = ? WHERE key = 'config'")
-            .run(JSON.stringify(seeded));
+        // A persisted load drops every alias, so a reopened row can no longer hold one. Seed them with a
+        // direct write on the open store instead: direct writes still accept the snake_case spellings.
+        const inner = new DrizzleConfigStore(database.connection);
+        await inner.setConfig({
+            setupState: "complete",
+            socket_port: 6543,
+            server_address: historicalServerAddress,
+            proxy_service: "lan-url",
+            start_via_terminal: false,
+            useCustomCertificate: true,
+            use_custom_certificate: false,
+            hide_dock_icon: false,
+            start_minimized: false,
+            facetime_calling: false,
+            enable_private_api: true,
+            enable_ft_private_api: true,
+            tunnel_provider: "cloudflare",
+            auto_caffeinate: true,
+            auto_start: true,
+            auto_start_method: "launch-agent",
+            encrypt_coms: true,
+            message_backup_enabled: true,
+            message_backup_destination_type: "smb",
+            message_backup_folder_path: "/legacy/folder/path",
+            message_backup_smb_url: "  //legacy-nas/Backup Folder/  ",
+            message_backup_smb_username: "legacy-user",
+            message_backup_interval: "hourly",
+            message_backup_retain_snapshots: 2,
+            acme_email: "legacy@example.com",
+            acme_staging: true,
+            cloudflare_ddns_enabled: true,
+            cloudflare_ddns_record: "  Legacy.Record.EXAMPLE.  ",
+            cloudflare_ddns_zone: "  Legacy.Zone.EXAMPLE.  ",
+            cloudflare_ddns_proxied: true,
+            cloudflare_ddns_interval_seconds: 60,
+            rcs_discovery_minutes: 1,
+            rcs_reconcile_enabled: true,
+            open_findmy_on_startup: true,
+            persist_logs: true,
+            error_log_ingestion_enabled: true
+        });
 
         const secrets = new InMemorySecretStore();
-        const inner = new DrizzleConfigStore(database.connection);
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
         assert.equal(vaulted.getConfig().socketPort, 1234);
         assert.equal(vaulted.getConfig().socket_port, 6543);

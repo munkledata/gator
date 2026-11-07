@@ -1962,11 +1962,11 @@ test("alias-only retired Zrok name migrates disabled before any child or remote 
 
         const rawConfig = readRawConfigPayload(dir);
         assert.equal(rawConfig.tunnelProvider, "none", "canonical provider admission is disabled");
-        assert.notEqual(rawConfig.tunnel_provider, "zrok", "legacy provider admission is neutralized");
         assert.equal(rawConfig.enableZrok, false, "canonical enable flag is disabled");
-        assert.equal(rawConfig.enable_zrok, false, "legacy enable flag is disabled");
         assert.equal(rawConfig.proxyService, null, "canonical Zrok dashboard selection is cleared");
-        assert.notEqual(rawConfig.proxy_service, "Zrok", "legacy dashboard selection is neutralized");
+        for (const alias of ["tunnel_provider", "enable_zrok", "proxy_service"] as const) {
+            assert.equal(Object.hasOwn(rawConfig, alias), false, `${alias} is removed, not rewritten`);
+        }
         for (const key of [
             "zrokReserveTunnel",
             "zrok_reserve_tunnel",
@@ -1981,7 +1981,7 @@ test("alias-only retired Zrok name migrates disabled before any child or remote 
     }
 });
 
-test("tunnel-provider alias remains projection-only until a canonical save and restart", async t => {
+test("a stored tunnel-provider alias is dropped on load and only a canonical save and restart start Zrok", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-tunnel-provider-alias-"));
     const hostHome = fs.mkdtempSync(path.join("/tmp", "bbd-tunnel-home-"));
     const zrokBinPath = path.join(dir, "missing-zrok");
@@ -2096,11 +2096,11 @@ test("tunnel-provider alias remains projection-only until a canonical save and r
 
         const aliasOnlyConfig = await readConfig();
         assert.equal(aliasOnlyConfig.tunnelProvider, "none", "the alias cannot select the runtime tunnel");
-        assert.equal(aliasOnlyConfig.tunnel_provider, "zrok", "the healthy compatibility value remains visible");
+        assert.equal(Object.hasOwn(aliasOnlyConfig, "tunnel_provider"), false, "the load drops the stored alias");
         assert.equal(
             toLegacyConfigResponse(aliasOnlyConfig).tunnel_provider,
-            "zrok",
-            "the dashboard projection preserves the historical alias"
+            "none",
+            "the dashboard projection shows the runtime's tunnel"
         );
         assert.equal((await readServerInfo()).proxy_service, null, "server info follows canonical runtime authority");
         assert.deepEqual(
@@ -2222,7 +2222,7 @@ test("tunnel-provider alias remains projection-only until a canonical save and r
     }
 });
 
-test("TLS enable, port, mode, and custom-path aliases remain projection-only and restart-only in isolated composition", async t => {
+test("stored TLS aliases are dropped on load and canonical TLS saves stay restart-only in isolated composition", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-tls-enabled-alias-"));
     const hostHome = fs.mkdtempSync(path.join("/tmp", "bbd-tls-enabled-home-"));
     const password = "tls-enabled-runtime-pass";
@@ -2393,43 +2393,23 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
 
         const aliasOnlyConfig = await readConfig();
         assert.equal(aliasOnlyConfig.tlsEnabled, false, "the alias cannot enable canonical TLS authority");
-        assert.equal(aliasOnlyConfig.tls_enabled, true, "the healthy compatibility value remains visible");
         assert.equal(aliasOnlyConfig.tlsPort, 1235, "the alias cannot select the canonical listener port");
-        assert.equal(aliasOnlyConfig.tls_port, aliasPort, "the healthy port alias remains visible");
         assert.equal(aliasOnlyConfig.tlsMode, "self-signed", "the alias cannot select the canonical certificate mode");
-        assert.equal(aliasOnlyConfig.tls_mode, desiredMode, "the healthy mode alias remains visible");
         assert.equal(aliasOnlyConfig.tlsCertPath, "", "the alias cannot select the canonical certificate path");
-        assert.equal(
-            aliasOnlyConfig.tls_cert_path,
-            aliasCertPath,
-            "the healthy certificate-path alias remains visible"
-        );
         assert.equal(aliasOnlyConfig.tlsKeyPath, "", "the alias cannot select the canonical key path");
-        assert.equal(aliasOnlyConfig.tls_key_path, aliasKeyPath, "the healthy key-path alias remains visible");
-        assert.equal(
-            toLegacyConfigResponse(aliasOnlyConfig).tls_enabled,
-            true,
-            "the dashboard projection preserves the alias"
-        );
-        assert.equal(
-            toLegacyConfigResponse(aliasOnlyConfig).tls_port,
-            aliasPort,
-            "the dashboard projection preserves the historical port"
-        );
-        assert.equal(
-            toLegacyConfigResponse(aliasOnlyConfig).tls_mode,
-            desiredMode,
-            "the dashboard projection preserves the historical mode"
-        );
-        assert.equal(
-            toLegacyConfigResponse(aliasOnlyConfig).tls_cert_path,
-            aliasCertPath,
-            "the dashboard projection preserves the historical certificate path"
-        );
-        assert.equal(
-            toLegacyConfigResponse(aliasOnlyConfig).tls_key_path,
-            aliasKeyPath,
-            "the dashboard projection preserves the historical key path"
+        for (const alias of ["tls_enabled", "tls_port", "tls_mode", "tls_cert_path", "tls_key_path"] as const) {
+            assert.equal(Object.hasOwn(aliasOnlyConfig, alias), false, `the load drops the stored ${alias} alias`);
+        }
+        assert.deepEqual(
+            {
+                tls_enabled: toLegacyConfigResponse(aliasOnlyConfig).tls_enabled,
+                tls_port: toLegacyConfigResponse(aliasOnlyConfig).tls_port,
+                tls_mode: toLegacyConfigResponse(aliasOnlyConfig).tls_mode,
+                tls_cert_path: toLegacyConfigResponse(aliasOnlyConfig).tls_cert_path,
+                tls_key_path: toLegacyConfigResponse(aliasOnlyConfig).tls_key_path
+            },
+            { tls_enabled: false, tls_port: 1235, tls_mode: "self-signed", tls_cert_path: "", tls_key_path: "" },
+            "the dashboard projection shows the settings the runtime uses"
         );
         assert.deepEqual(
             {
@@ -2573,9 +2553,9 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
         );
         assert.equal(certPathConfig.tlsKeyPath, "", "the independent canonical key path retains its boot default");
         assert.equal(
-            certPathConfig.tls_key_path,
-            aliasKeyPath,
-            "saving one path leaves the independent key-path alias untouched"
+            Object.hasOwn(certPathConfig, "tls_key_path"),
+            false,
+            "saving one path brings back no key-path alias"
         );
         assert.deepEqual(
             {
@@ -2610,11 +2590,7 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
             "the raw row cannot resurrect the certificate-path alias"
         );
         assert.equal(certPathRaw.tlsKeyPath, "", "the independent canonical key keeps its validated default");
-        assert.equal(
-            certPathRaw.tls_key_path,
-            aliasKeyPath,
-            "the independent key-path alias stays byte-for-byte exact"
-        );
+        assert.equal(Object.hasOwn(certPathRaw, "tls_key_path"), false, "the raw row holds no key-path alias");
 
         const keyPathResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
@@ -3086,7 +3062,7 @@ test("TLS enable, port, mode, and custom-path aliases remain projection-only and
     }
 });
 
-test("ARCH-04 runtime boundary keeps product-independent aliases projection-only until canonical saves", async t => {
+test("ARCH-04 runtime boundary drops stored product-independent aliases and acts only on canonical saves", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-product-independent-alias-"));
     const hostHome = fs.mkdtempSync(path.join("/tmp", "bbd-product-independent-home-"));
     const password = "product-independent-runtime-pass";
@@ -3258,19 +3234,15 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
 
         const aliasOnlyConfig = await readConfig();
         assert.equal(aliasOnlyConfig.tlsDomain, "", "the TLS alias cannot select certificate identity");
-        assert.equal(aliasOnlyConfig.tls_domain, aliasDomain, "the exact compatibility value remains visible");
         assert.equal(aliasOnlyConfig.rcsEnabled, false, "the RCS alias cannot enable the sidecar");
-        assert.equal(aliasOnlyConfig.rcs_enabled, true, "the historical RCS gate remains visible");
         assert.equal(aliasOnlyConfig.rcsPingMinutes, 20, "the RCS alias cannot select the live ping cadence");
-        assert.equal(aliasOnlyConfig.rcs_ping_minutes, aliasPingMinutes, "the historical RCS cadence remains visible");
+        for (const alias of ["tls_domain", "rcs_enabled", "rcs_ping_minutes"] as const) {
+            assert.equal(Object.hasOwn(aliasOnlyConfig, alias), false, `the load drops the stored ${alias} alias`);
+        }
         const legacyProjection = toLegacyConfigResponse(aliasOnlyConfig);
-        assert.equal(legacyProjection.tls_domain, aliasDomain, "the dashboard sees the stored TLS alias");
-        assert.equal(legacyProjection.rcs_enabled, true, "the dashboard sees the stored RCS gate alias");
-        assert.equal(
-            legacyProjection.rcs_ping_minutes,
-            aliasPingMinutes,
-            "the dashboard sees the stored RCS cadence alias"
-        );
+        assert.equal(legacyProjection.tls_domain, "", "the dashboard sees the runtime's TLS identity");
+        assert.equal(legacyProjection.rcs_enabled, false, "the dashboard sees the runtime's RCS gate");
+        assert.equal(legacyProjection.rcs_ping_minutes, 20, "the dashboard sees the runtime's RCS cadence");
         assert.deepEqual(
             await readRcsStatus(),
             {
@@ -3305,8 +3277,8 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         const tlsSavedConfig = ((await tlsSave.json()) as { data: Record<string, unknown> }).data;
         assert.equal(tlsSavedConfig.tlsDomain, savedDomain, "the save preserves the exact TLS string canonically");
         assert.equal(Object.hasOwn(tlsSavedConfig, "tls_domain"), false, "the TLS alias retires in the same commit");
-        assert.equal(tlsSavedConfig.rcs_enabled, true, "the TLS leaf save preserves the unrelated RCS alias");
-        assert.equal(tlsSavedConfig.rcs_ping_minutes, aliasPingMinutes);
+        assert.equal(Object.hasOwn(tlsSavedConfig, "rcs_enabled"), false, "the TLS save brings back no RCS alias");
+        assert.equal(Object.hasOwn(tlsSavedConfig, "rcs_ping_minutes"), false);
         assert.equal(running.tlsStatus.restartRequired, true, "only the canonical identity marks TLS restart-required");
         assert.equal(running.tlsStatus.serving, false, "the identity save cannot create a disabled TLS listener");
         assert.equal(running.tlsStatus.boundPort, null);
@@ -3317,8 +3289,8 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         const tlsSavedRaw = readRawConfig();
         assert.equal(tlsSavedRaw.tlsDomain, savedDomain, "the canonical TLS identity is durable");
         assert.equal(Object.hasOwn(tlsSavedRaw, "tls_domain"), false, "the durable TLS alias is tombstoned");
-        assert.equal(tlsSavedRaw.rcs_enabled, true, "unrelated alias durability is leaf-local");
-        assert.equal(tlsSavedRaw.rcs_ping_minutes, aliasPingMinutes);
+        assert.equal(Object.hasOwn(tlsSavedRaw, "rcs_enabled"), false, "the durable row holds no RCS alias");
+        assert.equal(Object.hasOwn(tlsSavedRaw, "rcs_ping_minutes"), false);
         assert.equal(rcsRefreshLogCount(), 0, "a TLS-only save performs no RCS refresh");
 
         const rcsEnabledSave = await fetch(`${base}/api/v1/admin/config`, {
@@ -3331,7 +3303,7 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         assert.equal(rcsEnabledConfig.rcsEnabled, true, "the request boundary commits canonical RCS authority");
         assert.equal(Object.hasOwn(rcsEnabledConfig, "rcs_enabled"), false, "the RCS gate alias retires immediately");
         assert.equal(rcsEnabledConfig.rcsPingMinutes, 20, "the unsaved cadence remains canonically defaulted");
-        assert.equal(rcsEnabledConfig.rcs_ping_minutes, aliasPingMinutes, "the cadence alias remains leaf-local");
+        assert.equal(Object.hasOwn(rcsEnabledConfig, "rcs_ping_minutes"), false, "no cadence alias comes back");
         await waitFor(() => rcsUnavailableLogCount() === 1, "canonical RCS enable did not reach sidecar admission");
         assert.equal(rcsRefreshLogCount(), 1, "the canonical gate invokes exactly one live sidecar refresh");
         assert.deepEqual(
@@ -3352,7 +3324,7 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
         assert.equal(rcsEnabledRaw.rcsEnabled, true);
         assert.equal(Object.hasOwn(rcsEnabledRaw, "rcs_enabled"), false, "the durable gate alias is tombstoned");
         assert.equal(rcsEnabledRaw.rcsPingMinutes, 20);
-        assert.equal(rcsEnabledRaw.rcs_ping_minutes, aliasPingMinutes);
+        assert.equal(Object.hasOwn(rcsEnabledRaw, "rcs_ping_minutes"), false);
 
         const configBeforeRangeRejection = await readConfig();
         const statusBeforeRangeRejection = await readRcsStatus();
@@ -3504,7 +3476,7 @@ test("ARCH-04 runtime boundary keeps product-independent aliases projection-only
     }
 });
 
-test("auto-start aliases stay subordinate to the live method through an isolated backend reconciler", async t => {
+test("stored auto-start aliases are dropped and the live method stays in charge through an isolated reconciler", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-auto-start-alias-"));
     const password = "auto-start-runtime-pass";
     const localAuthToken = "auto-start-runtime-local-token";
@@ -3548,12 +3520,8 @@ test("auto-start aliases stay subordinate to the live method through an isolated
         const beforeConfig = ((await before.json()) as { data: Record<string, unknown> }).data;
         assert.equal(beforeConfig.autoStart, false, "alias-only boot retains the canonical default");
         assert.equal(beforeConfig.autoStartMethod, "unset", "the method remains the host authority");
-        assert.equal(beforeConfig.auto_start, true, "the exact healthy historical alias remains visible");
-        assert.equal(
-            beforeConfig.auto_start_method,
-            "launch-agent",
-            "the retired crash-persistent value remains exact but projection-only"
-        );
+        assert.equal(Object.hasOwn(beforeConfig, "auto_start"), false, "the load drops the stored toggle alias");
+        assert.equal(Object.hasOwn(beforeConfig, "auto_start_method"), false, "and the stored method alias");
 
         const rejected = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
@@ -3574,7 +3542,7 @@ test("auto-start aliases stay subordinate to the live method through an isolated
         assert.equal(toggleConfig.autoStart, true, "the save commits the canonical legacy toggle");
         assert.equal(toggleConfig.autoStartMethod, "unset", "the save does not promote an existing method");
         assert.equal(Object.hasOwn(toggleConfig, "auto_start"), false, "the save retires the alias");
-        assert.equal(toggleConfig.auto_start_method, "launch-agent", "the independent method alias remains exact");
+        assert.equal(Object.hasOwn(toggleConfig, "auto_start_method"), false, "no method alias comes back");
         await waitFor(() => applied.length === 2, "the live legacy-toggle reconciliation did not settle");
         assert.deepEqual(applied, ["unset", "unset"], "the live callback still applies the current method");
 
@@ -3642,7 +3610,7 @@ test("auto-start aliases stay subordinate to the live method through an isolated
     assert.equal(defaultServiceCalls, 0, "shutdown also avoids the real LaunchAgent service");
 });
 
-test("Messages and FaceTime Private API alias migrations preserve runtime authority without host effects", async t => {
+test("stored Messages and FaceTime Private API aliases are dropped on load without host effects", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-private-api-alias-"));
     // macOS caps Unix-domain socket paths at roughly 104 bytes. Keep this fake home short while
     // still isolating both Private API transports from the user's real app containers.
@@ -3768,18 +3736,18 @@ test("Messages and FaceTime Private API alias migrations preserve runtime author
 
         const beforeConfig = await readConfig();
         assert.equal(beforeConfig.enablePrivateApi, false, "alias-only boot keeps Messages runtime disabled");
-        assert.equal(beforeConfig.enable_private_api, true, "the healthy Messages alias remains visible");
+        assert.equal(Object.hasOwn(beforeConfig, "enable_private_api"), false, "the load drops the Messages alias");
         assert.equal(
             toLegacyConfigResponse(beforeConfig).enable_private_api,
-            true,
-            "legacy projection retains the historical Messages value"
+            false,
+            "legacy projection shows the runtime's Messages value"
         );
         assert.equal(beforeConfig.enableFtPrivateApi, false, "alias-only boot keeps canonical runtime disabled");
-        assert.equal(beforeConfig.enable_ft_private_api, true, "the healthy stored alias remains visible");
+        assert.equal(Object.hasOwn(beforeConfig, "enable_ft_private_api"), false, "the load drops the FaceTime alias");
         assert.equal(
             toLegacyConfigResponse(beforeConfig).enable_ft_private_api,
-            true,
-            "legacy projection retains the historical enabled value"
+            false,
+            "legacy projection shows the runtime's FaceTime value"
         );
         const beforeStatus = await readPrivateApiStatus();
         assert.equal(beforeStatus.enabled, false, "Messages status follows canonical authority instead of its alias");
@@ -3804,9 +3772,9 @@ test("Messages and FaceTime Private API alias migrations preserve runtime author
         const messagesEnabledConfig = await readConfig();
         assert.equal(messagesEnabledConfig.enablePrivateApi, false, "the rejected save cannot enable Messages");
         assert.equal(
-            messagesEnabledConfig.enable_private_api,
-            true,
-            "rejection preserves the legacy alias for explicit disable"
+            Object.hasOwn(messagesEnabledConfig, "enable_private_api"),
+            false,
+            "the rejected save stores no Messages alias"
         );
         const messagesEnabledStatus = await readPrivateApiStatus();
         assert.equal(messagesEnabledStatus.enabled, false, "runtime status stays disabled after the rejected enable");
@@ -3892,9 +3860,9 @@ test("Messages and FaceTime Private API alias migrations preserve runtime author
         const enabledConfig = await readConfig();
         assert.equal(enabledConfig.enableFtPrivateApi, false, "the rejected save cannot enable FaceTime");
         assert.equal(
-            enabledConfig.enable_ft_private_api,
-            true,
-            "rejection preserves the legacy alias for explicit disable"
+            Object.hasOwn(enabledConfig, "enable_ft_private_api"),
+            false,
+            "the rejected save stores no FaceTime alias"
         );
         const faceTimeEnabledStatus = await readPrivateApiStatus();
         assert.equal(
@@ -5379,7 +5347,11 @@ test(
                         const beforeData = (await configBeforeSave.json()) as { data: Record<string, unknown> };
                         assert.equal(configBeforeSave.status, 200);
                         assert.equal(beforeData.data.serverAddress, fixture.serverAddress);
-                        assert.equal(beforeData.data.server_address, fixture.legacyServerAddress);
+                        assert.equal(
+                            Object.hasOwn(beforeData.data, "server_address"),
+                            false,
+                            "the load drops the stale server-address alias"
+                        );
 
                         const activeCertificate = running.tlsStatus.certificate;
                         const boundPort = running.tlsStatus.boundPort;
@@ -5747,7 +5719,7 @@ test("composition root skips disabled Find My startup admission", async t => {
     assert.equal(stopCalls, 1, "the idempotent launcher barrier is still part of service teardown");
 });
 
-test("Find My alias-only startup stays suppressed until a canonicalized save is restarted", async t => {
+test("a stored Find My startup alias is dropped at boot, and only a restarted canonical save launches Find My", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-findmy-startup-alias-"));
     const localAuthToken = "findmy-alias-local-token";
     const mockedOpenAdmissions: string[] = [];
@@ -5765,14 +5737,10 @@ test("Find My alias-only startup stays suppressed until a canonicalized save is 
 
     try {
         await seedStoredConfig(dir, { open_findmy_on_startup: true });
-        const seededDatabase = new ApplicationDatabase(path.join(dir, "config.db"));
-        try {
-            const seeded = new DrizzleConfigStore(seededDatabase.connection).getConfig() as Record<string, unknown>;
-            assert.equal(seeded.openFindmyOnStartup, false, "the canonical default remains false");
-            assert.equal(seeded.open_findmy_on_startup, true, "the healthy alias remains independently true");
-        } finally {
-            seededDatabase.close();
-        }
+        // Read the raw row: opening a store would already drop the alias before the daemon boots.
+        const seeded = readRawConfigPayload(dir);
+        assert.equal(seeded.openFindmyOnStartup, false, "the stored canonical value is the default false");
+        assert.equal(seeded.open_findmy_on_startup, true, "the stored row holds an alias-only true");
 
         running = await startBbdBackend({
             userDataPath: dir,
@@ -5784,6 +5752,7 @@ test("Find My alias-only startup stays suppressed until a canonicalized save is 
             logger: silent
         });
         assert.deepEqual(mockedOpenAdmissions, [], "alias-only true admits no mocked /usr/bin/open work");
+        assert.equal(Object.hasOwn(readRawConfigPayload(dir), "open_findmy_on_startup"), false, "boot drops the alias");
 
         const saved = await fetch(`http://127.0.0.1:${running.port}/api/v1/admin/config`, {
             method: "POST",

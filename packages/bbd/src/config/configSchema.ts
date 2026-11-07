@@ -820,24 +820,99 @@ function withoutLegacyTutorialFields(payload: Record<string, unknown>): Record<s
 }
 
 /**
- * Repair the final non-authoritative persisted compatibility leaves before strict validation.
- *
- * Healthy metadata aliases remain projection-only and byte-exact. The two raw snake-case
- * credential leaves are always discarded instead of promoted: no current runtime or Vault path
- * treats persisted aliases as authority, and activating one during migration could unexpectedly
- * enable a previously ignored credential. Their canonical siblings, when present, are untouched.
+ * The 50 snake_case spellings ("aliases") that older dashboards stored next to the camelCase
+ * settings. A persisted load removes every one of them; see withoutPersistedSnakeCaseAliases.
  */
-function withoutPersistedNonAuthorityCompatibilityFields(
-    payload: Record<string, unknown>
-): Record<string, unknown> {
+const SNAKE_CASE_ALIAS_CONFIG_KEYS = [
+    // Setup and version metadata: only the camelCase keys decide setup and the payload version.
+    "config_schema_version",
+    "setup_state",
+    "tutorial_is_done",
+    // The two aliases the runtime still obeys when their camelCase key is missing.
+    "proxy_service",
+    "enable_zrok",
+    // Write-only secrets: the vault owns the camelCase values, and a stored alias is never promoted.
+    "cloudflare_ddns_api_token",
+    "message_backup_smb_password",
+    // Display-only spellings: the runtime reads only the camelCase key or its default.
+    "socket_port",
+    "server_address",
+    "auto_caffeinate",
+    "auto_start",
+    "auto_start_method",
+    "enable_private_api",
+    "enable_ft_private_api",
+    "encrypt_coms",
+    "tunnel_provider",
+    "start_via_terminal",
+    "use_custom_certificate",
+    "hide_dock_icon",
+    "start_minimized",
+    "facetime_calling",
+    "cloudflare_ddns_enabled",
+    "cloudflare_ddns_record",
+    "cloudflare_ddns_zone",
+    "cloudflare_ddns_proxied",
+    "cloudflare_ddns_interval_seconds",
+    "tls_enabled",
+    "tls_port",
+    "tls_mode",
+    "tls_cert_path",
+    "tls_key_path",
+    "tls_domain",
+    "acme_email",
+    "acme_staging",
+    "rcs_enabled",
+    "rcs_ping_minutes",
+    "rcs_reconcile_enabled",
+    "imessage_restored_features_enabled",
+    "rcs_discovery_minutes",
+    "open_findmy_on_startup",
+    "message_backup_enabled",
+    "message_backup_destination_type",
+    "message_backup_folder_path",
+    "message_backup_smb_url",
+    "message_backup_smb_username",
+    "message_backup_interval",
+    "message_backup_retain_snapshots",
+    "persist_logs",
+    "error_log_ingestion_enabled",
+    "expose_apple_screening"
+] as const satisfies readonly (keyof Config)[];
+
+/**
+ * Leave one spelling for every setting in a persisted row. This runs before every other repair.
+ *
+ * The rules keep the runtime behavior of earlier builds:
+ * - proxy_service and enable_zrok: when the row has no own camelCase key, copy a valid alias value
+ *   into it, because the runtime used the alias in that case (the LAN listener choice and the Zrok
+ *   share). Never copy next to an existing camelCase key, even a malformed one: removing a malformed
+ *   proxyService later must not let a stale `proxy_service: "lan-url"` open the primary listener on
+ *   every network interface. A malformed alias is dropped, so a malformed enable_zrok no longer
+ *   stops boot; Zrok then stays off unless tunnelProvider is "zrok".
+ * - tutorial_is_done in a version-0 row (no own configSchemaVersion): keep it. It is setup input
+ *   there, and its snake_case value still wins over tutorialIsDone (legacyTutorialSetupState).
+ *   withoutLegacyTutorialFields removes both tutorial spellings after the repairs.
+ * - Every other alias, and tutorial_is_done in a version-1 row: delete it and never copy it. The
+ *   camelCase value or its default wins, as it already did at runtime. This includes the two secret
+ *   aliases, which earlier builds also deleted.
+ *
+ * camelCase, retired and unknown keys are left alone. A row without aliases keeps exactly the same
+ * entries, so the store does not rewrite it, and a second run changes nothing.
+ */
+function withoutPersistedSnakeCaseAliases(payload: Record<string, unknown>): Record<string, unknown> {
     const migrated = { ...payload };
-    for (const key of ["config_schema_version", "setup_state"] as const) {
-        if (hasOwn(migrated, key) && !RemainingAcceptedConfigSchemas[key].safeParse(migrated[key]).success) {
-            delete migrated[key];
-        }
+    if (!hasOwn(migrated, "proxyService") && ProxyServiceSchema.safeParse(migrated.proxy_service).success) {
+        migrated.proxyService = migrated.proxy_service;
     }
-    delete migrated.cloudflare_ddns_api_token;
-    delete migrated.message_backup_smb_password;
+    if (!hasOwn(migrated, "enableZrok") && ZrokEnabledSchema.safeParse(migrated.enable_zrok).success) {
+        migrated.enableZrok = migrated.enable_zrok;
+    }
+    const isVersionZeroRow = !hasOwn(migrated, "configSchemaVersion");
+    for (const key of SNAKE_CASE_ALIAS_CONFIG_KEYS) {
+        if (key === "tutorial_is_done" && isVersionZeroRow) continue;
+        delete migrated[key];
+    }
     return migrated;
 }
 
@@ -879,34 +954,13 @@ function withoutRetiredZrokConfigFields(payload: Record<string, unknown>): Recor
         ((hasCanonicalReserveIntent || hasAliasReserveIntent) && reserveIntent !== false);
 
     if (mustDisableZrok) {
-        const hasCanonicalTunnelProvider = hasOwn(migrated, "tunnelProvider");
-        const effectiveTunnelProvider = hasCanonicalTunnelProvider
-            ? migrated.tunnelProvider
-            : migrated.tunnel_provider;
-        if (effectiveTunnelProvider === "zrok") {
-            migrated.tunnelProvider = "none";
-            migrated.tunnel_provider = "none";
-        } else if (migrated.tunnel_provider === "zrok") {
-            // Preserve explicit canonical LAN/none authority while removing a stale alias that an
-            // older build could still treat as Zrok admission.
-            migrated.tunnel_provider = "none";
-        }
-
-        // Both spellings have shipped as admission inputs. Writing both false makes downgrade
-        // behavior safe without treating a missing canonical value as permission to start Zrok.
+        // withoutPersistedSnakeCaseAliases has already run, so only the camelCase settings are left
+        // to change. An explicit LAN or "none" tunnel choice stays as stored.
+        if (migrated.tunnelProvider === "zrok") migrated.tunnelProvider = "none";
+        // Turn Zrok admission off with an explicit false, as earlier builds did, instead of leaving it unset.
         migrated.enableZrok = false;
-        migrated.enable_zrok = false;
-
-        const effectiveProxyService = migrated.proxyService === undefined
-            ? migrated.proxy_service
-            : migrated.proxyService;
-        if (isZrokLabel(effectiveProxyService)) {
-            migrated.proxyService = null;
-            migrated.proxy_service = null;
-        } else if (isZrokLabel(migrated.proxy_service)) {
-            // As above, retain a non-Zrok canonical display choice and clear only its stale alias.
-            migrated.proxy_service = null;
-        }
+        // Keep a non-Zrok display choice; clear only a Zrok label.
+        if (isZrokLabel(migrated.proxyService)) migrated.proxyService = null;
     }
 
     for (const key of RETIRED_ZROK_CONFIG_KEYS) delete migrated[key];
@@ -932,11 +986,10 @@ function withoutRetiredAutoLockMacConfigFields(payload: Record<string, unknown>)
 }
 
 /**
- * Remove only malformed historical proxy leaves before a persisted row reaches the strict schema.
+ * Remove a malformed stored proxyService before a persisted row reaches the strict schema.
  *
- * Healthy single-spelling values remain untouched. After both spellings validate, ConfigSchema
- * gives a defined canonical value precedence and retires its healthy shadow alias. A malformed
- * canonical value retires both spellings so removing it cannot expose a stale
+ * A healthy value stays untouched. The alias step never copies proxy_service next to an existing
+ * proxyService and always deletes the alias, so removing a malformed value here cannot expose a stale
  * `proxy_service: "lan-url"` fallback and broaden the listener to 0.0.0.0. Raw malformed values are
  * discarded rather than copied to a second persistence/logging surface.
  */
@@ -944,11 +997,6 @@ function withoutMalformedPersistedProxyFields(payload: Record<string, unknown>):
     const migrated = { ...payload };
     if (hasOwn(migrated, "proxyService") && !ProxyServiceSchema.safeParse(migrated.proxyService).success) {
         delete migrated.proxyService;
-        delete migrated.proxy_service;
-        return migrated;
-    }
-    if (hasOwn(migrated, "proxy_service") && !ProxyServiceSchema.safeParse(migrated.proxy_service).success) {
-        delete migrated.proxy_service;
     }
     return migrated;
 }
@@ -956,7 +1004,7 @@ function withoutMalformedPersistedProxyFields(payload: Record<string, unknown>):
 /**
  * Cap only a canonical cadence that an older build accepted but the sidecar could not apply.
  * This runs for persisted loads only: fresh/direct writes outside 1..239 still reject atomically.
- * Projection aliases remain independent and are repaired leaf-locally by withoutMalformedPersistedLeafFields.
+ * A stored rcs_ping_minutes alias never reaches this step: withoutPersistedSnakeCaseAliases deletes it.
  */
 function withBoundedPersistedRcsPingMinutes(payload: Record<string, unknown>): Record<string, unknown> {
     const migrated = { ...payload };
@@ -970,72 +1018,25 @@ function withBoundedPersistedRcsPingMinutes(payload: Record<string, unknown>): R
 }
 
 /**
- * Optional fields that a persisted load repairs one field at a time, each paired with the same schema
- * its ConfigSchemaCore field uses. Most are legacy snake_case dashboard aliases; five settings whose
- * camelCase field is optional too (startViaTerminal, useCustomCertificate, hideDockIcon, startMinimized
- * and facetimeCalling) list both spellings.
+ * The five optional camelCase settings that a persisted load repairs one field at a time, each paired
+ * with the same schema its ConfigSchemaCore field uses.
  *
- * Optional fields left out on purpose: config_schema_version, setup_state and the two secret aliases
- * (withoutPersistedNonAuthorityCompatibilityFields), the tutorial booleans (withoutLegacyTutorialFields),
- * the proxy pair (withoutMalformedPersistedProxyFields), and enableZrok and enable_zrok, which are never
- * dropped for a malformed value.
+ * Optional fields left out on purpose: tutorialIsDone (withoutLegacyTutorialFields), proxyService
+ * (withoutMalformedPersistedProxyFields), and enableZrok, which is never dropped for a malformed value.
+ * No snake_case alias reaches this table: withoutPersistedSnakeCaseAliases deletes them first.
  */
 const PersistedLeafRepairSchemas: Readonly<Record<string, z.ZodTypeAny>> = {
-    tunnel_provider: LegacyTunnelProviderAliasSchema,
-    tls_domain: ProductIndependentAliasSchemas.tls_domain,
-    rcs_enabled: ProductIndependentAliasSchemas.rcs_enabled,
-    rcs_ping_minutes: ProductIndependentAliasSchemas.rcs_ping_minutes,
-    tls_cert_path: TlsCertificateFilePathSchema,
-    tls_key_path: TlsCertificateFilePathSchema,
-    tls_mode: TlsModeSchema,
-    tls_port: TlsPortSchema,
-    tls_enabled: TlsEnabledSchema,
-    auto_start: AutoStartSchema,
-    enable_ft_private_api: EnableFtPrivateApiSchema,
-    enable_private_api: EnablePrivateApiSchema,
-    auto_start_method: LegacyAutoStartMethodAliasSchema,
-    encrypt_coms: EncryptComsSchema,
-    server_address: ServerAddressSchema,
-    rcs_discovery_minutes: RcsDiscoveryMinutesSchema,
-    rcs_reconcile_enabled: RcsReconcileEnabledSchema,
-    imessage_restored_features_enabled: IMessageRestoredFeaturesEnabledSchema,
-    message_backup_destination_type: MessageBackupDestinationTypeSchema,
-    message_backup_folder_path: MessageBackupFolderPathSchema,
-    message_backup_enabled: MessageBackupEnabledSchema,
     startViaTerminal: StartViaTerminalSchema,
-    start_via_terminal: StartViaTerminalSchema,
     useCustomCertificate: UseCustomCertificateSchema,
-    use_custom_certificate: UseCustomCertificateSchema,
     hideDockIcon: HideDockIconSchema,
-    hide_dock_icon: HideDockIconSchema,
     startMinimized: StartMinimizedSchema,
-    start_minimized: StartMinimizedSchema,
-    facetimeCalling: FaceTimeCallingSchema,
-    facetime_calling: FaceTimeCallingSchema,
-    persist_logs: PersistLogsAliasSchema,
-    error_log_ingestion_enabled: ErrorLogIngestionEnabledAliasSchema,
-    expose_apple_screening: ExposeAppleScreeningAliasSchema,
-    auto_caffeinate: AutoCaffeinateAliasSchema,
-    message_backup_interval: MessageBackupIntervalSchema,
-    message_backup_retain_snapshots: MessageBackupRetainSnapshotsSchema,
-    message_backup_smb_url: MessageBackupSmbUrlSchema,
-    message_backup_smb_username: MessageBackupSmbUsernameSchema,
-    acme_email: AcmeEmailSchema,
-    acme_staging: AcmeStagingSchema,
-    cloudflare_ddns_interval_seconds: CloudflareDdnsIntervalSecondsSchema,
-    cloudflare_ddns_proxied: CloudflareDdnsProxiedSchema,
-    cloudflare_ddns_enabled: CloudflareDdnsEnabledSchema,
-    cloudflare_ddns_record: CloudflareDdnsRecordSchema,
-    cloudflare_ddns_zone: CloudflareDdnsZoneSchema,
-    open_findmy_on_startup: OpenFindmyOnStartupSchema,
-    socket_port: SocketPortSchema
+    facetimeCalling: FaceTimeCallingSchema
 };
 
 /**
- * Remove each listed field whose stored value fails its schema. This only deletes, so a healthy value,
- * a healthy sibling spelling and every unlisted field stay exactly as stored, and no alias value is
- * ever copied into its canonical field. Each field is checked on its own, so the row order does not
- * change the result.
+ * Remove each listed field whose stored value fails its schema. This only deletes, so a healthy value
+ * and every unlisted field stay exactly as stored. Each field is checked on its own, so the row order
+ * does not change the result.
  */
 function withoutMalformedPersistedLeafFields(payload: Record<string, unknown>): Record<string, unknown> {
     const migrated = { ...payload };
@@ -1058,7 +1059,7 @@ function migrateConfigPayloadInternal(
     // them. Each step returns a new object and leaves its input unchanged.
     let repaired = payload;
     if (repairPersistedCompatibilityFields && provenance === "persisted") {
-        repaired = withoutPersistedNonAuthorityCompatibilityFields(repaired);
+        repaired = withoutPersistedSnakeCaseAliases(repaired);
         repaired = withoutRetiredZrokTokenConfigFields(repaired);
         repaired = withoutRetiredZrokConfigFields(repaired);
         repaired = withoutRetiredRuntimeIdentityConfigFields(repaired);
