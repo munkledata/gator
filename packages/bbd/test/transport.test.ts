@@ -942,7 +942,9 @@ test("the helper allowlist matches the narrow senders", async () => {
             "send-narrow-group-contact",
             "send-narrow-group-location",
             "send-narrow-attachments",
-            "send-narrow-subject-message"
+            "send-narrow-subject-message",
+            "clear-narrow-group-name",
+            "create-narrow-imessage-group"
         ])
     );
     assert.deepEqual(

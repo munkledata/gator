@@ -5,7 +5,7 @@
  * between mark-chat-read and the group changes.
  */
 import { z } from "zod";
-import { matchesReviewedGroupGuidPrefix } from "../../private-api/IMessageRestoredFeatures";
+import { matchesReviewedGroupGuidPrefix, restoredChatKind } from "../../private-api/IMessageRestoredFeatures";
 import { defineContractOperation, type Operation } from "../Operation";
 import { IdempotencyCacheError, IdempotencyOutcomeUnknownError } from "../../messaging/IdempotencyCache";
 import { isRcsChatGuid } from "../../rcs/rcsMapping";
@@ -17,6 +17,24 @@ import {
     IMessageGroupRenameOutcomeUnknownError,
     IMessageGroupRenameUnavailableError
 } from "../../private-api/IMessageGroupRenameSender";
+import {
+    IMessageGroupNameClearInvalidTargetError,
+    IMessageGroupNameClearOutcomeUnknownError,
+    IMessageGroupNameClearUnavailableError
+} from "../../private-api/IMessageGroupNameClearSender";
+import {
+    IMESSAGE_GROUP_CREATE_MAX_ADDRESSES,
+    IMESSAGE_GROUP_CREATE_MIN_ADDRESSES,
+    IMESSAGE_GROUP_CREATE_REPLAY_TTL_MS,
+    IMessageGroupCreateInvalidTargetError,
+    IMessageGroupCreateOutcomeUnknownError,
+    IMessageGroupCreateRecipientUnavailableError,
+    IMessageGroupCreateUnavailableError,
+    isDefiniteGroupCreateRefusal,
+    isValidIMessageGroupCreateAddresses,
+    type IMessageGroupCreateResult
+} from "../../private-api/IMessageGroupCreateSender";
+import { isValidIMessageTextMessage } from "../../private-api/IMessageTextSender";
 import {
     assertExistingIMessageGroupPhotoTarget,
     IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS,
@@ -49,6 +67,8 @@ import {
     RCS_EXAMPLE_CHAT_GUID,
     RequiredTempGuidSchema,
     IMessageGroupRenameResultSchema,
+    IMessageGroupNameClearResultSchema,
+    IMessageGroupCreateResultSchema,
     IMessageGroupPhotoRemoveResultSchema,
     IMessageGroupParticipantAddResultSchema,
     IMessageGroupParticipantRemoveResultSchema,
@@ -58,6 +78,8 @@ import {
     IMESSAGE_TYPING_ERRORS,
     IMESSAGE_READ_STATE_ERRORS,
     IMESSAGE_GROUP_RENAME_ERRORS,
+    IMESSAGE_GROUP_NAME_CLEAR_ERRORS,
+    IMESSAGE_GROUP_CREATE_ERRORS,
     IMESSAGE_GROUP_PHOTO_ERRORS,
     IMESSAGE_GROUP_PARTICIPANT_ADD_ERRORS,
     IMESSAGE_GROUP_PARTICIPANT_REMOVE_ERRORS,
@@ -75,6 +97,28 @@ import {
     type ActionHelpers,
     type ActionOperationDeps
 } from "./actionOperationHelpers";
+
+/** How long a group create waits for Messages to store the group, so the app's next read finds it. */
+export const GROUP_CREATE_CHAT_DB_WAIT_MS = 5_000;
+const GROUP_CREATE_CHAT_DB_POLL_MS = 100;
+
+/**
+ * Wait, at most GROUP_CREATE_CHAT_DB_WAIT_MS, for chat.db to show the group the helper made or
+ * reused. It never throws: the group and its first message already exist, so a slow or failing
+ * read only means the app picks the group up with its next sync.
+ */
+async function waitForGroupInChatDb(reader: ActionOperationDeps["chatReader"], guid: string): Promise<void> {
+    const deadline = Date.now() + GROUP_CREATE_CHAT_DB_WAIT_MS;
+    for (;;) {
+        try {
+            if (reader.getChatByGuid(guid) !== undefined) return;
+        } catch {
+            return;
+        }
+        if (Date.now() >= deadline) return;
+        await new Promise<void>(resolve => setTimeout(resolve, GROUP_CREATE_CHAT_DB_POLL_MS));
+    }
+}
 
 /** start-typing, stop-typing and mark-chat-read, in that order. */
 export function buildTypingAndReadOperations(helpers: ActionHelpers): Operation[] {
@@ -247,6 +291,139 @@ export function buildGroupChatOperations(deps: ActionOperationDeps, helpers: Act
                     guid: input.guid,
                     displayName: input.displayName
                 };
+            }
+        }),
+        defineContractOperation({
+            name: "clear-imessage-group-name",
+            method: "POST",
+            path: "/api/v1/chat/:guid/rename/clear",
+            auth: true,
+            input: z
+                .object({
+                    guid: z.string().min(1),
+                    tempGuid: RequiredTempGuidSchema
+                })
+                .strict(),
+            outputSchema: IMessageGroupNameClearResultSchema,
+            errors: actionOperationErrors("clear-imessage-group-name", IMESSAGE_GROUP_NAME_CLEAR_ERRORS),
+            summary: "Remove one exact existing iMessage group's name through the dedicated FP-006 helper command",
+            handler: async (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, undefined);
+                if (!deps.idempotency) {
+                    throw new IdempotencyCacheError(
+                        "idempotency_persistence_unavailable",
+                        "durable iMessage group name-removal retry protection is unavailable"
+                    );
+                }
+                try {
+                    await withIdempotency(deps, input.tempGuid, "clear-imessage-group-name", input, async lease => {
+                        // FP-006 only, so both group spellings are admitted (restoredChatKind bounds them).
+                        if (restoredChatKind(input.guid) !== "group") {
+                            throw new IMessageGroupNameClearInvalidTargetError();
+                        }
+                        const chat = readChatRowOrThrow(
+                            deps.chatReader,
+                            input.guid,
+                            () => new IMessageGroupNameClearUnavailableError()
+                        );
+                        if (!isExactIMessageChat(chat, input.guid, "group")) {
+                            throw new IMessageGroupNameClearInvalidTargetError();
+                        }
+
+                        const clear = deps.sender.restored?.groupNameClear;
+                        if (!clear?.isConnected()) throw new IMessageGroupNameClearUnavailableError();
+                        try {
+                            lease?.retainSuccessFor(IMESSAGE_GROUP_RENAME_REPLAY_TTL_MS);
+                            const result = await clear.clearGroupName({ chatGuid: input.guid });
+                            if (result.guid !== input.guid) throw new IMessageGroupNameClearOutcomeUnknownError();
+                            return { groupNameClearAccepted: true as const };
+                        } catch (error) {
+                            if (error instanceof IMessageGroupNameClearOutcomeUnknownError) lease?.retainRejection();
+                            throw error;
+                        }
+                    });
+                } catch (error) {
+                    // The ledger keeps an unknown outcome and answers every later try with it; publish
+                    // it as this route's own documented 409, as the participant routes do.
+                    if (error instanceof IdempotencyOutcomeUnknownError) {
+                        throw new IMessageGroupNameClearOutcomeUnknownError();
+                    }
+                    throw error;
+                }
+                return { cleared: true as const, guid: input.guid };
+            }
+        }),
+        defineContractOperation({
+            name: "create-imessage-group",
+            method: "POST",
+            path: "/api/v1/chat/new-group",
+            auth: true,
+            input: z
+                .object({
+                    addresses: z
+                        .array(z.string())
+                        .min(IMESSAGE_GROUP_CREATE_MIN_ADDRESSES)
+                        .max(IMESSAGE_GROUP_CREATE_MAX_ADDRESSES),
+                    message: z.string(),
+                    tempGuid: RequiredTempGuidSchema
+                })
+                .strict(),
+            outputSchema: IMessageGroupCreateResultSchema,
+            errors: actionOperationErrors("create-imessage-group", IMESSAGE_GROUP_CREATE_ERRORS),
+            summary:
+                "Start (or reuse) one iMessage group with an exact set of people and send its first plain message through the dedicated FP-006 helper command",
+            handler: async (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, undefined);
+                requireDurableSendLedger(deps, "durable iMessage group-create retry protection is unavailable");
+                try {
+                    return await withIdempotency(deps, input.tempGuid, "create-imessage-group", input, async lease => {
+                        // The exact roster and text rules, as typed 400s (the helper checks them again).
+                        if (
+                            !isValidIMessageGroupCreateAddresses(input.addresses) ||
+                            !isValidIMessageTextMessage(input.message)
+                        ) {
+                            throw new IMessageGroupCreateInvalidTargetError();
+                        }
+                        const create = deps.sender.restored?.groupCreate;
+                        const availability = deps.imessageAvailability;
+                        if (!create?.isConnected() || !availability?.isConnected()) {
+                            throw new IMessageGroupCreateUnavailableError();
+                        }
+                        // The helper relies on the server to prove each person can receive iMessage first.
+                        // One at a time: a stalled helper fails the first check, which ends the loop.
+                        for (const address of input.addresses) {
+                            let reachable: boolean;
+                            try {
+                                reachable = await availability.check(address);
+                            } catch {
+                                throw new IMessageGroupCreateUnavailableError();
+                            }
+                            if (!reachable) throw new IMessageGroupCreateRecipientUnavailableError();
+                        }
+
+                        let result: IMessageGroupCreateResult;
+                        try {
+                            lease?.retainSuccessFor(IMESSAGE_GROUP_CREATE_REPLAY_TTL_MS);
+                            result = await create.createGroup({ addresses: input.addresses, message: input.message });
+                        } catch (error) {
+                            // Only the proven pre-dispatch refusals release the key; anything else may have sent.
+                            if (isDefiniteGroupCreateRefusal(error)) throw error;
+                            lease?.retainRejection();
+                            throw error instanceof IMessageGroupCreateOutcomeUnknownError
+                                ? error
+                                : new IMessageGroupCreateOutcomeUnknownError();
+                        }
+                        await waitForGroupInChatDb(deps.chatReader, result.guid);
+                        return { guid: result.guid, messageGuid: result.messageGuid, existing: result.existing };
+                    });
+                } catch (error) {
+                    // The ledger keeps an unknown outcome and answers later tries with it; publish it
+                    // as this route's own documented 409.
+                    if (error instanceof IdempotencyOutcomeUnknownError) {
+                        throw new IMessageGroupCreateOutcomeUnknownError();
+                    }
+                    throw error;
+                }
             }
         }),
         defineContractOperation({

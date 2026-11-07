@@ -121,6 +121,40 @@ const IMessageGroupRenameResultSchema = z
             )
     })
     .strict();
+const IMessageGroupNameClearResultSchema = z
+    .object({
+        cleared: z.literal(true),
+        guid: z
+            .string()
+            .min(1)
+            .refine(
+                value =>
+                    // FP-006 only, so both group spellings are admitted; the result echoes the request.
+                    /^(?:iMessage|any);\+;.+$/s.test(value) &&
+                    !/\p{Cc}/u.test(value) &&
+                    Buffer.byteLength(value, "utf8") <= 1024 &&
+                    Buffer.from(value, "utf8").toString("utf8") === value,
+                { message: "guid must identify one bounded iMessage group" }
+            )
+    })
+    .strict();
+const IMessageGroupCreateResultSchema = z
+    .object({
+        guid: z
+            .string()
+            .min(1)
+            .refine(
+                value =>
+                    /^(?:iMessage|any);\+;.+$/s.test(value) &&
+                    !/\p{Cc}/u.test(value) &&
+                    Buffer.byteLength(value, "utf8") <= 1024 &&
+                    Buffer.from(value, "utf8").toString("utf8") === value,
+                { message: "guid must identify one bounded iMessage group" }
+            ),
+        messageGuid: z.string().min(1).max(256),
+        existing: z.boolean()
+    })
+    .strict();
 const IMessageGroupPhotoRemoveResultSchema = z
     .object({
         removed: z.literal(true),
@@ -483,6 +517,74 @@ const IMESSAGE_GROUP_RENAME_ERRORS = [
         fallbackMessage: "The iMessage group rename outcome is unknown"
     }
 ] as const satisfies readonly OperationErrorContract[];
+const IMESSAGE_GROUP_CREATE_ERRORS = [
+    {
+        status: 400,
+        type: "imessage_group_create_invalid_target",
+        retryable: false,
+        description: "The addresses or the first message are invalid; nothing was sent.",
+        fallbackMessage: "The iMessage group members or first message are invalid"
+    },
+    {
+        status: 503,
+        type: "imessage_group_create_unavailable",
+        retryable: true,
+        description:
+            "Nothing was sent because the restored helper command or the availability check is off or disconnected.",
+        fallbackMessage: "iMessage group creation is temporarily unavailable"
+    },
+    {
+        status: 409,
+        type: "imessage_group_create_rejected",
+        retryable: false,
+        description: "The helper definitely refused the fixed group-create command; nothing was sent.",
+        fallbackMessage: "The iMessage group creation was rejected"
+    },
+    {
+        status: 409,
+        type: "imessage_group_create_recipient_unavailable",
+        retryable: false,
+        description: "At least one requested person cannot receive iMessage; nothing was sent. No address is named.",
+        fallbackMessage: "At least one requested person cannot receive iMessage"
+    },
+    {
+        status: 409,
+        type: "imessage_group_create_outcome_unknown",
+        retryable: false,
+        description: "The group may have been created and its first message sent; retry only with the same tempGuid.",
+        fallbackMessage: "The iMessage group may have been created and its first message sent; the outcome is unknown"
+    }
+] as const satisfies readonly OperationErrorContract[];
+const IMESSAGE_GROUP_NAME_CLEAR_ERRORS = [
+    {
+        status: 400,
+        type: "imessage_group_name_clear_invalid_target",
+        retryable: false,
+        description: "The target is not an exact existing iMessage group.",
+        fallbackMessage: "The iMessage group name-removal target is invalid or unavailable"
+    },
+    {
+        status: 503,
+        type: "imessage_group_name_clear_unavailable",
+        retryable: true,
+        description: "Nothing was dispatched because the restored helper command is off or disconnected.",
+        fallbackMessage: "iMessage group name removal is temporarily unavailable"
+    },
+    {
+        status: 409,
+        type: "imessage_group_name_clear_rejected",
+        retryable: false,
+        description: "The helper definitely refused the fixed group name-removal command.",
+        fallbackMessage: "The iMessage group name removal was rejected"
+    },
+    {
+        status: 409,
+        type: "imessage_group_name_clear_outcome_unknown",
+        retryable: false,
+        description: "The name may have been removed, but its exact acknowledgement was lost or invalid.",
+        fallbackMessage: "The iMessage group name removal outcome is unknown"
+    }
+] as const satisfies readonly OperationErrorContract[];
 const IMESSAGE_GROUP_PHOTO_ERRORS = [
     {
         status: 400,
@@ -744,6 +846,8 @@ export const ACTION_OPERATION_ERROR_CAPABILITIES = {
     "send-imessage-formatted-message": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "send-imessage-text": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "rename-imessage-group": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
+    "clear-imessage-group-name": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
+    "create-imessage-group": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "remove-group-icon": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "add-imessage-group-participant": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "remove-imessage-group-participant": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
@@ -1046,6 +1150,8 @@ export {
     IMessageTextResultSchema,
     NarrowSendResultSchema,
     IMessageGroupRenameResultSchema,
+    IMessageGroupNameClearResultSchema,
+    IMessageGroupCreateResultSchema,
     IMessageGroupPhotoRemoveResultSchema,
     IMessageGroupParticipantAddResultSchema,
     IMessageGroupParticipantRemoveResultSchema,
@@ -1065,6 +1171,8 @@ export {
     IMESSAGE_FORMATTED_MESSAGE_ERRORS,
     IMESSAGE_PLAIN_TEXT_ERRORS,
     IMESSAGE_GROUP_RENAME_ERRORS,
+    IMESSAGE_GROUP_NAME_CLEAR_ERRORS,
+    IMESSAGE_GROUP_CREATE_ERRORS,
     IMESSAGE_GROUP_PHOTO_ERRORS,
     IMESSAGE_GROUP_PARTICIPANT_ADD_ERRORS,
     IMESSAGE_GROUP_PARTICIPANT_REMOVE_ERRORS,

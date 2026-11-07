@@ -151,7 +151,9 @@ export const HELPER_ACTIONS_BY_ROLE: Readonly<Record<HelperHandshake["process"],
         "send-narrow-group-contact",
         "send-narrow-group-location",
         "send-narrow-attachments",
-        "send-narrow-subject-message"
+        "send-narrow-subject-message",
+        "clear-narrow-group-name",
+        "create-narrow-imessage-group"
     ]),
     facetime: new Set([
         "create-narrow-facetime-link",

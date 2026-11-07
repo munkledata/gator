@@ -51,6 +51,7 @@ import { HelperIMessageGroupContactSender } from "../src/private-api/IMessageGro
 import { HelperIMessageGroupLocationSender } from "../src/private-api/IMessageGroupLocationSender";
 import { HelperIMessageAttachmentsSender } from "../src/private-api/IMessageAttachmentsSender";
 import { HelperIMessageSubjectSender } from "../src/private-api/IMessageSubjectSender";
+import { HelperIMessageGroupNameClearSender } from "../src/private-api/IMessageGroupNameClearSender";
 import { IMESSAGE_EFFECT_IDS } from "../src/private-api/IMessageEffectSender";
 
 /**
@@ -135,6 +136,8 @@ function successFrame(transactionId: string, action: string, data: Record<string
         };
     }
     if (action === "leave-narrow-group") return { transactionId, identifier: chatGuid, operation: "leave" };
+    // BlueBubblesHelper.m BBHNarrowGroupClearNameSuccessReply: the requested group, nothing else.
+    if (action === "clear-narrow-group-name") return { transactionId, identifier: chatGuid };
     if (action === "delete-narrow-whole-message") {
         return { transactionId, identifier: data["messageGuid"], data: { deleted: true } };
     }
@@ -565,6 +568,12 @@ function groupSenderCases(transport: FramedUdsTransport, stagingRoot: string, fi
                     message: "Dinner?"
                 }),
             refusal: { type: "imessage_restored_send_invalid_target" }
+        },
+        {
+            name: "FP-006 group name removal",
+            actions: ["clear-narrow-group-name"],
+            send: chatGuid => new HelperIMessageGroupNameClearSender(transport, allOn).clearGroupName({ chatGuid }),
+            refusal: { type: "imessage_group_name_clear_invalid_target" }
         }
     ];
     return cases;

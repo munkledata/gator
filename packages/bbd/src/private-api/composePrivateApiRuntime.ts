@@ -72,6 +72,8 @@ import { HelperIMessageGroupContactSender } from "./IMessageGroupContactSender";
 import { HelperIMessageGroupLocationSender } from "./IMessageGroupLocationSender";
 import { HelperIMessageAttachmentsSender } from "./IMessageAttachmentsSender";
 import { HelperIMessageSubjectSender } from "./IMessageSubjectSender";
+import { HelperIMessageGroupNameClearSender } from "./IMessageGroupNameClearSender";
+import { HelperIMessageGroupCreateSender } from "./IMessageGroupCreateSender";
 import type { IMessageGroupTargetReader } from "./IMessageGroupTargetGuard";
 
 export interface VerifiedMessagesHelper {
@@ -714,7 +716,12 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                       availabilityTransport,
                       imessageRestoredFeatures
                   ),
-                  subject: new HelperIMessageSubjectSender(availabilityTransport, imessageRestoredFeatures)
+                  subject: new HelperIMessageSubjectSender(availabilityTransport, imessageRestoredFeatures),
+                  groupNameClear: new HelperIMessageGroupNameClearSender(
+                      availabilityTransport,
+                      imessageRestoredFeatures
+                  ),
+                  groupCreate: new HelperIMessageGroupCreateSender(availabilityTransport, imessageRestoredFeatures)
               }
             : {}),
         ...(fileSendsEnabled && stagingDirectory

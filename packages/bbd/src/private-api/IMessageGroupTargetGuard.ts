@@ -62,7 +62,10 @@ export const HELPER_ACTION_CHAT_SCOPE: Readonly<Record<string, "group" | "group-
         "send-narrow-group-contact": "group",
         "send-narrow-group-location": "group",
         "send-narrow-attachments": "group-or-direct",
-        "send-narrow-subject-message": "group-or-direct"
+        "send-narrow-subject-message": "group-or-direct",
+        "clear-narrow-group-name": "group",
+        // It names no existing chat: the helper finds or makes the group and proves it itself.
+        "create-narrow-imessage-group": "no-chat"
     });
 
 /** The one chat.db read the guard needs. ChatReader.getChatByGuid is read-only. */

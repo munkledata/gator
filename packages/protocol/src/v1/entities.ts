@@ -545,6 +545,10 @@ export interface ServerInfoV1 {
     supports_imessage_attachments_v2?: boolean;
     supports_imessage_group_attachment_upload?: boolean;
     supports_imessage_subject?: boolean;
+    /** FP-006: remove one exact iMessage group's name (POST /api/v1/chat/:guid/rename/clear). */
+    supports_imessage_group_name_clear?: boolean;
+    /** FP-006: start (or reuse) one iMessage group and send its first message (POST /api/v1/chat/new-group). */
+    supports_imessage_group_create?: boolean;
     /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
     supports_message_part_topology?: boolean;
     /**

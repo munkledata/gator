@@ -114,6 +114,8 @@ const ServerInfoResultSchema = z
         supports_imessage_attachments_v2: z.boolean().optional(),
         supports_imessage_group_attachment_upload: z.boolean().optional(),
         supports_imessage_subject: z.boolean().optional(),
+        supports_imessage_group_name_clear: z.boolean().optional(),
+        supports_imessage_group_create: z.boolean().optional(),
         supports_message_part_topology: z.boolean(),
         supports_repair_snapshot: z.boolean(),
         supports_message_state_sync: z.boolean().optional(),

@@ -9,6 +9,8 @@ import type { IMessageGroupContactSender } from "./IMessageGroupContactSender";
 import type { IMessageGroupLocationSender } from "./IMessageGroupLocationSender";
 import type { IMessageAttachmentsSender } from "./IMessageAttachmentsSender";
 import type { IMessageSubjectSender } from "./IMessageSubjectSender";
+import type { IMessageGroupNameClearSender } from "./IMessageGroupNameClearSender";
+import type { IMessageGroupCreateSender } from "./IMessageGroupCreateSender";
 
 /** The FP-006 senders and their shared gate. Absent members are simply unavailable. */
 export interface IMessageRestoredSenders {
@@ -23,4 +25,6 @@ export interface IMessageRestoredSenders {
     groupLocation?: IMessageGroupLocationSender;
     attachments?: IMessageAttachmentsSender;
     subject?: IMessageSubjectSender;
+    groupNameClear?: IMessageGroupNameClearSender;
+    groupCreate?: IMessageGroupCreateSender;
 }
