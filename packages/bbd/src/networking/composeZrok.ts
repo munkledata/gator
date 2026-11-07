@@ -39,17 +39,14 @@ export function composeZrok(options: ZrokCompositionOptions): ZrokComposition {
         settings: () => {
             const config = options.configStore.getConfig();
             return {
-                enabled: config.tunnelProvider === "zrok" || Boolean(config.enableZrok ?? config.enable_zrok),
+                enabled: config.tunnelProvider === "zrok" || Boolean(config.enableZrok),
                 backendTarget: options.getBackendTarget()
             };
         },
         onUrl: async (url, { signal }) => {
             // A stopped generation cannot publish after a later serialized LAN transition.
             if (signal.aborted) return;
-            await options.configService.update({
-                serverAddress: url,
-                server_address: undefined
-            });
+            await options.configService.update({ serverAddress: url });
             if (signal.aborted) return;
             options.emitToAuthed("new-server", url);
             await options

@@ -1,9 +1,4 @@
-import {
-    CONFIG_READ_FIELDS,
-    LEGACY_AUTO_START_METHOD_VALUES,
-    LEGACY_TUNNEL_PROVIDER_VALUES,
-    oneOfConfigStrings
-} from "./configFields";
+import { CONFIG_READ_FIELDS } from "./configFields";
 import type {
     ActivateLanResult,
     AdminHealthResult,
@@ -143,30 +138,19 @@ const OPTIONAL_CANONICAL_CONFIG_KEYS: ReadonlySet<string> = new Set([
     "facetimeCalling",
     "hideDockIcon"
 ]);
-const REQUIRED_CONFIG_RESULT_GUARDS: Readonly<Record<string, UnknownGuard>> = {
-    ...Object.fromEntries(
-        Object.entries(CONFIG_READ_FIELDS)
-            .filter(([key]) => !OPTIONAL_CANONICAL_CONFIG_KEYS.has(key))
-            .map(([key, field]) => [key, field.guard])
-    ),
-    tutorial_is_done: CONFIG_READ_FIELDS.tutorialIsDone.guard
-};
+const REQUIRED_CONFIG_RESULT_GUARDS: Readonly<Record<string, UnknownGuard>> = Object.fromEntries(
+    Object.entries(CONFIG_READ_FIELDS)
+        .filter(([key]) => !OPTIONAL_CANONICAL_CONFIG_KEYS.has(key))
+        .map(([key, field]) => [key, field.guard])
+);
 const OPTIONAL_CONFIG_RESULT_GUARDS: Readonly<Record<string, UnknownGuard>> = {
     ...Object.fromEntries(
-        Object.entries(CONFIG_READ_FIELDS).flatMap(([key, { alias, guard }]) => [
-            ...(OPTIONAL_CANONICAL_CONFIG_KEYS.has(key) ? [[key, guard]] : []),
-            ...(["configSchemaVersion", "setupState", "passwordConfigured", "tutorialIsDone", "notifications"].includes(
-                key
-            )
-                ? []
-                : [[alias, guard]])
-        ])
+        Object.entries(CONFIG_READ_FIELDS)
+            .filter(([key]) => OPTIONAL_CANONICAL_CONFIG_KEYS.has(key))
+            .map(([key, field]) => [key, field.guard])
     ),
-    // These historical wire values are normalized only by the dashboard's legacy adapter.
-    auto_start_method: oneOfConfigStrings(LEGACY_AUTO_START_METHOD_VALUES),
-    tunnel_provider: oneOfConfigStrings(LEGACY_TUNNEL_PROVIDER_VALUES),
-    proxyService: value => value === null || isString(value),
-    proxy_service: value => value === null || isString(value)
+    // A stored null proxy selection is returned as null.
+    proxyService: value => value === null || isString(value)
 };
 
 const isSanitizedConfigResult: RuntimeGuard<SanitizedConfigResult> = (

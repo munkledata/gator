@@ -4,12 +4,7 @@
  * fields cannot silently become arbitrary Redux state.
  */
 
-import {
-    CONFIG_CANONICAL_KEY_MAP,
-    CONFIG_READ_FIELDS,
-    CONFIG_SECRET_KEY_MAP,
-    type SanitizedConfigResult
-} from '@bluebubbles/admin-contract';
+import { CONFIG_READ_FIELDS, CONFIG_SECRET_KEYS, type SanitizedConfigResult } from '@bluebubbles/admin-contract';
 
 type ReadableConfigKey = keyof typeof CONFIG_READ_FIELDS;
 type ReadableConfigValueMap = {
@@ -68,28 +63,7 @@ export const CONFIG_VALUE_GUARDS: Readonly<Record<ConfigKey, ValueGuard>> = {
 };
 
 const CONFIG_KEYS = new Set<string>(Object.keys(CONFIG_VALUE_GUARDS));
-const WRITE_ONLY_CONFIG_KEYS = new Set<ConfigKey>([
-    'password',
-    'cloudflareDdnsApiToken',
-    'messageBackupSmbPassword'
-]);
-
-// ROUND7-STEP-C: the contract still lists a snake_case spelling for two of the secrets. A daemon
-// must never return a secret under either spelling, so both are refused on read. Step C turns
-// CONFIG_SECRET_KEY_MAP into a list of the canonical names; then delete this map.
-const SNAKE_CASE_WRITE_ONLY_CONFIG_KEYS = new Map<string, ConfigKey>([
-    [CONFIG_SECRET_KEY_MAP.cloudflareDdnsApiToken, 'cloudflareDdnsApiToken'],
-    [CONFIG_SECRET_KEY_MAP.messageBackupSmbPassword, 'messageBackupSmbPassword']
-]);
-
-// ROUND7-STEP-C: until step C the daemon still returns snake_case aliases next to the canonical
-// fields: the computed tutorial_is_done on every read, and any alias an old stored row keeps.
-// The dashboard reads only the canonical field, so these spellings are dropped without a
-// diagnostic, valid or not. Step C removes them from the contract; then delete this set.
-// (notifications is spelled the same both ways, so it stays a canonical field.)
-const SNAKE_CASE_CONFIG_ALIASES = new Set<string>(
-    Object.values(CONFIG_CANONICAL_KEY_MAP).filter(alias => !CONFIG_KEYS.has(alias))
-);
+const WRITE_ONLY_CONFIG_KEYS = new Set<ConfigKey>(CONFIG_SECRET_KEYS);
 
 // A real get-config result always contains this fully-defaulted canonical core. Requiring a small
 // independent subset prevents `{}` or a partial/malformed response from being mistaken for a new
@@ -150,14 +124,9 @@ function parseConfigRecord(input: unknown, requireSnapshot: boolean): ParsedConf
     const values: ConfigState = {};
     const quarantinedKeys: string[] = [];
     for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
-        const forbiddenKey = isConfigKey(key) && isWriteOnlyConfigKey(key)
-            ? key
-            : SNAKE_CASE_WRITE_ONLY_CONFIG_KEYS.get(key);
-        if (forbiddenKey) {
-            throw new Error(`The server returned forbidden configuration field ${forbiddenKey}`);
+        if (isConfigKey(key) && isWriteOnlyConfigKey(key)) {
+            throw new Error(`The server returned forbidden configuration field ${key}`);
         }
-        // ROUND7-STEP-C: see SNAKE_CASE_CONFIG_ALIASES.
-        if (SNAKE_CASE_CONFIG_ALIASES.has(key)) continue;
         if (!isConfigKey(key)) {
             quarantinedKeys.push(key);
             continue;

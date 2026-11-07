@@ -4,7 +4,6 @@ import { defineContractOperation, type Operation, type OperationErrorContract } 
 import { SECRET_STORAGE_UNAVAILABLE_ERROR } from "../operationErrors";
 import type { ConfigService } from "../../config/ConfigService";
 import { DEFAULT_CONFIG, type Config } from "../../config/configSchema";
-import { canonicalizeConfigPatch, toLegacyConfigResponse } from "../../config/configCompatibility";
 import { sanitizeConfig } from "../../config/sanitize";
 import { generateVapidKeys, type VapidKeys } from "../../notifications/webpush/vapid";
 import type { FirebaseSetupService } from "../../notifications/fcm/FirebaseSetupService";
@@ -49,10 +48,8 @@ import {
 
 const NoInput = z.object({}).passthrough();
 const StrictNoInput = z.object({}).strict();
-type ConfigUpdateEventName = typeof AdminDashboardEvents.configUpdate.name;
 type ConfigSnapshotEventName = typeof AdminDashboardEvents.configSnapshot.name;
-type ConfigEventName = ConfigUpdateEventName | ConfigSnapshotEventName;
-type ConfigEventEmitter = (event: ConfigEventName, data: Record<string, unknown>) => void;
+type ConfigEventEmitter = (event: ConfigSnapshotEventName, data: Record<string, unknown>) => void;
 
 const UpdateConfigExampleInput = { socketPort: 4321, autoStartMethod: "login-item" } as const;
 const UpdateConfigExampleOutput = SanitizedConfigResultSchema.parse(
@@ -134,13 +131,28 @@ const CONFIG_PATCH_VALIDATION_ERROR = {
 
 const RETIRED_PRIVATE_API_CONFIG_KEYS = [
     "enablePrivateApi",
-    "enable_private_api",
-    "enableFtPrivateApi",
-    "enable_ft_private_api"
+    "enableFtPrivateApi"
 ] as const;
 
 function requestsRetiredPrivateApiEnablement(input: Readonly<Record<string, unknown>>): boolean {
     return RETIRED_PRIVATE_API_CONFIG_KEYS.some(key => input[key] === true);
+}
+
+/**
+ * tutorialIsDone is the older name of the setup decision and stays writable: a boolean becomes the
+ * matching setupState, and setupState wins when a write names both. Any other value is passed on as
+ * setupState, so the config schema rejects it. The flag itself is never stored.
+ */
+function withTutorialFlagAsSetupState(input: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    const patch: Record<string, unknown> = { ...input };
+    if (!Object.prototype.hasOwnProperty.call(patch, "tutorialIsDone")) return patch;
+    if (!Object.prototype.hasOwnProperty.call(patch, "setupState")) {
+        const flag = patch.tutorialIsDone;
+        patch.setupState = typeof flag === "boolean" ? (flag ? "complete" : "required") : flag;
+    }
+    // An in-memory deletion marker: the write keeps no tutorialIsDone of its own.
+    patch.tutorialIsDone = undefined;
+    return patch;
 }
 
 const WEBPUSH_SUBJECT_VALIDATION_ERROR = {
@@ -224,8 +236,6 @@ type ZrokTransitionHandle = Pick<
 export interface NetworkTransitionCoordinator {
     activateLan(): Promise<ActivateLanResult>;
     startZrok(): Promise<ZrokStartResult>;
-    disableZrok(): Promise<Record<string, unknown>>;
-    saveLanUrl(): Promise<Record<string, unknown>>;
     restartZrokIfRunning(): Promise<void>;
 }
 
@@ -263,11 +273,9 @@ export function createNetworkTransitionCoordinator(
         }
         return address;
     };
-    const transitionPatch = (patch: Record<string, unknown>): Partial<Config> =>
-        canonicalizeConfigPatch(patch) as Partial<Config>;
-    const warnCompatibilityPublicationFailure = (): void => {
+    const warnSnapshotPublicationFailure = (): void => {
         try {
-            deps.logger?.warn("network transition compatibility event publication failed");
+            deps.logger?.warn("network transition config snapshot publication failed");
         } catch {
             // Logging is best-effort and must not escape the already-committed config write.
         }
@@ -276,17 +284,12 @@ export function createNetworkTransitionCoordinator(
         committed: Config,
         authority: Readonly<ConfigAuthority>
     ): void => {
-        if (!publishCommittedConfigEvents(deps.emit, committed, authority)) {
-            // The config is already durable at this point. A best-effort compatibility broadcast
+        if (!publishCommittedConfigSnapshot(deps.emit, committed, authority)) {
+            // The config is already durable at this point. A best-effort dashboard broadcast
             // cannot truthfully turn that success into a partial persistence failure.
-            warnCompatibilityPublicationFailure();
+            warnSnapshotPublicationFailure();
         }
     };
-    const saveLanAddress = async (address: string): Promise<Config> =>
-        deps.configService.updateFromCurrent(
-            current => transitionPatch({ serverAddress: `http://${address}:${current.socketPort}` }),
-            publishCommittedConfig
-        );
 
     return {
         activateLan(): Promise<ActivateLanResult> {
@@ -302,7 +305,7 @@ export function createNetworkTransitionCoordinator(
                 let committed: Config;
                 try {
                     committed = await deps.configService.updateFromCurrent(
-                        current => transitionPatch({
+                        current => ({
                             serverAddress: `http://${address}:${current.socketPort}`,
                             proxyService: "lan-url",
                             tunnelProvider: "none",
@@ -365,19 +368,6 @@ export function createNetworkTransitionCoordinator(
                 };
             });
         },
-        disableZrok() {
-            return enqueue(async () => {
-                await deps.zrok.stop();
-                const committed = await deps.configService.updateFromCurrent(
-                    () => transitionPatch({ enableZrok: false, tunnelProvider: "none" }),
-                    publishCommittedConfig
-                );
-                return legacyConfigEvent(committed);
-            });
-        },
-        saveLanUrl() {
-            return enqueue(async () => legacyConfigEvent(await saveLanAddress(requireLanIpv4())));
-        },
         restartZrokIfRunning() {
             return enqueue(async () => {
                 if (!deps.zrok.isRunning()) return;
@@ -411,33 +401,15 @@ function requireWebPushSubject(value: unknown, allowAbsent: boolean): string | u
     }
 }
 
-function legacyConfigEvent(config: Config): Record<string, unknown> {
-    const snapshot = toLegacyConfigResponse(sanitizeConfig(config));
-    if (process.env.BBD_SKIP_SETUP === "1") {
-        snapshot.setup_state = "complete";
-        snapshot.tutorial_is_done = true;
-    }
-    return snapshot;
-}
-
-/** Publish both compatibility views independently after ConfigService has durably committed. */
-function publishCommittedConfigEvents(
+/**
+ * Publish the committed config snapshot after ConfigService has durably committed it. Returns
+ * whether the event was emitted; publication is best-effort and never throws.
+ */
+function publishCommittedConfigSnapshot(
     emit: ConfigEventEmitter,
     committed: Config,
-    authority: Readonly<ConfigAuthority>,
-    legacyProjection: () => Record<string, unknown> | null = () => legacyConfigEvent(committed)
+    authority: Readonly<ConfigAuthority>
 ): boolean {
-    let legacyPublished = false;
-    try {
-        const legacy = legacyProjection();
-        if (legacy !== null) {
-            emit(AdminDashboardEvents.configUpdate.name, legacy);
-            legacyPublished = true;
-        }
-    } catch {
-        // Compatibility publication is best-effort after the authoritative persistence commit.
-    }
-
     try {
         const snapshot: Record<string, unknown> = {
             authority,
@@ -445,13 +417,13 @@ function publishCommittedConfigEvents(
         };
         // Validate without publishing Zod's cloned output: the event must carry ConfigService's
         // exact frozen authority object and an independently detached credential-free projection.
-        if (ConfigSnapshotResultSchema.safeParse(snapshot).success) {
-            emit(AdminDashboardEvents.configSnapshot.name, snapshot);
-        }
+        if (!ConfigSnapshotResultSchema.safeParse(snapshot).success) return false;
+        emit(AdminDashboardEvents.configSnapshot.name, snapshot);
+        return true;
     } catch {
-        // Snapshot projection and emission are independent from the legacy event and HTTP result.
+        // Publication is best-effort after the authoritative persistence commit and HTTP result.
+        return false;
     }
-    return legacyPublished;
 }
 
 export const TLS_ISSUANCE_CONFLICT_MESSAGE =
@@ -504,14 +476,6 @@ export interface TlsIssuanceDeps {
     logger?: Logger;
 }
 
-const TLS_ISSUANCE_RETIRED_ALIASES = [
-    "tls_enabled",
-    "tls_mode",
-    "acme_email",
-    "tls_domain",
-    "acme_staging"
-] as const;
-
 function asTlsIssuanceError(error: unknown): TlsIssuanceError {
     try {
         if (error instanceof TlsIssuanceError) return error;
@@ -532,21 +496,11 @@ export function createTlsIssuanceCoordinator(deps: TlsIssuanceDeps): TlsIssuance
         committed: Config,
         authority: Readonly<ConfigAuthority>
     ): void => {
-        const legacyPublished = publishCommittedConfigEvents(
-            deps.emit,
-            committed,
-            authority,
-            () => {
-                const withoutRetiredAliases = { ...committed } as Record<string, unknown>;
-                for (const alias of TLS_ISSUANCE_RETIRED_ALIASES) delete withoutRetiredAliases[alias];
-                return legacyConfigEvent(withoutRetiredAliases as Config);
-            }
-        );
-        if (!legacyPublished) {
+        if (!publishCommittedConfigSnapshot(deps.emit, committed, authority)) {
             try {
-                deps.logger?.warn("TLS issuance compatibility event publication failed");
+                deps.logger?.warn("TLS issuance config snapshot publication failed");
             } catch {
-                // The settings are already committed. Logging and compatibility publication are
+                // The settings are already committed. Logging and event publication are
                 // best-effort and cannot make the subsequent certificate result unknowable.
             }
         }
@@ -560,13 +514,13 @@ export function createTlsIssuanceCoordinator(deps: TlsIssuanceDeps): TlsIssuance
                 throw new TlsIssuanceError("tls_issuance_unconfirmed");
             }
             await deps.configService.updateFromCurrent(
-                () => canonicalizeConfigPatch({
+                () => ({
                     tlsEnabled: true,
                     tlsMode: "letsencrypt",
                     acmeEmail: input.email,
                     tlsDomain: input.domain,
                     acmeStaging: input.staging
-                }) as Partial<Config>,
+                }),
                 publishCommittedConfig
             );
             stage = "certificate";
@@ -704,7 +658,7 @@ export function createWebPushMutationCoordinator(deps: WebPushMutationDeps): Web
                     };
                 },
                 (committed, authority) =>
-                    publishCommittedConfigEvents(deps.emit, committed, authority)
+                    publishCommittedConfigSnapshot(deps.emit, committed, authority)
             );
             return { success: true, publicKey };
         },
@@ -727,7 +681,7 @@ export function createWebPushMutationCoordinator(deps: WebPushMutationDeps): Web
                     }
                 }),
                 (committed, authority) =>
-                    publishCommittedConfigEvents(deps.emit, committed, authority)
+                    publishCommittedConfigSnapshot(deps.emit, committed, authority)
             );
             return { success: true };
         }
@@ -785,7 +739,7 @@ export function createFcmFirebaseMutationCoordinator(
             }),
             emitConfigEvent
                 ? (committed, authority) =>
-                    publishCommittedConfigEvents(deps.emit, committed, authority)
+                    publishCommittedConfigSnapshot(deps.emit, committed, authority)
                 : undefined
         );
     };
@@ -816,7 +770,7 @@ export function createFcmFirebaseMutationCoordinator(
                         }
                     }),
                     (committed, authority) =>
-                        publishCommittedConfigEvents(deps.emit, committed, authority)
+                        publishCommittedConfigSnapshot(deps.emit, committed, authority)
                 );
                 return { success: true };
             });
@@ -836,7 +790,7 @@ export function createFcmFirebaseMutationCoordinator(
                         }
                     }),
                     (committed, authority) =>
-                        publishCommittedConfigEvents(deps.emit, committed, authority)
+                        publishCommittedConfigSnapshot(deps.emit, committed, authority)
                 );
                 return { success: true, configured: Boolean(owned.clientId) };
             });
@@ -1001,29 +955,15 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
                 }
                 let updated: Config;
                 try {
-                    const canonicalPatch = canonicalizeConfigPatch(input) as Partial<Config>;
+                    const patch = withTutorialFlagAsSetupState(input) as Partial<Config>;
                     const publishServerAddressRotation = Object.prototype.hasOwnProperty.call(
-                        canonicalPatch,
+                        patch,
                         "serverAddress"
                     );
                     updated = await deps.configService.update(
-                        canonicalPatch,
+                        patch,
                         (committed, authority) => {
-                            // Keep the long-standing socket event wire shape stable for existing
-                            // clients, but publish only the exact committed value after it passes
-                            // the same strict public response contract used below.
-                            publishCommittedConfigEvents(
-                                deps.emit,
-                                committed,
-                                authority,
-                                () => {
-                                    const candidate = sanitizeConfig(committed);
-                                    const checked = SanitizedConfigResultSchema.safeParse(candidate);
-                                    return checked.success
-                                        ? toLegacyConfigResponse(checked.data)
-                                        : null;
-                                }
-                            );
+                            publishCommittedConfigSnapshot(deps.emit, committed, authority);
                             if (publishServerAddressRotation && committed.serverAddress) {
                                 try {
                                     deps.publishServerAddressRotation?.(committed.serverAddress);

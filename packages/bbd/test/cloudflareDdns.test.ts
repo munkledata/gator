@@ -382,8 +382,8 @@ test("syncOnce creates the record when it doesn't exist yet", async () => {
     assert.equal(post!.body.name, "bb.example.com");
 });
 
-test("legacy enabled alias stays dashboard-only and the next manual sync rereads canonical state", async () => {
-    let configInput: Record<string, unknown> = { cloudflare_ddns_enabled: true };
+test("the next manual sync rereads the enabled setting", async () => {
+    let configInput: Record<string, unknown> = { cloudflareDdnsEnabled: false };
     const { fetch, calls } = fakeCf({ publicIp: "8.8.8.8", recordContent: null });
     const service = new CloudflareDdns(
         () => {
@@ -395,9 +395,9 @@ test("legacy enabled alias stays dashboard-only and the next manual sync rereads
 
     const first = await service.syncOnce();
     assert.equal(first.changed, false);
-    assert.equal(calls.length, 0, "alias-only input cannot cross the fake IP or DNS boundary");
+    assert.equal(calls.length, 0, "a disabled sync cannot cross the fake IP or DNS boundary");
 
-    configInput = { cloudflareDdnsEnabled: true, cloudflare_ddns_enabled: undefined };
+    configInput = { cloudflareDdnsEnabled: true };
 
     const second = await service.syncOnce();
     assert.equal(second.pending, true, "the next admitted sync rereads canonical enablement and sees the address");
@@ -408,10 +408,9 @@ test("legacy enabled alias stays dashboard-only and the next manual sync rereads
     assert.equal(posts[0]?.body.name, "bb.example.com");
 });
 
-test("legacy record alias stays dashboard-only and the next manual sync rereads canonical state", async () => {
-    const legacyRecord = "legacy-only.example.com";
+test("the next manual sync rereads the record name", async () => {
     const canonicalRecord = "canonical-record.example.com";
-    let configInput: Record<string, unknown> = { cloudflare_ddns_record: legacyRecord };
+    let configInput: Record<string, unknown> = {};
     const { fetch, calls } = fakeCf({ publicIp: "8.8.8.8", recordContent: null });
     const service = new CloudflareDdns(
         () => {
@@ -421,21 +420,14 @@ test("legacy record alias stays dashboard-only and the next manual sync rereads 
         { fetch }
     );
 
-    const aliasOnly = parseConfig(configInput) as Record<string, unknown>;
-    assert.equal(aliasOnly.cloudflareDdnsRecord, "", "alias-only input keeps the canonical record empty");
-    assert.equal(aliasOnly.cloudflare_ddns_record, legacyRecord, "the dashboard alias remains independently visible");
+    assert.equal(parseConfig(configInput).cloudflareDdnsRecord, "", "the record name defaults to empty");
 
     const first = await service.syncOnce();
     assert.equal(first.changed, false);
-    assert.equal(calls.length, 0, "alias-only input cannot cross the fake IP or DNS boundary");
+    assert.equal(calls.length, 0, "an empty record name cannot cross the fake IP or DNS boundary");
 
-    configInput = {
-        cloudflareDdnsRecord: canonicalRecord,
-        cloudflare_ddns_record: undefined
-    };
-    const canonical = parseConfig(configInput) as Record<string, unknown>;
-    assert.equal(canonical.cloudflareDdnsRecord, canonicalRecord);
-    assert.equal(Object.hasOwn(canonical, "cloudflare_ddns_record"), false, "the alias tombstone becomes absence");
+    configInput = { cloudflareDdnsRecord: canonicalRecord };
+    assert.equal(parseConfig(configInput).cloudflareDdnsRecord, canonicalRecord);
 
     const second = await service.syncOnce();
     assert.equal(second.pending, true, "the next admitted sync sees the address but waits for it to repeat");
@@ -447,13 +439,9 @@ test("legacy record alias stays dashboard-only and the next manual sync rereads 
     assert.equal(mutations[0]?.body.name, canonicalRecord, "the mutation uses only the canonical record");
 });
 
-test("legacy zone alias stays dashboard-only and an explicit next sync rereads canonical zone", async () => {
-    const legacyZone = "legacy-only.example.test";
+test("a zone save leaves the active timer alone and the next explicit sync rereads the zone", async () => {
     const canonicalZone = "  Canonical-Zone.Example.TEST.  ";
-    const store = new InMemoryConfigStore({
-        cloudflare_ddns_zone: legacyZone,
-        cloudflareDdnsIntervalSeconds: 60
-    });
+    const store = new InMemoryConfigStore({ cloudflareDdnsIntervalSeconds: 60 });
     const bus = new EventBus<ConfigEvents>();
     const publishedKeys: string[] = [];
     bus.on("config-changed", changes => publishedKeys.push(...changes.map(change => change.key)));
@@ -472,9 +460,7 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
         { fetch }
     );
 
-    const aliasOnly = configService.get() as Record<string, unknown>;
-    assert.equal(aliasOnly.cloudflareDdnsZone, "", "alias-only input keeps the canonical zone empty");
-    assert.equal(aliasOnly.cloudflare_ddns_zone, legacyZone, "the dashboard alias remains independently visible");
+    assert.equal(configService.get().cloudflareDdnsZone, "", "the zone defaults to empty");
 
     const sighting = await service.syncOnce();
     assert.equal(sighting.pending, true, "the first explicit sync only records the address");
@@ -484,12 +470,7 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
     assert.equal(zoneLookups.length, 2, "both explicit syncs reach only the injected fake boundary");
     assert.ok(
         zoneLookups.every(lookup => lookup.url.includes("/zones?name=example.com")),
-        "runtime derives the canonical empty zone"
-    );
-    assert.equal(
-        zoneLookups.some(lookup => lookup.url.includes(legacyZone)),
-        false,
-        "the persisted alias never becomes authoritative"
+        "runtime derives the zone from the record name while the zone is empty"
     );
 
     const originalSetTimeout = globalThis.setTimeout;
@@ -519,15 +500,10 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
         const activeTimer = scheduled[0]?.handle;
         const callsBeforeSave = calls.length;
 
-        const canonical = await configService.update({
-            cloudflareDdnsZone: canonicalZone,
-            cloudflare_ddns_zone: undefined
-        });
+        const canonical = await configService.update({ cloudflareDdnsZone: canonicalZone });
 
         assert.equal(canonical.cloudflareDdnsZone, canonicalZone, "the real save preserves the exact canonical string");
-        assert.equal(Object.hasOwn(canonical, "cloudflare_ddns_zone"), false, "the alias tombstone becomes absence");
-        assert.ok(publishedKeys.includes("cloudflareDdnsZone"), "the canonical change reaches the config bus");
-        assert.ok(publishedKeys.includes("cloudflare_ddns_zone"), "the alias deletion reaches the config bus");
+        assert.deepEqual(publishedKeys, ["cloudflareDdnsZone"], "only the zone change reaches the config bus");
         assert.equal(scheduled.length, 1, "the save creates no immediate DDNS tick or replacement timer");
         assert.equal(scheduled[0]?.handle, activeTimer, "the active timer remains owned unchanged");
         assert.deepEqual(cleared, [], "the save does not clear the active timer");
@@ -542,11 +518,6 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
             zoneLookups[2]?.url.includes("/zones?name=canonical-zone.example.test"),
             "runtime applies its established trim, trailing-dot, and case normalization on use"
         );
-        assert.equal(
-            JSON.stringify({ sighting, first, second, calls }).includes(legacyZone),
-            false,
-            "the alias never reaches output"
-        );
     } finally {
         await service.stop();
         globalThis.setTimeout = originalSetTimeout;
@@ -554,8 +525,8 @@ test("legacy zone alias stays dashboard-only and an explicit next sync rereads c
     }
 });
 
-test("legacy proxied alias stays dashboard-only and the next manual sync rereads canonical mode", async () => {
-    let configInput: Record<string, unknown> = { cloudflare_ddns_proxied: true };
+test("the next manual sync rereads the proxy mode", async () => {
+    let configInput: Record<string, unknown> = {};
     const { fetch, calls } = fakeCf({ publicIp: "8.8.8.8", recordContent: null });
     const service = new CloudflareDdns(
         () => {
@@ -569,10 +540,10 @@ test("legacy proxied alias stays dashboard-only and the next manual sync rereads
     const first = await service.syncOnce();
     assert.equal(first.changed, true);
     const firstPost = calls.find(call => call.method === "POST");
-    assert.ok(firstPost, "alias-only input reaches only the fake DNS boundary");
-    assert.equal(firstPost.body.proxied, false, "runtime keeps the canonical DNS-only default");
+    assert.ok(firstPost, "the sync reaches only the fake DNS boundary");
+    assert.equal(firstPost.body.proxied, false, "runtime keeps the DNS-only default");
 
-    configInput = { cloudflareDdnsProxied: true, cloudflare_ddns_proxied: undefined };
+    configInput = { cloudflareDdnsProxied: true };
 
     const second = await service.syncOnce();
     assert.equal(second.changed, true);
@@ -1170,7 +1141,6 @@ test("a persisted enabled save leaves the running DDNS timer and fetch boundary 
 
         const store = new InMemoryConfigStore({
             cloudflareDdnsEnabled: false,
-            cloudflare_ddns_enabled: true,
             cloudflareDdnsIntervalSeconds: 60
         });
         const bus = new EventBus<ConfigEvents>();
@@ -1198,15 +1168,10 @@ test("a persisted enabled save leaves the running DDNS timer and fetch boundary 
         assert.equal(scheduled[0]?.delay, 60_000, "the running timer retains its admitted cadence");
         const activeTimer = scheduled[0]?.handle;
 
-        const committed = await configService.update({
-            cloudflareDdnsEnabled: true,
-            cloudflare_ddns_enabled: undefined
-        });
+        const committed = await configService.update({ cloudflareDdnsEnabled: true });
 
         assert.equal(committed.cloudflareDdnsEnabled, true, "the real config save commits canonical enablement");
-        assert.equal(Object.hasOwn(committed, "cloudflare_ddns_enabled"), false, "the save retires the alias");
-        assert.ok(publishedKeys.includes("cloudflareDdnsEnabled"), "the canonical change reaches the config bus");
-        assert.ok(publishedKeys.includes("cloudflare_ddns_enabled"), "the alias deletion reaches the config bus");
+        assert.deepEqual(publishedKeys, ["cloudflareDdnsEnabled"], "the change reaches the config bus");
         assert.equal(scheduled.length, 1, "the save creates no immediate DDNS tick or replacement timer");
         assert.equal(scheduled[0]?.handle, activeTimer, "the active timer remains owned unchanged");
         assert.deepEqual(cleared, [], "the save does not clear the active timer");
@@ -1244,7 +1209,6 @@ test("a persisted record save leaves the running DDNS timer and fetch boundary u
         const store = new InMemoryConfigStore({
             cloudflareDdnsEnabled: false,
             cloudflareDdnsRecord: "old-runtime.example.com",
-            cloudflare_ddns_record: "old-dashboard.example.com",
             cloudflareDdnsIntervalSeconds: 60
         });
         const bus = new EventBus<ConfigEvents>();
@@ -1274,15 +1238,10 @@ test("a persisted record save leaves the running DDNS timer and fetch boundary u
         const activeTimer = scheduled[0]?.handle;
 
         const record = "new-runtime.example.com";
-        const committed = await configService.update({
-            cloudflareDdnsRecord: record,
-            cloudflare_ddns_record: undefined
-        });
+        const committed = await configService.update({ cloudflareDdnsRecord: record });
 
         assert.equal(committed.cloudflareDdnsRecord, record, "the real config save commits the canonical record");
-        assert.equal(Object.hasOwn(committed, "cloudflare_ddns_record"), false, "the save retires the alias");
-        assert.ok(publishedKeys.includes("cloudflareDdnsRecord"), "the canonical change reaches the config bus");
-        assert.ok(publishedKeys.includes("cloudflare_ddns_record"), "the alias deletion reaches the config bus");
+        assert.deepEqual(publishedKeys, ["cloudflareDdnsRecord"], "the change reaches the config bus");
         assert.equal(scheduled.length, 1, "the save creates no immediate DDNS tick or replacement timer");
         assert.equal(scheduled[0]?.handle, activeTimer, "the active timer remains owned unchanged");
         assert.deepEqual(cleared, [], "the save does not clear the active timer");
@@ -1319,8 +1278,7 @@ test("a persisted proxied save leaves the running DDNS timer and fetch boundary 
 
         const store = new InMemoryConfigStore({
             cloudflareDdnsEnabled: false,
-            cloudflareDdnsIntervalSeconds: 60,
-            cloudflare_ddns_proxied: true
+            cloudflareDdnsIntervalSeconds: 60
         });
         const bus = new EventBus<ConfigEvents>();
         bus.on("config-changed", changes => publishedKeys.push(...changes.map(change => change.key)));
@@ -1348,15 +1306,10 @@ test("a persisted proxied save leaves the running DDNS timer and fetch boundary 
         assert.equal(scheduled[0]?.delay, 60_000, "the running timer retains its admitted cadence");
         const activeTimer = scheduled[0]?.handle;
 
-        const committed = await configService.update({
-            cloudflareDdnsProxied: true,
-            cloudflare_ddns_proxied: undefined
-        });
+        const committed = await configService.update({ cloudflareDdnsProxied: true });
 
         assert.equal(committed.cloudflareDdnsProxied, true, "the real config save commits canonical proxy mode");
-        assert.equal(Object.hasOwn(committed, "cloudflare_ddns_proxied"), false, "the save retires the alias");
-        assert.ok(publishedKeys.includes("cloudflareDdnsProxied"), "the canonical change reaches the config bus");
-        assert.ok(publishedKeys.includes("cloudflare_ddns_proxied"), "the alias deletion reaches the config bus");
+        assert.deepEqual(publishedKeys, ["cloudflareDdnsProxied"], "the change reaches the config bus");
         assert.equal(scheduled.length, 1, "the save creates no immediate DDNS tick or replacement timer");
         assert.equal(scheduled[0]?.handle, activeTimer, "the active timer remains owned unchanged");
         assert.deepEqual(cleared, [], "the save does not clear the active timer");

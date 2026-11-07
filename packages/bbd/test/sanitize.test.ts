@@ -7,7 +7,6 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
     const current = parseConfig({
         password: "super-secret",
         cloudflareDdnsApiToken: "cf-token",
-        cloudflare_ddns_api_token: "cf-token-snake",
         messageBackupSmbPassword: "smb-secret",
         serverAddress: "https://example.com",
         notifications: {
@@ -34,7 +33,6 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
     // Top-level secrets gone.
     assert.equal(safe.password, undefined);
     assert.equal(safe.cloudflareDdnsApiToken, undefined);
-    assert.equal(safe.cloudflare_ddns_api_token, undefined);
     assert.equal(safe.messageBackupSmbPassword, undefined);
     assert.equal(safe.zrokToken, undefined);
     assert.equal(safe.zrok_token, undefined);
@@ -50,38 +48,25 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
     assert.equal(safe.notifications.webpush.vapidPublicKey, "PUB");
 });
 
-test("sanitizeConfig preserves the reviewed current and legacy dashboard fields", () => {
-    const passthroughAliases: Array<readonly [string, string, unknown]> = [
-        ["proxyService", "proxy_service", "lan-url"],
-        ["startMinimized", "start_minimized", true],
-        ["startViaTerminal", "start_via_terminal", true],
-        ["useCustomCertificate", "use_custom_certificate", true],
-        ["facetimeCalling", "facetime_calling", true],
-        ["hideDockIcon", "hide_dock_icon", true]
-    ];
-    const input: Record<string, unknown> = {};
-    for (const [canonical, legacy, value] of passthroughAliases) {
-        input[canonical] = value;
-        input[legacy] = value;
+test("sanitizeConfig preserves the reviewed dashboard fields", () => {
+    const optionalSettings = {
+        proxyService: "lan-url",
+        startMinimized: true,
+        startViaTerminal: true,
+        useCustomCertificate: true,
+        facetimeCalling: true,
+        hideDockIcon: true
+    };
+
+    const safe = sanitizeConfig(parseConfig(optionalSettings));
+
+    // Every stored optional setting the dashboard or the shell uses remains public.
+    for (const [key, value] of Object.entries(optionalSettings)) {
+        assert.deepEqual(safe[key], value, `${key} should be public`);
     }
-
-    const safe = sanitizeConfig(parseConfig(input));
-
-    // Every persisted compatibility field used by the dashboard/shell remains public. Proxy is the
-    // reviewed exception: a defined canonical value retires its healthy shadow alias, while other
-    // compatibility pairs remain available under both spellings.
-    for (const [canonical, legacy, value] of passthroughAliases) {
-        assert.deepEqual(safe[canonical], value, `${canonical} should be public`);
-        if (canonical === "proxyService") {
-            assert.equal(Object.hasOwn(safe, legacy), false, `${legacy} should be retired by canonical proxy state`);
-        } else {
-            assert.deepEqual(safe[legacy], value, `${legacy} should remain backward compatible`);
-        }
+    for (const key of Object.keys(safe)) {
+        assert.match(key, /^[a-z][a-zA-Z]*$/, `${key}: every public field has one camelCase name`);
     }
-
-    const legacyProxyOnly = sanitizeConfig(parseConfig({ proxy_service: "Dynamic DNS" }));
-    assert.equal(legacyProxyOnly.proxy_service, "Dynamic DNS", "an alias-only legacy row remains public");
-    assert.equal(Object.hasOwn(legacyProxyOnly, "proxyService"), false);
 
     // The non-secret typed settings consumed by the UI/API are still projected. Defaults are
     // sufficient here: this assertion guards the response shape, not ConfigSchema validation.
@@ -154,31 +139,28 @@ test("sanitizeConfig never projects retired runtime identity, Zrok or Auto Lock 
     }
 });
 
-test("sanitizeConfig derives both tutorial compatibility fields from authoritative setupState", () => {
-    const completeWithStaleFalseAliases = parseConfig({
+test("sanitizeConfig derives tutorialIsDone from authoritative setupState", () => {
+    const completeWithStaleFalseFlag = parseConfig({
         ...DEFAULT_CONFIG,
         setupState: "complete",
-        tutorialIsDone: false,
-        tutorial_is_done: false
+        tutorialIsDone: false
     });
-    const requiredWithStaleTrueAliases = parseConfig({
+    const requiredWithStaleTrueFlag = parseConfig({
         ...DEFAULT_CONFIG,
         setupState: "required",
-        tutorialIsDone: true,
-        tutorial_is_done: true
+        tutorialIsDone: true
     });
 
-    const complete = sanitizeConfig(completeWithStaleFalseAliases);
+    const complete = sanitizeConfig(completeWithStaleFalseFlag);
     assert.equal(complete.configSchemaVersion, 1);
     assert.equal(complete.setupState, "complete");
     assert.equal(complete.tutorialIsDone, true);
-    assert.equal(complete.tutorial_is_done, true);
+    assert.equal(Object.hasOwn(complete, "tutorial_is_done"), false, "no snake_case copy is sent");
 
-    const required = sanitizeConfig(requiredWithStaleTrueAliases);
+    const required = sanitizeConfig(requiredWithStaleTrueFlag);
     assert.equal(required.configSchemaVersion, 1);
     assert.equal(required.setupState, "required");
     assert.equal(required.tutorialIsDone, false);
-    assert.equal(required.tutorial_is_done, false);
 });
 
 test("sanitizeConfig excludes unknown top-level, nested, and misleadingly named fields by default", () => {

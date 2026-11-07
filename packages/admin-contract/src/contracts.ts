@@ -22,8 +22,6 @@ import {
     CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS,
     CONFIG_PORT_MAX,
     CONFIG_PORT_MIN,
-    LEGACY_AUTO_START_METHOD_VALUES,
-    LEGACY_TUNNEL_PROVIDER_VALUES,
     MESSAGE_BACKUP_DESTINATION_TYPE_VALUES,
     MESSAGE_BACKUP_INTERVAL_VALUES,
     RCS_PING_MINUTES_MAX,
@@ -182,41 +180,12 @@ const UpdateConfigInputShape = Object.fromEntries(
     ACCEPTED_CONFIG_PATCH_KEYS.map(key => [key, z.unknown().optional()])
 ) as Record<AcceptedConfigPatchKey, z.ZodOptional<z.ZodUnknown>>;
 
-interface OrderedConfigPatchEntry {
-    key: AcceptedConfigPatchKey;
-    index: number;
-    value: unknown;
-}
-
-function attachConfigPatchOrder(value: unknown): unknown {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
-    return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>).map(([key, entryValue], index) => [
-            key,
-            {
-                key: key as AcceptedConfigPatchKey,
-                index,
-                value: entryValue
-            } satisfies OrderedConfigPatchEntry
-        ])
-    );
-}
-
-const FiniteUpdateConfigInputSchema = z
-    .preprocess(attachConfigPatchOrder, z.object(UpdateConfigInputShape).strict())
-    .transform(tagged => {
-        // A finite Zod object emits schema order, but the compatibility converter needs the
-        // caller's last spelling. Temporary positions let us validate the closed key set first,
-        // then rebuild only the accepted entries that were actually present in request order.
-        const entries = Object.values(tagged) as OrderedConfigPatchEntry[];
-        entries.sort((left, right) => left.index - right.index);
-        return Object.fromEntries(entries.map(entry => [entry.key, entry.value]));
-    });
+// Each setting has one spelling, so the order of the request's keys does not matter.
+const FiniteUpdateConfigInputSchema = z.object(UpdateConfigInputShape).strict();
 
 // Inspect the raw object first so an unknown own `undefined` field cannot disappear during object
-// parsing. The raw guard runs before order metadata is attached; the finite strict object closes the
-// key set and documents it in OpenAPI. The daemon remains authoritative for opaque values and nested
-// notification data.
+// parsing. The finite strict object then closes the key set and documents it in OpenAPI. The daemon
+// remains authoritative for opaque values and nested notification data.
 export const UpdateConfigInputSchema: z.ZodType<Record<string, unknown>, unknown> =
     UpdateConfigOwnPropertyGuardSchema.pipe(FiniteUpdateConfigInputSchema);
 export type UpdateConfigInput = z.infer<typeof UpdateConfigInputSchema>;
@@ -231,9 +200,7 @@ const CloudflareDdnsIntervalSecondsSchema = z
 const PositiveConfigIntegerSchema = WholeNumberSchema.min(1);
 const RcsPingMinutesSchema = z.number().int().min(1).max(RCS_PING_MINUTES_MAX);
 const AutoStartMethodSchema = z.enum(AUTO_START_METHOD_VALUES);
-const LegacyAutoStartMethodAliasSchema = z.enum(LEGACY_AUTO_START_METHOD_VALUES);
 const TunnelProviderSchema = z.enum(TUNNEL_PROVIDER_VALUES);
-const LegacyTunnelProviderAliasSchema = z.enum(LEGACY_TUNNEL_PROVIDER_VALUES);
 const ConfigTlsModeSchema = z.enum(TLS_MODE_VALUES);
 const MessageBackupDestinationTypeSchema = z.enum(MESSAGE_BACKUP_DESTINATION_TYPE_VALUES);
 const MessageBackupIntervalSchema = z.enum(MESSAGE_BACKUP_INTERVAL_VALUES);
@@ -258,10 +225,9 @@ const PublicNotificationConfigSchema = z
     .strict();
 
 /**
- * Exact credential-free configuration projection returned by both config endpoints. Canonical
- * fields are required; reviewed compatibility aliases are optional because they exist only when an
- * older persisted row still carries them. New daemon config fields remain private until explicitly
- * reviewed here.
+ * Exact credential-free configuration projection returned by both config endpoints. Every setting
+ * has one camelCase name. The six optional settings appear only when they are stored. New daemon
+ * config fields remain private until explicitly reviewed here.
  */
 export const SanitizedConfigResultSchema = z
     .object({
@@ -316,54 +282,6 @@ export const SanitizedConfigResultSchema = z
         hideDockIcon: z.boolean().optional(),
 
         tutorialIsDone: z.boolean(),
-
-        socket_port: ConfigPortSchema.optional(),
-        server_address: z.string().optional(),
-        auto_caffeinate: z.boolean().optional(),
-        auto_start: z.boolean().optional(),
-        auto_start_method: LegacyAutoStartMethodAliasSchema.optional(),
-        enable_private_api: z.boolean().optional(),
-        enable_ft_private_api: z.boolean().optional(),
-        encrypt_coms: z.boolean().optional(),
-        tunnel_provider: LegacyTunnelProviderAliasSchema.optional(),
-        cloudflare_ddns_enabled: z.boolean().optional(),
-        cloudflare_ddns_record: z.string().optional(),
-        cloudflare_ddns_zone: z.string().optional(),
-        cloudflare_ddns_proxied: z.boolean().optional(),
-        cloudflare_ddns_interval_seconds: CloudflareDdnsIntervalSecondsSchema.optional(),
-        tls_enabled: z.boolean().optional(),
-        tls_port: ConfigPortSchema.optional(),
-        tls_mode: ConfigTlsModeSchema.optional(),
-        tls_cert_path: z.string().optional(),
-        tls_key_path: z.string().optional(),
-        tls_domain: z.string().optional(),
-        acme_email: z.string().optional(),
-        acme_staging: z.boolean().optional(),
-        rcs_enabled: z.boolean().optional(),
-        rcs_ping_minutes: RcsPingMinutesSchema.optional(),
-        rcs_reconcile_enabled: z.boolean().optional(),
-        imessage_restored_features_enabled: z.boolean().optional(),
-        rcs_discovery_minutes: PositiveConfigIntegerSchema.optional(),
-        open_findmy_on_startup: z.boolean().optional(),
-        message_backup_enabled: z.boolean().optional(),
-        message_backup_destination_type: MessageBackupDestinationTypeSchema.optional(),
-        message_backup_folder_path: z.string().optional(),
-        message_backup_smb_url: z.string().optional(),
-        message_backup_smb_username: z.string().optional(),
-        message_backup_interval: MessageBackupIntervalSchema.optional(),
-        message_backup_retain_snapshots: PositiveConfigIntegerSchema.optional(),
-        persist_logs: z.boolean().optional(),
-        error_log_ingestion_enabled: z.boolean().optional(),
-        expose_apple_screening: z.boolean().optional(),
-
-        proxy_service: z.string().nullable().optional(),
-        start_minimized: z.boolean().optional(),
-        start_via_terminal: z.boolean().optional(),
-        use_custom_certificate: z.boolean().optional(),
-        facetime_calling: z.boolean().optional(),
-        hide_dock_icon: z.boolean().optional(),
-
-        tutorial_is_done: z.boolean(),
         notifications: PublicNotificationConfigSchema
     })
     .strict();
@@ -388,19 +306,14 @@ export const ConfigSnapshotResultSchema = z
 export type ConfigSnapshotResult = z.infer<typeof ConfigSnapshotResultSchema>;
 
 /**
- * Compile-time dashboard patch surface. The runtime key table additionally retains the two active
- * legacy Zrok enablement fields for older JavaScript callers without advertising them as current
- * UI inputs.
+ * Compile-time dashboard patch surface. The runtime key table additionally accepts the write-only
+ * enableZrok command for older JavaScript callers without advertising it as a current UI input.
  */
 export type ConfigPatch = Readonly<
     Partial<Omit<SanitizedConfigResult, "passwordConfigured">> & {
-        config_schema_version?: 1;
-        setup_state?: "required" | "complete";
         password?: string;
         cloudflareDdnsApiToken?: string;
         messageBackupSmbPassword?: string;
-        cloudflare_ddns_api_token?: string;
-        message_backup_smb_password?: string;
     }
 >;
 

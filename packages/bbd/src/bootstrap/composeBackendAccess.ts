@@ -42,13 +42,9 @@ export interface BackendAccessComposition {
 }
 
 /** Only an actual historical proxy string can opt the primary listener into LAN exposure. */
-export function isLanProxyMode(config: Pick<Config, "proxyService" | "proxy_service">): boolean {
-    // A defined canonical value wins, including null as an explicit clear. Undefined remains the
-    // internal deletion marker, so an absent/deleted canonical leaf may still use a healthy legacy
-    // fallback. Non-string malformed runtime values remain fail-closed below.
-    const proxyService = config.proxyService === undefined
-        ? config.proxy_service
-        : config.proxyService;
+export function isLanProxyMode(config: Pick<Config, "proxyService">): boolean {
+    // Absent, null and non-string malformed runtime values remain fail-closed.
+    const proxyService = config.proxyService;
     return typeof proxyService === "string" && proxyService.toLowerCase() === "lan-url";
 }
 

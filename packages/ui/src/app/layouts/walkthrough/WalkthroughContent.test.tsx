@@ -77,9 +77,7 @@ const configuredSetupState = {
 const completedConfigResponse = () => ({
     ...SANITIZED_CONFIG_FIXTURE,
     setupState: "complete" as const,
-    tutorialIsDone: true,
-    // ROUND7-STEP-C: the daemon still sends this computed alias; the dashboard ignores it.
-    tutorial_is_done: true
+    tutorialIsDone: true
 });
 
 const INTRO_RESOURCE_MATRIX = [

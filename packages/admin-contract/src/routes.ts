@@ -141,7 +141,6 @@ const dashboardEvent = <const Name extends string>(name: Name) => Object.freeze(
 /** Browser-safe event names shared by the daemon, Electron log bridge, and dashboard. */
 export const AdminDashboardEvents = Object.freeze({
     newLog: dashboardEvent("new-log"),
-    configUpdate: dashboardEvent("config-update"),
     configSnapshot: dashboardEvent("config-snapshot"),
     newAlert: dashboardEvent("new-alert"),
     refreshAlerts: dashboardEvent("refresh-alerts"),

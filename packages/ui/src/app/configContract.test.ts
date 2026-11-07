@@ -1,4 +1,3 @@
-import { CONFIG_CANONICAL_KEY_MAP } from "@bluebubbles/admin-contract";
 import { describe, expect, it } from "vitest";
 import {
     configItems,
@@ -28,7 +27,7 @@ const validConfigSnapshot = () => ({
     }
 });
 
-// Every reviewed canonical field with the snake_case alias the shared contract still lists for it.
+// Every reviewed config field with the snake_case spelling that older dashboards used for it.
 const canonicalConfigFields = [
     ["configSchemaVersion", "config_schema_version", 1],
     ["setupState", "setup_state", "complete"],
@@ -89,13 +88,6 @@ const canonicalConfigSnapshot = () => ({
     }
 });
 
-/** A different value of the same type, as an old stored alias next to its canonical field would hold. */
-const staleAliasValue = (value: string | number | boolean): string | number | boolean => {
-    if (typeof value === "boolean") return !value;
-    if (typeof value === "number") return value + 1;
-    return `${value}-stale-alias`;
-};
-
 describe("dashboard config boundary", () => {
     it("accepts the reviewed snapshot and produces non-persisting bootstrap items", () => {
         const parsed = parseLegacyConfigSnapshot(validConfigSnapshot());
@@ -118,55 +110,17 @@ describe("dashboard config boundary", () => {
         }
     });
 
-    // ROUND7-STEP-C: the next three tests pin the snake_case tolerance. Step C removes the aliases
-    // from the contract; then delete these tests together with the tolerance in configContract.ts.
-    it("ignores the computed tutorial_is_done alias the daemon still sends on every read", () => {
-        for (const snapshot of [
-            { tutorial_is_done: false, ...validConfigSnapshot() },
-            { ...validConfigSnapshot(), tutorial_is_done: false }
-        ]) {
-            expect(parseLegacyConfigSnapshot(snapshot)).toEqual({ values: validConfigSnapshot(), quarantinedKeys: [] });
+    it("treats every snake_case spelling as an unsupported field", () => {
+        for (const [, snakeKey, value] of canonicalConfigFields) {
+            expect(parseLegacyConfigUpdate({ [snakeKey]: value })).toEqual({ values: {}, quarantinedKeys: [snakeKey] });
         }
-        expect(parseLegacyConfigUpdate({ tutorialIsDone: true, tutorial_is_done: true })).toEqual({
-            values: { tutorialIsDone: true },
-            quarantinedKeys: []
+        expect(parseLegacyConfigSnapshot({ ...validConfigSnapshot(), tutorial_is_done: true })).toEqual({
+            values: validConfigSnapshot(),
+            quarantinedKeys: ["tutorial_is_done"]
         });
     });
 
-    it("silently drops every snake_case alias the shared contract still lists, valid or not", () => {
-        const aliases = Object.values(CONFIG_CANONICAL_KEY_MAP).filter(alias => alias !== "notifications");
-
-        expect(new Set(aliases)).toEqual(new Set(canonicalConfigFields.map(field => field[1])));
-        for (const [, alias, value] of canonicalConfigFields) {
-            for (const aliasValue of [value, staleAliasValue(value), null, ["value"], { reflected: "ALIAS_CANARY" }]) {
-                expect(parseLegacyConfigUpdate({ [alias]: aliasValue })).toEqual({ values: {}, quarantinedKeys: [] });
-            }
-        }
-    });
-
-    it("lets every canonical field win over a stored alias independent of property order", () => {
-        for (const [canonicalKey, alias, value] of canonicalConfigFields) {
-            const staleValue = staleAliasValue(value);
-            for (const update of [
-                { [alias]: staleValue, [canonicalKey]: value },
-                { [canonicalKey]: value, [alias]: staleValue }
-            ]) {
-                expect(parseLegacyConfigUpdate(update)).toEqual({ values: { [canonicalKey]: value }, quarantinedKeys: [] });
-            }
-        }
-
-        const staleAliases = Object.fromEntries(
-            canonicalConfigFields.map(([, alias, value]) => [alias, staleAliasValue(value)])
-        );
-        for (const snapshot of [
-            { ...staleAliases, ...canonicalConfigSnapshot() },
-            { ...canonicalConfigSnapshot(), ...staleAliases }
-        ]) {
-            expect(parseLegacyConfigSnapshot(snapshot)).toEqual({ values: canonicalConfigSnapshot(), quarantinedKeys: [] });
-        }
-    });
-
-    it("never lets a valid alias stand in for a malformed or missing canonical field", () => {
+    it("never lets a snake_case spelling stand in for a malformed or missing canonical field", () => {
         for (const update of [
             { hide_dock_icon: false, hideDockIcon: null },
             { hideDockIcon: "true", hide_dock_icon: true },
@@ -174,7 +128,10 @@ describe("dashboard config boundary", () => {
         ]) {
             expect(() => parseLegacyConfigUpdate(update)).toThrow(/The server returned an invalid value for (hideDockIcon|proxyService)/);
         }
-        expect(parseLegacyConfigUpdate({ proxy_service: "lan-url", start_minimized: true }).values).toEqual({});
+        expect(parseLegacyConfigUpdate({ proxy_service: "lan-url", start_minimized: true })).toEqual({
+            values: {},
+            quarantinedKeys: ["proxy_service", "start_minimized"]
+        });
     });
 
     it("accepts only the effective RCS ping range", () => {
@@ -326,10 +283,7 @@ describe("dashboard config boundary", () => {
     it.each([
         ["password", "password"],
         ["cloudflareDdnsApiToken", "cloudflareDdnsApiToken"],
-        ["messageBackupSmbPassword", "messageBackupSmbPassword"],
-        // ROUND7-STEP-C: the snake_case secret spellings the contract still lists.
-        ["cloudflare_ddns_api_token", "cloudflareDdnsApiToken"],
-        ["message_backup_smb_password", "messageBackupSmbPassword"]
+        ["messageBackupSmbPassword", "messageBackupSmbPassword"]
     ] as const)("rejects returned write-only secret %s", (secretKey, dashboardKey) => {
         const error = new RegExp(`forbidden configuration field ${dashboardKey}$`);
         expect(() => parseLegacyConfigSnapshot({

@@ -2054,7 +2054,7 @@ test(
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
         assert.equal(Object.hasOwn(vaulted.getConfig(), "proxyService"), false);
         assert.equal(Object.hasOwn(vaulted.getConfig(), "proxy_service"), false);
-        await vaulted.setConfig({ proxyService: "Zrok", proxy_service: undefined });
+        await vaulted.setConfig({ proxyService: "Zrok" });
 
         const durableAfterWrite = (
             database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
@@ -2082,79 +2082,17 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards a start-via-terminal alias tombstone",
+    "the real Drizzle-backed vault durably forwards the custom-certificate tombstone",
     withDb(async (dbPath, database) => {
         const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            startViaTerminal: false,
-            start_via_terminal: false
-        });
+        await inner.setConfig({ useCustomCertificate: true });
 
         const secrets = new InMemorySecretStore();
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        const updated = await vaulted.setConfig({
-            startViaTerminal: true,
-            start_via_terminal: undefined
-        });
+        const updated = await vaulted.setConfig({ useCustomCertificate: undefined });
 
-        assert.equal(updated.startViaTerminal, true);
-        assert.equal(Object.hasOwn(updated, "start_via_terminal"), false);
-        assert.equal(inner.getConfig().startViaTerminal, true);
-        assert.equal(
-            Object.hasOwn(inner.getConfig(), "start_via_terminal"),
-            false,
-            "the inner cached row must not resurrect the retired alias"
-        );
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(durable.startViaTerminal, true);
-        assert.equal(Object.hasOwn(durable, "start_via_terminal"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().startViaTerminal, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "start_via_terminal"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves the tombstoned row byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
-    "the real Drizzle-backed vault durably forwards both custom-certificate tombstones",
-    withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            useCustomCertificate: true,
-            use_custom_certificate: false
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        const updated = await vaulted.setConfig({
-            useCustomCertificate: undefined,
-            use_custom_certificate: undefined
-        });
-
-        for (const key of ["useCustomCertificate", "use_custom_certificate"] as const) {
-            assert.equal(Object.hasOwn(updated, key), false, `${key}: removed from the vaulted view`);
-            assert.equal(Object.hasOwn(inner.getConfig(), key), false, `${key}: removed from the inner cache`);
-        }
+        assert.equal(Object.hasOwn(updated, "useCustomCertificate"), false, "removed from the vaulted view");
+        assert.equal(Object.hasOwn(inner.getConfig(), "useCustomCertificate"), false, "removed from the inner cache");
 
         const durableRaw = (
             database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
@@ -2163,7 +2101,6 @@ test(
         ).value;
         const durable = JSON.parse(durableRaw) as Record<string, unknown>;
         assert.equal(Object.hasOwn(durable, "useCustomCertificate"), false);
-        assert.equal(Object.hasOwn(durable, "use_custom_certificate"), false);
 
         const restarted = await VaultedConfigStore.create(
             new DrizzleConfigStore(database.connection),
@@ -2171,119 +2108,6 @@ test(
             silentLogger
         );
         assert.equal(Object.hasOwn(restarted.getConfig(), "useCustomCertificate"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "use_custom_certificate"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves both tombstones byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
-    "the real Drizzle-backed vault durably forwards a FaceTime-calling alias tombstone",
-    withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            facetimeCalling: false,
-            facetime_calling: false
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        const updated = await vaulted.setConfig({
-            facetimeCalling: true,
-            facetime_calling: undefined
-        });
-
-        assert.equal(updated.facetimeCalling, true);
-        assert.equal(Object.hasOwn(updated, "facetime_calling"), false);
-        assert.equal(inner.getConfig().facetimeCalling, true);
-        assert.equal(
-            Object.hasOwn(inner.getConfig(), "facetime_calling"),
-            false,
-            "the inner cached row must not resurrect the retired alias"
-        );
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(durable.facetimeCalling, true);
-        assert.equal(Object.hasOwn(durable, "facetime_calling"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().facetimeCalling, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "facetime_calling"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves the tombstoned row byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
-    "the real Drizzle-backed vault durably forwards the Messages Private API alias tombstone",
-    withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            enable_private_api: true
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        assert.equal(vaulted.getConfig().enablePrivateApi, false, "the canonical runtime flag stays off");
-        assert.equal(vaulted.getConfig().enable_private_api, true, "the healthy alias remains exact");
-        assert.equal(inner.getConfig().enablePrivateApi, false, "the inner canonical flag stays off");
-        assert.equal(inner.getConfig().enable_private_api, true, "the inner alias remains exact");
-
-        const updated = await vaulted.setConfig({
-            enablePrivateApi: true,
-            enable_private_api: undefined
-        });
-
-        assert.equal(updated.enablePrivateApi, true);
-        assert.equal(Object.hasOwn(updated, "enable_private_api"), false);
-        assert.equal(inner.getConfig().enablePrivateApi, true);
-        assert.equal(
-            Object.hasOwn(inner.getConfig(), "enable_private_api"),
-            false,
-            "the inner cached row must not resurrect the retired alias"
-        );
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(durable.enablePrivateApi, true);
-        assert.equal(Object.hasOwn(durable, "enable_private_api"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().enablePrivateApi, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "enable_private_api"), false);
         assert.equal(
             (
                 database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
@@ -2301,7 +2125,7 @@ test(
     "the real Drizzle-backed vault drops a stored alias-only TLS-enable value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
-        const seeded = (await seedingStore.setConfig({ tls_enabled: true })) as unknown as Record<string, unknown>;
+        const seeded: Record<string, unknown> = { ...seedingStore.getConfig(), tls_enabled: true };
         const aliasOnlySeed = { ...seeded };
         delete aliasOnlySeed.tlsEnabled;
         database.connection.sqlite
@@ -2325,8 +2149,7 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "tls_enabled"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
-            tlsEnabled: true,
-            tls_enabled: undefined
+            tlsEnabled: true
         });
 
         assert.equal(updated.tlsEnabled, true);
@@ -2371,7 +2194,7 @@ test(
     "the real Drizzle-backed vault drops a stored alias-only TLS-port value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
-        const seeded = (await seedingStore.setConfig({ tls_port: 8443 })) as unknown as Record<string, unknown>;
+        const seeded: Record<string, unknown> = { ...seedingStore.getConfig(), tls_port: 8443 };
         const aliasOnlySeed = { ...seeded };
         delete aliasOnlySeed.tlsPort;
         database.connection.sqlite
@@ -2395,8 +2218,7 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "tls_port"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
-            tlsPort: 9443,
-            tls_port: undefined
+            tlsPort: 9443
         });
 
         assert.equal(updated.tlsPort, 9443);
@@ -2441,10 +2263,7 @@ test(
     "the real Drizzle-backed vault drops a stored alias-only TLS-mode value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
-        const seeded = (await seedingStore.setConfig({ tls_mode: "letsencrypt" })) as unknown as Record<
-            string,
-            unknown
-        >;
+        const seeded: Record<string, unknown> = { ...seedingStore.getConfig(), tls_mode: "letsencrypt" };
         const aliasOnlySeed = { ...seeded };
         delete aliasOnlySeed.tlsMode;
         database.connection.sqlite
@@ -2468,8 +2287,7 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "tls_mode"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
-            tlsMode: "custom",
-            tls_mode: undefined
+            tlsMode: "custom"
         });
 
         assert.equal(updated.tlsMode, "custom");
@@ -2514,10 +2332,11 @@ test(
     "the real Drizzle-backed vault drops stored alias-only TLS certificate paths and saves the canonical paths",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
-        const seeded = (await seedingStore.setConfig({
+        const seeded: Record<string, unknown> = {
+            ...seedingStore.getConfig(),
             tls_cert_path: "  ../legacy/Certificate File.pem  ",
             tls_key_path: "../legacy/Private Key.pem\n"
-        })) as unknown as Record<string, unknown>;
+        };
         const aliasOnlySeed = { ...seeded };
         delete aliasOnlySeed.tlsCertPath;
         delete aliasOnlySeed.tlsKeyPath;
@@ -2549,9 +2368,7 @@ test(
         const nextKeyPath = "./current/Private Key.pem\n";
         const updated = await vaulted.setConfig({
             tlsCertPath: nextCertPath,
-            tls_cert_path: undefined,
-            tlsKeyPath: nextKeyPath,
-            tls_key_path: undefined
+            tlsKeyPath: nextKeyPath
         });
 
         assert.equal(updated.tlsCertPath, nextCertPath);
@@ -2637,9 +2454,10 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
             fixture.name,
             withDb(async (dbPath, database) => {
                 const seedingStore = new DrizzleConfigStore(database.connection);
-                const seeded = (await seedingStore.setConfig({
+                const seeded: Record<string, unknown> = {
+                    ...seedingStore.getConfig(),
                     [fixture.aliasKey]: fixture.aliasValue
-                } as never)) as unknown as Record<string, unknown>;
+                };
                 const aliasOnlySeed = { ...seeded };
                 delete aliasOnlySeed[fixture.canonicalKey];
                 database.connection.sqlite
@@ -2674,8 +2492,7 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                 const password = `DRIZZLE_${fixture.aliasKey.toUpperCase()}_TOMBSTONE_PASSWORD_CANARY`;
                 const updated = (await vaulted.setConfig({
                     password,
-                    [fixture.canonicalKey]: fixture.canonicalValue,
-                    [fixture.aliasKey]: undefined
+                    [fixture.canonicalKey]: fixture.canonicalValue
                 } as never)) as unknown as Record<string, unknown>;
                 assert.deepEqual(updated[fixture.canonicalKey], fixture.canonicalValue);
                 assert.equal(Object.hasOwn(updated, fixture.aliasKey), false);
@@ -2871,10 +2688,7 @@ test(
     "the real Drizzle-backed vault drops a stored alias-only tunnel-provider value and saves the canonical value",
     withDb(async (dbPath, database) => {
         const seedingStore = new DrizzleConfigStore(database.connection);
-        const seeded = (await seedingStore.setConfig({ tunnel_provider: "zrok" })) as unknown as Record<
-            string,
-            unknown
-        >;
+        const seeded: Record<string, unknown> = { ...seedingStore.getConfig(), tunnel_provider: "zrok" };
         const aliasOnlySeed = { ...seeded };
         delete aliasOnlySeed.tunnelProvider;
         database.connection.sqlite
@@ -2898,8 +2712,7 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "tunnel_provider"), false, "the inner load drops it too");
 
         const updated = await vaulted.setConfig({
-            tunnelProvider: "lan",
-            tunnel_provider: undefined
+            tunnelProvider: "lan"
         });
 
         assert.equal(updated.tunnelProvider, "lan");
@@ -2941,657 +2754,73 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault durably forwards the FaceTime Private API alias tombstone",
+    "the real Drizzle-backed vault atomically forwards optional-setting tombstones with a password rotation",
     withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            enable_ft_private_api: true
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        assert.equal(vaulted.getConfig().enableFtPrivateApi, false, "the canonical runtime flag stays off");
-        assert.equal(vaulted.getConfig().enable_ft_private_api, true, "the healthy alias remains exact");
-        assert.equal(inner.getConfig().enableFtPrivateApi, false, "the inner canonical flag stays off");
-        assert.equal(inner.getConfig().enable_ft_private_api, true, "the inner alias remains exact");
-
-        const updated = await vaulted.setConfig({
-            enableFtPrivateApi: true,
-            enable_ft_private_api: undefined
-        });
-
-        assert.equal(updated.enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(updated, "enable_ft_private_api"), false);
-        assert.equal(inner.getConfig().enableFtPrivateApi, true);
-        assert.equal(
-            Object.hasOwn(inner.getConfig(), "enable_ft_private_api"),
-            false,
-            "the inner cached row must not resurrect the retired alias"
-        );
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(durable.enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(durable, "enable_ft_private_api"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "enable_ft_private_api"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves the tombstoned row byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
-    "the real Drizzle-backed vault durably forwards a Hide Dock alias tombstone",
-    withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            hideDockIcon: false,
-            hide_dock_icon: false
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        const updated = await vaulted.setConfig({
-            hideDockIcon: true,
-            hide_dock_icon: undefined
-        });
-
-        assert.equal(updated.hideDockIcon, true);
-        assert.equal(Object.hasOwn(updated, "hide_dock_icon"), false);
-        assert.equal(inner.getConfig().hideDockIcon, true);
-        assert.equal(
-            Object.hasOwn(inner.getConfig(), "hide_dock_icon"),
-            false,
-            "the inner cached row must not resurrect the retired alias"
-        );
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(durable.hideDockIcon, true);
-        assert.equal(Object.hasOwn(durable, "hide_dock_icon"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().hideDockIcon, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "hide_dock_icon"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves the tombstoned row byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
-    "the real Drizzle-backed vault durably forwards a start-minimized alias tombstone",
-    withDb(async (dbPath, database) => {
-        const inner = new DrizzleConfigStore(database.connection);
-        await inner.setConfig({
-            startMinimized: false,
-            start_minimized: false
-        });
-
-        const secrets = new InMemorySecretStore();
-        const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        const updated = await vaulted.setConfig({
-            startMinimized: true,
-            start_minimized: undefined
-        });
-
-        assert.equal(updated.startMinimized, true);
-        assert.equal(Object.hasOwn(updated, "start_minimized"), false);
-        assert.equal(inner.getConfig().startMinimized, true);
-        assert.equal(
-            Object.hasOwn(inner.getConfig(), "start_minimized"),
-            false,
-            "the inner cached row must not resurrect the retired alias"
-        );
-
-        const durableRaw = (
-            database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                value: string;
-            }
-        ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
-        assert.equal(durable.startMinimized, true);
-        assert.equal(Object.hasOwn(durable, "start_minimized"), false);
-
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().startMinimized, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "start_minimized"), false);
-        assert.equal(
-            (
-                database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
-                    value: string;
-                }
-            ).value,
-            durableRaw,
-            "restart leaves the tombstoned row byte-stable"
-        );
-        void dbPath;
-    })
-);
-
-test(
-    "the real Drizzle-backed vault atomically forwards compatibility tombstones with a secret rotation",
-    withDb(async (dbPath, database) => {
-        const historicalServerAddress = "  ftp://user:password@legacy.example.test/archive\u0000\n  ";
-        // A persisted load drops every alias, so a reopened row can no longer hold one. Seed them with a
-        // direct write on the open store instead: direct writes still accept the snake_case spellings.
         const inner = new DrizzleConfigStore(database.connection);
         await inner.setConfig({
             setupState: "complete",
-            socket_port: 6543,
-            server_address: historicalServerAddress,
-            proxy_service: "lan-url",
-            start_via_terminal: false,
+            proxyService: "lan-url",
+            startViaTerminal: false,
             useCustomCertificate: true,
-            use_custom_certificate: false,
-            hide_dock_icon: false,
-            start_minimized: false,
-            facetime_calling: false,
-            enable_private_api: true,
-            enable_ft_private_api: true,
-            tunnel_provider: "cloudflare",
-            auto_caffeinate: true,
-            auto_start: true,
-            auto_start_method: "launch-agent",
-            encrypt_coms: true,
-            message_backup_enabled: true,
-            message_backup_destination_type: "smb",
-            message_backup_folder_path: "/legacy/folder/path",
-            message_backup_smb_url: "  //legacy-nas/Backup Folder/  ",
-            message_backup_smb_username: "legacy-user",
-            message_backup_interval: "hourly",
-            message_backup_retain_snapshots: 2,
-            acme_email: "legacy@example.com",
-            acme_staging: true,
-            cloudflare_ddns_enabled: true,
-            cloudflare_ddns_record: "  Legacy.Record.EXAMPLE.  ",
-            cloudflare_ddns_zone: "  Legacy.Zone.EXAMPLE.  ",
-            cloudflare_ddns_proxied: true,
-            cloudflare_ddns_interval_seconds: 60,
-            rcs_discovery_minutes: 1,
-            rcs_reconcile_enabled: true,
-            open_findmy_on_startup: true,
-            persist_logs: true,
-            error_log_ingestion_enabled: true
+            hideDockIcon: false,
+            startMinimized: false,
+            facetimeCalling: false
         });
 
         const secrets = new InMemorySecretStore();
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        assert.equal(vaulted.getConfig().socketPort, 1234);
-        assert.equal(vaulted.getConfig().socket_port, 6543);
-        assert.equal(inner.getConfig().socketPort, 1234);
-        assert.equal(inner.getConfig().socket_port, 6543);
-        assert.equal(vaulted.getConfig().serverAddress, "");
-        assert.equal(vaulted.getConfig().server_address, historicalServerAddress);
-        assert.equal(inner.getConfig().serverAddress, "");
-        assert.equal(inner.getConfig().server_address, historicalServerAddress);
-        assert.equal(Object.hasOwn(vaulted.getConfig(), "proxyService"), false);
-        assert.equal(vaulted.getConfig().proxy_service, "lan-url");
-        assert.equal(vaulted.getConfig().start_via_terminal, false);
-        assert.equal(vaulted.getConfig().useCustomCertificate, true);
-        assert.equal(vaulted.getConfig().use_custom_certificate, false);
-        assert.equal(vaulted.getConfig().hide_dock_icon, false);
-        assert.equal(vaulted.getConfig().start_minimized, false);
-        assert.equal(vaulted.getConfig().facetime_calling, false);
-        assert.equal(vaulted.getConfig().enablePrivateApi, false);
-        assert.equal(vaulted.getConfig().enable_private_api, true);
-        assert.equal(inner.getConfig().enablePrivateApi, false);
-        assert.equal(inner.getConfig().enable_private_api, true);
-        assert.equal(vaulted.getConfig().enableFtPrivateApi, false);
-        assert.equal(vaulted.getConfig().enable_ft_private_api, true);
-        assert.equal(inner.getConfig().enableFtPrivateApi, false);
-        assert.equal(inner.getConfig().enable_ft_private_api, true);
-        assert.equal(vaulted.getConfig().tunnelProvider, "none");
-        assert.equal(vaulted.getConfig().tunnel_provider, "cloudflare");
-        assert.equal(inner.getConfig().tunnelProvider, "none");
-        assert.equal(inner.getConfig().tunnel_provider, "cloudflare");
-        assert.equal(vaulted.getConfig().autoCaffeinate, false);
-        assert.equal(vaulted.getConfig().auto_caffeinate, true);
-        assert.equal(vaulted.getConfig().autoStart, false);
-        assert.equal(vaulted.getConfig().autoStartMethod, "unset");
-        assert.equal(vaulted.getConfig().auto_start, true);
-        assert.equal(vaulted.getConfig().auto_start_method, "launch-agent");
-        assert.equal(inner.getConfig().autoStart, false);
-        assert.equal(inner.getConfig().autoStartMethod, "unset");
-        assert.equal(inner.getConfig().auto_start, true);
-        assert.equal(inner.getConfig().auto_start_method, "launch-agent");
-        assert.equal(vaulted.getConfig().encryptComs, false);
-        assert.equal(vaulted.getConfig().encrypt_coms, true);
-        assert.equal(inner.getConfig().encryptComs, false);
-        assert.equal(inner.getConfig().encrypt_coms, true);
-        assert.equal(vaulted.getConfig().messageBackupEnabled, false);
-        assert.equal(vaulted.getConfig().message_backup_enabled, true);
-        assert.equal(inner.getConfig().messageBackupEnabled, false);
-        assert.equal(inner.getConfig().message_backup_enabled, true);
-        assert.equal(vaulted.getConfig().messageBackupDestinationType, "folder");
-        assert.equal(vaulted.getConfig().message_backup_destination_type, "smb");
-        assert.equal(inner.getConfig().messageBackupDestinationType, "folder");
-        assert.equal(inner.getConfig().message_backup_destination_type, "smb");
-        assert.equal(vaulted.getConfig().messageBackupFolderPath, "");
-        assert.equal(vaulted.getConfig().message_backup_folder_path, "/legacy/folder/path");
-        assert.equal(inner.getConfig().messageBackupFolderPath, "");
-        assert.equal(inner.getConfig().message_backup_folder_path, "/legacy/folder/path");
-        assert.equal(vaulted.getConfig().messageBackupSmbUrl, "");
-        assert.equal(vaulted.getConfig().message_backup_smb_url, "  //legacy-nas/Backup Folder/  ");
-        assert.equal(inner.getConfig().messageBackupSmbUrl, "");
-        assert.equal(inner.getConfig().message_backup_smb_url, "  //legacy-nas/Backup Folder/  ");
-        assert.equal(vaulted.getConfig().messageBackupSmbUsername, "");
-        assert.equal(vaulted.getConfig().message_backup_smb_username, "legacy-user");
-        assert.equal(vaulted.getConfig().messageBackupInterval, "daily");
-        assert.equal(vaulted.getConfig().message_backup_interval, "hourly");
-        assert.equal(vaulted.getConfig().messageBackupRetainSnapshots, 7);
-        assert.equal(vaulted.getConfig().message_backup_retain_snapshots, 2);
-        assert.equal(inner.getConfig().messageBackupRetainSnapshots, 7);
-        assert.equal(inner.getConfig().message_backup_retain_snapshots, 2);
-        assert.equal(vaulted.getConfig().acmeEmail, "");
-        assert.equal(vaulted.getConfig().acme_email, "legacy@example.com");
-        assert.equal(vaulted.getConfig().acmeStaging, false);
-        assert.equal(vaulted.getConfig().acme_staging, true);
-        assert.equal(vaulted.getConfig().cloudflareDdnsEnabled, false);
-        assert.equal(vaulted.getConfig().cloudflare_ddns_enabled, true);
-        assert.equal(vaulted.getConfig().cloudflareDdnsRecord, "");
-        assert.equal(vaulted.getConfig().cloudflare_ddns_record, "  Legacy.Record.EXAMPLE.  ");
-        assert.equal(vaulted.getConfig().cloudflareDdnsZone, "");
-        assert.equal(vaulted.getConfig().cloudflare_ddns_zone, "  Legacy.Zone.EXAMPLE.  ");
-        assert.equal(inner.getConfig().cloudflareDdnsZone, "");
-        assert.equal(inner.getConfig().cloudflare_ddns_zone, "  Legacy.Zone.EXAMPLE.  ");
-        assert.equal(vaulted.getConfig().cloudflareDdnsProxied, false);
-        assert.equal(vaulted.getConfig().cloudflare_ddns_proxied, true);
-        assert.equal(vaulted.getConfig().cloudflareDdnsIntervalSeconds, 300);
-        assert.equal(vaulted.getConfig().cloudflare_ddns_interval_seconds, 60);
-        assert.equal(vaulted.getConfig().rcsDiscoveryMinutes, 5);
-        assert.equal(vaulted.getConfig().rcs_discovery_minutes, 1);
-        assert.equal(inner.getConfig().rcsDiscoveryMinutes, 5);
-        assert.equal(inner.getConfig().rcs_discovery_minutes, 1);
-        assert.equal(vaulted.getConfig().rcsReconcileEnabled, true);
-        assert.equal(vaulted.getConfig().rcs_reconcile_enabled, true);
-        assert.equal(inner.getConfig().rcsReconcileEnabled, true);
-        assert.equal(inner.getConfig().rcs_reconcile_enabled, true);
-        assert.equal(vaulted.getConfig().openFindmyOnStartup, false);
-        assert.equal(vaulted.getConfig().open_findmy_on_startup, true);
-        assert.equal(vaulted.getConfig().persistLogs, false);
-        assert.equal(vaulted.getConfig().persist_logs, true);
-        assert.equal(vaulted.getConfig().errorLogIngestionEnabled, false);
-        assert.equal(vaulted.getConfig().error_log_ingestion_enabled, true);
-
         const password = "PROXY_TOMBSTONE_ROTATED_PASSWORD";
         const updated = await vaulted.setConfig({
             password,
-            socket_port: undefined,
-            server_address: undefined,
-            proxy_service: undefined,
+            proxyService: undefined,
             startViaTerminal: true,
-            start_via_terminal: undefined,
             useCustomCertificate: undefined,
-            use_custom_certificate: undefined,
             hideDockIcon: true,
-            hide_dock_icon: undefined,
             startMinimized: true,
-            start_minimized: undefined,
             facetimeCalling: true,
-            facetime_calling: undefined,
             enablePrivateApi: true,
-            enable_private_api: undefined,
-            enableFtPrivateApi: true,
-            enable_ft_private_api: undefined,
             tunnelProvider: "zrok",
-            tunnel_provider: undefined,
-            auto_caffeinate: undefined,
-            auto_start: undefined,
-            autoStartMethod: "login-item",
-            auto_start_method: undefined,
-            encryptComs: true,
-            encrypt_coms: undefined,
-            message_backup_enabled: undefined,
-            message_backup_destination_type: undefined,
-            message_backup_folder_path: undefined,
-            message_backup_smb_url: undefined,
-            message_backup_smb_username: undefined,
-            message_backup_interval: undefined,
-            message_backup_retain_snapshots: undefined,
-            acme_email: undefined,
-            acme_staging: undefined,
-            cloudflare_ddns_enabled: undefined,
-            cloudflare_ddns_record: undefined,
-            cloudflare_ddns_zone: undefined,
-            cloudflare_ddns_proxied: undefined,
-            cloudflare_ddns_interval_seconds: undefined,
-            rcs_discovery_minutes: undefined,
-            rcs_reconcile_enabled: undefined,
-            open_findmy_on_startup: undefined,
-            persist_logs: undefined,
-            error_log_ingestion_enabled: undefined
+            autoStartMethod: "login-item"
         });
         assert.equal(updated.password, vaulted.getConfig().password, "response carries only the configured marker");
         await assertProtectedPassword(vaulted, inner, password);
-        assert.equal(updated.socketPort, 1234);
-        assert.equal(Object.hasOwn(updated, "socket_port"), false);
-        assert.equal(updated.serverAddress, "");
-        assert.equal(Object.hasOwn(updated, "server_address"), false);
-        assert.equal(Object.hasOwn(updated, "proxyService"), false);
-        assert.equal(Object.hasOwn(updated, "proxy_service"), false);
-        assert.equal(updated.startViaTerminal, true);
-        assert.equal(Object.hasOwn(updated, "start_via_terminal"), false);
-        assert.equal(Object.hasOwn(updated, "useCustomCertificate"), false);
-        assert.equal(Object.hasOwn(updated, "use_custom_certificate"), false);
-        assert.equal(updated.hideDockIcon, true);
-        assert.equal(Object.hasOwn(updated, "hide_dock_icon"), false);
-        assert.equal(updated.startMinimized, true);
-        assert.equal(Object.hasOwn(updated, "start_minimized"), false);
-        assert.equal(updated.facetimeCalling, true);
-        assert.equal(Object.hasOwn(updated, "facetime_calling"), false);
-        assert.equal(updated.enablePrivateApi, true);
-        assert.equal(Object.hasOwn(updated, "enable_private_api"), false);
-        assert.equal(updated.enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(updated, "enable_ft_private_api"), false);
-        assert.equal(updated.tunnelProvider, "zrok");
-        assert.equal(Object.hasOwn(updated, "tunnel_provider"), false);
-        assert.equal(updated.autoCaffeinate, false);
-        assert.equal(Object.hasOwn(updated, "auto_caffeinate"), false);
-        assert.equal(updated.autoStart, false);
-        assert.equal(updated.autoStartMethod, "login-item");
-        assert.equal(Object.hasOwn(updated, "auto_start"), false);
-        assert.equal(Object.hasOwn(updated, "auto_start_method"), false);
-        assert.equal(updated.encryptComs, true);
-        assert.equal(Object.hasOwn(updated, "encrypt_coms"), false);
-        assert.equal(updated.messageBackupEnabled, false);
-        assert.equal(Object.hasOwn(updated, "message_backup_enabled"), false);
-        assert.equal(updated.messageBackupDestinationType, "folder");
-        assert.equal(Object.hasOwn(updated, "message_backup_destination_type"), false);
-        assert.equal(updated.messageBackupFolderPath, "");
-        assert.equal(Object.hasOwn(updated, "message_backup_folder_path"), false);
-        assert.equal(updated.messageBackupSmbUrl, "");
-        assert.equal(Object.hasOwn(updated, "message_backup_smb_url"), false);
-        assert.equal(updated.messageBackupSmbUsername, "");
-        assert.equal(Object.hasOwn(updated, "message_backup_smb_username"), false);
-        assert.equal(updated.messageBackupInterval, "daily");
-        assert.equal(Object.hasOwn(updated, "message_backup_interval"), false);
-        assert.equal(updated.messageBackupRetainSnapshots, 7);
-        assert.equal(Object.hasOwn(updated, "message_backup_retain_snapshots"), false);
-        assert.equal(updated.acmeEmail, "");
-        assert.equal(Object.hasOwn(updated, "acme_email"), false);
-        assert.equal(updated.acmeStaging, false);
-        assert.equal(Object.hasOwn(updated, "acme_staging"), false);
-        assert.equal(updated.cloudflareDdnsEnabled, false);
-        assert.equal(Object.hasOwn(updated, "cloudflare_ddns_enabled"), false);
-        assert.equal(updated.cloudflareDdnsRecord, "");
-        assert.equal(Object.hasOwn(updated, "cloudflare_ddns_record"), false);
-        assert.equal(updated.cloudflareDdnsZone, "");
-        assert.equal(Object.hasOwn(updated, "cloudflare_ddns_zone"), false);
-        assert.equal(updated.cloudflareDdnsProxied, false);
-        assert.equal(Object.hasOwn(updated, "cloudflare_ddns_proxied"), false);
-        assert.equal(updated.cloudflareDdnsIntervalSeconds, 300);
-        assert.equal(Object.hasOwn(updated, "cloudflare_ddns_interval_seconds"), false);
-        assert.equal(updated.rcsDiscoveryMinutes, 5);
-        assert.equal(Object.hasOwn(updated, "rcs_discovery_minutes"), false);
-        assert.equal(updated.rcsReconcileEnabled, true);
-        assert.equal(Object.hasOwn(updated, "rcs_reconcile_enabled"), false);
-        assert.equal(updated.openFindmyOnStartup, false);
-        assert.equal(Object.hasOwn(updated, "open_findmy_on_startup"), false);
-        assert.equal(updated.persistLogs, false);
-        assert.equal(Object.hasOwn(updated, "persist_logs"), false);
-        assert.equal(updated.errorLogIngestionEnabled, false);
-        assert.equal(Object.hasOwn(updated, "error_log_ingestion_enabled"), false);
         assert.equal(inner.getConfig().password, "", "the password is redacted in the same inner commit");
-        assert.equal(inner.getConfig().socketPort, 1234);
-        assert.equal(Object.hasOwn(inner.getConfig(), "socket_port"), false);
-        assert.equal(inner.getConfig().serverAddress, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "server_address"), false);
-        assert.equal(inner.getConfig().startViaTerminal, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "start_via_terminal"), false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "useCustomCertificate"), false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "use_custom_certificate"), false);
-        assert.equal(inner.getConfig().hideDockIcon, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "hide_dock_icon"), false);
-        assert.equal(inner.getConfig().startMinimized, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "start_minimized"), false);
-        assert.equal(inner.getConfig().facetimeCalling, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "facetime_calling"), false);
-        assert.equal(inner.getConfig().enablePrivateApi, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "enable_private_api"), false);
-        assert.equal(inner.getConfig().enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "enable_ft_private_api"), false);
-        assert.equal(inner.getConfig().tunnelProvider, "zrok");
-        assert.equal(Object.hasOwn(inner.getConfig(), "tunnel_provider"), false);
-        assert.equal(inner.getConfig().autoCaffeinate, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "auto_caffeinate"), false);
-        assert.equal(inner.getConfig().autoStart, false);
-        assert.equal(inner.getConfig().autoStartMethod, "login-item");
-        assert.equal(Object.hasOwn(inner.getConfig(), "auto_start"), false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "auto_start_method"), false);
-        assert.equal(inner.getConfig().encryptComs, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "encrypt_coms"), false);
-        assert.equal(inner.getConfig().messageBackupEnabled, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_enabled"), false);
-        assert.equal(inner.getConfig().messageBackupDestinationType, "folder");
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_destination_type"), false);
-        assert.equal(inner.getConfig().messageBackupFolderPath, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_folder_path"), false);
-        assert.equal(inner.getConfig().messageBackupSmbUrl, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_smb_url"), false);
-        assert.equal(inner.getConfig().messageBackupSmbUsername, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_smb_username"), false);
-        assert.equal(inner.getConfig().messageBackupInterval, "daily");
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_interval"), false);
-        assert.equal(inner.getConfig().messageBackupRetainSnapshots, 7);
-        assert.equal(Object.hasOwn(inner.getConfig(), "message_backup_retain_snapshots"), false);
-        assert.equal(inner.getConfig().acmeEmail, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "acme_email"), false);
-        assert.equal(inner.getConfig().acmeStaging, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "acme_staging"), false);
-        assert.equal(inner.getConfig().cloudflareDdnsEnabled, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "cloudflare_ddns_enabled"), false);
-        assert.equal(inner.getConfig().cloudflareDdnsRecord, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "cloudflare_ddns_record"), false);
-        assert.equal(inner.getConfig().cloudflareDdnsZone, "");
-        assert.equal(Object.hasOwn(inner.getConfig(), "cloudflare_ddns_zone"), false);
-        assert.equal(inner.getConfig().cloudflareDdnsProxied, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "cloudflare_ddns_proxied"), false);
-        assert.equal(inner.getConfig().cloudflareDdnsIntervalSeconds, 300);
-        assert.equal(Object.hasOwn(inner.getConfig(), "cloudflare_ddns_interval_seconds"), false);
-        assert.equal(inner.getConfig().rcsDiscoveryMinutes, 5);
-        assert.equal(Object.hasOwn(inner.getConfig(), "rcs_discovery_minutes"), false);
-        assert.equal(inner.getConfig().rcsReconcileEnabled, true);
-        assert.equal(Object.hasOwn(inner.getConfig(), "rcs_reconcile_enabled"), false);
-        assert.equal(inner.getConfig().openFindmyOnStartup, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "open_findmy_on_startup"), false);
-        assert.equal(inner.getConfig().persistLogs, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "persist_logs"), false);
-        assert.equal(inner.getConfig().errorLogIngestionEnabled, false);
-        assert.equal(Object.hasOwn(inner.getConfig(), "error_log_ingestion_enabled"), false);
         assert.equal(inner.getSecretsBlob().password, undefined, "password is stored only as a one-way verifier");
-        assert.equal(
-            JSON.stringify(inner.getSecretsBlob()).includes(password),
-            false,
-            "the encrypted envelope contains no plaintext password"
-        );
+
+        const expectEveryChange = (config: Record<string, unknown>, label: string): void => {
+            for (const key of ["proxyService", "useCustomCertificate"]) {
+                assert.equal(Object.hasOwn(config, key), false, `${label}: ${key} is cleared`);
+            }
+            for (const [key, value] of Object.entries({
+                startViaTerminal: true,
+                hideDockIcon: true,
+                startMinimized: true,
+                facetimeCalling: true,
+                enablePrivateApi: true,
+                tunnelProvider: "zrok",
+                autoStartMethod: "login-item"
+            })) {
+                assert.equal(config[key], value, `${label}: ${key}`);
+            }
+        };
+        expectEveryChange(updated as unknown as Record<string, unknown>, "vaulted");
+        expectEveryChange(inner.getConfig() as unknown as Record<string, unknown>, "inner cache");
+
         const durableRaw = (
             database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
                 value: string;
             }
         ).value;
-        const durable = JSON.parse(durableRaw) as Record<string, unknown>;
+        expectEveryChange(JSON.parse(durableRaw) as Record<string, unknown>, "durable row");
         assert.equal(durableRaw.includes(password), false, "the rotated password does not enter the config row");
-        assert.equal(durable.socketPort, 1234);
-        assert.equal(Object.hasOwn(durable, "socket_port"), false);
-        assert.equal(durable.serverAddress, "");
-        assert.equal(Object.hasOwn(durable, "server_address"), false);
-        assert.equal(Object.hasOwn(durable, "proxyService"), false);
-        assert.equal(Object.hasOwn(durable, "proxy_service"), false, "the inner row retires the alias too");
-        assert.equal(durable.startViaTerminal, true);
-        assert.equal(Object.hasOwn(durable, "start_via_terminal"), false);
-        assert.equal(Object.hasOwn(durable, "useCustomCertificate"), false);
-        assert.equal(Object.hasOwn(durable, "use_custom_certificate"), false);
-        assert.equal(durable.hideDockIcon, true);
-        assert.equal(Object.hasOwn(durable, "hide_dock_icon"), false);
-        assert.equal(durable.startMinimized, true);
-        assert.equal(Object.hasOwn(durable, "start_minimized"), false);
-        assert.equal(durable.facetimeCalling, true);
-        assert.equal(Object.hasOwn(durable, "facetime_calling"), false);
-        assert.equal(durable.enablePrivateApi, true);
-        assert.equal(Object.hasOwn(durable, "enable_private_api"), false);
-        assert.equal(durable.enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(durable, "enable_ft_private_api"), false);
-        assert.equal(durable.tunnelProvider, "zrok");
-        assert.equal(Object.hasOwn(durable, "tunnel_provider"), false);
-        assert.equal(durable.autoCaffeinate, false);
-        assert.equal(Object.hasOwn(durable, "auto_caffeinate"), false);
-        assert.equal(durable.autoStart, false);
-        assert.equal(durable.autoStartMethod, "login-item");
-        assert.equal(Object.hasOwn(durable, "auto_start"), false);
-        assert.equal(Object.hasOwn(durable, "auto_start_method"), false);
-        assert.equal(durable.encryptComs, true);
-        assert.equal(Object.hasOwn(durable, "encrypt_coms"), false);
-        assert.equal(durable.messageBackupEnabled, false);
-        assert.equal(Object.hasOwn(durable, "message_backup_enabled"), false);
-        assert.equal(durable.messageBackupDestinationType, "folder");
-        assert.equal(Object.hasOwn(durable, "message_backup_destination_type"), false);
-        assert.equal(durable.messageBackupFolderPath, "");
-        assert.equal(Object.hasOwn(durable, "message_backup_folder_path"), false);
-        assert.equal(durable.messageBackupSmbUrl, "");
-        assert.equal(Object.hasOwn(durable, "message_backup_smb_url"), false);
-        assert.equal(durable.messageBackupSmbUsername, "");
-        assert.equal(Object.hasOwn(durable, "message_backup_smb_username"), false);
-        assert.equal(durable.messageBackupInterval, "daily");
-        assert.equal(Object.hasOwn(durable, "message_backup_interval"), false);
-        assert.equal(durable.messageBackupRetainSnapshots, 7);
-        assert.equal(Object.hasOwn(durable, "message_backup_retain_snapshots"), false);
-        assert.equal(durable.acmeEmail, "");
-        assert.equal(Object.hasOwn(durable, "acme_email"), false);
-        assert.equal(durable.acmeStaging, false);
-        assert.equal(Object.hasOwn(durable, "acme_staging"), false);
-        assert.equal(durable.cloudflareDdnsEnabled, false);
-        assert.equal(Object.hasOwn(durable, "cloudflare_ddns_enabled"), false);
-        assert.equal(durable.cloudflareDdnsRecord, "");
-        assert.equal(Object.hasOwn(durable, "cloudflare_ddns_record"), false);
-        assert.equal(durable.cloudflareDdnsZone, "");
-        assert.equal(Object.hasOwn(durable, "cloudflare_ddns_zone"), false);
-        assert.equal(durable.cloudflareDdnsProxied, false);
-        assert.equal(Object.hasOwn(durable, "cloudflare_ddns_proxied"), false);
-        assert.equal(durable.cloudflareDdnsIntervalSeconds, 300);
-        assert.equal(Object.hasOwn(durable, "cloudflare_ddns_interval_seconds"), false);
-        assert.equal(durable.rcsDiscoveryMinutes, 5);
-        assert.equal(Object.hasOwn(durable, "rcs_discovery_minutes"), false);
-        assert.equal(durable.rcsReconcileEnabled, true);
-        assert.equal(Object.hasOwn(durable, "rcs_reconcile_enabled"), false);
-        assert.equal(durable.openFindmyOnStartup, false);
-        assert.equal(Object.hasOwn(durable, "open_findmy_on_startup"), false);
-        assert.equal(durable.persistLogs, false);
-        assert.equal(Object.hasOwn(durable, "persist_logs"), false);
-        assert.equal(durable.errorLogIngestionEnabled, false);
-        assert.equal(Object.hasOwn(durable, "error_log_ingestion_enabled"), false);
 
         const restarted = await VaultedConfigStore.create(
             new DrizzleConfigStore(database.connection),
             secrets,
             silentLogger
         );
+        expectEveryChange(restarted.getConfig() as unknown as Record<string, unknown>, "restarted");
         await assertProtectedPassword(restarted, inner, password);
-        assert.equal(restarted.getConfig().socketPort, 1234);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "socket_port"), false);
-        assert.equal(restarted.getConfig().serverAddress, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "server_address"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "proxyService"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "proxy_service"), false);
-        assert.equal(restarted.getConfig().startViaTerminal, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "start_via_terminal"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "useCustomCertificate"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "use_custom_certificate"), false);
-        assert.equal(restarted.getConfig().hideDockIcon, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "hide_dock_icon"), false);
-        assert.equal(restarted.getConfig().startMinimized, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "start_minimized"), false);
-        assert.equal(restarted.getConfig().facetimeCalling, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "facetime_calling"), false);
-        assert.equal(restarted.getConfig().enablePrivateApi, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "enable_private_api"), false);
-        assert.equal(restarted.getConfig().enableFtPrivateApi, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "enable_ft_private_api"), false);
-        assert.equal(restarted.getConfig().tunnelProvider, "zrok");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "tunnel_provider"), false);
-        assert.equal(restarted.getConfig().autoCaffeinate, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_caffeinate"), false);
-        assert.equal(restarted.getConfig().autoStart, false);
-        assert.equal(restarted.getConfig().autoStartMethod, "login-item");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_start"), false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "auto_start_method"), false);
-        assert.equal(restarted.getConfig().encryptComs, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "encrypt_coms"), false);
-        assert.equal(restarted.getConfig().messageBackupEnabled, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_enabled"), false);
-        assert.equal(restarted.getConfig().messageBackupDestinationType, "folder");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_destination_type"), false);
-        assert.equal(restarted.getConfig().messageBackupFolderPath, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_folder_path"), false);
-        assert.equal(restarted.getConfig().messageBackupSmbUrl, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_smb_url"), false);
-        assert.equal(restarted.getConfig().messageBackupSmbUsername, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_smb_username"), false);
-        assert.equal(restarted.getConfig().messageBackupInterval, "daily");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_interval"), false);
-        assert.equal(restarted.getConfig().messageBackupRetainSnapshots, 7);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "message_backup_retain_snapshots"), false);
-        assert.equal(restarted.getConfig().acmeEmail, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "acme_email"), false);
-        assert.equal(restarted.getConfig().acmeStaging, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "acme_staging"), false);
-        assert.equal(restarted.getConfig().cloudflareDdnsEnabled, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_enabled"), false);
-        assert.equal(restarted.getConfig().cloudflareDdnsRecord, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_record"), false);
-        assert.equal(restarted.getConfig().cloudflareDdnsZone, "");
-        assert.equal(Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_zone"), false);
-        assert.equal(restarted.getConfig().cloudflareDdnsProxied, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_proxied"), false);
-        assert.equal(restarted.getConfig().cloudflareDdnsIntervalSeconds, 300);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "cloudflare_ddns_interval_seconds"), false);
-        assert.equal(restarted.getConfig().rcsDiscoveryMinutes, 5);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "rcs_discovery_minutes"), false);
-        assert.equal(restarted.getConfig().rcsReconcileEnabled, true);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "rcs_reconcile_enabled"), false);
-        assert.equal(restarted.getConfig().openFindmyOnStartup, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "open_findmy_on_startup"), false);
-        assert.equal(restarted.getConfig().persistLogs, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "persist_logs"), false);
-        assert.equal(restarted.getConfig().errorLogIngestionEnabled, false);
-        assert.equal(Object.hasOwn(restarted.getConfig(), "error_log_ingestion_enabled"), false);
         assert.equal(
             (
                 database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {

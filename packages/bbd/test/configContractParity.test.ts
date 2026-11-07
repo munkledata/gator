@@ -2,11 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect, isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import {
-    ACCEPTED_CONFIG_PATCH_KEYS,
-    CONFIG_READ_FIELDS,
-    SanitizedConfigResultSchema
-} from "@bluebubbles/admin-contract";
+import { ACCEPTED_CONFIG_PATCH_KEYS, SanitizedConfigResultSchema } from "@bluebubbles/admin-contract";
 import { type Config, DEFAULT_CONFIG, migrateConfigPayload, parseConfig } from "../src/config/configSchema";
 import { sanitizeConfig } from "../src/config/sanitize";
 
@@ -103,9 +99,9 @@ test("each probe value the daemon accepts for a setting keeps the config respons
 });
 
 test("sanitizeConfig sends every field of the config response contract and no other field", () => {
-    // Start from the defaults, add the six public settings that have no default, then copy each
-    // value to its legacy snake_case spelling. config_schema_version and setup_state are stored but
-    // never sent, so the field comparison below also checks that sanitizeConfig leaves them out.
+    // Start from the defaults and add the six public settings that have no default. The stored
+    // password and the two vaulted secrets are never sent, so the field comparison below also checks
+    // that sanitizeConfig leaves them out.
     const everySetting: Record<string, unknown> = {
         ...DEFAULT_CONFIG,
         proxyService: "lan-url",
@@ -115,17 +111,10 @@ test("sanitizeConfig sends every field of the config response contract and no ot
         facetimeCalling: true,
         hideDockIcon: true
     };
-    for (const [setting, { alias }] of Object.entries(CONFIG_READ_FIELDS)) {
-        if (alias !== setting && Object.hasOwn(everySetting, setting)) everySetting[alias] = everySetting[setting];
-    }
-    const responses = [
-        sanitizeConfig(parseConfig(everySetting)),
-        // A stored camelCase proxyService retires proxy_service, so the legacy spelling needs its own config.
-        sanitizeConfig(parseConfig({ ...DEFAULT_CONFIG, proxy_service: "lan-url" }))
-    ];
+    const responses = [sanitizeConfig(parseConfig(everySetting))];
 
-    // The four fields sanitizeConfig computes itself, in the order it adds them after the copied fields.
-    const computedFields = ["passwordConfigured", "tutorialIsDone", "tutorial_is_done", "notifications"];
+    // The three fields sanitizeConfig computes itself, in the order it adds them after the copied fields.
+    const computedFields = ["passwordConfigured", "tutorialIsDone", "notifications"];
     for (const response of responses) {
         assert.equal(SanitizedConfigResultSchema.safeParse(response).success, true, "the response passes the contract");
         // The config snapshot socket event sends this object as it is, so this field order reaches clients.

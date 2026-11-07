@@ -57,7 +57,7 @@ interface OwnedLaunchOptions {
  * On macOS 14.4+ Apple only rewrites the `fmipcore` caches (device/item coordinates) while
  * Find My.app is running — there is no Private-API "refresh devices" action. So the ONLY lever the
  * server has to force fresh coordinates is to briefly run the app. This backs both the
- * `open_findmy_on_startup` boot behavior and the on-demand `refresh-findmy-*` operations.
+ * `openFindmyOnStartup` boot behavior and the on-demand `refresh-findmy-*` operations.
  *
  * The public/startup launch remains best-effort and nonthrowing. Manual refresh separately uses
  * the private boolean result so an `open` failure cannot be mislabeled as fresh coordinates.

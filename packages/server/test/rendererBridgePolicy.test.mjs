@@ -480,15 +480,7 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
             key
         );
     }
-    for (const key of [
-        "startMinimized",
-        "hideDockIcon",
-        "openFindmyOnStartup",
-        // ROUND7-STEP-C: the snake_case spellings stay harmless until step C removes them.
-        "start_minimized",
-        "hide_dock_icon",
-        "open_findmy_on_startup"
-    ]) {
+    for (const key of ["startMinimized", "hideDockIcon", "openFindmyOnStartup"]) {
         assert.equal(
             policy.nativeConfirmationFor({
                 kind: "admin-route",
@@ -500,9 +492,24 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
             key
         );
     }
+    // The daemon accepts only camelCase setting names, so a snake_case spelling is an unknown key.
     for (const [key, value] of [
-        ["setup_state", "complete"],
-        ["setup_state", "required"],
+        ["start_minimized", true],
+        ["hide_dock_icon", true],
+        ["open_findmy_on_startup", true],
+        ["setup_state", "complete"]
+    ]) {
+        assert.ok(
+            policy.nativeConfirmationFor({
+                kind: "admin-route",
+                method: "POST",
+                path: "/api/v1/admin/config",
+                data: { [key]: value }
+            }),
+            key
+        );
+    }
+    for (const [key, value] of [
         ["setupState", "complete"],
         ["setupState", "required"]
     ]) {
@@ -518,7 +525,7 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
         );
     }
     for (const data of [
-        { setup_state: "complete", password: "replacement" },
+        { setupState: "complete", password: "replacement" },
         { setupState: "required", future_unknown_setting: true },
         { hideDockIcon: true, tlsEnabled: true }
     ]) {
@@ -644,7 +651,7 @@ test("retired Private API enable attempts stay behind the generic fail-safe conf
         confirmLabel: "Continue"
     };
 
-    const retiredKeys = ["enable_private_api", "enablePrivateApi", "enable_ft_private_api", "enableFtPrivateApi"];
+    const retiredKeys = ["enablePrivateApi", "enableFtPrivateApi"];
     for (const key of retiredKeys) {
         const confirmation = policy.nativeConfirmationFor({
             kind: "admin-route",
@@ -662,7 +669,7 @@ test("retired Private API enable attempts stay behind the generic fail-safe conf
     );
     assert.deepEqual(
         stringArrayInitializer(adminOperationsSource, "adminOperations.ts", "RETIRED_PRIVATE_API_CONFIG_KEYS"),
-        ["enablePrivateApi", "enable_private_api", "enableFtPrivateApi", "enable_ft_private_api"]
+        retiredKeys
     );
     const rejection = adminOperationsSource.indexOf("if (requestsRetiredPrivateApiEnablement(input))");
     const persistence = adminOperationsSource.indexOf("await deps.configService.update", rejection);
@@ -673,8 +680,8 @@ test("retired Private API enable attempts stay behind the generic fail-safe conf
     );
 
     for (const data of [
-        { enable_private_api: false },
-        { enable_ft_private_api: "true" },
+        { enablePrivateApi: false },
+        { enableFtPrivateApi: "true" },
         { password: true },
         { future_unknown_setting: true },
         null
@@ -704,17 +711,21 @@ test("the config route preserves its reviewed native-confirmation policy", () =>
         { startMinimized: true },
         { hideDockIcon: false },
         { openFindmyOnStartup: true },
-        { startMinimized: true, hideDockIcon: true, openFindmyOnStartup: false, setupState: "complete" },
-        // ROUND7-STEP-C: the snake_case spellings stay harmless until step C removes them.
-        { setup_state: "complete" },
-        { start_minimized: true }
+        { startMinimized: true, hideDockIcon: true, openFindmyOnStartup: false, setupState: "complete" }
     ]) {
         assert.equal(route(data), null);
     }
-    for (const data of [{ password: "replacement" }, { future_unknown_setting: true }, null, []]) {
+    for (const data of [
+        { password: "replacement" },
+        { future_unknown_setting: true },
+        { setup_state: "complete" },
+        { start_minimized: true },
+        null,
+        []
+    ]) {
         assert.ok(route(data));
     }
-    for (const data of [{ enable_private_api: true }, { enableFtPrivateApi: true }]) {
+    for (const data of [{ enablePrivateApi: true }, { enableFtPrivateApi: true }]) {
         assert.equal(route(data)?.title, "Confirm local administrator action");
     }
 });

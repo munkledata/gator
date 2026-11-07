@@ -118,9 +118,8 @@ const versionedSnapshot = (
 });
 
 // The default startup read: revision 1 of generation A, for a Mac that finished setup.
-// ROUND7-STEP-C: the daemon still sends the computed tutorial_is_done alias on every read.
 const startupSnapshot = (): ConfigSnapshotResult =>
-    versionedSnapshot(GEN_A, 1, { setupState: "complete", tutorialIsDone: true, tutorial_is_done: true });
+    versionedSnapshot(GEN_A, 1, { setupState: "complete", tutorialIsDone: true });
 
 // A snapshot that also carries a field this dashboard does not know.
 const withUnknownField = (snapshot: ConfigSnapshotResult): ConfigSnapshotResult => ({
@@ -207,9 +206,7 @@ describe("application bootstrap coordinator", () => {
                 setupState: "complete",
                 socketPort: 2468,
                 serverAddress: "https://example.test",
-                tutorialIsDone: true,
-                // ROUND7-STEP-C: the computed alias the daemon still sends; the dashboard ignores it.
-                tutorial_is_done: true
+                tutorialIsDone: true
             })
         );
         const store = makeStore();
@@ -231,36 +228,22 @@ describe("application bootstrap coordinator", () => {
         expect("tutorial_is_done" in store.getState().config).toBe(false);
     });
 
-    it("starts normally with old stored aliases, showing the canonical values the runtime uses", async () => {
-        mockGetConfigSnapshot.mockResolvedValueOnce(
-            versionedSnapshot(GEN_A, 1, {
-                autoStartMethod: "unset",
-                tunnelProvider: "lan",
-                proxyService: "Zrok",
-                // ROUND7-STEP-C: old stored aliases with historical values; the dashboard ignores them.
-                auto_start_method: "launch-agent",
-                tunnel_provider: "cloudflare",
-                proxy_service: null
-            })
-        );
+    it("treats a snake_case spelling as an unsupported field, like any unknown field", async () => {
+        mockGetConfigSnapshot.mockResolvedValueOnce({
+            authority: { generation: GEN_A, revision: 1 },
+            config: { ...SANITIZED_CONFIG_FIXTURE, tunnelProvider: "lan", tunnel_provider: "cloudflare" }
+        } as ConfigSnapshotResult);
         const store = makeStore();
 
         await store.dispatch(bootstrapApplication());
 
-        expect(selectBootstrapPhase(store.getState())).toBe("ready");
+        expect(selectBootstrapPhase(store.getState())).toBe("degraded");
         expect(store.getState().bootstrap.resources.config).toMatchObject({
-            status: "ready",
-            error: null,
-            diagnostics: []
+            status: "degraded",
+            diagnostics: ["Ignored 1 unsupported saved configuration field"]
         });
-        expect(store.getState().config).toMatchObject({
-            autoStartMethod: "unset",
-            tunnelProvider: "lan",
-            proxyService: "Zrok"
-        });
-        for (const alias of ["auto_start_method", "tunnel_provider", "proxy_service"]) {
-            expect(alias in store.getState().config).toBe(false);
-        }
+        expect(store.getState().config.tunnelProvider).toBe("lan");
+        expect("tunnel_provider" in store.getState().config).toBe(false);
     });
 
     it("shows a stored null proxy selection as no selection", async () => {

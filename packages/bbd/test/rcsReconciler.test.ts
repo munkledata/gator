@@ -235,8 +235,7 @@ test("RCS discovery saves update the next tick without resetting the active time
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const store = new InMemoryConfigStore({
         rcsEnabled: true,
-        rcsReconcileEnabled: true,
-        rcs_discovery_minutes: 1
+        rcsReconcileEnabled: true
     });
     const bus = new EventBus<ConfigEvents>();
     const configEvents: string[][] = [];
@@ -288,12 +287,7 @@ test("RCS discovery saves update the next tick without resetting the active time
     }) as typeof globalThis.clearInterval;
 
     try {
-        assert.equal(
-            configService.get().rcsDiscoveryMinutes,
-            5,
-            "an alias-only row leaves the runtime default at five"
-        );
-        assert.equal(configService.get().rcs_discovery_minutes, 1, "the healthy legacy projection remains exact");
+        assert.equal(configService.get().rcsDiscoveryMinutes, 5, "the runtime default is five minutes");
 
         reconciler.start();
         assert.equal(intervalRegistrations.length, 1, "startup registers one active tick timer");
@@ -310,13 +304,9 @@ test("RCS discovery saves update the next tick without resetting the active time
         );
         requests.length = 0;
 
-        const committed = await configService.update({
-            rcsDiscoveryMinutes: 1,
-            rcs_discovery_minutes: undefined
-        });
+        const committed = await configService.update({ rcsDiscoveryMinutes: 1 });
         assert.equal(committed.rcsDiscoveryMinutes, 1, "the save commits the new canonical cadence");
-        assert.equal(Object.hasOwn(committed, "rcs_discovery_minutes"), false, "the save durably deletes the alias");
-        assert.deepEqual(configEvents, [["rcsDiscoveryMinutes", "rcs_discovery_minutes"]]);
+        assert.deepEqual(configEvents, [["rcsDiscoveryMinutes"]]);
         assert.equal(requests.length, 0, "the config commit performs no immediate sidecar request");
         assert.equal(intervalRegistrations.length, 1, "the config commit does not replace the active timer");
         assert.deepEqual(clearedTimers, [], "the config commit does not clear the active timer");
@@ -343,13 +333,11 @@ test("RCS discovery saves update the next tick without resetting the active time
 test("RCS reconcile gate saves control the next tick without resetting the active timer", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-config-gate-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
-    // The canonical gate starts off (its default has been on since Nov 2026, so seed it explicitly);
-    // the enabled alias row beside it must not turn the runtime gate on.
+    // The canonical gate starts off (its default has been on since Nov 2026, so seed it explicitly).
     const store = new InMemoryConfigStore({
         rcsEnabled: true,
         rcsDiscoveryMinutes: 1,
-        rcsReconcileEnabled: false,
-        rcs_reconcile_enabled: true
+        rcsReconcileEnabled: false
     });
     const bus = new EventBus<ConfigEvents>();
     const configEvents: string[][] = [];
@@ -414,8 +402,7 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
     }) as typeof globalThis.clearInterval;
 
     try {
-        assert.equal(configService.get().rcsReconcileEnabled, false, "an enabled alias row cannot turn the canonical gate on");
-        assert.equal(configService.get().rcs_reconcile_enabled, true, "the healthy legacy projection remains exact");
+        assert.equal(configService.get().rcsReconcileEnabled, false, "the canonical gate starts off");
 
         reconciler.start();
         assert.equal(intervalRegistrations.length, 1, "startup registers one active tick timer");
@@ -435,13 +422,9 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
         assert.deepEqual(cache.listSyncStates(), [], "the rejected pass writes no reconciliation state");
         requests.length = 0;
 
-        const enabled = await configService.update({
-            rcsReconcileEnabled: true,
-            rcs_reconcile_enabled: undefined
-        });
+        const enabled = await configService.update({ rcsReconcileEnabled: true });
         assert.equal(enabled.rcsReconcileEnabled, true, "the save commits the canonical runtime gate");
-        assert.equal(Object.hasOwn(enabled, "rcs_reconcile_enabled"), false, "the save durably deletes the alias");
-        assert.deepEqual(configEvents, [["rcsReconcileEnabled", "rcs_reconcile_enabled"]]);
+        assert.deepEqual(configEvents, [["rcsReconcileEnabled"]]);
         assert.equal(requests.length, 0, "the config commit performs no immediate sidecar request");
         assert.deepEqual(cache.listConversations(), [], "the config commit performs no cache write");
         assert.equal(intervalRegistrations.length, 1, "the config commit does not replace the active timer");
@@ -468,7 +451,7 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
         requests.length = 0;
         const disabled = await configService.update({ rcsReconcileEnabled: false });
         assert.equal(disabled.rcsReconcileEnabled, false, "the later save closes the canonical admission gate");
-        assert.deepEqual(configEvents, [["rcsReconcileEnabled", "rcs_reconcile_enabled"], ["rcsReconcileEnabled"]]);
+        assert.deepEqual(configEvents, [["rcsReconcileEnabled"], ["rcsReconcileEnabled"]]);
         assert.equal(requests.length, 0, "disabling causes no immediate sidecar request");
 
         // This checks only admission of a new pass. It intentionally makes no cancellation claim

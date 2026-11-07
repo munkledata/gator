@@ -42,8 +42,7 @@ onEvent(AdminDashboardEvents.newLog.name, (data: unknown) => {
     }));
 });
 
-// Config changes arrive as versioned snapshots. The daemon also sends an older, unversioned
-// config-update event at the same time; the dashboard does not listen to it.
+// Config changes arrive as versioned snapshots.
 onEvent(AdminDashboardEvents.configSnapshot.name, (data: unknown) => {
     const snapshot = parseConfigSnapshot(data);
     if (snapshot === null) {

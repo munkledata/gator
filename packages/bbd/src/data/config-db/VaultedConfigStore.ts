@@ -174,16 +174,6 @@ const SECRET_SPECS: readonly SecretSpec[] = [
 
 const LEGACY_SECRET_SPECS: readonly SecretSpec[] = [LEGACY_PASSWORD_SECRET_SPEC, ...SECRET_SPECS];
 
-/**
- * Write-only secret aliases accepted by direct/internal callers as well as the admin adapter.
- * Keep this closed and local to the Vault so a future non-secret config alias cannot accidentally
- * acquire credential semantics. Canonical own-property presence wins, including an explicit clear.
- */
-const SECRET_PATCH_KEY_FAMILIES = [
-    { canonical: "cloudflareDdnsApiToken", alias: "cloudflare_ddns_api_token" },
-    { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" }
-] as const;
-
 /** Map internal account identifiers onto a closed set before they reach any log sink. */
 function reviewedSecretLabel(spec: SecretSpec): string {
     switch (spec.key) {
@@ -844,22 +834,14 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     async #doSetConfig(patch: ConfigPersistencePatch): Promise<Config> {
-        const normalizedPatch: ConfigPersistencePatch = { ...patch };
-        for (const { canonical, alias } of SECRET_PATCH_KEY_FAMILIES) {
-            const hasCanonical = Object.prototype.hasOwnProperty.call(normalizedPatch, canonical);
-            const hasAlias = Object.prototype.hasOwnProperty.call(normalizedPatch, alias);
-            if (!hasCanonical && !hasAlias) continue;
-            normalizedPatch[canonical] = hasCanonical ? normalizedPatch[canonical] : normalizedPatch[alias];
-            // Carry a deletion marker through the full-snapshot write so an inner shallow merge
-            // cannot resurrect a stale plaintext alias.
-            normalizedPatch[alias] = undefined;
-        }
-        const merged = parseConfig({ ...this.#config, ...normalizedPatch });
+        // A shallow copy, so the caller cannot change this write's patch during the awaits below.
+        const ownedPatch: ConfigPersistencePatch = { ...patch };
+        const merged = parseConfig({ ...this.#config, ...ownedPatch });
         // Fail safe: a patch that does not name a secret leaf keeps that secret, even if a caller
         // bypassed ConfigService. Only a patch that names the leaf (including an explicit clear)
         // may change or delete it.
         for (const spec of SECRET_SPECS) {
-            if (spec.hasOwnPatch(normalizedPatch)) continue;
+            if (spec.hasOwnPatch(ownedPatch)) continue;
             const current = spec.read(this.#config);
             if (isNonEmpty(current) && !isNonEmpty(spec.read(merged))) {
                 spec.hydrateSerialized(merged, spec.serialize(current));
@@ -871,19 +853,19 @@ export class VaultedConfigStore implements ConfigStore {
         // that undefined on as well, or the inner store could keep the old value from its cached
         // row even though the vaulted in-memory view removed it. A defaulted field cleared this way
         // stays in `merged` with its default, so the snapshot already carries the right value.
-        for (const [key, value] of Object.entries(normalizedPatch)) {
+        for (const [key, value] of Object.entries(ownedPatch)) {
             if (value === undefined && !Object.prototype.hasOwnProperty.call(merged, key)) {
                 (durable as Record<string, unknown>)[key] = undefined;
             }
         }
 
-        const passwordPatched = LEGACY_PASSWORD_SECRET_SPEC.hasOwnPatch(normalizedPatch);
+        const passwordPatched = LEGACY_PASSWORD_SECRET_SPEC.hasOwnPatch(ownedPatch);
         const dataKey = this.#dataKey;
         if (!this.#vaulting || !dataKey) {
             // Password verifier writes do not need the Keychain. Every recoverable-secret mutation
             // still does, and a mixed patch must remain all-or-nothing.
             const unsafeMutation = SECRET_SPECS.some(
-                spec => secretValueChanged(this.#config, merged, spec) || spec.hasOwnPatch(normalizedPatch)
+                spec => secretValueChanged(this.#config, merged, spec) || spec.hasOwnPatch(ownedPatch)
             );
             if (unsafeMutation) {
                 throw new SecretStorageUnavailableError();
@@ -951,7 +933,7 @@ export class VaultedConfigStore implements ConfigStore {
 
         for (const spec of SECRET_SPECS) {
             if (this.#unavailableSecrets.has(spec.key)) {
-                if (spec.hasOwnPatch(normalizedPatch)) throw new SecretStorageUnavailableError();
+                if (spec.hasOwnPatch(ownedPatch)) throw new SecretStorageUnavailableError();
                 // An unrelated public update must keep both the opaque envelope and the blank
                 // config leaf. Treating the blank placeholder as a user-requested clear would
                 // destroy recoverable ciphertext after a lost/replaced data key.

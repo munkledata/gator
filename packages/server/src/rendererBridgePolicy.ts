@@ -596,13 +596,7 @@ function hasHighImpactConfigKey(value: unknown): boolean {
         "startMinimized",
         "hideDockIcon",
         "openFindmyOnStartup",
-        "setupState",
-        // ROUND7-STEP-C: the daemon still accepts these snake_case spellings. Remove them when
-        // round 7 step C makes the config contract camelCase only.
-        "start_minimized",
-        "hide_dock_icon",
-        "open_findmy_on_startup",
-        "setup_state"
+        "setupState"
     ]);
     return keys.some(key => !clearlyHarmless.has(key));
 }

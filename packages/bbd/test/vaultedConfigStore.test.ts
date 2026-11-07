@@ -463,309 +463,57 @@ interface ClearedFieldCase {
     name: string;
     /** What the inner store holds when the vault starts. It holds every field the write clears. */
     seed: Record<string, unknown>;
-    /** Values the live and stored config show right after startup, when worth pinning. */
-    loaded?: Record<string, unknown>;
     /** The write. A field set to undefined must be removed; any other field is set in the same write. */
     patch: Record<string, unknown>;
     /** Values the live, stored and restarted config must hold after the write. */
     expected: Record<string, unknown>;
-    /** Other text that must be gone from storage after the write. */
-    goneText?: string;
     /** The credential written alongside in "atomic" mode. Defaults to the shared password. */
     secret?: MixedSecret;
 }
 
 /**
- * Each row clears one or two optional config fields. A new optional setting needs a row here. Rows
- * that also set a canonical value check that it commits in the same write. The other optional
- * fields have their own tests in this file: the SMB URL alias, the metadata, tutorial and
- * Zrok-enable fields, and the two credential aliases.
+ * Each row clears one optional config field. A new optional setting needs a row here. The other
+ * optional fields, tutorialIsDone and enableZrok, have their own test in this file. Two rows send
+ * the vaulted Cloudflare token and SMB password in "atomic" mode, so every credential is covered.
  */
 const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
     {
-        name: "useCustomCertificate and use_custom_certificate",
-        seed: { useCustomCertificate: true, use_custom_certificate: false },
-        patch: { useCustomCertificate: undefined, use_custom_certificate: undefined },
+        name: "useCustomCertificate",
+        seed: { useCustomCertificate: true },
+        patch: { useCustomCertificate: undefined },
         expected: {}
     },
     {
-        name: "persist_logs",
-        seed: { persistLogs: true, persist_logs: false },
-        patch: { persist_logs: undefined },
-        expected: { persistLogs: true }
-    },
-    {
-        name: "error_log_ingestion_enabled",
-        seed: { errorLogIngestionEnabled: true, error_log_ingestion_enabled: false },
-        patch: { error_log_ingestion_enabled: undefined },
-        expected: { errorLogIngestionEnabled: true }
-    },
-    {
-        name: "auto_caffeinate",
-        seed: { autoCaffeinate: true, auto_caffeinate: false },
-        patch: { auto_caffeinate: undefined },
-        expected: { autoCaffeinate: true }
-    },
-    {
-        name: "auto_start",
-        seed: { autoStart: false, autoStartMethod: "unset", auto_start: true },
-        patch: { auto_start: undefined },
-        expected: { autoStart: false, autoStartMethod: "unset" }
-    },
-    {
-        name: "auto_start_method",
-        seed: { autoStartMethod: "unset", auto_start_method: "launch-agent" },
-        patch: { autoStartMethod: "login-item", auto_start_method: undefined },
-        expected: { autoStartMethod: "login-item" }
-    },
-    {
-        name: "enable_private_api",
-        seed: { enable_private_api: true },
-        loaded: { enablePrivateApi: false, enable_private_api: true },
-        patch: { enablePrivateApi: true, enable_private_api: undefined },
-        expected: { enablePrivateApi: true }
-    },
-    {
-        name: "tls_enabled",
-        seed: { tls_enabled: true },
-        loaded: { tlsEnabled: false, tls_enabled: true },
-        patch: { tlsEnabled: true, tls_enabled: undefined },
-        expected: { tlsEnabled: true }
-    },
-    {
-        name: "tls_port",
-        seed: { tls_port: 8443 },
-        loaded: { tlsPort: 1235, tls_port: 8443 },
-        patch: { tlsPort: 9443, tls_port: undefined },
-        expected: { tlsPort: 9443 }
-    },
-    {
-        name: "tls_mode",
-        seed: { tls_mode: "letsencrypt" },
-        loaded: { tlsMode: "self-signed", tls_mode: "letsencrypt" },
-        patch: { tlsMode: "custom", tls_mode: undefined },
-        expected: { tlsMode: "custom" }
-    },
-    {
-        name: "tls_cert_path and tls_key_path",
-        seed: { tls_cert_path: "  ../legacy/Certificate File.pem  ", tls_key_path: "../legacy/Private Key.pem\n" },
-        loaded: {
-            tlsCertPath: "",
-            tlsKeyPath: "",
-            tls_cert_path: "  ../legacy/Certificate File.pem  ",
-            tls_key_path: "../legacy/Private Key.pem\n"
-        },
-        patch: {
-            tlsCertPath: "  ./current/Certificate File.pem  ",
-            tls_cert_path: undefined,
-            tlsKeyPath: "./current/Private Key.pem\n",
-            tls_key_path: undefined
-        },
-        expected: { tlsCertPath: "  ./current/Certificate File.pem  ", tlsKeyPath: "./current/Private Key.pem\n" }
-    },
-    {
-        name: "tls_domain",
-        seed: { tls_domain: "  Legacy.MixedCase.Example.test\n  " },
-        loaded: { tlsDomain: "", tls_domain: "  Legacy.MixedCase.Example.test\n  " },
-        patch: { tlsDomain: "  Current.MixedCase.Example.test\n  ", tls_domain: undefined },
-        expected: { tlsDomain: "  Current.MixedCase.Example.test\n  " }
-    },
-    {
-        name: "rcs_enabled",
-        seed: { rcs_enabled: true },
-        loaded: { rcsEnabled: false, rcs_enabled: true },
-        patch: { rcsEnabled: true, rcs_enabled: undefined },
-        expected: { rcsEnabled: true }
-    },
-    {
-        name: "rcs_ping_minutes",
-        seed: { rcs_ping_minutes: 239 },
-        loaded: { rcsPingMinutes: 20, rcs_ping_minutes: 239 },
-        patch: { rcsPingMinutes: 37, rcs_ping_minutes: undefined },
-        expected: { rcsPingMinutes: 37 }
-    },
-    {
-        name: "tunnel_provider",
-        seed: { tunnel_provider: "cloudflare" },
-        loaded: { tunnelProvider: "none", tunnel_provider: "cloudflare" },
-        patch: { tunnelProvider: "zrok", tunnel_provider: undefined },
-        expected: { tunnelProvider: "zrok" }
-    },
-    {
-        name: "enable_ft_private_api",
-        seed: { enable_ft_private_api: true },
-        loaded: { enableFtPrivateApi: false, enable_ft_private_api: true },
-        patch: { enableFtPrivateApi: true, enable_ft_private_api: undefined },
-        expected: { enableFtPrivateApi: true }
-    },
-    {
-        name: "encrypt_coms",
-        seed: { encryptComs: false, encrypt_coms: true },
-        patch: { encryptComs: true, encrypt_coms: undefined },
-        expected: { encryptComs: true }
-    },
-    {
-        name: "open_findmy_on_startup",
-        seed: { openFindmyOnStartup: false, open_findmy_on_startup: true },
-        patch: { open_findmy_on_startup: undefined },
-        expected: { openFindmyOnStartup: false }
-    },
-    {
-        name: "socket_port",
-        seed: { socketPort: 4321, socket_port: 5678 },
-        patch: { socket_port: undefined },
-        expected: { socketPort: 4321 }
-    },
-    {
-        name: "message_backup_smb_username",
-        seed: { messageBackupSmbUsername: "canonical-user", message_backup_smb_username: "legacy-user" },
-        patch: { message_backup_smb_username: undefined },
-        expected: { messageBackupSmbUsername: "canonical-user" },
-        secret: "messageBackupSmbPassword"
-    },
-    {
-        name: "message_backup_interval",
-        seed: { messageBackupInterval: "weekly", message_backup_interval: "hourly" },
-        patch: { message_backup_interval: undefined },
-        expected: { messageBackupInterval: "weekly" }
-    },
-    {
-        name: "message_backup_retain_snapshots",
-        seed: { messageBackupRetainSnapshots: 7, message_backup_retain_snapshots: 11 },
-        patch: { message_backup_retain_snapshots: undefined },
-        expected: { messageBackupRetainSnapshots: 7 }
-    },
-    {
-        name: "message_backup_destination_type",
-        seed: { messageBackupDestinationType: "folder", message_backup_destination_type: "smb" },
-        patch: { message_backup_destination_type: undefined },
-        expected: { messageBackupDestinationType: "folder" }
-    },
-    {
-        name: "message_backup_folder_path",
-        seed: {
-            messageBackupFolderPath: "/Volumes/Canonical Backups",
-            message_backup_folder_path: "/Users/legacy/Private Backups"
-        },
-        patch: { message_backup_folder_path: undefined },
-        expected: { messageBackupFolderPath: "/Volumes/Canonical Backups" },
-        goneText: "/Users/legacy/Private Backups"
-    },
-    {
-        name: "message_backup_enabled",
-        seed: { messageBackupEnabled: true, message_backup_enabled: false },
-        patch: { message_backup_enabled: undefined },
-        expected: { messageBackupEnabled: true }
-    },
-    {
-        name: "acme_email",
-        seed: { acmeEmail: "canonical@example.com", acme_email: "legacy@example.com" },
-        patch: { acme_email: undefined },
-        expected: { acmeEmail: "canonical@example.com" },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "acme_staging",
-        seed: { acmeStaging: true, acme_staging: false },
-        patch: { acme_staging: undefined },
-        expected: { acmeStaging: true },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "cloudflare_ddns_enabled",
-        seed: { cloudflareDdnsEnabled: false, cloudflare_ddns_enabled: true },
-        patch: { cloudflare_ddns_enabled: undefined },
-        expected: { cloudflareDdnsEnabled: false },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "cloudflare_ddns_record",
-        seed: {
-            cloudflareDdnsRecord: "  Canonical.Example.TEST.  ",
-            cloudflare_ddns_record: "  Legacy.Example.TEST.  "
-        },
-        patch: { cloudflare_ddns_record: undefined },
-        expected: { cloudflareDdnsRecord: "  Canonical.Example.TEST.  " },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "cloudflare_ddns_zone",
-        seed: { cloudflareDdnsZone: "  Canonical.Example.TEST.  ", cloudflare_ddns_zone: "  Legacy.Example.TEST.  " },
-        patch: { cloudflare_ddns_zone: undefined },
-        expected: { cloudflareDdnsZone: "  Canonical.Example.TEST.  " },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "cloudflare_ddns_proxied",
-        seed: { cloudflareDdnsProxied: false, cloudflare_ddns_proxied: true },
-        patch: { cloudflare_ddns_proxied: undefined },
-        expected: { cloudflareDdnsProxied: false },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "cloudflare_ddns_interval_seconds",
-        seed: { cloudflareDdnsIntervalSeconds: 600, cloudflare_ddns_interval_seconds: 60 },
-        patch: { cloudflare_ddns_interval_seconds: undefined },
-        expected: { cloudflareDdnsIntervalSeconds: 600 },
-        secret: "cloudflareDdnsApiToken"
-    },
-    {
-        name: "rcs_discovery_minutes",
-        seed: { rcsDiscoveryMinutes: 5, rcs_discovery_minutes: Number.MAX_VALUE },
-        patch: { rcs_discovery_minutes: undefined },
-        expected: { rcsDiscoveryMinutes: 5 }
-    },
-    {
-        name: "server_address",
-        seed: {
-            serverAddress: "http://public-legacy.example.test:1234",
-            server_address: "https://legacy-alias.example.test:4321"
-        },
-        patch: { server_address: undefined },
-        expected: { serverAddress: "http://public-legacy.example.test:1234" }
-    },
-    {
-        name: "rcs_reconcile_enabled",
-        seed: { rcsReconcileEnabled: false, rcs_reconcile_enabled: true },
-        patch: { rcs_reconcile_enabled: undefined },
-        expected: { rcsReconcileEnabled: false }
-    },
-    {
-        // A defined proxyService makes the schema drop proxy_service, so each spelling gets its own row.
         name: "proxyService",
         seed: { proxyService: "lan-url" },
         patch: { proxyService: undefined },
         expected: {}
     },
     {
-        name: "proxy_service",
-        seed: { proxy_service: "lan-url" },
-        patch: { proxy_service: undefined },
+        name: "startViaTerminal",
+        seed: { startViaTerminal: true },
+        patch: { startViaTerminal: undefined },
         expected: {}
     },
     {
-        name: "startViaTerminal and start_via_terminal",
-        seed: { startViaTerminal: true, start_via_terminal: false },
-        patch: { startViaTerminal: undefined, start_via_terminal: undefined },
-        expected: {}
+        name: "hideDockIcon, with the Cloudflare token",
+        seed: { hideDockIcon: true },
+        patch: { hideDockIcon: undefined },
+        expected: {},
+        secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "hideDockIcon and hide_dock_icon",
-        seed: { hideDockIcon: true, hide_dock_icon: false },
-        patch: { hideDockIcon: undefined, hide_dock_icon: undefined },
-        expected: {}
+        name: "startMinimized, with the SMB password",
+        seed: { startMinimized: true, messageBackupSmbUsername: "canonical-user" },
+        patch: { startMinimized: undefined },
+        expected: { messageBackupSmbUsername: "canonical-user" },
+        secret: "messageBackupSmbPassword"
     },
     {
-        name: "startMinimized and start_minimized",
-        seed: { startMinimized: true, start_minimized: false },
-        patch: { startMinimized: undefined, start_minimized: undefined },
-        expected: {}
-    },
-    {
-        name: "facetimeCalling and facetime_calling",
-        seed: { facetimeCalling: true, facetime_calling: false },
-        patch: { facetimeCalling: undefined, facetime_calling: undefined },
-        expected: {}
+        name: "facetimeCalling, while setting another value",
+        seed: { facetimeCalling: true, socketPort: 4321 },
+        patch: { facetimeCalling: undefined, socketPort: 5678 },
+        expected: { socketPort: 5678 }
     }
 ];
 
@@ -797,9 +545,6 @@ test("cleared optional config fields stay cleared through ordinary and atomic Va
                     for (const key of clearedKeys) {
                         assert.equal(Object.hasOwn(config, key), true, `${mode}: ${key} is present before the write`);
                     }
-                    for (const [key, value] of Object.entries(row.loaded ?? {})) {
-                        assert.deepEqual(config[key], value, `${mode}: ${key} after startup`);
-                    }
                 }
                 inner.ordinaryWrites = 0;
                 inner.atomicWrites = 0;
@@ -812,8 +557,8 @@ test("cleared optional config fields stay cleared through ordinary and atomic Va
                 assertFieldsAfterWrite(store.getConfig() as Record<string, unknown>, `${mode} live`);
                 assertFieldsAfterWrite(inner.getConfig() as Record<string, unknown>, `${mode} stored`);
                 const rawAfterCommit = rawPersisted(inner);
-                for (const text of [...clearedKeys, ...(row.goneText === undefined ? [] : [row.goneText])]) {
-                    assert.equal(rawAfterCommit.includes(text), false, `${mode}: storage no longer holds ${text}`);
+                for (const key of clearedKeys) {
+                    assert.equal(rawAfterCommit.includes(key), false, `${mode}: storage no longer holds ${key}`);
                 }
                 assert.equal(
                     rawAfterCommit.includes(secretValue),
@@ -866,8 +611,6 @@ interface RejectedWriteCase {
     name: string;
     /** What the inner store holds when the vault starts. A `password` here must still verify afterwards. */
     seed: Record<string, unknown>;
-    /** Values the live and stored config show right after startup, when worth pinning. */
-    loaded?: Record<string, unknown>;
     /** The invalid part of the write. The test adds a new value for `secret`. */
     patch: Record<string, unknown>;
     /** Text of the invalid value that must not be stored or echoed anywhere. */
@@ -884,195 +627,170 @@ const REJECTED_WRITE_CASES: RejectedWriteCase[] = [
         patch: { useCustomCertificate: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "persist_logs as an object",
+        name: "persistLogs as an object",
         seed: { password: "before-password", persistLogs: false },
-        patch: { persist_logs: { marker: REJECTED_VALUE_CANARY } }
+        patch: { persistLogs: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "error_log_ingestion_enabled as an object",
+        name: "errorLogIngestionEnabled as an object",
         seed: { password: "before-password", errorLogIngestionEnabled: false },
-        patch: { error_log_ingestion_enabled: { marker: REJECTED_VALUE_CANARY } }
+        patch: { errorLogIngestionEnabled: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "auto_caffeinate as an object",
+        name: "autoCaffeinate as an object",
         seed: { password: "before-password", autoCaffeinate: false },
-        patch: { auto_caffeinate: { marker: REJECTED_VALUE_CANARY } }
+        patch: { autoCaffeinate: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "auto_start as an object",
-        seed: { password: "before-password", autoStart: false, autoStartMethod: "unset", auto_start: true },
-        patch: { auto_start: { marker: REJECTED_VALUE_CANARY } }
+        name: "autoStart as an object",
+        seed: { password: "before-password", autoStart: false, autoStartMethod: "unset" },
+        patch: { autoStart: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "auto_start_method as an object",
-        seed: { password: "before-password", autoStartMethod: "unset", auto_start_method: "launch-agent" },
-        patch: { auto_start_method: { marker: REJECTED_VALUE_CANARY } }
+        name: "enablePrivateApi as an object",
+        seed: { password: "before-password", enablePrivateApi: false },
+        patch: { enablePrivateApi: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "enable_private_api as an object",
-        seed: { password: "before-password", enable_private_api: true },
-        loaded: { enablePrivateApi: false, enable_private_api: true },
-        patch: { enable_private_api: { marker: REJECTED_VALUE_CANARY } }
+        name: "tlsEnabled as an object",
+        seed: { password: "before-password", tlsEnabled: false },
+        patch: { tlsEnabled: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "tls_enabled as an object",
-        seed: { password: "before-password", tls_enabled: true },
-        loaded: { tlsEnabled: false, tls_enabled: true },
-        patch: { tls_enabled: { marker: REJECTED_VALUE_CANARY } }
+        name: "tlsDomain as an object",
+        seed: { password: "before-password", tlsDomain: "before.test" },
+        patch: { tlsDomain: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "tls_domain as an object",
-        seed: { password: "before-password", tls_domain: "legacy.test" },
-        loaded: { tlsDomain: "", tls_domain: "legacy.test" },
-        patch: { tls_domain: { marker: REJECTED_VALUE_CANARY } }
+        name: "rcsEnabled as an object",
+        seed: { password: "before-password", rcsEnabled: false },
+        patch: { rcsEnabled: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "rcs_enabled as an object",
-        seed: { password: "before-password", rcs_enabled: true },
-        loaded: { rcsEnabled: false, rcs_enabled: true },
-        patch: { rcs_enabled: { marker: REJECTED_VALUE_CANARY } }
-    },
-    {
-        name: "rcsPingMinutes above its maximum while clearing rcs_ping_minutes",
-        seed: { password: "before-password", rcs_ping_minutes: 21 },
-        loaded: { rcsPingMinutes: 20, rcs_ping_minutes: 21 },
-        patch: { rcsPingMinutes: 240, rcs_ping_minutes: undefined },
+        name: "rcsPingMinutes above its maximum",
+        seed: { password: "before-password", rcsPingMinutes: 21 },
+        patch: { rcsPingMinutes: 240 },
         rejectedText: '"rcsPingMinutes":240'
     },
     {
-        name: "tunnel_provider as an unknown provider",
-        seed: { password: "before-password", tunnel_provider: "cloudflare" },
-        loaded: { tunnelProvider: "none", tunnel_provider: "cloudflare" },
-        patch: { tunnel_provider: "ngrok" },
+        name: "tunnelProvider as an unknown provider",
+        seed: { password: "before-password", tunnelProvider: "lan" },
+        patch: { tunnelProvider: "ngrok" },
         rejectedText: '"ngrok"'
     },
     {
-        name: "tunnel_provider as an object",
-        seed: { password: "before-password", tunnel_provider: "cloudflare" },
-        loaded: { tunnelProvider: "none", tunnel_provider: "cloudflare" },
-        patch: { tunnel_provider: { marker: REJECTED_VALUE_CANARY } }
+        name: "tunnelProvider as an object",
+        seed: { password: "before-password", tunnelProvider: "lan" },
+        patch: { tunnelProvider: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "enable_ft_private_api as an object",
-        seed: { password: "before-password", enable_ft_private_api: true },
-        loaded: { enableFtPrivateApi: false, enable_ft_private_api: true },
-        patch: { enable_ft_private_api: { marker: REJECTED_VALUE_CANARY } }
+        name: "enableFtPrivateApi as an object",
+        seed: { password: "before-password", enableFtPrivateApi: false },
+        patch: { enableFtPrivateApi: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "encrypt_coms as an object",
-        seed: { password: "before-password", encryptComs: false, encrypt_coms: true },
-        patch: { encrypt_coms: { marker: REJECTED_VALUE_CANARY } }
+        name: "encryptComs as an object",
+        seed: { password: "before-password", encryptComs: false },
+        patch: { encryptComs: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "open_findmy_on_startup as an object",
+        name: "openFindmyOnStartup as an object",
         seed: { password: "before-password", openFindmyOnStartup: false },
-        patch: { open_findmy_on_startup: { marker: REJECTED_VALUE_CANARY } }
+        patch: { openFindmyOnStartup: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "socket_port as an object",
+        name: "socketPort as an object",
         seed: { password: "before-password", socketPort: 4321 },
-        patch: { socket_port: { marker: REJECTED_VALUE_CANARY } }
+        patch: { socketPort: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "message_backup_smb_username as an object",
+        name: "messageBackupSmbUsername as an object",
         seed: { messageBackupSmbUsername: "before-user" },
-        patch: { message_backup_smb_username: { marker: REJECTED_VALUE_CANARY } },
+        patch: { messageBackupSmbUsername: { marker: REJECTED_VALUE_CANARY } },
         secret: "messageBackupSmbPassword"
     },
     {
-        name: "message_backup_interval as an unknown interval",
+        name: "messageBackupInterval as an unknown interval",
         seed: { password: "before-password", messageBackupInterval: "daily" },
-        patch: { message_backup_interval: "monthly" }
+        patch: { messageBackupInterval: "monthly" }
     },
     {
-        name: "message_backup_retain_snapshots as an object",
-        seed: { password: "before-password", messageBackupRetainSnapshots: 7, message_backup_retain_snapshots: 11 },
-        patch: { message_backup_retain_snapshots: { marker: REJECTED_VALUE_CANARY } }
+        name: "messageBackupRetainSnapshots as an object",
+        seed: { password: "before-password", messageBackupRetainSnapshots: 7 },
+        patch: { messageBackupRetainSnapshots: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "message_backup_destination_type as an unknown type",
-        seed: {
-            password: "before-password",
-            messageBackupDestinationType: "folder",
-            message_backup_destination_type: "smb"
-        },
-        patch: { message_backup_destination_type: "ftp" },
+        name: "messageBackupDestinationType as an unknown type",
+        seed: { password: "before-password", messageBackupDestinationType: "folder" },
+        patch: { messageBackupDestinationType: "ftp" },
         rejectedText: '"ftp"'
     },
     {
-        name: "message_backup_folder_path as an object holding a private path",
-        seed: {
-            password: "before-password",
-            messageBackupFolderPath: "/Volumes/Canonical Backups",
-            message_backup_folder_path: "/Volumes/Legacy Backups"
-        },
-        patch: { message_backup_folder_path: { path: `/Users/private/${REJECTED_VALUE_CANARY}` } }
+        name: "messageBackupFolderPath as an object holding a private path",
+        seed: { password: "before-password", messageBackupFolderPath: "/Volumes/Canonical Backups" },
+        patch: { messageBackupFolderPath: { path: `/Users/private/${REJECTED_VALUE_CANARY}` } }
     },
     {
-        name: "message_backup_enabled as an object",
-        seed: { password: "before-password", messageBackupEnabled: false, message_backup_enabled: true },
-        patch: { message_backup_enabled: { marker: REJECTED_VALUE_CANARY } }
+        name: "messageBackupEnabled as an object",
+        seed: { password: "before-password", messageBackupEnabled: false },
+        patch: { messageBackupEnabled: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "acme_email as an object",
+        name: "acmeEmail as an object",
         seed: { acmeEmail: "before@example.com", cloudflareDdnsApiToken: "before-token" },
-        patch: { acme_email: { marker: REJECTED_VALUE_CANARY } },
+        patch: { acmeEmail: { marker: REJECTED_VALUE_CANARY } },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "acme_staging as a string",
+        name: "acmeStaging as a string",
         seed: { acmeStaging: false, cloudflareDdnsApiToken: "before-token" },
-        patch: { acme_staging: "true" },
+        patch: { acmeStaging: "true" },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "cloudflare_ddns_enabled as a string",
+        name: "cloudflareDdnsEnabled as a string",
         seed: { cloudflareDdnsEnabled: false, cloudflareDdnsApiToken: "before-token" },
-        patch: { cloudflare_ddns_enabled: "false" },
+        patch: { cloudflareDdnsEnabled: "false" },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "cloudflare_ddns_record as an object",
+        name: "cloudflareDdnsRecord as an object",
         seed: { cloudflareDdnsRecord: "before.example.test", cloudflareDdnsApiToken: "before-token" },
-        patch: { cloudflare_ddns_record: { marker: REJECTED_VALUE_CANARY } },
+        patch: { cloudflareDdnsRecord: { marker: REJECTED_VALUE_CANARY } },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "cloudflare_ddns_zone as an object",
+        name: "cloudflareDdnsZone as an object",
         seed: { cloudflareDdnsZone: "before.example.test", cloudflareDdnsApiToken: "before-token" },
-        patch: { cloudflare_ddns_zone: { marker: REJECTED_VALUE_CANARY } },
+        patch: { cloudflareDdnsZone: { marker: REJECTED_VALUE_CANARY } },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "cloudflare_ddns_proxied as a string",
+        name: "cloudflareDdnsProxied as a string",
         seed: { cloudflareDdnsProxied: false, cloudflareDdnsApiToken: "before-token" },
-        patch: { cloudflare_ddns_proxied: "false" },
+        patch: { cloudflareDdnsProxied: "false" },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "cloudflare_ddns_interval_seconds below its minimum",
+        name: "cloudflareDdnsIntervalSeconds below its minimum",
         seed: { cloudflareDdnsIntervalSeconds: 300, cloudflareDdnsApiToken: "before-token" },
-        patch: { cloudflare_ddns_interval_seconds: 59 },
+        patch: { cloudflareDdnsIntervalSeconds: 59 },
         secret: "cloudflareDdnsApiToken"
     },
     {
-        name: "rcs_discovery_minutes as an object",
-        seed: { password: "before-password", rcsDiscoveryMinutes: 5, rcs_discovery_minutes: 9 },
-        patch: { rcs_discovery_minutes: { marker: REJECTED_VALUE_CANARY } }
+        name: "rcsDiscoveryMinutes as an object",
+        seed: { password: "before-password", rcsDiscoveryMinutes: 5 },
+        patch: { rcsDiscoveryMinutes: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "server_address as an object",
-        seed: {
-            password: "before-password",
-            serverAddress: "https://before.example.test",
-            server_address: "http://historical-public.example.test:1234"
-        },
-        patch: { server_address: { marker: REJECTED_VALUE_CANARY } }
+        name: "serverAddress as an object",
+        seed: { password: "before-password", serverAddress: "https://before.example.test" },
+        patch: { serverAddress: { marker: REJECTED_VALUE_CANARY } }
     },
     {
-        name: "rcs_reconcile_enabled as an object",
-        seed: { password: "before-password", rcsReconcileEnabled: false, rcs_reconcile_enabled: true },
-        patch: { rcs_reconcile_enabled: { marker: REJECTED_VALUE_CANARY } }
+        name: "rcsReconcileEnabled as an object",
+        seed: { password: "before-password", rcsReconcileEnabled: false },
+        patch: { rcsReconcileEnabled: { marker: REJECTED_VALUE_CANARY } }
     }
 ];
 
@@ -1090,11 +808,6 @@ test("an invalid optional config value blocks a mixed credential before any Vaul
                 const secrets = new WriteCountingSecrets();
                 const log = recordingLogger();
                 const store = await VaultedConfigStore.create(inner, secrets, log.logger);
-                for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-                    for (const [key, value] of Object.entries(row.loaded ?? {})) {
-                        assert.deepEqual(config[key], value, `${via}: ${key} after startup`);
-                    }
-                }
                 inner.ordinaryWrites = 0;
                 inner.atomicWrites = 0;
                 secrets.writes = 0;
@@ -1159,104 +872,7 @@ test("an invalid optional config value blocks a mixed credential before any Vaul
     }
 });
 
-test("message-backup SMB URL alias tombstone survives ordinary and atomic SMB-password rotation", async () => {
-    class RecordingStore extends InMemoryConfigStore {
-        ordinaryWrites = 0;
-        atomicWrites = 0;
-
-        override async setConfig(patch: Parameters<InMemoryConfigStore["setConfig"]>[0]) {
-            this.ordinaryWrites += 1;
-            return super.setConfig(patch);
-        }
-
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
-        ) {
-            this.atomicWrites += 1;
-            return super.setConfigAndSecrets(patch, blob);
-        }
-    }
-
-    for (const mode of ["ordinary", "atomic-password"] as const) {
-        const oldPassword = `VAULT_MESSAGE_BACKUP_SMB_URL_OLD_PASSWORD_CANARY_${mode}`;
-        const newPassword = `VAULT_MESSAGE_BACKUP_SMB_URL_NEW_PASSWORD_CANARY_${mode}`;
-        const canonicalUrl = "smb://canonical-nas/backup";
-        const secrets = new InMemorySecretStore();
-        const inner = new RecordingStore({
-            messageBackupSmbUrl: canonicalUrl,
-            message_backup_smb_url: "//legacy-nas/backup",
-            messageBackupSmbPassword: oldPassword
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        const oldEnvelope = inner.getSecretsBlob().messageBackupSmbPassword;
-        assert.equal(await storedSecret(inner, secrets, "messageBackupSmbPassword"), oldPassword);
-        assert.equal(typeof oldEnvelope, "string", `${mode}: the starting password has ciphertext`);
-        inner.ordinaryWrites = 0;
-        inner.atomicWrites = 0;
-
-        await store.setConfig({
-            message_backup_smb_url: undefined,
-            ...(mode === "atomic-password" ? { messageBackupSmbPassword: newPassword } : {})
-        });
-
-        for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
-            assert.equal(config.messageBackupSmbUrl, canonicalUrl, `${mode}: canonical SMB URL survives`);
-            assert.equal(Object.hasOwn(config, "message_backup_smb_url"), false, `${mode}: alias is removed`);
-        }
-        const expectedPassword = mode === "atomic-password" ? newPassword : oldPassword;
-        const envelope = inner.getSecretsBlob().messageBackupSmbPassword;
-        assert.equal(store.getConfig().messageBackupSmbPassword, expectedPassword, `${mode}: live password`);
-        assert.equal(inner.getConfig().messageBackupSmbPassword, "", `${mode}: inner password stays redacted`);
-        assert.equal(
-            await storedSecret(inner, secrets, "messageBackupSmbPassword"),
-            expectedPassword,
-            `${mode}: ciphertext decrypts exactly`
-        );
-        assert.equal(typeof envelope, "string", `${mode}: password ciphertext is persisted`);
-        assert.notEqual(envelope, expectedPassword, `${mode}: ciphertext is not password plaintext`);
-        assert.equal(
-            envelope === oldEnvelope,
-            mode === "ordinary",
-            `${mode}: only an atomic password rotation replaces ciphertext`
-        );
-        assert.equal(
-            await secrets.get("messageBackupSmbPassword"),
-            null,
-            `${mode}: the password is never a per-secret keychain item`
-        );
-        assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
-
-        const durableRaw = rawPersisted(inner);
-        assert.equal(durableRaw.includes("message_backup_smb_url"), false, `${mode}: raw alias is retired`);
-        assert.equal(durableRaw.includes(oldPassword), false, `${mode}: old password plaintext is absent`);
-        assert.equal(durableRaw.includes(newPassword), false, `${mode}: new password plaintext is absent`);
-        const envelopesBeforeRestart = inner.getSecretsBlob();
-        const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(restarted.getConfig().messageBackupSmbUrl, canonicalUrl, `${mode}: restart canonical SMB URL`);
-        assert.equal(
-            Object.hasOwn(restarted.getConfig(), "message_backup_smb_url"),
-            false,
-            `${mode}: restart alias stays retired`
-        );
-        assert.equal(
-            restarted.getConfig().messageBackupSmbPassword,
-            expectedPassword,
-            `${mode}: restart hydrates the password`
-        );
-        assert.equal(rawPersisted(inner), durableRaw, `${mode}: restart leaves raw persistence byte-stable`);
-        assert.deepEqual(inner.getSecretsBlob(), envelopesBeforeRestart, `${mode}: restart preserves ciphertext`);
-        assert.equal(
-            inner.ordinaryWrites + inner.atomicWrites,
-            writesBeforeRestart,
-            `${mode}: restart performs no rewrite`
-        );
-    }
-});
-
-test("invalid SMB URL winners block a mixed SMB password before every Vault and admin effect", async () => {
+test("an invalid SMB URL blocks a mixed SMB password before every Vault and admin effect", async () => {
     class RecordingStore extends InMemoryConfigStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
@@ -1298,20 +914,18 @@ test("invalid SMB URL winners block a mixed SMB password before every Vault and 
         canaries: string[];
     }> = [
         {
-            name: "later non-string alias",
+            name: "non-string URL",
             input: {
-                messageBackupSmbUrl: "smb://accepted-loser/backup",
-                message_backup_smb_url: { marker: typeCanary },
-                message_backup_smb_password: "VAULT_MESSAGE_BACKUP_SMB_URL_TYPE_PASSWORD_CANARY"
+                messageBackupSmbUrl: { marker: typeCanary },
+                messageBackupSmbPassword: "VAULT_MESSAGE_BACKUP_SMB_URL_TYPE_PASSWORD_CANARY"
             },
             canaries: [typeCanary, "VAULT_MESSAGE_BACKUP_SMB_URL_TYPE_PASSWORD_CANARY"]
         },
         {
-            name: "later credential-bearing canonical URL",
+            name: "credential-bearing URL",
             input: {
-                message_backup_smb_url: "//accepted-loser/backup",
                 messageBackupSmbUrl: `smb://user:${credentialCanary}@nas/backup`,
-                message_backup_smb_password: "VAULT_MESSAGE_BACKUP_SMB_URL_CREDENTIAL_PASSWORD_CANARY"
+                messageBackupSmbPassword: "VAULT_MESSAGE_BACKUP_SMB_URL_CREDENTIAL_PASSWORD_CANARY"
             },
             canaries: [credentialCanary, "VAULT_MESSAGE_BACKUP_SMB_URL_CREDENTIAL_PASSWORD_CANARY"]
         }
@@ -1320,7 +934,6 @@ test("invalid SMB URL winners block a mixed SMB password before every Vault and 
     for (const fixture of fixtures) {
         const inner = new RecordingStore({
             messageBackupSmbUrl: "smb://before-nas/backup",
-            message_backup_smb_url: "//before-legacy/backup",
             messageBackupSmbPassword: "before-smb-password"
         });
         const secrets = new RecordingSecrets();
@@ -1340,11 +953,7 @@ test("invalid SMB URL winners block a mixed SMB password before every Vault and 
         const bus = new EventBus<ConfigEvents>();
         bus.on("config-changed", changes => {
             publishedKeys.push(...changes.map(change => change.key));
-            if (
-                changes.some(
-                    change => change.key === "messageBackupSmbUrl" || change.key === "message_backup_smb_url"
-                )
-            ) {
+            if (changes.some(change => change.key === "messageBackupSmbUrl")) {
                 backupEffects += 1;
             }
         });
@@ -1386,7 +995,7 @@ test("invalid SMB URL winners block a mixed SMB password before every Vault and 
         assert.deepEqual(log.calls, [], `${fixture.name}: the fixed validation rejection is not logged`);
         assert.deepEqual(publishedKeys, [], `${fixture.name}: no config event is published`);
         assert.equal(backupEffects, 0, `${fixture.name}: no backup effect is possible`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no legacy config event is emitted`);
+        assert.deepEqual(emitted, [], `${fixture.name}: no config event is emitted`);
         assert.equal(postCommitEffects, 0, `${fixture.name}: no post-commit publisher is admitted`);
         const observable = JSON.stringify({
             response,
@@ -1423,7 +1032,7 @@ test("startup never reads a credential from the old bluebubbles-server Keychain 
     assert.ok(!rawPersisted(inner).includes("OLD_SERVICE_"));
 });
 
-test("final metadata, tutorial, and Zrok-enable tombstones cross ordinary and atomic Vault writes", async () => {
+test("the tutorial and Zrok-enable tombstones cross ordinary and atomic Vault writes", async () => {
     class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
@@ -1443,12 +1052,8 @@ test("final metadata, tutorial, and Zrok-enable tombstones cross ordinary and at
     }
 
     const fixtures = [
-        ["config_schema_version", 1],
-        ["setup_state", "complete"],
         ["tutorialIsDone", true],
-        ["tutorial_is_done", false],
-        ["enableZrok", true],
-        ["enable_zrok", false]
+        ["enableZrok", true]
     ] as const;
 
     for (const [key, initialValue] of fixtures) {
@@ -1488,105 +1093,7 @@ test("final metadata, tutorial, and Zrok-enable tombstones cross ordinary and at
     }
 });
 
-test("direct secret aliases normalize to canonical ciphertext, clear, and survive restart", async () => {
-    const families = [
-        {
-            canonical: "cloudflareDdnsApiToken",
-            alias: "cloudflare_ddns_api_token",
-            initial: "DIRECT_CF_INITIAL_CANARY",
-            staleAlias: "DIRECT_CF_STALE_ALIAS_CANARY",
-            replacement: "DIRECT_CF_REPLACEMENT_CANARY",
-            clearedAfterRestart: ""
-        },
-        {
-            canonical: "messageBackupSmbPassword",
-            alias: "message_backup_smb_password",
-            initial: "DIRECT_SMB_INITIAL_CANARY",
-            staleAlias: "DIRECT_SMB_STALE_ALIAS_CANARY",
-            replacement: "DIRECT_SMB_REPLACEMENT_CANARY",
-            clearedAfterRestart: ""
-        }
-    ] as const;
-
-    for (const fixture of families) {
-        const secrets = new InMemorySecretStore();
-        const inner = new InMemoryConfigStore({
-            [fixture.canonical]: fixture.initial,
-            [fixture.alias]: fixture.staleAlias
-        });
-        const store = await VaultedConfigStore.create(inner, secrets, silent);
-        const patch = { [fixture.alias]: fixture.replacement };
-        const patchBefore = structuredClone(patch);
-
-        await store.setConfig(patch as never);
-
-        const hydrated = store.getConfig() as Record<string, unknown>;
-        assert.equal(hydrated[fixture.canonical], fixture.replacement, `${fixture.alias}: canonical hydrated value`);
-        assert.equal(Object.hasOwn(hydrated, fixture.alias), false, `${fixture.alias}: live alias is absent`);
-        assert.equal(
-            await storedSecret(inner, secrets, fixture.canonical),
-            fixture.replacement,
-            `${fixture.alias}: canonical ciphertext decrypts`
-        );
-        assert.equal(await storedSecret(inner, secrets, fixture.alias), null, `${fixture.alias}: no legacy envelope remains`);
-        assert.deepEqual(patch, patchBefore, `${fixture.alias}: the caller's patch is not mutated`);
-        for (const canary of [fixture.initial, fixture.staleAlias, fixture.replacement]) {
-            assert.ok(!rawPersisted(inner).includes(canary), `${fixture.alias}: ${canary} is absent from persisted JSON`);
-        }
-
-        const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            (restarted.getConfig() as Record<string, unknown>)[fixture.canonical],
-            fixture.replacement,
-            `${fixture.alias}: restart hydrates the canonical credential`
-        );
-        assert.equal(Object.hasOwn(restarted.getConfig(), fixture.alias), false, `${fixture.alias}: restart keeps alias absent`);
-
-        await restarted.setConfig({ [fixture.alias]: "" } as never);
-        assert.equal(await storedSecret(inner, secrets, fixture.canonical), null, `${fixture.alias}: clear removes ciphertext`);
-        assert.equal(Object.hasOwn(restarted.getConfig(), fixture.alias), false, `${fixture.alias}: clear keeps alias absent`);
-        const cleared = await VaultedConfigStore.create(inner, secrets, silent);
-        assert.equal(
-            (cleared.getConfig() as Record<string, unknown>)[fixture.canonical],
-            fixture.clearedAfterRestart,
-            `${fixture.alias}: cleared state survives restart`
-        );
-    }
-});
-
-test("direct secret canonical spellings win over aliases independent of property order", async () => {
-    const families = [
-        ["cloudflareDdnsApiToken", "cloudflare_ddns_api_token"],
-        ["messageBackupSmbPassword", "message_backup_smb_password"]
-    ] as const;
-
-    for (const [canonical, alias] of families) {
-        for (const order of ["alias-first", "canonical-first"] as const) {
-            const canonicalValue = `${canonical}_${order}_CANONICAL_CANARY`;
-            const aliasValue = `${alias}_${order}_LOSING_ALIAS_CANARY`;
-            const entries: Array<readonly [string, string]> =
-                order === "alias-first"
-                    ? [[alias, aliasValue], [canonical, canonicalValue]]
-                    : [[canonical, canonicalValue], [alias, aliasValue]];
-            const patch = Object.fromEntries(entries);
-            const inner = new InMemoryConfigStore({});
-            const secrets = new InMemorySecretStore();
-            const store = await VaultedConfigStore.create(inner, secrets, silent);
-
-            await store.setConfig(patch as never);
-
-            const hydrated = store.getConfig() as Record<string, unknown>;
-            assert.equal(hydrated[canonical], canonicalValue, `${canonical}:${order}: canonical own value wins`);
-            assert.equal(Object.hasOwn(hydrated, alias), false, `${canonical}:${order}: alias is absent`);
-            assert.equal(await storedSecret(inner, secrets, canonical), canonicalValue, `${canonical}:${order}`);
-            assert.equal(await storedSecret(inner, secrets, alias), null, `${alias}:${order}: no alias envelope`);
-            assert.ok(!rawPersisted(inner).includes(canonicalValue), `${canonical}:${order}: no plaintext canonical`);
-            assert.ok(!rawPersisted(inner).includes(aliasValue), `${canonical}:${order}: losing alias never persists`);
-        }
-    }
-});
-
-test("direct secret aliases reject invalid or unavailable writes without any partial effect", async () => {
+test("direct secret writes reject invalid or unavailable values without any partial effect", async () => {
     class RecordingStore extends InMemoryConfigStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
@@ -1602,26 +1109,21 @@ test("direct secret aliases reject invalid or unavailable writes without any par
             blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
         ) {
             this.atomicWrites += 1;
-            if (this.failAtomicWrites) throw new Error("simulated direct-alias atomic failure");
+            if (this.failAtomicWrites) throw new Error("simulated direct-secret atomic failure");
             return super.setConfigAndSecrets(patch, blob);
         }
     }
 
-    const families = [
-        ["cloudflareDdnsApiToken", "cloudflare_ddns_api_token"],
-        ["messageBackupSmbPassword", "message_backup_smb_password"]
-    ] as const;
-
-    for (const [canonical, alias] of families) {
+    for (const canonical of ["cloudflareDdnsApiToken", "messageBackupSmbPassword"] as const) {
         const invalidInner = new RecordingStore({});
         const invalidStore = await VaultedConfigStore.create(invalidInner, new InMemorySecretStore(), silent);
         invalidInner.ordinaryWrites = 0;
         invalidInner.atomicWrites = 0;
-        await assert.rejects(invalidStore.setConfig({ [alias]: { invalid: true } } as never), z.ZodError);
-        assert.equal(invalidInner.ordinaryWrites, 0, `${alias}: invalid input performs no ordinary write`);
-        assert.equal(invalidInner.atomicWrites, 0, `${alias}: invalid input performs no atomic write`);
+        await assert.rejects(invalidStore.setConfig({ [canonical]: { invalid: true } } as never), z.ZodError);
+        assert.equal(invalidInner.ordinaryWrites, 0, `${canonical}: invalid input performs no ordinary write`);
+        assert.equal(invalidInner.atomicWrites, 0, `${canonical}: invalid input performs no atomic write`);
 
-        const unavailableCanary = `${alias}_UNAVAILABLE_CANARY`;
+        const unavailableCanary = `${canonical}_UNAVAILABLE_CANARY`;
         const unavailableInner = new RecordingStore({});
         const unavailableStore = await VaultedConfigStore.create(
             unavailableInner,
@@ -1633,16 +1135,16 @@ test("direct secret aliases reject invalid or unavailable writes without any par
         unavailableInner.ordinaryWrites = 0;
         unavailableInner.atomicWrites = 0;
         await assert.rejects(
-            unavailableStore.setConfig({ [alias]: unavailableCanary } as never),
+            unavailableStore.setConfig({ [canonical]: unavailableCanary } as never),
             error => error instanceof SecretStorageUnavailableError && error.status === 503
         );
-        assert.deepEqual(unavailableInner.getConfig(), unavailableConfigBefore, `${alias}: outage preserves config`);
-        assert.deepEqual(unavailableInner.getSecretsBlob(), unavailableEnvelopesBefore, `${alias}: outage preserves envelopes`);
-        assert.equal(unavailableInner.ordinaryWrites, 0, `${alias}: outage performs no ordinary write`);
-        assert.equal(unavailableInner.atomicWrites, 0, `${alias}: outage performs no atomic write`);
-        assert.ok(!rawPersisted(unavailableInner).includes(unavailableCanary), `${alias}: outage persists no canary`);
+        assert.deepEqual(unavailableInner.getConfig(), unavailableConfigBefore, `${canonical}: outage preserves config`);
+        assert.deepEqual(unavailableInner.getSecretsBlob(), unavailableEnvelopesBefore, `${canonical}: outage preserves envelopes`);
+        assert.equal(unavailableInner.ordinaryWrites, 0, `${canonical}: outage performs no ordinary write`);
+        assert.equal(unavailableInner.atomicWrites, 0, `${canonical}: outage performs no atomic write`);
+        assert.ok(!rawPersisted(unavailableInner).includes(unavailableCanary), `${canonical}: outage persists no canary`);
 
-        const atomicCanary = `${alias}_ATOMIC_FAILURE_CANARY`;
+        const atomicCanary = `${canonical}_ATOMIC_FAILURE_CANARY`;
         const atomicInner = new RecordingStore({});
         const atomicSecrets = new InMemorySecretStore();
         const atomicStore = await VaultedConfigStore.create(atomicInner, atomicSecrets, silent);
@@ -1652,16 +1154,16 @@ test("direct secret aliases reject invalid or unavailable writes without any par
         atomicInner.atomicWrites = 0;
         atomicInner.failAtomicWrites = true;
         await assert.rejects(
-            atomicStore.setConfig({ [alias]: atomicCanary } as never),
+            atomicStore.setConfig({ [canonical]: atomicCanary } as never),
             error => error instanceof SecretStorageUnavailableError && error.status === 503
         );
-        assert.deepEqual(atomicInner.getConfig(), atomicConfigBefore, `${alias}: failed transaction preserves config`);
-        assert.deepEqual(atomicInner.getSecretsBlob(), atomicEnvelopesBefore, `${alias}: failed transaction preserves envelopes`);
-        assert.equal(atomicInner.ordinaryWrites, 0, `${alias}: failed transaction performs no ordinary write`);
-        assert.equal(atomicInner.atomicWrites, 1, `${alias}: exactly one atomic write is attempted`);
-        assert.ok(!rawPersisted(atomicInner).includes(atomicCanary), `${alias}: failed transaction persists no canary`);
+        assert.deepEqual(atomicInner.getConfig(), atomicConfigBefore, `${canonical}: failed transaction preserves config`);
+        assert.deepEqual(atomicInner.getSecretsBlob(), atomicEnvelopesBefore, `${canonical}: failed transaction preserves envelopes`);
+        assert.equal(atomicInner.ordinaryWrites, 0, `${canonical}: failed transaction performs no ordinary write`);
+        assert.equal(atomicInner.atomicWrites, 1, `${canonical}: exactly one atomic write is attempted`);
+        assert.ok(!rawPersisted(atomicInner).includes(atomicCanary), `${canonical}: failed transaction persists no canary`);
 
-        assert.equal((invalidStore.getConfig() as Record<string, unknown>)[canonical] ?? "", "", `${alias}: invalid live state`);
+        assert.equal((invalidStore.getConfig() as Record<string, unknown>)[canonical] ?? "", "", `${canonical}: invalid live state`);
     }
 });
 

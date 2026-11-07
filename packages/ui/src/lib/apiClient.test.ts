@@ -909,7 +909,7 @@ describe("Socket.IO and dedicated log subscription", () => {
 
     it("creates ordinary socket traffic without a renderer credential payload", async () => {
         const mod = await import("./apiClient");
-        mod.onEvent("config-update", vi.fn());
+        mod.onEvent("config-snapshot", vi.fn());
         await vi.waitFor(() => {
             expect(ioMock).toHaveBeenCalledWith(window.location.origin, {
                 transports: ["websocket", "polling"],
@@ -965,13 +965,13 @@ describe("Socket.IO and dedicated log subscription", () => {
         const configListener = vi.fn();
         const alertListener = vi.fn();
 
-        mod.onEvent("config-update", configListener);
+        mod.onEvent("config-snapshot", configListener);
         await vi.waitFor(() => expect(ioMock).toHaveBeenCalledTimes(1));
         expect(fakeSocket.on).not.toHaveBeenCalled();
 
         mod.onEvent("new-alert", alertListener);
         await vi.waitFor(() => expect(ioMock).toHaveBeenCalledTimes(2));
-        expect(fakeSocket.on).toHaveBeenCalledWith("config-update", configListener);
+        expect(fakeSocket.on).toHaveBeenCalledWith("config-snapshot", configListener);
         expect(fakeSocket.on).toHaveBeenCalledWith("new-alert", alertListener);
     });
 
@@ -979,13 +979,13 @@ describe("Socket.IO and dedicated log subscription", () => {
         const mod = await import("./apiClient");
         const first = vi.fn();
         const second = vi.fn();
-        mod.onEvent("config-update", first);
-        mod.onEvent("config-update", second);
+        mod.onEvent("config-snapshot", first);
+        mod.onEvent("config-snapshot", second);
 
         await vi.waitFor(() => expect(fakeSocket.on).toHaveBeenCalledTimes(2));
         expect(ioMock).toHaveBeenCalledOnce();
 
-        mod.offEvent("config-update");
-        expect(fakeSocket.off).toHaveBeenCalledWith("config-update");
+        mod.offEvent("config-snapshot");
+        expect(fakeSocket.off).toHaveBeenCalledWith("config-snapshot");
     });
 });

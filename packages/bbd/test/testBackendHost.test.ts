@@ -2153,8 +2153,8 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         const onScopedConfigUpdate = (value: unknown): void => {
             scopedConfigEvents.push(value);
         };
-        deviceSocket.on("config-update", onScopedConfigUpdate);
-        const compatibilityConfigUpdate = nextSocketEvent(compatibilitySocket, "config-update");
+        deviceSocket.on("config-snapshot", onScopedConfigUpdate);
+        const compatibilityConfigUpdate = nextSocketEvent(compatibilitySocket, "config-snapshot");
         const configMutation = await host.fetch(
             AdminDashboardOperations.updateConfig.path,
             {
@@ -2167,7 +2167,7 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         assert.equal(configMutation.status, 200);
         await compatibilityConfigUpdate;
         await new Promise<void>(resolve => setImmediate(resolve));
-        deviceSocket.off("config-update", onScopedConfigUpdate);
+        deviceSocket.off("config-snapshot", onScopedConfigUpdate);
         assert.deepEqual(
             scopedConfigEvents,
             [],

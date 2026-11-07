@@ -20,11 +20,7 @@ export const CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS = 60;
 export const CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS = Math.floor(2_147_483_647 / 1000);
 export const SETUP_STATE_VALUES = Object.freeze(["required", "complete"] as const);
 export const AUTO_START_METHOD_VALUES = Object.freeze(["unset", "login-item"] as const);
-/** The legacy auto_start_method spelling also keeps the values older builds stored. */
-export const LEGACY_AUTO_START_METHOD_VALUES = Object.freeze(["unset", "login-item", "none", "launch-agent"] as const);
 export const TUNNEL_PROVIDER_VALUES = Object.freeze(["zrok", "lan", "none"] as const);
-/** The legacy tunnel_provider spelling also keeps the removed Cloudflare tunnel mode. */
-export const LEGACY_TUNNEL_PROVIDER_VALUES = Object.freeze(["cloudflare", "zrok", "lan", "none"] as const);
 export const TLS_MODE_VALUES = Object.freeze(["self-signed", "letsencrypt", "custom"] as const);
 export const MESSAGE_BACKUP_DESTINATION_TYPE_VALUES = Object.freeze(["folder", "smb"] as const);
 export const MESSAGE_BACKUP_INTERVAL_VALUES = Object.freeze(["hourly", "daily", "weekly"] as const);
@@ -104,72 +100,64 @@ const isPublicNotificationConfig: UnknownGuard = value => {
     return true;
 };
 
-/** Each reviewed canonical name has an explicit dashboard spelling and current value guard. */
-const readWrite = <Alias extends string>(alias: Alias, guard: ConfigValueGuard) =>
-    Object.freeze({ alias, guard, writable: true as const });
-const readOnly = <Alias extends string>(alias: Alias, guard: ConfigValueGuard) =>
-    Object.freeze({ alias, guard, writable: false as const });
+/** Each reviewed setting has one camelCase name, a current value guard, and a writable flag. */
+const readWrite = (guard: ConfigValueGuard) => Object.freeze({ guard, writable: true as const });
+const readOnly = (guard: ConfigValueGuard) => Object.freeze({ guard, writable: false as const });
 export const CONFIG_READ_FIELDS = Object.freeze({
-    configSchemaVersion: readWrite("config_schema_version", value => value === 1),
-    setupState: readWrite("setup_state", oneOfConfigStrings(SETUP_STATE_VALUES)),
-    passwordConfigured: readOnly("password_configured", isConfigBoolean),
-    socketPort: readWrite("socket_port", isConfigPort),
-    serverAddress: readWrite("server_address", isConfigString),
-    autoCaffeinate: readWrite("auto_caffeinate", isConfigBoolean),
-    autoStart: readWrite("auto_start", isConfigBoolean),
-    autoStartMethod: readWrite("auto_start_method", isAutoStartMethod),
-    enablePrivateApi: readWrite("enable_private_api", isConfigBoolean),
-    enableFtPrivateApi: readWrite("enable_ft_private_api", isConfigBoolean),
-    encryptComs: readWrite("encrypt_coms", isConfigBoolean),
-    tunnelProvider: readWrite("tunnel_provider", isTunnelProvider),
-    cloudflareDdnsEnabled: readWrite("cloudflare_ddns_enabled", isConfigBoolean),
-    cloudflareDdnsRecord: readWrite("cloudflare_ddns_record", isConfigString),
-    cloudflareDdnsZone: readWrite("cloudflare_ddns_zone", isConfigString),
-    cloudflareDdnsProxied: readWrite("cloudflare_ddns_proxied", isConfigBoolean),
-    cloudflareDdnsIntervalSeconds: readWrite("cloudflare_ddns_interval_seconds", isCloudflareDdnsIntervalSeconds),
-    tlsEnabled: readWrite("tls_enabled", isConfigBoolean),
-    tlsPort: readWrite("tls_port", isConfigPort),
-    tlsMode: readWrite("tls_mode", isTlsMode),
-    tlsCertPath: readWrite("tls_cert_path", isConfigString),
-    tlsKeyPath: readWrite("tls_key_path", isConfigString),
-    tlsDomain: readWrite("tls_domain", isConfigString),
-    acmeEmail: readWrite("acme_email", isConfigString),
-    acmeStaging: readWrite("acme_staging", isConfigBoolean),
-    rcsEnabled: readWrite("rcs_enabled", isConfigBoolean),
-    rcsPingMinutes: readWrite("rcs_ping_minutes", isRcsPingMinutes),
-    rcsReconcileEnabled: readWrite("rcs_reconcile_enabled", isConfigBoolean),
-    imessageRestoredFeaturesEnabled: readWrite("imessage_restored_features_enabled", isConfigBoolean),
-    rcsDiscoveryMinutes: readWrite("rcs_discovery_minutes", isPositiveConfigInteger),
-    openFindmyOnStartup: readWrite("open_findmy_on_startup", isConfigBoolean),
-    messageBackupEnabled: readWrite("message_backup_enabled", isConfigBoolean),
-    messageBackupDestinationType: readWrite("message_backup_destination_type", isMessageBackupDestinationType),
-    messageBackupFolderPath: readWrite("message_backup_folder_path", isConfigString),
-    messageBackupSmbUrl: readWrite("message_backup_smb_url", isConfigString),
-    messageBackupSmbUsername: readWrite("message_backup_smb_username", isConfigString),
-    messageBackupInterval: readWrite("message_backup_interval", isMessageBackupInterval),
-    messageBackupRetainSnapshots: readWrite("message_backup_retain_snapshots", isPositiveConfigInteger),
-    persistLogs: readWrite("persist_logs", isConfigBoolean),
-    errorLogIngestionEnabled: readWrite("error_log_ingestion_enabled", isConfigBoolean),
-    exposeAppleScreening: readWrite("expose_apple_screening", isConfigBoolean),
-    proxyService: readWrite("proxy_service", isConfigString),
-    startMinimized: readWrite("start_minimized", isConfigBoolean),
-    startViaTerminal: readWrite("start_via_terminal", isConfigBoolean),
-    useCustomCertificate: readWrite("use_custom_certificate", isConfigBoolean),
-    facetimeCalling: readWrite("facetime_calling", isConfigBoolean),
-    hideDockIcon: readWrite("hide_dock_icon", isConfigBoolean),
-    tutorialIsDone: readWrite("tutorial_is_done", isConfigBoolean),
-    notifications: readWrite("notifications", isPublicNotificationConfig)
+    configSchemaVersion: readWrite(value => value === 1),
+    setupState: readWrite(oneOfConfigStrings(SETUP_STATE_VALUES)),
+    passwordConfigured: readOnly(isConfigBoolean),
+    socketPort: readWrite(isConfigPort),
+    serverAddress: readWrite(isConfigString),
+    autoCaffeinate: readWrite(isConfigBoolean),
+    autoStart: readWrite(isConfigBoolean),
+    autoStartMethod: readWrite(isAutoStartMethod),
+    enablePrivateApi: readWrite(isConfigBoolean),
+    enableFtPrivateApi: readWrite(isConfigBoolean),
+    encryptComs: readWrite(isConfigBoolean),
+    tunnelProvider: readWrite(isTunnelProvider),
+    cloudflareDdnsEnabled: readWrite(isConfigBoolean),
+    cloudflareDdnsRecord: readWrite(isConfigString),
+    cloudflareDdnsZone: readWrite(isConfigString),
+    cloudflareDdnsProxied: readWrite(isConfigBoolean),
+    cloudflareDdnsIntervalSeconds: readWrite(isCloudflareDdnsIntervalSeconds),
+    tlsEnabled: readWrite(isConfigBoolean),
+    tlsPort: readWrite(isConfigPort),
+    tlsMode: readWrite(isTlsMode),
+    tlsCertPath: readWrite(isConfigString),
+    tlsKeyPath: readWrite(isConfigString),
+    tlsDomain: readWrite(isConfigString),
+    acmeEmail: readWrite(isConfigString),
+    acmeStaging: readWrite(isConfigBoolean),
+    rcsEnabled: readWrite(isConfigBoolean),
+    rcsPingMinutes: readWrite(isRcsPingMinutes),
+    rcsReconcileEnabled: readWrite(isConfigBoolean),
+    imessageRestoredFeaturesEnabled: readWrite(isConfigBoolean),
+    rcsDiscoveryMinutes: readWrite(isPositiveConfigInteger),
+    openFindmyOnStartup: readWrite(isConfigBoolean),
+    messageBackupEnabled: readWrite(isConfigBoolean),
+    messageBackupDestinationType: readWrite(isMessageBackupDestinationType),
+    messageBackupFolderPath: readWrite(isConfigString),
+    messageBackupSmbUrl: readWrite(isConfigString),
+    messageBackupSmbUsername: readWrite(isConfigString),
+    messageBackupInterval: readWrite(isMessageBackupInterval),
+    messageBackupRetainSnapshots: readWrite(isPositiveConfigInteger),
+    persistLogs: readWrite(isConfigBoolean),
+    errorLogIngestionEnabled: readWrite(isConfigBoolean),
+    exposeAppleScreening: readWrite(isConfigBoolean),
+    proxyService: readWrite(isConfigString),
+    startMinimized: readWrite(isConfigBoolean),
+    startViaTerminal: readWrite(isConfigBoolean),
+    useCustomCertificate: readWrite(isConfigBoolean),
+    facetimeCalling: readWrite(isConfigBoolean),
+    hideDockIcon: readWrite(isConfigBoolean),
+    tutorialIsDone: readWrite(isConfigBoolean),
+    notifications: readWrite(isPublicNotificationConfig)
 });
 export type CanonicalConfigField = keyof typeof CONFIG_READ_FIELDS;
-export type DashboardConfigField = (typeof CONFIG_READ_FIELDS)[CanonicalConfigField]["alias"];
-export const CONFIG_CANONICAL_KEY_MAP = Object.fromEntries(
-    Object.entries(CONFIG_READ_FIELDS).map(([key, { alias }]) => [key, alias])
-) as { readonly [K in CanonicalConfigField]: (typeof CONFIG_READ_FIELDS)[K]["alias"] };
-export const CONFIG_DASHBOARD_VALUE_GUARDS = Object.fromEntries(
-    Object.values(CONFIG_READ_FIELDS).map(({ alias, guard }) => [alias, guard])
-) as Readonly<Record<DashboardConfigField, ConfigValueGuard>>;
-export const CONFIG_SECRET_KEY_MAP = {
-    password: "password",
-    cloudflareDdnsApiToken: "cloudflare_ddns_api_token",
-    messageBackupSmbPassword: "message_backup_smb_password"
-} as const;
+/** The three write-only secrets: a config write may set them, and no config read ever returns them. */
+export const CONFIG_SECRET_KEYS = Object.freeze([
+    "password",
+    "cloudflareDdnsApiToken",
+    "messageBackupSmbPassword"
+] as const);

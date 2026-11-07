@@ -18,9 +18,9 @@ import { store } from "./app/store";
 import "./index";
 
 describe("dashboard entry point", () => {
-    it("applies versioned config snapshots and does not listen to the legacy config-update event", () => {
+    it("applies versioned config snapshots and does not listen to the retired config-update event", () => {
         expect([...listeners.keys()]).toContain(AdminDashboardEvents.configSnapshot.name);
-        expect([...listeners.keys()]).not.toContain(AdminDashboardEvents.configUpdate.name);
+        expect([...listeners.keys()]).not.toContain("config-update");
 
         listeners.get(AdminDashboardEvents.configSnapshot.name)?.({
             authority: { generation: "11111111-1111-4111-8111-111111111111", revision: 1 },

@@ -122,7 +122,6 @@ export const SANITIZED_CONFIG_FIXTURE = canonicalFixture(SanitizedConfigResultSc
     errorLogIngestionEnabled: false,
     exposeAppleScreening: false,
     tutorialIsDone: false,
-    tutorial_is_done: false,
     notifications: {
         defaultProvider: "fcm",
         fcm: { enabled: true },

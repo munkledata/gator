@@ -924,7 +924,7 @@ test("get-config refuses the shared password, answers the dashboard, and returns
         messageBackupSmbPassword: privateValues[2],
         configSchemaVersion: 1,
         setupState: "complete",
-        tutorial_is_done: false,
+        tutorialIsDone: false,
         notifications: {
             fcm: {
                 serviceAccount: { private_key: privateValues[4] },
@@ -990,8 +990,7 @@ test("get-config refuses the shared password, answers the dashboard, and returns
     const data = response.data as Record<string, unknown>;
     assert.equal(data.configSchemaVersion, 1, "the public response identifies its canonical schema version");
     assert.equal(data.setupState, "complete", "the canonical setup state remains authoritative");
-    assert.equal(data.tutorialIsDone, true, "the camel-case compatibility field follows setupState");
-    assert.equal(data.tutorial_is_done, true, "the snake-case compatibility field follows setupState");
+    assert.equal(data.tutorialIsDone, true, "the compatibility field follows setupState, not a stale stored flag");
     for (const retiredZrokKey of [
         "zrokReserveTunnel",
         "zrok_reserve_tunnel",
@@ -1037,7 +1036,7 @@ test("get-config refuses the shared password, answers the dashboard, and returns
         new InMemoryConfigStore({
             configSchemaVersion: 1,
             setupState: "required",
-            tutorial_is_done: true
+            tutorialIsDone: true
         })
     ).find(item => item.name === "get-config")!;
     const requiredResponse = await executeOperation(
@@ -1051,17 +1050,13 @@ test("get-config refuses the shared password, answers the dashboard, and returns
     assert.equal(requiredData.configSchemaVersion, 1);
     assert.equal(requiredData.setupState, "required");
     assert.equal(requiredData.tutorialIsDone, false);
-    assert.equal(requiredData.tutorial_is_done, false);
 });
 
-test("get-config preserves historical aliases except when canonical proxy state retires its shadow", async () => {
+test("get-config returns every setting under its one camelCase name", async () => {
     const store = new InMemoryConfigStore({
         autoStartMethod: "login-item",
-        auto_start_method: "launch-agent",
         tunnelProvider: "none",
-        tunnel_provider: "cloudflare",
-        proxyService: "lan-url",
-        proxy_service: null
+        proxyService: "lan-url"
     });
     const operation = contractOperations(store).find(item => item.name === "get-config")!;
     const response = await executeOperation(
@@ -1074,42 +1069,28 @@ test("get-config preserves historical aliases except when canonical proxy state 
     assert.equal(response.status, 200);
     const data = response.data as Record<string, unknown>;
     assert.equal(data.autoStartMethod, "login-item");
-    assert.equal(data.auto_start_method, "launch-agent");
     assert.equal(data.tunnelProvider, "none");
-    assert.equal(data.tunnel_provider, "cloudflare");
     assert.equal(data.proxyService, "lan-url");
-    assert.equal(Object.hasOwn(data, "proxy_service"), false, "canonical proxy state retires its shadow alias");
-
-    const aliasOnlyOperation = contractOperations(new InMemoryConfigStore({ proxy_service: null })).find(
-        item => item.name === "get-config"
-    )!;
-    const aliasOnlyResponse = await executeOperation(
-        aliasOnlyOperation,
-        { input: {}, trusted: true },
-        { logger: quietLogger },
-        auth
+    assert.deepEqual(
+        Object.keys(data).filter(key => key.includes("_")),
+        [],
+        "no field is sent under a snake_case spelling"
     );
-    assert.equal(aliasOnlyResponse.status, 200);
-    const aliasOnlyData = aliasOnlyResponse.data as Record<string, unknown>;
-    assert.equal(aliasOnlyData.proxy_service, null, "a healthy alias-only row remains compatible");
-    assert.equal(Object.hasOwn(aliasOnlyData, "proxyService"), false);
 
-    for (const unproducedAlias of ["config_schema_version", "setup_state"] as const) {
+    for (const snakeKey of ["config_schema_version", "setup_state", "tutorial_is_done", "proxy_service"] as const) {
         assert.equal(
-            operation.outputSchema!.safeParse({ ...data, [unproducedAlias]: "unexpected" }).success,
+            operation.outputSchema!.safeParse({ ...data, [snakeKey]: "unexpected" }).success,
             false,
-            `${unproducedAlias} must not be admitted when sanitizeConfig never emits it`
+            `${snakeKey} is outside the strict public response contract`
         );
     }
-    for (const requiredTutorialField of ["tutorialIsDone", "tutorial_is_done"] as const) {
-        const missing = { ...data };
-        delete missing[requiredTutorialField];
-        assert.equal(
-            operation.outputSchema!.safeParse(missing).success,
-            false,
-            `${requiredTutorialField} is always derived and therefore required`
-        );
-    }
+    const missingTutorialFlag = { ...data };
+    delete missingTutorialFlag.tutorialIsDone;
+    assert.equal(
+        operation.outputSchema!.safeParse(missingTutorialFlag).success,
+        false,
+        "tutorialIsDone is always derived and therefore required"
+    );
 });
 
 test("get-config contains malformed stored output without logging its canary", async () => {

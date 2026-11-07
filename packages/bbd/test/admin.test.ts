@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Fastify from "fastify";
-import { ZodError } from "zod";
 import {
     buildAdminOperations as buildAdminOperationsWithRequiredHealth,
     buildTlsIssuanceOperations,
@@ -19,7 +18,6 @@ import { EventBus } from "../src/core/bus";
 import type { HealthStatus } from "../src/core/lifecycle";
 import { createConsoleLogger } from "../src/core/logger";
 import { ADMIN_PATH_PREFIX } from "../src/api/socketAdapter";
-import { toLegacyConfigResponse } from "../src/config/configCompatibility";
 import { SecretStorageUnavailableError } from "../src/data/config-db/VaultedConfigStore";
 import {
     ACCEPTED_CONFIG_PATCH_KEYS,
@@ -89,25 +87,18 @@ function setup(initial?: unknown, overrides: Partial<AdminOperationDeps> = {}) {
 
 type CapturedAdminEvent = Readonly<{ event: string; data: unknown }>;
 
-function configUpdateEvents(events: readonly CapturedAdminEvent[]): CapturedAdminEvent[] {
-    const updates = events.filter(event => event.event === "config-update");
-    assertConfigPublicationPairs(events, updates.length);
-    return updates;
-}
-
-function assertConfigPublicationPairs(
+/** Each committed config change publishes exactly one valid config-snapshot event, in revision order. */
+function assertConfigSnapshots(
     events: readonly CapturedAdminEvent[],
     expectedCommits: number,
     message?: string
 ): void {
-    assert.equal(events.length, expectedCommits * 2, message);
+    assert.equal(events.length, expectedCommits, message);
     let previousRevision = 0;
     let generation: string | undefined;
     for (let index = 0; index < expectedCommits; index += 1) {
-        const legacy = events[index * 2];
-        const snapshot = events[index * 2 + 1];
-        assert.equal(legacy?.event, "config-update", `commit ${index + 1} publishes the legacy view first`);
-        assert.equal(snapshot?.event, "config-snapshot", `commit ${index + 1} publishes the canonical snapshot second`);
+        const snapshot = events[index];
+        assert.equal(snapshot?.event, "config-snapshot", `commit ${index + 1} publishes the config snapshot`);
         const parsed = ConfigSnapshotResultSchema.safeParse(snapshot?.data);
         assert.equal(parsed.success, true, `commit ${index + 1} publishes a valid canonical snapshot`);
         if (parsed.success) {
@@ -134,7 +125,7 @@ function firebaseConsentUrl(clientId = "example.apps.googleusercontent.com"): st
     return `https://accounts.google.com/o/oauth2/v2/auth?${query}`;
 }
 
-test("admin-update-config keeps its canonical response and emits validated legacy and canonical views", async () => {
+test("admin-update-config keeps its canonical response and emits one validated config snapshot", async () => {
     const { svc, bus, emitted, byName } = setup();
     const reconciled: string[][] = [];
     bus.on("config-changed", changes => reconciled.push(changes.map(change => change.key)));
@@ -178,12 +169,9 @@ test("admin-update-config keeps its canonical response and emits validated legac
     assert.equal((svc.get() as unknown as Record<string, unknown>)["cloudflareDdnsApiToken"], "cf-token");
     assert.equal(reconciled.length, 1, "the update still runs through ConfigService's reconcile event");
     assert.ok(reconciled[0]?.includes("socketPort"));
-    const legacyEvent = toLegacyConfigResponse(data);
-    assert.equal(data["socketPort"], 7777, "the first-class response stays canonical");
-    assert.equal(legacyEvent["socket_port"], 7777, "the shared socket event keeps legacy snake_case");
-    assert.equal(Object.hasOwn(legacyEvent, "socketPort"), false);
-    assertConfigPublicationPairs(emitted, 1);
-    assert.deepEqual(configUpdateEvents(emitted), [{ event: "config-update", data: legacyEvent }]);
+    assertConfigSnapshots(emitted, 1);
+    const snapshot = emitted[0]?.data as { config: Record<string, unknown> };
+    assert.deepEqual(snapshot.config, data, "the snapshot carries the same sanitized config as the response");
 });
 
 test("admin-update-config keeps saved push settings it does not name", async () => {
@@ -247,7 +235,7 @@ test("admin-update-config offers each durable server-address save to paired devi
 
     const rejected = await executeOperation(
         operation,
-        { input: { server_address: "http://public.example.test" }, trusted: true },
+        { input: { serverAddress: "http://public.example.test" }, trusted: true },
         ctx,
         auth
     );
@@ -256,7 +244,7 @@ test("admin-update-config offers each durable server-address save to paired devi
 
     const saved = await executeOperation(
         operation,
-        { input: { server_address: "https://next.example.test" }, trusted: true },
+        { input: { serverAddress: "https://next.example.test" }, trusted: true },
         ctx,
         auth
     );
@@ -725,11 +713,9 @@ test("Let's Encrypt coordinator canonicalizes, coalesces identical work, and con
         tlsMode: "self-signed",
         tlsCertPath: "/kept/custom-cert.pem",
         tlsKeyPath: "/kept/custom-key.pem",
-        tls_enabled: false,
-        tls_mode: "custom",
-        acme_email: "stale@example.test",
-        tls_domain: "stale.example.test",
-        acme_staging: false
+        acmeEmail: "stale@example.test",
+        tlsDomain: "stale.example.test",
+        acmeStaging: false
     });
     const configService = new ConfigService(store, new EventBus<ConfigEvents>(), silent);
     const issueEntered = deferred<void>();
@@ -771,7 +757,7 @@ test("Let's Encrypt coordinator canonicalizes, coalesces identical work, and con
     assert.equal(second, first, "canonical-equivalent callers share the exact Promise");
     assert.equal(issueCalls, 1);
     assert.equal(statusReads, 0);
-    assert.deepEqual(order, ["config-update", "config-snapshot", "issue"]);
+    assert.deepEqual(order, ["config-snapshot", "issue"]);
 
     await assert.rejects(
         coordinator.issue({
@@ -793,7 +779,7 @@ test("Let's Encrypt coordinator canonicalizes, coalesces identical work, and con
     assert.deepEqual(await first, ISSUE_LETSENCRYPT_SUCCESS_FIXTURE);
     assert.deepEqual(await second, ISSUE_LETSENCRYPT_SUCCESS_FIXTURE);
     assert.equal(statusReads, 1);
-    assert.deepEqual(order, ["config-update", "config-snapshot", "issue", "status"]);
+    assert.deepEqual(order, ["config-snapshot", "issue", "status"]);
     assert.equal(store.getConfig().tlsEnabled, true);
     assert.equal(store.getConfig().tlsMode, "letsencrypt");
     assert.equal(store.getConfig().acmeEmail, "owner@example.test");
@@ -801,29 +787,27 @@ test("Let's Encrypt coordinator canonicalizes, coalesces identical work, and con
     assert.equal(store.getConfig().acmeStaging, true);
     assert.equal(store.getConfig().tlsCertPath, "/kept/custom-cert.pem");
     assert.equal(store.getConfig().tlsKeyPath, "/kept/custom-key.pem");
-    for (const staleAlias of ["tls_enabled", "tls_mode", "acme_email", "tls_domain", "acme_staging"]) {
-        assert.equal(
-            (store.getConfig() as unknown as Record<string, unknown>)[staleAlias],
-            undefined,
-            `${staleAlias} is tombstoned so it cannot override the committed canonical value`
-        );
-    }
-    assert.equal(emitted.length, 2);
-    assert.equal(ConfigSnapshotResultSchema.safeParse(emitted[1]).success, true);
+    assert.equal(emitted.length, 1);
+    const snapshot = ConfigSnapshotResultSchema.safeParse(emitted[0]);
+    assert.equal(snapshot.success, true);
     assert.deepEqual(
-        Object.fromEntries(
-            Object.entries(emitted[0] as Record<string, unknown>).filter(([key]) =>
-                ["tls_enabled", "tls_mode", "acme_email", "tls_domain", "acme_staging"].includes(key)
-            )
-        ),
+        snapshot.success
+            ? {
+                  tlsEnabled: snapshot.data.config.tlsEnabled,
+                  tlsMode: snapshot.data.config.tlsMode,
+                  acmeEmail: snapshot.data.config.acmeEmail,
+                  tlsDomain: snapshot.data.config.tlsDomain,
+                  acmeStaging: snapshot.data.config.acmeStaging
+              }
+            : null,
         {
-            tls_enabled: true,
-            tls_mode: "letsencrypt",
-            acme_email: "owner@example.test",
-            tls_domain: "bb.example.test",
-            acme_staging: true
+            tlsEnabled: true,
+            tlsMode: "letsencrypt",
+            acmeEmail: "owner@example.test",
+            tlsDomain: "bb.example.test",
+            acmeStaging: true
         },
-        "the compatibility event projects the canonical commit instead of stale passthrough aliases"
+        "the snapshot carries the committed issuance settings"
     );
     assert.doesNotMatch(JSON.stringify(emitted), /PRIVATE_KEY_BYTES_NEVER_RETURNED|cloudflare.*token/i);
 });
@@ -1104,7 +1088,7 @@ test("first-class FCM mutations persist only canonical credentials and publish s
     assert.deepEqual(cleared.data, { success: true });
     assert.equal(svc.get().notifications.fcm.enabled, false);
     assert.equal(svc.get().notifications.fcm.serviceAccount, undefined);
-    assertConfigPublicationPairs(emitted, 3, "save, OAuth, and clear each publish both config views");
+    assertConfigSnapshots(emitted, 3, "save, OAuth, and clear each publish one config snapshot");
     assert.doesNotMatch(
         JSON.stringify({ saved, oauth, started, cleared, emitted }),
         new RegExp(`${privateKey}|${oauthSecret}`)
@@ -1204,16 +1188,16 @@ test("admin-update-config publishes one strict, checked sanitized-config example
         false,
         "the shared update input rejects arbitrary future keys"
     );
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
     for (const [name, input] of [
         ["current canonical", { socketPort: 4321 }],
-        ["reviewed legacy alias", { socket_port: 4321 }],
-        ["runtime-only canonical enable", { enableZrok: true }],
-        ["runtime-only legacy enable", { enable_zrok: false }]
+        ["runtime-only canonical enable", { enableZrok: true }]
     ] as const) {
         assert.equal(operation.input.safeParse(input).success, true, name);
     }
     for (const [name, input] of [
+        ["old snake_case spelling", { socket_port: 4321 }],
+        ["old snake_case Zrok enable", { enable_zrok: false }],
         ["retired canonical token", { zrokToken: "PRIVATE_RUNTIME_TOKEN_CANARY" }],
         ["retired legacy token", { zrok_token: "PRIVATE_RUNTIME_TOKEN_ALIAS_CANARY" }],
         ["retired canonical token tombstone", { zrokToken: undefined }],
@@ -1363,7 +1347,7 @@ test("admin-update-config rejects every unknown top-level key before service or 
         assert.equal(storageCalls, 0, `${fixture.name}: storage is never entered`);
         assert.deepEqual(service.get(), before, `${fixture.name}: the mixed patch stays atomic`);
         assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
+        assert.deepEqual(emitted, [], `${fixture.name}: no config event is published`);
         assert.equal(postCommitEffects, 0, `${fixture.name}: no post-commit publisher runs`);
         assert.deepEqual(logs, [], `${fixture.name}: input validation is not logged`);
         const observable = JSON.stringify({ response, stored: service.get(), changes, emitted, logs });
@@ -1519,7 +1503,7 @@ test("first-class Web Push routes are admin-only, strict, and preserve safe muta
     assert.equal(generated, 1);
     assert.equal(store.getConfig().notifications.webpush.vapidPrivateKey, "NEW_PRIVATE");
     assert.equal(JSON.stringify(generatedResponse).includes("NEW_PRIVATE"), false);
-    assertConfigPublicationPairs(emitted, 1);
+    assertConfigSnapshots(emitted, 1);
     assert.equal(JSON.stringify(emitted).includes("NEW_PRIVATE"), false);
 
     const subjectResponse = await executeOperation(
@@ -1530,12 +1514,12 @@ test("first-class Web Push routes are admin-only, strict, and preserve safe muta
     );
     assert.deepEqual(subjectResponse.data, { success: true });
     assert.equal(store.getConfig().notifications.webpush.vapidSubject, "https://example.test/contact");
-    assertConfigPublicationPairs(emitted, 1, "subject-only updates retain the no-commit behavior");
+    assertConfigSnapshots(emitted, 1, "subject-only updates retain the no-commit behavior");
 
     const disabledResponse = await executeOperation(disable, { input: {}, trusted: true }, ctx, auth);
     assert.deepEqual(disabledResponse.data, { success: true });
     assert.equal(store.getConfig().notifications.webpush.enabled, false);
-    assertConfigPublicationPairs(emitted, 2, "disable publishes both views of its config commit");
+    assertConfigSnapshots(emitted, 2, "disable publishes one snapshot of its config commit");
 });
 
 test("first-class Web Push validation runs before generation, persistence, and events", async () => {
@@ -1686,8 +1670,6 @@ test("typed Zrok start is strict, local-admin-only, and reads no tunnel state be
                 readiness: "ready" as const
             };
         },
-        disableZrok: async () => ({}),
-        saveLanUrl: async () => ({}),
         restartZrokIfRunning: async () => undefined
     };
     const { byName } = setup(undefined, { networkTransitions });
@@ -1742,8 +1724,6 @@ test("typed Zrok start contains malformed internal status without exposing its U
                 available: true,
                 readiness: "ready"
             }),
-            disableZrok: async () => ({}),
-            saveLanUrl: async () => ({}),
             restartZrokIfRunning: async () => undefined
         }
     });
@@ -1789,9 +1769,9 @@ test("Zrok readiness timeout owns bounded cleanup and reports confirmed versus u
         return result;
     });
     let queuedSettled = false;
-    const queued = coordinator.saveLanUrl().then(result => {
+    // Any later transition waits on the same FIFO; this one does nothing once Zrok has stopped.
+    const queued = coordinator.restartZrokIfRunning().then(() => {
         queuedSettled = true;
-        return result;
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(order, ["start", "readiness", "stop-begin"]);
@@ -1982,7 +1962,7 @@ test("LAN activation validates first, stops Zrok, and commits one exact restart-
     assert.equal((store.getConfig() as Record<string, unknown>).proxyService, "lan-url");
     assert.equal(store.getConfig().tunnelProvider, "none");
     assert.equal((store.getConfig() as Record<string, unknown>).enableZrok, false);
-    assertConfigPublicationPairs(emitted, 1);
+    assertConfigSnapshots(emitted, 1);
 });
 
 test("LAN activation rejects non-RFC1918 addresses before stopping or writing", async () => {
@@ -2063,7 +2043,7 @@ test("LAN activation uses the latest port after stop and reports stop versus com
     resolveStop();
     const result = await pending;
     assert.equal(result.serverAddress, "http://10.20.30.40:8765", "the patch is built after stop from latest config");
-    assertConfigPublicationPairs(events, 1);
+    assertConfigSnapshots(events, 1);
 
     const stopFailureStore = new InMemoryConfigStore({ serverAddress: "https://before.test" });
     let stopFailureWrites = 0;
@@ -2115,80 +2095,7 @@ test("LAN activation uses the latest port after stop and reports stop versus com
     assert.deepEqual(commitFailureEvents, []);
 });
 
-test("every coordinator config patch retires the conflicting legacy aliases it owns", async t => {
-    const fixtures = [
-        {
-            name: "activate LAN",
-            run: (coordinator: ReturnType<typeof createNetworkTransitionCoordinator>) => coordinator.activateLan(),
-            expected: {
-                server_address: "http://192.168.40.5:4321",
-                proxy_service: "lan-url",
-                tunnel_provider: "none",
-                enable_zrok: undefined
-            }
-        },
-        {
-            name: "save LAN URL",
-            run: (coordinator: ReturnType<typeof createNetworkTransitionCoordinator>) => coordinator.saveLanUrl(),
-            expected: { server_address: "http://192.168.40.5:4321" }
-        },
-        {
-            name: "disable Zrok",
-            run: (coordinator: ReturnType<typeof createNetworkTransitionCoordinator>) => coordinator.disableZrok(),
-            expected: { tunnel_provider: "none", enable_zrok: undefined }
-        }
-    ] as const;
-
-    for (const fixture of fixtures) {
-        await t.test(fixture.name, async () => {
-            const store = new InMemoryConfigStore({
-                socketPort: 4321,
-                serverAddress: "https://canonical-before.example.test",
-                proxyService: "Zrok",
-                tunnelProvider: "zrok",
-                enableZrok: true,
-                server_address: "https://stale-server-alias.example.test",
-                proxy_service: "stale-proxy-alias",
-                tunnel_provider: "lan",
-                enable_zrok: true
-            });
-            const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
-            const coordinator = createNetworkTransitionCoordinator({
-                configService: new ConfigService(store, new EventBus<ConfigEvents>(), silent),
-                emit: (event, data) => emitted.push({ event, data }),
-                getLanIpv4: () => "192.168.40.5",
-                zrok: {
-                    start: async () => undefined,
-                    stop: async () => undefined,
-                    isRunning: () => true,
-                    currentUrl: () => "https://canonical-before.example.test",
-                    isAvailable: () => true,
-                    readinessStatus: () => "ready",
-                    waitForReadiness: async () => ({ status: "ready" })
-                }
-            });
-
-            await fixture.run(coordinator);
-
-            assertConfigPublicationPairs(emitted, 1);
-            const committed = store.getConfig() as Record<string, unknown>;
-            for (const [alias, expected] of Object.entries(fixture.expected)) {
-                assert.equal(committed[alias], undefined, `${alias} is retired in the same durable write`);
-                assert.equal(emitted[0]?.data[alias], expected, `${alias} event reflects the canonical commit`);
-            }
-            if (Object.hasOwn(fixture.expected, "enable_zrok")) {
-                assert.equal(committed.enableZrok, false, "the durable canonical Zrok setting is disabled");
-                assert.equal(
-                    Object.hasOwn(emitted[0]?.data ?? {}, "enable_zrok"),
-                    false,
-                    "the internal Zrok toggle stays absent from the sanitized compatibility event"
-                );
-            }
-        });
-    }
-});
-
-test("a compatibility event failure cannot turn a durable LAN commit into a partial failure", async () => {
+test("a config snapshot failure cannot turn a durable LAN commit into a partial failure", async () => {
     const privateCanary = "PRIVATE_COMPAT_EVENT_CANARY /Users/private/socket";
     const logs: string[] = [];
     const logger = {
@@ -2240,9 +2147,9 @@ test("a compatibility event failure cannot turn a durable LAN commit into a part
         });
     });
     assert.equal(writes, 1);
-    assert.equal(publicationAttempts, 2, "both committed config views are attempted independently");
+    assert.equal(publicationAttempts, 1, "the committed config snapshot is attempted once");
     assert.equal(store.getConfig().serverAddress, "http://10.20.30.40:4321");
-    assert.deepEqual(logs, ["network transition compatibility event publication failed"]);
+    assert.deepEqual(logs, ["network transition config snapshot publication failed"]);
     assert.doesNotMatch(JSON.stringify(logs), /PRIVATE_(?:COMPAT_EVENT|LOGGER)_CANARY/);
 });
 
@@ -2302,7 +2209,7 @@ test("admin-update-config still works over the trusted local channel", async () 
     assert.equal(svc.get().socketPort, 4321);
 });
 
-test("admin-update-config maps legacy tutorial writes to authoritative setupState", async () => {
+test("admin-update-config maps tutorialIsDone writes to authoritative setupState", async () => {
     const { svc, byName } = setup();
 
     for (const [tutorialIsDone, expectedState] of [
@@ -2311,25 +2218,42 @@ test("admin-update-config maps legacy tutorial writes to authoritative setupStat
     ] as const) {
         const response = await executeOperation(
             byName("admin-update-config"),
-            { input: { tutorial_is_done: tutorialIsDone }, credential: "pw", trusted: true },
+            { input: { tutorialIsDone }, credential: "pw", trusted: true },
             ctx,
             auth
         );
 
         assert.equal(response.status, 200);
         assert.equal(svc.get().setupState, expectedState);
-        assert.equal(svc.get().tutorialIsDone, undefined);
-        assert.equal((svc.get() as Record<string, unknown>).tutorial_is_done, undefined);
+        assert.equal(svc.get().tutorialIsDone, undefined, "the flag itself is never stored");
         assert.equal((response.data as Record<string, unknown>).configSchemaVersion, 1);
         assert.equal((response.data as Record<string, unknown>).setupState, expectedState);
-        assert.equal((response.data as Record<string, unknown>).tutorial_is_done, tutorialIsDone);
+        assert.equal((response.data as Record<string, unknown>).tutorialIsDone, tutorialIsDone);
     }
+
+    const malformed = await executeOperation(
+        byName("admin-update-config"),
+        { input: { tutorialIsDone: "yes" }, credential: "pw", trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(malformed.status, 400, "a non-boolean flag is rejected as an invalid setupState");
+    assert.equal(svc.get().setupState, "required");
+
+    const snakeCase = await executeOperation(
+        byName("admin-update-config"),
+        { input: { tutorial_is_done: true }, credential: "pw", trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(snakeCase.status, 400, "the snake_case flag is an unknown key");
+    assert.equal(svc.get().setupState, "required");
 });
 
 test("admin-update-config gives explicit setup state precedence independent of property order", async () => {
     const fixtures = [
-        [{ tutorialIsDone: false, setup_state: "complete" }, "complete"],
-        [{ setupState: "required", tutorial_is_done: true }, "required"]
+        [{ tutorialIsDone: false, setupState: "complete" }, "complete"],
+        [{ setupState: "required", tutorialIsDone: true }, "required"]
     ] as const;
 
     for (const [input, expectedState] of fixtures) {
@@ -2350,9 +2274,9 @@ test("admin-update-config gives explicit setup state precedence independent of p
 test("admin-update-config rejects invalid config metadata and unsafe SMB URLs without mutating configuration", async () => {
     const privateCanary = "ADMIN_SMB_URL_PRIVATE_CANARY";
     const fixtures = [
-        { setup_state: "done" },
-        { tutorial_is_done: "true" },
-        { config_schema_version: 2 },
+        { setupState: "done" },
+        { tutorialIsDone: "true" },
+        { configSchemaVersion: 2 },
         { messageBackupSmbUrl: `smb://user:${privateCanary}@nas/share` }
     ];
 
@@ -2374,7 +2298,7 @@ test("admin-update-config rejects invalid config metadata and unsafe SMB URLs wi
         });
         assert.equal(JSON.stringify(response).includes(privateCanary), false);
         assert.deepEqual(svc.get(), before);
-        assert.deepEqual(emitted, [], "a rejected update must not publish config-update");
+        assert.deepEqual(emitted, [], "a rejected update must not publish a config event");
     }
 });
 
@@ -2454,3576 +2378,152 @@ test("admin-update-config rejects every own retired identity, Zrok and Auto Lock
             );
             assert.deepEqual(svc.get(), before, `${fixture}: the mixed patch remains atomic`);
             assert.deepEqual(changes, [], `${fixture}: no config-changed event is published`);
-            assert.deepEqual(emitted, [], `${fixture}: no config-update event is published`);
+            assert.deepEqual(emitted, [], `${fixture}: no config event is published`);
         }
     }
 });
 
-test("admin-update-config preserves Cloudflare DDNS zone compatibility and rejects malformed winners", async () => {
-    const canonicalZone = "  Canonical.Example.TEST.  ";
-    const legacyZone = "  Legacy.Example.TEST.  ";
-    const collision = setup({
-        cloudflareDdnsZone: canonicalZone,
-        cloudflare_ddns_zone: legacyZone
-    });
-    const projectedResponse = await executeOperation(
-        collision.byName("admin-update-config"),
-        {
-            input: { autoCaffeinate: true },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(projectedResponse.status, 200);
-    const projectedData = projectedResponse.data as Record<string, unknown>;
-    assert.equal(projectedData.cloudflareDdnsZone, canonicalZone, "the canonical response remains exact");
-    assert.equal(projectedData.cloudflare_ddns_zone, legacyZone, "the old alias remains independently visible");
-    assertConfigPublicationPairs(collision.emitted, 1, "the unrelated accepted write publishes both config views");
-    const projectedLegacyEvent = collision.emitted[0]?.data as Record<string, unknown>;
-    assert.equal(
-        projectedLegacyEvent.cloudflare_ddns_zone,
-        legacyZone,
-        "an explicit response alias wins the legacy projection independent of source order"
-    );
-    assert.equal(Object.hasOwn(projectedLegacyEvent, "cloudflareDdnsZone"), false);
-    assert.deepEqual(configUpdateEvents(collision.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(projectedData) }
-    ]);
-
-    const malformedLoser = setup({ cloudflareDdnsZone: "before.example.test" });
-    const aliasWinner = "  Alias-Winner.Example.TEST.  ";
-    const acceptedResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                cloudflareDdnsZone: { marker: "earlier-malformed-loser" },
-                cloudflare_ddns_zone: aliasWinner
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(
-        acceptedResponse.status,
-        200,
-        "the generic request boundary keeps its established earlier-malformed-loser behavior"
-    );
-    assert.equal(malformedLoser.svc.get().cloudflareDdnsZone, aliasWinner, "the later valid alias wins exactly");
-    assert.equal(
-        Object.hasOwn(malformedLoser.svc.get(), "cloudflare_ddns_zone"),
-        false,
-        "the accepted alias write retires its persisted spelling"
-    );
-    const acceptedData = acceptedResponse.data as Record<string, unknown>;
-    assert.equal(acceptedData.cloudflareDdnsZone, aliasWinner);
-    assert.equal(Object.hasOwn(acceptedData, "cloudflare_ddns_zone"), false);
-    assert.deepEqual(configUpdateEvents(malformedLoser.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(acceptedData) }
-    ]);
-    assert.equal(
-        (malformedLoser.emitted[0]?.data as Record<string, unknown>).cloudflare_ddns_zone,
-        aliasWinner,
-        "the confirmation uses the fixed legacy spelling"
-    );
-
-    const privateCanary = "ADMIN_CLOUDFLARE_DDNS_ZONE_REJECTION_CANARY";
-    const tokenCanary = "ADMIN_CLOUDFLARE_DDNS_ZONE_TOKEN_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-cloudflare-ddns-zone-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        cloudflareDdnsZone: "before.example.test",
-        cloudflareDdnsApiToken: "before-token"
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                cloudflareDdnsZone: "accepted-loser.example.test",
-                cloudflare_ddns_zone: { marker: privateCanary },
-                cloudflareDdnsApiToken: tokenCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed alias remains the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().cloudflareDdnsApiToken, "before-token", "the Cloudflare token remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed zone is not reflected");
-    assert.equal(observable.includes(tokenCanary), false, "the mixed token is not reflected");
-});
-
-test("admin-update-config preserves RCS discovery cadence and generic last-spelling validation", async () => {
-    const accepted = setup({
-        rcsDiscoveryMinutes: 5,
-        rcs_discovery_minutes: 9
-    });
-    const acceptedChanges: unknown[] = [];
-    accepted.bus.on("config-changed", changes => acceptedChanges.push(changes));
-    const unboundedCadence = Number.MAX_VALUE;
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: {
-                rcsDiscoveryMinutes: 0,
-                rcs_discovery_minutes: unboundedCadence
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(
-        acceptedResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser behavior"
-    );
-    assert.equal(
-        accepted.svc.get().rcsDiscoveryMinutes,
-        unboundedCadence,
-        "the later valid alias wins without an invented upper bound"
-    );
-    assert.equal(
-        Object.hasOwn(accepted.svc.get(), "rcs_discovery_minutes"),
-        false,
-        "the accepted write retires the persisted alias"
-    );
-    const acceptedData = acceptedResponse.data as Record<string, unknown>;
-    assert.equal(acceptedData.rcsDiscoveryMinutes, unboundedCadence, "the response remains canonical");
-    assert.equal(Object.hasOwn(acceptedData, "rcs_discovery_minutes"), false);
-    assert.equal(acceptedChanges.length, 1, "the commit publishes one canonical config event");
-    assert.deepEqual(
-        (acceptedChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["rcsDiscoveryMinutes", "rcs_discovery_minutes"],
-        "the event covers only the canonical change and alias deletion"
-    );
-    assertConfigPublicationPairs(accepted.emitted, 1, "the commit publishes both config views");
-    assert.equal(accepted.emitted[0]?.event, "config-update");
-    assert.equal(
-        (accepted.emitted[0]?.data as Record<string, unknown>).rcs_discovery_minutes,
-        unboundedCadence,
-        "the compatibility event uses the fixed legacy spelling"
-    );
-    assert.equal(Object.hasOwn(accepted.emitted[0]?.data as Record<string, unknown>, "rcsDiscoveryMinutes"), false);
-    assert.deepEqual(configUpdateEvents(accepted.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(acceptedData) }
-    ]);
-
-    const privateCanary = "ADMIN_RCS_DISCOVERY_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_RCS_DISCOVERY_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-rcs-discovery-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        rcsDiscoveryMinutes: 5,
-        rcs_discovery_minutes: 9
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                rcs_discovery_minutes: 1,
-                rcsDiscoveryMinutes: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed canonical spelling remains the winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the mixed password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed cadence is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-});
-
-test("admin-update-config canonicalizes the RCS reconcile flag and rejects malformed effective winners", async () => {
-    const accepted = setup({
-        rcsReconcileEnabled: false,
-        rcs_reconcile_enabled: true
-    });
-    const acceptedChanges: unknown[] = [];
-    accepted.bus.on("config-changed", changes => acceptedChanges.push(changes));
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: {
-                rcsReconcileEnabled: "earlier-malformed-loser",
-                rcs_reconcile_enabled: true
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(
-        acceptedResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser behavior"
-    );
-    assert.equal(accepted.svc.get().rcsReconcileEnabled, true, "the later valid alias wins exactly");
-    assert.equal(
-        Object.hasOwn(accepted.svc.get(), "rcs_reconcile_enabled"),
-        false,
-        "the accepted alias write retires its persisted spelling"
-    );
-    const acceptedData = acceptedResponse.data as Record<string, unknown>;
-    assert.equal(acceptedData.rcsReconcileEnabled, true, "the response remains canonical");
-    assert.equal(Object.hasOwn(acceptedData, "rcs_reconcile_enabled"), false);
-    assert.equal(acceptedChanges.length, 1, "the commit publishes one canonical config event");
-    assert.deepEqual(
-        (acceptedChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["rcsReconcileEnabled", "rcs_reconcile_enabled"],
-        "the event covers only the canonical change and alias deletion"
-    );
-    assertConfigPublicationPairs(accepted.emitted, 1, "the commit publishes both config views");
-    assert.equal(accepted.emitted[0]?.event, "config-update");
-    assert.equal(
-        (accepted.emitted[0]?.data as Record<string, unknown>).rcs_reconcile_enabled,
-        true,
-        "the compatibility event uses the fixed legacy spelling"
-    );
-    assert.equal(Object.hasOwn(accepted.emitted[0]?.data as Record<string, unknown>, "rcsReconcileEnabled"), false);
-    assert.deepEqual(configUpdateEvents(accepted.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(acceptedData) }
-    ]);
-
-    const privateCanary = "ADMIN_RCS_RECONCILE_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_RCS_RECONCILE_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-rcs-reconcile-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        rcsReconcileEnabled: false,
-        rcs_reconcile_enabled: true
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                rcs_reconcile_enabled: true,
-                rcsReconcileEnabled: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed canonical spelling remains the winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the mixed password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-});
-
-test("admin-update-config canonicalizes auto_start without promoting its method and rejects malformed winners", async () => {
-    const acceptedLoserCanary = "ADMIN_AUTO_START_ACCEPTED_LOSER_CANARY";
-    const accepted = setup({
-        autoStart: false,
-        autoStartMethod: "unset",
-        auto_start: true
-    });
-    const acceptedChanges: unknown[] = [];
-    accepted.bus.on("config-changed", changes => acceptedChanges.push(changes));
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: {
-                autoStart: { marker: acceptedLoserCanary },
-                auto_start: true
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(acceptedResponse.status, 200, "the established earlier-malformed-loser behavior remains");
-    assert.equal(accepted.svc.get().autoStart, true, "the later valid alias becomes the canonical toggle");
-    assert.equal(accepted.svc.get().autoStartMethod, "unset", "the existing method remains authoritative");
-    assert.equal(Object.hasOwn(accepted.svc.get(), "auto_start"), false, "the alias is retired");
-    const acceptedData = acceptedResponse.data as Record<string, unknown>;
-    assert.equal(acceptedData.autoStart, true, "the response remains canonical");
-    assert.equal(acceptedData.autoStartMethod, "unset", "the response reports the unchanged method");
-    assert.equal(Object.hasOwn(acceptedData, "auto_start"), false);
-    assert.equal(acceptedChanges.length, 1, "the commit publishes one canonical config event");
-    assert.deepEqual(
-        (acceptedChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["autoStart", "auto_start"],
-        "the event covers only the canonical change and alias deletion"
-    );
-    assertConfigPublicationPairs(accepted.emitted, 1, "the commit publishes both config views");
-    assert.equal(accepted.emitted[0]?.event, "config-update");
-    assert.equal(
-        (accepted.emitted[0]?.data as Record<string, unknown>).auto_start,
-        true,
-        "the compatibility event uses the fixed legacy spelling"
-    );
-    assert.equal(Object.hasOwn(accepted.emitted[0]?.data as Record<string, unknown>, "autoStart"), false);
-    assert.deepEqual(configUpdateEvents(accepted.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(acceptedData) }
-    ]);
-    assert.equal(
-        JSON.stringify({ response: acceptedResponse, stored: accepted.svc.get(), emitted: accepted.emitted }).includes(
-            acceptedLoserCanary
-        ),
-        false,
-        "the discarded malformed loser is not reflected"
-    );
-
-    const privateCanary = "ADMIN_AUTO_START_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_AUTO_START_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-auto-start-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        autoStart: false,
-        autoStartMethod: "unset",
-        auto_start: true
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                auto_start: true,
-                autoStart: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed canonical spelling remains the winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the mixed password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-});
-
-test("admin-update-config allows FaceTime Private API disablement but rejects re-enablement and malformed winners", async () => {
-    for (const input of [{ enableFtPrivateApi: true }, { enable_ft_private_api: true }]) {
-        const rejectedEnable = setup({ enableFtPrivateApi: false, enable_ft_private_api: false });
-        const before = structuredClone(rejectedEnable.svc.get());
-        const response = await executeOperation(
-            rejectedEnable.byName("admin-update-config"),
-            { input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-        assert.equal(response.status, 400);
-        assert.deepEqual(rejectedEnable.svc.get(), before);
-        assert.deepEqual(rejectedEnable.emitted, []);
-    }
-
-    const aliasLast = setup({
-        enableFtPrivateApi: true,
-        enable_ft_private_api: true
-    });
-    const aliasLastChanges: unknown[] = [];
-    aliasLast.bus.on("config-changed", changes => aliasLastChanges.push(changes));
-    const aliasLastResponse = await executeOperation(
-        aliasLast.byName("admin-update-config"),
-        {
-            input: {
-                enableFtPrivateApi: false,
-                enable_ft_private_api: false
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(aliasLastResponse.status, 200, "the later snake spelling remains effective");
-    assert.equal(aliasLast.svc.get().enableFtPrivateApi, false, "the alias is canonicalized before commit");
-    assert.equal(Object.hasOwn(aliasLast.svc.get(), "enable_ft_private_api"), false, "the alias is retired");
-    const aliasLastData = aliasLastResponse.data as Record<string, unknown>;
-    assert.equal(aliasLastData.enableFtPrivateApi, false, "the response reports canonical runtime state");
-    assert.equal(Object.hasOwn(aliasLastData, "enable_ft_private_api"), false);
-    assert.deepEqual(
-        (aliasLastChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["enableFtPrivateApi", "enable_ft_private_api"],
-        "one event covers canonical disablement and alias retirement"
-    );
-    assert.deepEqual(configUpdateEvents(aliasLast.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(aliasLastData) }
-    ]);
-    assert.equal(
-        (aliasLast.emitted[0]?.data as Record<string, unknown>).enable_ft_private_api,
-        false,
-        "the compatibility event projects the committed canonical value"
-    );
-
-    const canonicalLast = setup({
-        enableFtPrivateApi: true,
-        enable_ft_private_api: true
-    });
-    const canonicalLastResponse = await executeOperation(
-        canonicalLast.byName("admin-update-config"),
-        {
-            input: {
-                enable_ft_private_api: false,
-                enableFtPrivateApi: false
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(canonicalLastResponse.status, 200, "the later canonical spelling remains effective");
-    assert.equal(canonicalLast.svc.get().enableFtPrivateApi, false);
-    assert.equal(Object.hasOwn(canonicalLast.svc.get(), "enable_ft_private_api"), false);
-
-    const loserCanary = "ADMIN_FT_PRIVATE_API_ACCEPTED_LOSER_CANARY";
-    const malformedLoser = setup({
-        enableFtPrivateApi: false,
-        enable_ft_private_api: false
-    });
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                enableFtPrivateApi: { marker: loserCanary },
-                enable_ft_private_api: false
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(malformedLoserResponse.status, 200, "the established earlier-malformed-loser gap remains unchanged");
-    assert.equal(malformedLoser.svc.get().enableFtPrivateApi, false, "the later valid alias wins exactly");
-    assert.equal(Object.hasOwn(malformedLoser.svc.get(), "enable_ft_private_api"), false);
-    assert.equal(
-        JSON.stringify({
-            response: malformedLoserResponse,
-            stored: malformedLoser.svc.get(),
-            emitted: malformedLoser.emitted
-        }).includes(loserCanary),
-        false,
-        "the discarded malformed loser is not reflected"
-    );
-
-    const privateCanary = "ADMIN_FT_PRIVATE_API_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_FT_PRIVATE_API_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-ft-private-api-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        enableFtPrivateApi: false,
-        enable_ft_private_api: true
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                enable_ft_private_api: false,
-                enableFtPrivateApi: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed canonical spelling is the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch remains atomic");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the mixed password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-});
-
-test("admin-update-config allows Messages Private API disablement but rejects re-enablement and malformed winners", async () => {
-    for (const input of [{ enablePrivateApi: true }, { enable_private_api: true }]) {
-        const rejectedEnable = setup({ enablePrivateApi: false, enable_private_api: false });
-        const before = structuredClone(rejectedEnable.svc.get());
-        const response = await executeOperation(
-            rejectedEnable.byName("admin-update-config"),
-            { input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-        assert.equal(response.status, 400);
-        assert.deepEqual(rejectedEnable.svc.get(), before);
-        assert.deepEqual(rejectedEnable.emitted, []);
-    }
-
-    const aliasLast = setup({
-        enablePrivateApi: true,
-        enable_private_api: true
-    });
-    const aliasLastChanges: unknown[] = [];
-    aliasLast.bus.on("config-changed", changes => aliasLastChanges.push(changes));
-    const aliasLastResponse = await executeOperation(
-        aliasLast.byName("admin-update-config"),
-        {
-            input: {
-                enablePrivateApi: false,
-                enable_private_api: false
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(aliasLastResponse.status, 200, "the later snake spelling remains effective");
-    assert.equal(aliasLast.svc.get().enablePrivateApi, false, "the alias is canonicalized before commit");
-    assert.equal(Object.hasOwn(aliasLast.svc.get(), "enable_private_api"), false, "the alias is retired");
-    const aliasLastData = aliasLastResponse.data as Record<string, unknown>;
-    assert.equal(aliasLastData.enablePrivateApi, false, "the response reports canonical runtime state");
-    assert.equal(Object.hasOwn(aliasLastData, "enable_private_api"), false);
-    assert.deepEqual(
-        (aliasLastChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["enablePrivateApi", "enable_private_api"],
-        "one event covers canonical disablement and alias retirement"
-    );
-    assert.deepEqual(configUpdateEvents(aliasLast.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(aliasLastData) }
-    ]);
-    assert.equal(
-        (aliasLast.emitted[0]?.data as Record<string, unknown>).enable_private_api,
-        false,
-        "the compatibility event projects the committed canonical value"
-    );
-
-    const canonicalLast = setup({
-        enablePrivateApi: true,
-        enable_private_api: true
-    });
-    const canonicalLastResponse = await executeOperation(
-        canonicalLast.byName("admin-update-config"),
-        {
-            input: {
-                enable_private_api: false,
-                enablePrivateApi: false
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(canonicalLastResponse.status, 200, "the later canonical spelling remains effective");
-    assert.equal(canonicalLast.svc.get().enablePrivateApi, false);
-    assert.equal(Object.hasOwn(canonicalLast.svc.get(), "enable_private_api"), false);
-
-    const loserCanary = "ADMIN_MESSAGES_PRIVATE_API_ACCEPTED_LOSER_CANARY";
-    const malformedLoser = setup({
-        enablePrivateApi: false,
-        enable_private_api: false
-    });
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                enablePrivateApi: { marker: loserCanary },
-                enable_private_api: false
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(malformedLoserResponse.status, 200, "the established earlier-malformed-loser gap remains unchanged");
-    assert.equal(malformedLoser.svc.get().enablePrivateApi, false, "the later valid alias wins exactly");
-    assert.equal(Object.hasOwn(malformedLoser.svc.get(), "enable_private_api"), false);
-    assert.equal(
-        JSON.stringify({
-            response: malformedLoserResponse,
-            stored: malformedLoser.svc.get(),
-            emitted: malformedLoser.emitted
-        }).includes(loserCanary),
-        false,
-        "the discarded malformed loser is not reflected"
-    );
-
-    const privateCanary = "ADMIN_MESSAGES_PRIVATE_API_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_MESSAGES_PRIVATE_API_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-messages-private-api-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        enablePrivateApi: false,
-        enable_private_api: true
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                enable_private_api: false,
-                enablePrivateApi: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed canonical spelling is the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch remains atomic");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the mixed password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-});
-
-test("admin-update-config canonicalizes auto_start_method with shipped coercion and fixed output", async () => {
-    const accepted = setup({
-        autoStartMethod: "unset",
-        auto_start_method: "none"
-    });
-    const acceptedChanges: unknown[] = [];
-    accepted.bus.on("config-changed", changes => acceptedChanges.push(changes));
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: {
-                autoStartMethod: "none",
-                auto_start_method: "launch-agent"
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(acceptedResponse.status, 200, "the later legacy alias remains the effective spelling");
-    assert.equal(accepted.svc.get().autoStartMethod, "login-item", "launch-agent keeps its canonical migration");
-    assert.equal(Object.hasOwn(accepted.svc.get(), "auto_start_method"), false, "the alias is retired");
-    const acceptedData = acceptedResponse.data as Record<string, unknown>;
-    assert.equal(acceptedData.autoStartMethod, "login-item");
-    assert.equal(Object.hasOwn(acceptedData, "auto_start_method"), false);
-    assert.deepEqual(
-        (acceptedChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["autoStartMethod", "auto_start_method"],
-        "one event covers the canonical method and alias deletion"
-    );
-    assert.deepEqual(configUpdateEvents(accepted.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(acceptedData) }
-    ]);
-    assert.equal(
-        (accepted.emitted[0]?.data as Record<string, unknown>).auto_start_method,
-        "login-item",
-        "legacy projection reports the effective canonical method after retirement"
-    );
-
-    const canary = "ADMIN_AUTO_START_METHOD_FAIL_SAFE_CANARY";
-    const failSafe = setup({ autoStartMethod: "login-item", auto_start_method: "launch-agent" });
-    const failSafeChanges: unknown[] = [];
-    failSafe.bus.on("config-changed", changes => failSafeChanges.push(changes));
-    const failSafeResponse = await executeOperation(
-        failSafe.byName("admin-update-config"),
-        {
-            input: { auto_start_method: { marker: canary } },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(failSafeResponse.status, 200, "generic unknown values retain canonical fail-safe coercion");
-    assert.equal(failSafe.svc.get().autoStartMethod, "unset", "unknown effective method disables auto-start");
-    assert.equal(Object.hasOwn(failSafe.svc.get(), "auto_start_method"), false, "the alias is retired");
-    assert.deepEqual((failSafeChanges[0] as Array<{ key: string }>).map(change => change.key).sort(), [
-        "autoStartMethod",
-        "auto_start_method"
-    ]);
-    assert.equal(
-        JSON.stringify({ response: failSafeResponse, stored: failSafe.svc.get(), emitted: failSafe.emitted }).includes(
-            canary
-        ),
-        false,
-        "the discarded unknown value is not reflected"
-    );
-
-    const canonicalLast = setup({ autoStartMethod: "unset", auto_start_method: "none" });
-    const canonicalLastResponse = await executeOperation(
-        canonicalLast.byName("admin-update-config"),
-        {
-            input: { auto_start_method: "none", autoStartMethod: "login-item" },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(canonicalLastResponse.status, 200);
-    assert.equal(canonicalLast.svc.get().autoStartMethod, "login-item", "later canonical spelling still wins");
-    assert.equal(Object.hasOwn(canonicalLast.svc.get(), "auto_start_method"), false);
-});
-
-test("admin-update-config canonicalizes encryption and rejects malformed effective winners without reflection", async () => {
-    const acceptedLoserCanary = "ADMIN_ENCRYPT_COMS_ACCEPTED_LOSER_CANARY";
-    const accepted = setup({
-        encryptComs: false,
-        encrypt_coms: true
-    });
-    const acceptedChanges: unknown[] = [];
-    accepted.bus.on("config-changed", changes => acceptedChanges.push(changes));
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: {
-                encryptComs: { marker: acceptedLoserCanary },
-                encrypt_coms: true
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-
-    assert.equal(
-        acceptedResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser behavior"
-    );
-    assert.equal(accepted.svc.get().encryptComs, true, "the later valid alias enables encryption exactly");
-    assert.equal(
-        Object.hasOwn(accepted.svc.get(), "encrypt_coms"),
-        false,
-        "the accepted alias write retires its persisted spelling"
-    );
-    const acceptedData = acceptedResponse.data as Record<string, unknown>;
-    assert.equal(acceptedData.encryptComs, true, "the response remains canonical");
-    assert.equal(Object.hasOwn(acceptedData, "encrypt_coms"), false);
-    assert.equal(acceptedChanges.length, 1, "the commit publishes one canonical config event");
-    assert.deepEqual(
-        (acceptedChanges[0] as Array<{ key: string }>).map(change => change.key).sort(),
-        ["encryptComs", "encrypt_coms"],
-        "the event covers only the canonical change and alias deletion"
-    );
-    assertConfigPublicationPairs(accepted.emitted, 1, "the commit publishes both config views");
-    assert.equal(accepted.emitted[0]?.event, "config-update");
-    assert.equal(
-        (accepted.emitted[0]?.data as Record<string, unknown>).encrypt_coms,
-        true,
-        "the compatibility event uses the fixed legacy spelling"
-    );
-    assert.equal(Object.hasOwn(accepted.emitted[0]?.data as Record<string, unknown>, "encryptComs"), false);
-    assert.deepEqual(configUpdateEvents(accepted.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(acceptedData) }
-    ]);
-    assert.equal(
-        JSON.stringify({ response: acceptedResponse, stored: accepted.svc.get(), emitted: accepted.emitted }).includes(
-            acceptedLoserCanary
-        ),
-        false,
-        "the discarded malformed loser is not reflected"
-    );
-
-    const privateCanary = "ADMIN_ENCRYPT_COMS_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_ENCRYPT_COMS_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-encrypt-coms-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        encryptComs: false,
-        encrypt_coms: true
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                encrypt_coms: true,
-                encryptComs: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed canonical spelling remains the winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the mixed password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the mixed password is not reflected");
-});
-
-test("admin-update-config preserves message-backup retain-snapshot compatibility and rejects malformed winners", async () => {
-    const valid = setup({
-        messageBackupRetainSnapshots: 7,
-        message_backup_retain_snapshots: 9
-    });
-    const validResponse = await executeOperation(
-        valid.byName("admin-update-config"),
-        {
-            input: { message_backup_retain_snapshots: 11 },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(validResponse.status, 200, "a valid snake-case write succeeds");
-    assert.equal(valid.svc.get().messageBackupRetainSnapshots, 11, "the write commits the canonical value");
-    assert.equal(
-        Object.hasOwn(valid.svc.get(), "message_backup_retain_snapshots"),
-        false,
-        "the committed write retires the alias"
-    );
-    const validData = validResponse.data as Record<string, unknown>;
-    assert.equal(validData.messageBackupRetainSnapshots, 11, "the response remains canonical");
-    assert.equal(Object.hasOwn(validData, "message_backup_retain_snapshots"), false);
-    assertConfigPublicationPairs(valid.emitted, 1, "the commit publishes both config views");
-    assert.equal(valid.emitted[0]?.event, "config-update");
-    const validLegacyEvent = valid.emitted[0]?.data as Record<string, unknown>;
-    assert.equal(validLegacyEvent.message_backup_retain_snapshots, 11, "the event keeps the fixed legacy key");
-    assert.equal(Object.hasOwn(validLegacyEvent, "messageBackupRetainSnapshots"), false);
-    assert.deepEqual(configUpdateEvents(valid.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(validData) }
-    ]);
-
-    const malformedLoser = setup({ messageBackupRetainSnapshots: 7 });
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                messageBackupRetainSnapshots: 0,
-                message_backup_retain_snapshots: 13
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(
-        malformedLoserResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser gap"
-    );
-    assert.equal(malformedLoser.svc.get().messageBackupRetainSnapshots, 13, "the later valid alias wins");
-    assertConfigPublicationPairs(malformedLoser.emitted, 1, "the accepted effective value publishes both config views");
-    assert.equal((malformedLoser.emitted[0]?.data as Record<string, unknown>).message_backup_retain_snapshots, 13);
-
-    const privateCanary = "ADMIN_MESSAGE_BACKUP_RETAIN_SNAPSHOTS_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_MESSAGE_BACKUP_RETAIN_SNAPSHOTS_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-message-backup-retain-snapshots-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        messageBackupRetainSnapshots: 7,
-        message_backup_retain_snapshots: 9
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                messageBackupRetainSnapshots: 11,
-                message_backup_retain_snapshots: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed alias remains the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed value is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the password is not reflected");
-});
-
-test("admin-update-config preserves message-backup destination-type compatibility and rejects malformed winners", async () => {
-    const valid = setup({
-        messageBackupDestinationType: "folder",
-        message_backup_destination_type: "folder"
-    });
-    const validResponse = await executeOperation(
-        valid.byName("admin-update-config"),
-        {
-            input: { message_backup_destination_type: "smb" },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(validResponse.status, 200, "a valid snake-case write succeeds");
-    assert.equal(valid.svc.get().messageBackupDestinationType, "smb", "the write commits the canonical value");
-    assert.equal(
-        Object.hasOwn(valid.svc.get(), "message_backup_destination_type"),
-        false,
-        "the committed write retires the alias"
-    );
-    const validData = validResponse.data as Record<string, unknown>;
-    assert.equal(validData.messageBackupDestinationType, "smb", "the response remains canonical");
-    assert.equal(Object.hasOwn(validData, "message_backup_destination_type"), false);
-    assertConfigPublicationPairs(valid.emitted, 1, "the commit publishes both config views");
-    assert.equal(valid.emitted[0]?.event, "config-update");
-    const validLegacyEvent = valid.emitted[0]?.data as Record<string, unknown>;
-    assert.equal(validLegacyEvent.message_backup_destination_type, "smb", "the event keeps the fixed legacy key");
-    assert.equal(Object.hasOwn(validLegacyEvent, "messageBackupDestinationType"), false);
-    assert.deepEqual(configUpdateEvents(valid.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(validData) }
-    ]);
-
-    const malformedLoser = setup({ messageBackupDestinationType: "folder" });
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                messageBackupDestinationType: "ftp",
-                message_backup_destination_type: "smb"
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(
-        malformedLoserResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser gap"
-    );
-    assert.equal(malformedLoser.svc.get().messageBackupDestinationType, "smb", "the later valid alias wins");
-    assertConfigPublicationPairs(malformedLoser.emitted, 1, "the accepted effective value publishes both config views");
-    assert.equal((malformedLoser.emitted[0]?.data as Record<string, unknown>).message_backup_destination_type, "smb");
-
-    const privateCanary = "ADMIN_MESSAGE_BACKUP_DESTINATION_TYPE_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_MESSAGE_BACKUP_DESTINATION_TYPE_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-message-backup-destination-type-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        messageBackupDestinationType: "folder",
-        message_backup_destination_type: "smb"
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                messageBackupDestinationType: "folder",
-                message_backup_destination_type: { marker: privateCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed alias remains the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateCanary), false, "the malformed value is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the password is not reflected");
-});
-
-test("admin-update-config preserves message-backup folder-path compatibility and rejects malformed winners", async () => {
-    const valid = setup({
-        messageBackupFolderPath: "/Volumes/Canonical Backups",
-        message_backup_folder_path: "/Volumes/Legacy Backups"
-    });
-    const updatedPath = "/Volumes/Current Backups";
-    const validResponse = await executeOperation(
-        valid.byName("admin-update-config"),
-        {
-            input: { message_backup_folder_path: updatedPath },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(validResponse.status, 200, "a valid snake-case write succeeds");
-    assert.equal(valid.svc.get().messageBackupFolderPath, updatedPath, "the write commits the canonical value");
-    assert.equal(
-        Object.hasOwn(valid.svc.get(), "message_backup_folder_path"),
-        false,
-        "the committed write retires the alias"
-    );
-    const validData = validResponse.data as Record<string, unknown>;
-    assert.equal(validData.messageBackupFolderPath, updatedPath, "the response remains canonical");
-    assert.equal(Object.hasOwn(validData, "message_backup_folder_path"), false);
-    assertConfigPublicationPairs(valid.emitted, 1, "the commit publishes both config views");
-    assert.equal(valid.emitted[0]?.event, "config-update");
-    const validLegacyEvent = valid.emitted[0]?.data as Record<string, unknown>;
-    assert.equal(validLegacyEvent.message_backup_folder_path, updatedPath, "the event keeps the fixed legacy key");
-    assert.equal(Object.hasOwn(validLegacyEvent, "messageBackupFolderPath"), false);
-    assert.deepEqual(configUpdateEvents(valid.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(validData) }
-    ]);
-
-    const malformedLoser = setup({ messageBackupFolderPath: "/Volumes/Before" });
-    const winningAliasPath = "/Volumes/Alias Winner";
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                messageBackupFolderPath: { path: 42 },
-                message_backup_folder_path: winningAliasPath
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(
-        malformedLoserResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser gap"
-    );
-    assert.equal(malformedLoser.svc.get().messageBackupFolderPath, winningAliasPath, "the later valid alias wins");
-    assertConfigPublicationPairs(malformedLoser.emitted, 1, "the accepted effective value publishes both config views");
-    assert.equal(
-        (malformedLoser.emitted[0]?.data as Record<string, unknown>).message_backup_folder_path,
-        winningAliasPath
-    );
-    const privatePathCanary = "/Users/private/ADMIN_MESSAGE_BACKUP_FOLDER_PATH_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_MESSAGE_BACKUP_FOLDER_PATH_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-message-backup-folder-path-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        messageBackupFolderPath: "/Volumes/Canonical Backups",
-        message_backup_folder_path: "/Volumes/Legacy Backups"
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                messageBackupFolderPath: "/Volumes/Accepted Loser",
-                message_backup_folder_path: { path: privatePathCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed alias remains the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privatePathCanary), false, "the malformed private path is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the password is not reflected");
-});
-
-test("admin-update-config preserves message-backup enabled compatibility and rejects malformed winners", async () => {
-    const valid = setup({
-        messageBackupEnabled: false,
-        message_backup_enabled: false
-    });
-    const validResponse = await executeOperation(
-        valid.byName("admin-update-config"),
-        {
-            input: { message_backup_enabled: true },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(validResponse.status, 200, "a valid snake-case write succeeds");
-    assert.equal(valid.svc.get().messageBackupEnabled, true, "the write commits the canonical value");
-    assert.equal(
-        Object.hasOwn(valid.svc.get(), "message_backup_enabled"),
-        false,
-        "the committed write retires the alias"
-    );
-    const validData = validResponse.data as Record<string, unknown>;
-    assert.equal(validData.messageBackupEnabled, true, "the response remains canonical");
-    assert.equal(Object.hasOwn(validData, "message_backup_enabled"), false);
-    assertConfigPublicationPairs(valid.emitted, 1, "the commit publishes both config views");
-    assert.equal(valid.emitted[0]?.event, "config-update");
-    const validLegacyEvent = valid.emitted[0]?.data as Record<string, unknown>;
-    assert.equal(validLegacyEvent.message_backup_enabled, true, "the event keeps the fixed legacy key");
-    assert.equal(Object.hasOwn(validLegacyEvent, "messageBackupEnabled"), false);
-    assert.deepEqual(configUpdateEvents(valid.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(validData) }
-    ]);
-
-    const orderFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        expected: boolean;
-    }> = [
-        {
-            name: "later alias wins",
-            input: { messageBackupEnabled: true, message_backup_enabled: false },
-            expected: false
-        },
-        {
-            name: "later canonical wins",
-            input: { message_backup_enabled: false, messageBackupEnabled: true },
-            expected: true
-        }
-    ];
-    for (const fixture of orderFixtures) {
-        const ordered = setup({ messageBackupEnabled: !fixture.expected, message_backup_enabled: !fixture.expected });
-        const response = await executeOperation(
-            ordered.byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(ordered.svc.get().messageBackupEnabled, fixture.expected, `${fixture.name}: canonical winner`);
-        assert.equal(
-            Object.hasOwn(ordered.svc.get(), "message_backup_enabled"),
-            false,
-            `${fixture.name}: alias retired`
-        );
-        assertConfigPublicationPairs(ordered.emitted, 1, `${fixture.name}: both config views`);
-        assert.equal(
-            (ordered.emitted[0]?.data as Record<string, unknown>).message_backup_enabled,
-            fixture.expected,
-            `${fixture.name}: legacy event winner`
-        );
-    }
-
-    const malformedLoser = setup({ messageBackupEnabled: false });
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.byName("admin-update-config"),
-        {
-            input: {
-                messageBackupEnabled: { enabled: "malformed" },
-                message_backup_enabled: true
-            },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(
-        malformedLoserResponse.status,
-        200,
-        "the generic boundary keeps its established earlier-malformed-loser gap"
-    );
-    assert.equal(malformedLoser.svc.get().messageBackupEnabled, true, "the later valid alias wins");
-    assert.equal(Object.hasOwn(malformedLoser.svc.get(), "message_backup_enabled"), false, "the alias is retired");
-    assertConfigPublicationPairs(malformedLoser.emitted, 1, "the accepted effective value publishes both config views");
-    assert.equal((malformedLoser.emitted[0]?.data as Record<string, unknown>).message_backup_enabled, true);
-
-    const privateFlagCanary = "ADMIN_MESSAGE_BACKUP_ENABLED_REJECTION_CANARY";
-    const passwordCanary = "ADMIN_MESSAGE_BACKUP_ENABLED_PASSWORD_CANARY";
-    const logs: string[] = [];
-    const logger = createConsoleLogger("admin-message-backup-enabled-test", {
-        level: "trace",
-        sink: (_level, line) => logs.push(line)
-    });
-    const store = new InMemoryConfigStore({
-        password: "before-password",
-        messageBackupEnabled: false,
-        message_backup_enabled: true
-    });
-    let writeAttempts = 0;
-    let committedWrites = 0;
-    const originalSetConfig = store.setConfig.bind(store);
-    store.setConfig = async patch => {
-        writeAttempts += 1;
-        const committed = await originalSetConfig(patch);
-        committedWrites += 1;
-        return committed;
-    };
-    const bus = new EventBus<ConfigEvents>();
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const svc = new ConfigService(store, bus, logger);
-    const emitted: Array<{ event: string; data: unknown }> = [];
-    let postCommitEffects = 0;
-    const operation = buildAdminOperations({
-        configService: svc,
-        version: "2.0.0",
-        startedAt: 0,
-        emit: (event, data) => {
-            postCommitEffects += 1;
-            emitted.push({ event, data });
-        }
-    }).find(candidate => candidate.name === "admin-update-config")!;
-    const before = structuredClone(svc.get());
-
-    const rejectedResponse = await executeOperation(
-        operation,
-        {
-            input: {
-                messageBackupEnabled: true,
-                message_backup_enabled: { marker: privateFlagCanary },
-                password: passwordCanary
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger },
-        auth
-    );
-
-    assert.equal(rejectedResponse.status, 400, "the later malformed alias remains the effective winner");
-    assert.deepEqual(rejectedResponse.error, {
-        message: "configuration patch validation failed",
-        type: "validation",
-        retryable: false
-    });
-    assert.equal(writeAttempts, 1, "the typed store boundary checks the effective value");
-    assert.equal(committedWrites, 0, "the rejected patch never commits");
-    assert.deepEqual(svc.get(), before, "the whole mixed patch stays uncommitted");
-    assert.deepEqual(changes, [], "no config-changed event is published");
-    assert.deepEqual(emitted, [], "no config-update event is published");
-    assert.equal(postCommitEffects, 0, "no post-commit publisher is admitted");
-    assert.deepEqual(logs, [], "the fixed validation rejection is not logged");
-    assert.equal(svc.get().password, "before-password", "the password remains unchanged");
-    const observable = JSON.stringify({ response: rejectedResponse, changes, emitted, logs, stored: svc.get() });
-    assert.equal(observable.includes(privateFlagCanary), false, "the malformed flag is not reflected");
-    assert.equal(observable.includes(passwordCanary), false, "the password is not reflected");
-});
-
-test("admin-update-config preserves SMB URL compatibility and rejects unsafe effective winners", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-message-backup-smb-url-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { writeAttempts: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const safeSnakeUrl = "//nas/Team Backups";
-    const valid = observedSetup({
-        messageBackupSmbUrl: "smb://canonical-before/backup",
-        message_backup_smb_url: "//legacy-before/backup"
-    });
-    const validResponse = await executeOperation(
-        valid.operation,
-        { input: { message_backup_smb_url: safeSnakeUrl }, credential: "pw", trusted: true },
-        { logger: valid.logger },
-        auth
-    );
-    assert.equal(validResponse.status, 200, "a safe snake-case URL write succeeds");
-    assert.equal(valid.svc.get().messageBackupSmbUrl, safeSnakeUrl, "the exact value moves to canonical storage");
-    assert.equal(Object.hasOwn(valid.svc.get(), "message_backup_smb_url"), false, "the alias is retired");
-    const validData = validResponse.data as Record<string, unknown>;
-    assert.equal(validData.messageBackupSmbUrl, safeSnakeUrl, "the response stays canonical and exact");
-    assert.equal(Object.hasOwn(validData, "message_backup_smb_url"), false);
-    assert.deepEqual(configUpdateEvents(valid.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(validData) }
-    ]);
-    assert.equal(
-        (valid.emitted[0]?.data as Record<string, unknown>).message_backup_smb_url,
-        safeSnakeUrl,
-        "the compatibility event uses the safe legacy key"
-    );
-    assert.equal(Object.hasOwn(valid.emitted[0]?.data as object, "messageBackupSmbUrl"), false);
-
-    const unsafeLoserCanary = "ADMIN_MESSAGE_BACKUP_SMB_URL_UNSAFE_LOSER_CANARY";
-    const orderFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        expected: string;
-        canaries?: string[];
-    }> = [
-        {
-            name: "later safe alias wins",
-            input: {
-                messageBackupSmbUrl: "smb://canonical-loser/backup",
-                message_backup_smb_url: "//alias-winner/backup"
-            },
-            expected: "//alias-winner/backup"
-        },
-        {
-            name: "later safe canonical wins",
-            input: {
-                message_backup_smb_url: "//alias-loser/backup",
-                messageBackupSmbUrl: "smb://canonical-winner/backup"
-            },
-            expected: "smb://canonical-winner/backup"
-        },
-        {
-            name: "earlier unsafe canonical loser is discarded",
-            input: {
-                messageBackupSmbUrl: `smb://user:${unsafeLoserCanary}@nas/backup`,
-                message_backup_smb_url: "//safe-alias-winner/backup"
-            },
-            expected: "//safe-alias-winner/backup",
-            canaries: [unsafeLoserCanary]
-        }
-    ];
-    for (const fixture of orderFixtures) {
-        const ordered = observedSetup({
-            messageBackupSmbUrl: "smb://before/backup",
-            message_backup_smb_url: "//before-legacy/backup"
-        });
-        const response = await executeOperation(
-            ordered.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: ordered.logger },
-            auth
-        );
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(ordered.svc.get().messageBackupSmbUrl, fixture.expected, `${fixture.name}: winner`);
-        assert.equal(
-            Object.hasOwn(ordered.svc.get(), "message_backup_smb_url"),
-            false,
-            `${fixture.name}: alias retired`
-        );
-        assert.equal(ordered.effects.writeAttempts, 1, `${fixture.name}: one write attempted`);
-        assert.equal(ordered.effects.committedWrites, 1, `${fixture.name}: one write committed`);
-        assert.equal(ordered.changes.length, 1, `${fixture.name}: one config-change publication`);
-        assertConfigPublicationPairs(ordered.emitted, 1, `${fixture.name}: both config views`);
-        assert.equal(ordered.effects.postCommit, 2, `${fixture.name}: both config views publish after commit`);
-        const responseData = response.data as Record<string, unknown>;
-        assert.equal(responseData.messageBackupSmbUrl, fixture.expected, `${fixture.name}: canonical response`);
-        assert.equal(
-            (ordered.emitted[0]?.data as Record<string, unknown>).message_backup_smb_url,
-            fixture.expected,
-            `${fixture.name}: legacy event`
-        );
-        const observable = JSON.stringify({
-            response,
-            stored: ordered.svc.get(),
-            emitted: ordered.emitted,
-            logs: ordered.logs
-        });
-        for (const canary of fixture.canaries ?? []) {
-            assert.equal(observable.includes(canary), false, `${fixture.name}: unsafe loser is not reflected`);
-        }
-    }
-
-    const collisionCanonical = "smb://canonical-collision/backup";
-    const collisionAlias = "//legacy-collision/backup";
-    const collision = observedSetup({
-        messageBackupSmbUrl: collisionCanonical,
-        message_backup_smb_url: collisionAlias
-    });
-    const collisionResponse = await executeOperation(
-        collision.operation,
-        { input: { persist_logs: true }, credential: "pw", trusted: true },
-        { logger: collision.logger },
-        auth
-    );
-    assert.equal(collisionResponse.status, 200);
-    const collisionData = collisionResponse.data as Record<string, unknown>;
-    assert.equal(collisionData.messageBackupSmbUrl, collisionCanonical, "canonical response spelling stays exact");
-    assert.equal(collisionData.message_backup_smb_url, collisionAlias, "safe persisted alias remains visible");
-    assertConfigPublicationPairs(collision.emitted, 1);
-    assert.equal(
-        (collision.emitted[0]?.data as Record<string, unknown>).message_backup_smb_url,
-        collisionAlias,
-        "the explicit safe alias wins the legacy event projection"
-    );
-    assert.equal(Object.hasOwn(collision.emitted[0]?.data as object, "messageBackupSmbUrl"), false);
-    assert.deepEqual(collision.emitted[0]?.data, toLegacyConfigResponse(collisionData));
-
-    const credentialCanary = "ADMIN_MESSAGE_BACKUP_SMB_URL_CREDENTIAL_WINNER_CANARY";
-    const sideDataCanary = "ADMIN_MESSAGE_BACKUP_SMB_URL_SIDE_DATA_WINNER_CANARY";
-    const controlCanary = "ADMIN_MESSAGE_BACKUP_SMB_URL_CONTROL_WINNER_CANARY";
-    const typeCanary = "ADMIN_MESSAGE_BACKUP_SMB_URL_TYPE_WINNER_CANARY";
-    const rejectionFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        canaries: string[];
-    }> = [
-        {
-            name: "later credential-bearing alias winner",
-            input: {
-                messageBackupSmbUrl: "smb://safe-loser/backup",
-                message_backup_smb_url: `smb://user:${credentialCanary}@nas/backup`,
-                message_backup_smb_password: "ADMIN_MESSAGE_BACKUP_SMB_URL_CREDENTIAL_PASSWORD_CANARY"
-            },
-            canaries: [credentialCanary, "ADMIN_MESSAGE_BACKUP_SMB_URL_CREDENTIAL_PASSWORD_CANARY"]
-        },
-        {
-            name: "later side-data canonical winner",
-            input: {
-                message_backup_smb_url: "//safe-loser/backup",
-                messageBackupSmbUrl: `smb://nas/backup?token=${sideDataCanary}`,
-                message_backup_smb_password: "ADMIN_MESSAGE_BACKUP_SMB_URL_SIDE_DATA_PASSWORD_CANARY"
-            },
-            canaries: [sideDataCanary, "ADMIN_MESSAGE_BACKUP_SMB_URL_SIDE_DATA_PASSWORD_CANARY"]
-        },
-        {
-            name: "later control-character alias winner",
-            input: {
-                messageBackupSmbUrl: "smb://safe-loser/backup",
-                message_backup_smb_url: `smb://nas/backup\n${controlCanary}`,
-                message_backup_smb_password: "ADMIN_MESSAGE_BACKUP_SMB_URL_CONTROL_PASSWORD_CANARY"
-            },
-            canaries: [controlCanary, "ADMIN_MESSAGE_BACKUP_SMB_URL_CONTROL_PASSWORD_CANARY"]
-        },
-        {
-            name: "later non-string alias winner",
-            input: {
-                messageBackupSmbUrl: "smb://safe-loser/backup",
-                message_backup_smb_url: { marker: typeCanary },
-                message_backup_smb_password: "ADMIN_MESSAGE_BACKUP_SMB_URL_TYPE_PASSWORD_CANARY"
-            },
-            canaries: [typeCanary, "ADMIN_MESSAGE_BACKUP_SMB_URL_TYPE_PASSWORD_CANARY"]
-        }
-    ];
-    for (const fixture of rejectionFixtures) {
-        const rejected = observedSetup({
-            messageBackupSmbUrl: "smb://before/backup",
-            message_backup_smb_url: "//before-legacy/backup",
-            messageBackupSmbPassword: "before-smb-password"
-        });
-        const before = structuredClone(rejected.svc.get());
-        const response = await executeOperation(
-            rejected.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: rejected.logger },
-            auth
-        );
-        assert.equal(response.status, 400, `${fixture.name}: fixed validation status`);
-        assert.deepEqual(response.error, {
-            message: "configuration patch validation failed",
-            type: "validation",
-            retryable: false
-        });
-        assert.equal(rejected.effects.writeAttempts, 0, `${fixture.name}: validation precedes storage`);
-        assert.equal(rejected.effects.committedWrites, 0, `${fixture.name}: nothing commits`);
-        assert.deepEqual(rejected.svc.get(), before, `${fixture.name}: the mixed patch is atomic`);
-        assert.deepEqual(rejected.changes, [], `${fixture.name}: no config event`);
-        assert.deepEqual(rejected.emitted, [], `${fixture.name}: no legacy event`);
-        assert.equal(rejected.effects.postCommit, 0, `${fixture.name}: no post-commit effect`);
-        assert.deepEqual(rejected.logs, [], `${fixture.name}: fixed validation rejection is not logged`);
-        assert.equal(rejected.svc.get().messageBackupSmbPassword, "before-smb-password");
-        const observable = JSON.stringify({
-            response,
-            stored: rejected.svc.get(),
-            changes: rejected.changes,
-            emitted: rejected.emitted,
-            logs: rejected.logs
-        });
-        for (const canary of fixture.canaries) {
-            assert.equal(observable.includes(canary), false, `${fixture.name}: ${canary} is not reflected`);
-        }
-    }
-});
-
-test("admin-update-config keeps start-via-terminal response and event shapes for either input spelling", async () => {
-    const fixtures: Array<{ name: string; input: Record<string, unknown>; expected: boolean }> = [
-        { name: "canonical true", input: { startViaTerminal: true }, expected: true },
-        { name: "canonical false", input: { startViaTerminal: false }, expected: false },
-        { name: "legacy true", input: { start_via_terminal: true }, expected: true },
-        { name: "legacy false", input: { start_via_terminal: false }, expected: false }
+test("admin-update-config saves each setting group and rejects its malformed values atomically", async () => {
+    const privateCanary = "ADMIN_SETTING_PRIVATE_CANARY";
+    const passwordCanary = "ADMIN_SETTING_PASSWORD_CANARY";
+    const malformedObject = { marker: privateCanary };
+    // [setting, a valid new value, malformed values]. Each malformed write also carries a new password,
+    // which must not be saved either.
+    const cases: ReadonlyArray<readonly [string, unknown, readonly unknown[]]> = [
+        ["cloudflareDdnsZone", "  Current.Example.TEST.  ", [malformedObject, 1, null]],
+        ["rcsDiscoveryMinutes", 1, [0, 1.5, "5", malformedObject]],
+        ["rcsReconcileEnabled", false, ["false", 0, malformedObject]],
+        ["autoStart", true, ["true", malformedObject]],
+        ["encryptComs", true, ["true", malformedObject]],
+        ["messageBackupEnabled", true, ["true", malformedObject]],
+        ["messageBackupDestinationType", "smb", ["ftp", malformedObject]],
+        ["messageBackupFolderPath", "/Volumes/Backups", [malformedObject, 1]],
+        ["messageBackupRetainSnapshots", 11, [0, "7", malformedObject]],
+        ["messageBackupSmbUrl", "smb://nas/backups", [`smb://user:${privateCanary}@nas/share`, malformedObject]],
+        ["startViaTerminal", true, [privateCanary, malformedObject]],
+        ["useCustomCertificate", true, [privateCanary, malformedObject]],
+        ["hideDockIcon", true, [privateCanary, malformedObject]],
+        ["startMinimized", true, [privateCanary, malformedObject]],
+        ["facetimeCalling", true, [privateCanary, malformedObject]],
+        ["tunnelProvider", "zrok", ["ngrok", malformedObject]],
+        ["tlsEnabled", true, ["true", malformedObject]],
+        ["tlsPort", 8443, [0, 65_536, "8443", malformedObject]],
+        ["tlsMode", "custom", ["unknown", malformedObject]],
+        ["tlsCertPath", "  ./current/Certificate File.pem  ", [false, malformedObject]],
+        ["tlsKeyPath", "./current/Private Key.pem\n", [true, malformedObject]],
+        ["proxyService", "Dynamic DNS", [42, [privateCanary], malformedObject]],
+        ["serverAddress", "https://next.example.test", [`http://admin:${privateCanary}@public.example.test`, 1]]
     ];
 
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({
-            start_via_terminal: !fixture.expected
-        });
-        const response = await executeOperation(
-            byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
+    for (const [key, valid, malformed] of cases) {
+        for (const value of malformed) {
+            const label = `${key}:${JSON.stringify(value)}`;
+            const logs: string[] = [];
+            const logger = createConsoleLogger("admin-setting-groups-test", {
+                level: "trace",
+                sink: (_level, line) => logs.push(line)
+            });
+            const store = new InMemoryConfigStore({ password: "before-password" });
+            let committedWrites = 0;
+            const originalSetConfig = store.setConfig.bind(store);
+            store.setConfig = async patch => {
+                const committed = await originalSetConfig(patch);
+                committedWrites += 1;
+                return committed;
+            };
+            const bus = new EventBus<ConfigEvents>();
+            const changes: unknown[] = [];
+            bus.on("config-changed", event => changes.push(event));
+            const svc = new ConfigService(store, bus, logger);
+            const emitted: Array<{ event: string; data: unknown }> = [];
+            const operation = buildAdminOperations({
+                configService: svc,
+                version: "2.0.0",
+                startedAt: 0,
+                emit: (event, data) => emitted.push({ event, data })
+            }).find(candidate => candidate.name === "admin-update-config")!;
+            const before = structuredClone(svc.get());
 
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(svc.get().startViaTerminal, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(svc.get(), "start_via_terminal"),
-            false,
-            `${fixture.name}: the successful write retires the legacy alias`
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.startViaTerminal, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "start_via_terminal"), false, fixture.name);
-        assertConfigPublicationPairs(emitted, 1, fixture.name);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.start_via_terminal, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(legacyEvent, "startViaTerminal"), false, fixture.name);
-    }
-});
-
-test("admin-update-config rejects malformed start-via-terminal writes without any side effects", async () => {
-    const privateCanary = "ADMIN_START_VIA_TERMINAL_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_START_VIA_TERMINAL_PASSWORD_CANARY";
-    const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
-        {
-            name: "canonical spelling",
-            input: { startViaTerminal: privateCanary, password: passwordCanary }
-        },
-        {
-            name: "legacy spelling",
-            input: { start_via_terminal: { marker: privateCanary }, password: passwordCanary }
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-start-via-terminal-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore({
-            password: "before-password",
-            startViaTerminal: false
-        });
-        let writeAttempts = 0;
-        let committedWrites = 0;
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => emitted.push({ event, data })
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        const before = structuredClone(svc.get());
-
-        const response = await executeOperation(
-            operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(writeAttempts, 1, `${fixture.name}: the typed store boundary checks the new value`);
-        assert.equal(committedWrites, 0, `${fixture.name}: the rejected write never commits`);
-        assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
-        assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
-        assert.deepEqual(logs, [], `${fixture.name}: a reviewed validation failure is not logged`);
-        const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
-        assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
-    }
-});
-
-test("admin-update-config preserves custom-certificate compatibility without changing current TLS settings", async () => {
-    const fixtures: Array<{ name: string; input: Record<string, unknown>; expected: boolean }> = [
-        { name: "canonical true", input: { useCustomCertificate: true }, expected: true },
-        { name: "canonical false", input: { useCustomCertificate: false }, expected: false },
-        { name: "legacy true", input: { use_custom_certificate: true }, expected: true },
-        { name: "legacy false", input: { use_custom_certificate: false }, expected: false }
-    ];
-
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({
-            use_custom_certificate: !fixture.expected,
-            tlsEnabled: true,
-            tlsPort: 5443,
-            tlsMode: "custom",
-            tlsCertPath: "/kept/current-cert.pem",
-            tlsKeyPath: "/kept/current-key.pem",
-            tlsDomain: "kept.example.test"
-        });
-        const tlsBefore = {
-            tlsEnabled: svc.get().tlsEnabled,
-            tlsPort: svc.get().tlsPort,
-            tlsMode: svc.get().tlsMode,
-            tlsCertPath: svc.get().tlsCertPath,
-            tlsKeyPath: svc.get().tlsKeyPath,
-            tlsDomain: svc.get().tlsDomain
-        };
-        const response = await executeOperation(
-            byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(svc.get().useCustomCertificate, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(svc.get(), "use_custom_certificate"),
-            false,
-            `${fixture.name}: the successful write retires the legacy alias`
-        );
-        assert.deepEqual(
-            {
-                tlsEnabled: svc.get().tlsEnabled,
-                tlsPort: svc.get().tlsPort,
-                tlsMode: svc.get().tlsMode,
-                tlsCertPath: svc.get().tlsCertPath,
-                tlsKeyPath: svc.get().tlsKeyPath,
-                tlsDomain: svc.get().tlsDomain
-            },
-            tlsBefore,
-            `${fixture.name}: the retired flag never maps onto current TLS configuration`
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.useCustomCertificate, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "use_custom_certificate"), false, fixture.name);
-        assertConfigPublicationPairs(emitted, 1, fixture.name);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.use_custom_certificate, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(legacyEvent, "useCustomCertificate"), false, fixture.name);
-    }
-});
-
-test("admin-update-config rejects malformed custom-certificate writes without any side effects", async () => {
-    const privateCanary = "ADMIN_USE_CUSTOM_CERTIFICATE_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_USE_CUSTOM_CERTIFICATE_PASSWORD_CANARY";
-    const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
-        {
-            name: "canonical spelling",
-            input: { useCustomCertificate: privateCanary, password: passwordCanary }
-        },
-        {
-            name: "legacy spelling",
-            input: { use_custom_certificate: { marker: privateCanary }, password: passwordCanary }
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-use-custom-certificate-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore({
-            password: "before-password",
-            useCustomCertificate: false,
-            tlsEnabled: false,
-            tlsMode: "self-signed"
-        });
-        let writeAttempts = 0;
-        let committedWrites = 0;
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => emitted.push({ event, data })
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        const before = structuredClone(svc.get());
-
-        const response = await executeOperation(
-            operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(writeAttempts, 1, `${fixture.name}: the typed store boundary checks the new value`);
-        assert.equal(committedWrites, 0, `${fixture.name}: the rejected write never commits`);
-        assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
-        assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
-        assert.deepEqual(logs, [], `${fixture.name}: a reviewed validation failure is not logged`);
-        const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
-        assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
-    }
-});
-
-test("admin-update-config preserves custom-certificate dual-key request-order validation", async () => {
-    const accepted = setup({ useCustomCertificate: false });
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: { useCustomCertificate: "malformed-loser", use_custom_certificate: true },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(acceptedResponse.status, 200, "a later valid alias remains the generic write winner");
-    assert.equal(accepted.svc.get().useCustomCertificate, true);
-    assertConfigPublicationPairs(accepted.emitted, 1);
-
-    const rejected = setup({ useCustomCertificate: false });
-    const before = structuredClone(rejected.svc.get());
-    const rejectedResponse = await executeOperation(
-        rejected.byName("admin-update-config"),
-        {
-            input: { use_custom_certificate: true, useCustomCertificate: "malformed-winner" },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(rejectedResponse.status, 400, "a later malformed canonical value remains the winner");
-    assert.deepEqual(rejected.svc.get(), before);
-    assert.deepEqual(rejected.emitted, []);
-});
-
-test("admin-update-config keeps Hide Dock response and event shapes for either input spelling", async () => {
-    const fixtures: Array<{ name: string; input: Record<string, unknown>; expected: boolean }> = [
-        { name: "canonical true", input: { hideDockIcon: true }, expected: true },
-        { name: "canonical false", input: { hideDockIcon: false }, expected: false },
-        { name: "legacy true", input: { hide_dock_icon: true }, expected: true },
-        { name: "legacy false", input: { hide_dock_icon: false }, expected: false }
-    ];
-
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({
-            hide_dock_icon: !fixture.expected
-        });
-        const response = await executeOperation(
-            byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(svc.get().hideDockIcon, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(svc.get(), "hide_dock_icon"),
-            false,
-            `${fixture.name}: the successful write retires the legacy alias`
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.hideDockIcon, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "hide_dock_icon"), false, fixture.name);
-        assertConfigPublicationPairs(emitted, 1, fixture.name);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.hide_dock_icon, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(legacyEvent, "hideDockIcon"), false, fixture.name);
-    }
-});
-
-test("admin-update-config rejects malformed Hide Dock writes without any side effects", async () => {
-    const privateCanary = "ADMIN_HIDE_DOCK_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_HIDE_DOCK_PASSWORD_CANARY";
-    const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
-        {
-            name: "canonical spelling",
-            input: { hideDockIcon: privateCanary, password: passwordCanary }
-        },
-        {
-            name: "legacy spelling",
-            input: { hide_dock_icon: { marker: privateCanary }, password: passwordCanary }
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-hide-dock-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore({
-            password: "before-password",
-            hideDockIcon: false
-        });
-        let writeAttempts = 0;
-        let committedWrites = 0;
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => emitted.push({ event, data })
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        const before = structuredClone(svc.get());
-
-        const response = await executeOperation(
-            operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(writeAttempts, 1, `${fixture.name}: the typed store boundary checks the new value`);
-        assert.equal(committedWrites, 0, `${fixture.name}: the rejected write never commits`);
-        assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
-        assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
-        assert.deepEqual(logs, [], `${fixture.name}: a reviewed validation failure is not logged`);
-        const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
-        assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
-    }
-});
-
-test("admin-update-config preserves Hide Dock dual-key request-order validation", async () => {
-    const accepted = setup({ hideDockIcon: false });
-    const acceptedResponse = await executeOperation(
-        accepted.byName("admin-update-config"),
-        {
-            input: { hideDockIcon: "malformed-loser", hide_dock_icon: true },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(acceptedResponse.status, 200, "a later valid alias remains the generic write winner");
-    assert.equal(accepted.svc.get().hideDockIcon, true);
-    assertConfigPublicationPairs(accepted.emitted, 1);
-
-    const rejected = setup({ hideDockIcon: false });
-    const before = structuredClone(rejected.svc.get());
-    const rejectedResponse = await executeOperation(
-        rejected.byName("admin-update-config"),
-        {
-            input: { hide_dock_icon: true, hideDockIcon: "malformed-winner" },
-            credential: "pw",
-            trusted: true
-        },
-        ctx,
-        auth
-    );
-    assert.equal(rejectedResponse.status, 400, "a later malformed canonical value remains the winner");
-    assert.deepEqual(rejected.svc.get(), before);
-    assert.deepEqual(rejected.emitted, []);
-});
-
-test("admin-update-config keeps start-minimized response and event shapes for either input spelling", async () => {
-    const fixtures: Array<{ name: string; input: Record<string, unknown>; expected: boolean }> = [
-        { name: "canonical true", input: { startMinimized: true }, expected: true },
-        { name: "canonical false", input: { startMinimized: false }, expected: false },
-        { name: "legacy true", input: { start_minimized: true }, expected: true },
-        { name: "legacy false", input: { start_minimized: false }, expected: false }
-    ];
-
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({
-            start_minimized: !fixture.expected
-        });
-        const response = await executeOperation(
-            byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(svc.get().startMinimized, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(svc.get(), "start_minimized"),
-            false,
-            `${fixture.name}: the successful write retires the legacy alias`
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.startMinimized, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "start_minimized"), false, fixture.name);
-        assertConfigPublicationPairs(emitted, 1, fixture.name);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.start_minimized, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(legacyEvent, "startMinimized"), false, fixture.name);
-    }
-});
-
-test("admin-update-config rejects malformed start-minimized writes without any side effects", async () => {
-    const privateCanary = "ADMIN_START_MINIMIZED_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_START_MINIMIZED_PASSWORD_CANARY";
-    const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
-        {
-            name: "canonical spelling",
-            input: { startMinimized: privateCanary, password: passwordCanary }
-        },
-        {
-            name: "legacy spelling",
-            input: { start_minimized: { marker: privateCanary }, password: passwordCanary }
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-start-minimized-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore({
-            password: "before-password",
-            startMinimized: false
-        });
-        let writeAttempts = 0;
-        let committedWrites = 0;
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => emitted.push({ event, data })
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        const before = structuredClone(svc.get());
-
-        const response = await executeOperation(
-            operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(writeAttempts, 1, `${fixture.name}: the typed store boundary checks the new value`);
-        assert.equal(committedWrites, 0, `${fixture.name}: the rejected write never commits`);
-        assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
-        assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
-        assert.deepEqual(logs, [], `${fixture.name}: a reviewed validation failure is not logged`);
-        const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
-        assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
-    }
-});
-
-test("admin-update-config keeps FaceTime-calling response and event shapes for either input spelling", async () => {
-    const fixtures: Array<{ name: string; input: Record<string, unknown>; expected: boolean }> = [
-        { name: "canonical true", input: { facetimeCalling: true }, expected: true },
-        { name: "canonical false", input: { facetimeCalling: false }, expected: false },
-        { name: "legacy true", input: { facetime_calling: true }, expected: true },
-        { name: "legacy false", input: { facetime_calling: false }, expected: false }
-    ];
-
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({
-            facetime_calling: !fixture.expected
-        });
-        const response = await executeOperation(
-            byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
-            ctx,
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(svc.get().facetimeCalling, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(svc.get(), "facetime_calling"),
-            false,
-            `${fixture.name}: the successful write retires the legacy alias`
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.facetimeCalling, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "facetime_calling"), false, fixture.name);
-        assertConfigPublicationPairs(emitted, 1, fixture.name);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.facetime_calling, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(legacyEvent, "facetimeCalling"), false, fixture.name);
-    }
-});
-
-test("admin-update-config rejects malformed FaceTime-calling writes without any side effects", async () => {
-    const privateCanary = "ADMIN_FACETIME_CALLING_PRIVATE_CANARY";
-    const passwordCanary = "ADMIN_FACETIME_CALLING_PASSWORD_CANARY";
-    const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
-        {
-            name: "canonical spelling",
-            input: { facetimeCalling: privateCanary, password: passwordCanary }
-        },
-        {
-            name: "legacy spelling",
-            input: { facetime_calling: { marker: privateCanary }, password: passwordCanary }
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-facetime-calling-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore({
-            password: "before-password",
-            facetimeCalling: false
-        });
-        let writeAttempts = 0;
-        let committedWrites = 0;
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => emitted.push({ event, data })
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        const before = structuredClone(svc.get());
-
-        const response = await executeOperation(
-            operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(writeAttempts, 1, `${fixture.name}: the typed store boundary checks the new value`);
-        assert.equal(committedWrites, 0, `${fixture.name}: the rejected write never commits`);
-        assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
-        assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
-        assert.deepEqual(logs, [], `${fixture.name}: a reviewed validation failure is not logged`);
-        const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
-        assert.equal(observable.includes(privateCanary), false, `${fixture.name}: input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password is not reflected`);
-    }
-});
-
-test("admin-update-config preserves tunnel-provider winner order and rejects malformed winners atomically", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-tunnel-provider-contract-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { writeAttempts: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: Array<Array<{ key: string }>> = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const acceptedFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        expected: "zrok" | "lan" | "none";
-        discardedCanary?: string;
-    }> = [
-        {
-            name: "later snake spelling wins",
-            input: { tunnelProvider: "lan", tunnel_provider: "zrok" },
-            expected: "zrok"
-        },
-        {
-            name: "later canonical spelling wins",
-            input: { tunnel_provider: "zrok", tunnelProvider: "lan" },
-            expected: "lan"
-        },
-        {
-            name: "legacy Cloudflare selection is retired to none",
-            input: { tunnel_provider: "cloudflare" },
-            expected: "none"
-        },
-        {
-            name: "an earlier malformed canonical loser keeps the established request behavior",
-            input: {
-                tunnelProvider: { marker: "ADMIN_TUNNEL_PROVIDER_DISCARDED_CANARY" },
-                tunnel_provider: "zrok"
-            },
-            expected: "zrok",
-            discardedCanary: "ADMIN_TUNNEL_PROVIDER_DISCARDED_CANARY"
-        }
-    ];
-
-    for (const fixture of acceptedFixtures) {
-        const observed = observedSetup({
-            tunnelProvider: "none",
-            tunnel_provider: "cloudflare"
-        });
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(observed.svc.get().tunnelProvider, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(observed.svc.get(), "tunnel_provider"),
-            false,
-            `${fixture.name}: the compatibility alias is retired`
-        );
-        assert.deepEqual(
-            observed.effects,
-            {
-                writeAttempts: 1,
-                committedWrites: 1,
-                postCommit: 2
-            },
-            fixture.name
-        );
-        assert.deepEqual(
-            observed.changes.map(event => event.map(change => change.key).sort()),
-            [fixture.expected === "none" ? ["tunnel_provider"] : ["tunnelProvider", "tunnel_provider"]],
-            fixture.name
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.tunnelProvider, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "tunnel_provider"), false, fixture.name);
-        assert.deepEqual(
-            configUpdateEvents(observed.emitted),
-            [{ event: "config-update", data: toLegacyConfigResponse(data) }],
-            fixture.name
-        );
-        assert.equal(
-            (observed.emitted[0]?.data as Record<string, unknown>).tunnel_provider,
-            fixture.expected,
-            fixture.name
-        );
-        if (fixture.discardedCanary) {
-            assert.equal(
-                JSON.stringify({
-                    response,
-                    stored: observed.svc.get(),
-                    emitted: observed.emitted,
-                    logs: observed.logs
-                }).includes(fixture.discardedCanary),
-                false,
-                `${fixture.name}: the discarded malformed value is not reflected`
+            const response = await executeOperation(
+                operation,
+                { input: { [key]: value, password: passwordCanary }, credential: "pw", trusted: true },
+                { logger },
+                auth
             );
-        }
-    }
 
-    const malformedCanary = "ADMIN_TUNNEL_PROVIDER_MALFORMED_WINNER_CANARY";
-    const passwordCanary = "ADMIN_TUNNEL_PROVIDER_PASSWORD_CANARY";
-    for (const fixture of [
-        {
-            name: "later malformed canonical winner",
-            input: {
-                tunnel_provider: "zrok",
-                tunnelProvider: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later unknown snake winner",
-            input: {
-                tunnelProvider: "zrok",
-                tunnel_provider: "wireguard",
-                password: passwordCanary
-            }
-        }
-    ]) {
-        const observed = observedSetup({
-            password: "before-password",
-            tunnelProvider: "lan",
-            tunnel_provider: "cloudflare"
-        });
-        const before = structuredClone(observed.svc.get());
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(observed.effects.writeAttempts, 1, `${fixture.name}: the store validates once`);
-        assert.equal(observed.effects.committedWrites, 0, `${fixture.name}: no write commits`);
-        assert.equal(observed.effects.postCommit, 0, `${fixture.name}: no compatibility publication runs`);
-        assert.deepEqual(observed.svc.get(), before, `${fixture.name}: the mixed patch remains atomic`);
-        assert.deepEqual(observed.changes, [], `${fixture.name}: no config event is published`);
-        assert.deepEqual(observed.emitted, [], `${fixture.name}: no compatibility event is published`);
-        assert.deepEqual(observed.logs, [], `${fixture.name}: the fixed validation failure is not logged`);
-        const observable = JSON.stringify({ response, stored: observed.svc.get(), emitted: observed.emitted });
-        assert.equal(observable.includes(malformedCanary), false, `${fixture.name}: malformed input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password input is not reflected`);
-        assert.equal(observed.svc.get().password, "before-password", `${fixture.name}: password is unchanged`);
-    }
-});
-
-test("admin-update-config preserves TLS-enable winner order and rejects malformed winners atomically", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-tls-enabled-contract-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { writeAttempts: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: Array<Array<{ key: string }>> = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const discardedCanary = "ADMIN_TLS_ENABLED_DISCARDED_LOSER_CANARY";
-    const acceptedFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        expected: boolean;
-        expectedChanges: string[];
-        discardedCanary?: string;
-    }> = [
-        {
-            name: "later snake spelling wins",
-            input: { tlsEnabled: false, tls_enabled: true },
-            expected: true,
-            expectedChanges: ["tlsEnabled", "tls_enabled"]
-        },
-        {
-            name: "later canonical spelling wins",
-            input: { tls_enabled: true, tlsEnabled: false },
-            expected: false,
-            expectedChanges: ["tls_enabled"]
-        },
-        {
-            name: "an earlier malformed canonical loser keeps the established request behavior",
-            input: {
-                tlsEnabled: { marker: discardedCanary },
-                tls_enabled: true
-            },
-            expected: true,
-            expectedChanges: ["tlsEnabled", "tls_enabled"],
-            discardedCanary
-        }
-    ];
-
-    for (const fixture of acceptedFixtures) {
-        const observed = observedSetup({
-            tlsEnabled: false,
-            tls_enabled: false
-        });
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(observed.svc.get().tlsEnabled, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(observed.svc.get(), "tls_enabled"),
-            false,
-            `${fixture.name}: the compatibility alias is retired`
-        );
-        assert.deepEqual(
-            observed.effects,
-            {
-                writeAttempts: 1,
-                committedWrites: 1,
-                postCommit: 2
-            },
-            fixture.name
-        );
-        assert.deepEqual(
-            observed.changes.map(event => event.map(change => change.key).sort()),
-            [fixture.expectedChanges],
-            fixture.name
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.tlsEnabled, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "tls_enabled"), false, fixture.name);
-        assert.deepEqual(
-            configUpdateEvents(observed.emitted),
-            [{ event: "config-update", data: toLegacyConfigResponse(data) }],
-            fixture.name
-        );
-        assert.equal(
-            (observed.emitted[0]?.data as Record<string, unknown>).tls_enabled,
-            fixture.expected,
-            `${fixture.name}: the compatibility event projects canonical runtime authority`
-        );
-        if (fixture.discardedCanary) {
-            assert.equal(
-                JSON.stringify({
-                    response,
-                    stored: observed.svc.get(),
-                    emitted: observed.emitted,
-                    logs: observed.logs
-                }).includes(fixture.discardedCanary),
-                false,
-                `${fixture.name}: the discarded malformed value is not reflected`
+            assert.equal(response.status, 400, label);
+            assert.deepEqual(
+                response.error,
+                { message: "configuration patch validation failed", type: "validation", retryable: false },
+                label
             );
+            assert.equal(committedWrites, 0, `${label}: the rejected write never commits`);
+            assert.deepEqual(svc.get(), before, `${label}: the whole mixed patch stays uncommitted`);
+            assert.deepEqual(changes, [], `${label}: no config-changed event is published`);
+            assert.deepEqual(emitted, [], `${label}: no config event is published`);
+            assert.deepEqual(logs, [], `${label}: a reviewed validation failure is not logged`);
+            const observable = JSON.stringify({ response, changes, emitted, logs, stored: svc.get() });
+            assert.equal(observable.includes(privateCanary), false, `${label}: input is not reflected`);
+            assert.equal(observable.includes(passwordCanary), false, `${label}: the password is not reflected`);
         }
-    }
 
-    const malformedCanary = "ADMIN_TLS_ENABLED_MALFORMED_WINNER_CANARY";
-    const passwordCanary = "ADMIN_TLS_ENABLED_PASSWORD_CANARY";
-    for (const fixture of [
-        {
-            name: "later malformed canonical winner",
-            input: {
-                tls_enabled: true,
-                tlsEnabled: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later malformed snake winner",
-            input: {
-                tlsEnabled: true,
-                tls_enabled: malformedCanary,
-                password: passwordCanary
-            }
-        }
-    ]) {
-        const observed = observedSetup({
-            password: "before-password",
-            tlsEnabled: false,
-            tls_enabled: true
-        });
-        const before = structuredClone(observed.svc.get());
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(observed.effects.writeAttempts, 1, `${fixture.name}: the store validates once`);
-        assert.equal(observed.effects.committedWrites, 0, `${fixture.name}: no write commits`);
-        assert.equal(observed.effects.postCommit, 0, `${fixture.name}: no compatibility publication runs`);
-        assert.deepEqual(observed.svc.get(), before, `${fixture.name}: the mixed patch remains atomic`);
-        assert.deepEqual(observed.changes, [], `${fixture.name}: no config event is published`);
-        assert.deepEqual(observed.emitted, [], `${fixture.name}: no compatibility event is published`);
-        assert.deepEqual(observed.logs, [], `${fixture.name}: the fixed validation failure is not logged`);
-        assert.equal(observed.svc.get().password, "before-password", `${fixture.name}: password is unchanged`);
-        const observable = JSON.stringify({ response, stored: observed.svc.get(), emitted: observed.emitted });
-        assert.equal(observable.includes(malformedCanary), false, `${fixture.name}: malformed input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password input is not reflected`);
-    }
-});
-
-test("admin-update-config preserves TLS-port winner order and rejects malformed winners atomically", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-tls-port-contract-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { writeAttempts: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: Array<Array<{ key: string }>> = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const discardedCanary = "ADMIN_TLS_PORT_DISCARDED_LOSER_CANARY";
-    const acceptedFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        expected: number;
-        discardedCanary?: string;
-    }> = [
-        {
-            name: "later snake spelling wins",
-            input: { tlsPort: 5443, tls_port: 6443 },
-            expected: 6443
-        },
-        {
-            name: "later canonical spelling wins",
-            input: { tls_port: 6443, tlsPort: 5443 },
-            expected: 5443
-        },
-        {
-            name: "an earlier malformed canonical loser keeps the established request behavior",
-            input: {
-                tlsPort: { marker: discardedCanary },
-                tls_port: 7443
-            },
-            expected: 7443,
-            discardedCanary
-        }
-    ];
-
-    for (const fixture of acceptedFixtures) {
-        const observed = observedSetup({
-            tlsPort: 1235,
-            tls_port: 2235
-        });
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(observed.svc.get().tlsPort, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(observed.svc.get(), "tls_port"),
-            false,
-            `${fixture.name}: the compatibility alias is retired`
-        );
-        assert.deepEqual(
-            observed.effects,
-            {
-                writeAttempts: 1,
-                committedWrites: 1,
-                postCommit: 2
-            },
-            fixture.name
-        );
-        assert.deepEqual(
-            observed.changes.map(event => event.map(change => change.key)),
-            [["tlsPort", "tls_port"]],
-            fixture.name
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.tlsPort, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "tls_port"), false, fixture.name);
-        assert.deepEqual(
-            configUpdateEvents(observed.emitted),
-            [{ event: "config-update", data: toLegacyConfigResponse(data) }],
-            fixture.name
-        );
-        assert.equal(
-            (observed.emitted[0]?.data as Record<string, unknown>).tls_port,
-            fixture.expected,
-            `${fixture.name}: the compatibility event projects canonical runtime authority`
-        );
-        if (fixture.discardedCanary) {
-            assert.equal(
-                JSON.stringify({
-                    response,
-                    stored: observed.svc.get(),
-                    emitted: observed.emitted,
-                    logs: observed.logs
-                }).includes(fixture.discardedCanary),
-                false,
-                `${fixture.name}: the discarded malformed value is not reflected`
-            );
-        }
-    }
-
-    const malformedCanary = "ADMIN_TLS_PORT_MALFORMED_WINNER_CANARY";
-    const passwordCanary = "ADMIN_TLS_PORT_PASSWORD_CANARY";
-    for (const fixture of [
-        {
-            name: "later malformed canonical winner",
-            input: {
-                tls_port: 8443,
-                tlsPort: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later malformed snake winner",
-            input: {
-                tlsPort: 8443,
-                tls_port: malformedCanary,
-                password: passwordCanary
-            }
-        }
-    ]) {
-        const observed = observedSetup({
-            password: "before-password",
-            tlsPort: 1235,
-            tls_port: 2235
-        });
-        const before = structuredClone(observed.svc.get());
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(observed.effects.writeAttempts, 1, `${fixture.name}: the store validates once`);
-        assert.equal(observed.effects.committedWrites, 0, `${fixture.name}: no write commits`);
-        assert.equal(observed.effects.postCommit, 0, `${fixture.name}: no compatibility publication runs`);
-        assert.deepEqual(observed.svc.get(), before, `${fixture.name}: the mixed patch remains atomic`);
-        assert.deepEqual(observed.changes, [], `${fixture.name}: no config event is published`);
-        assert.deepEqual(observed.emitted, [], `${fixture.name}: no compatibility event is published`);
-        assert.deepEqual(observed.logs, [], `${fixture.name}: the fixed validation failure is not logged`);
-        assert.equal(observed.svc.get().password, "before-password", `${fixture.name}: password is unchanged`);
-        const observable = JSON.stringify({ response, stored: observed.svc.get(), emitted: observed.emitted });
-        assert.equal(observable.includes(malformedCanary), false, `${fixture.name}: malformed input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password input is not reflected`);
-    }
-});
-
-test("admin-update-config preserves TLS-mode winner order and rejects malformed winners atomically", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-tls-mode-contract-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { writeAttempts: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: Array<Array<{ key: string }>> = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const discardedCanary = "ADMIN_TLS_MODE_DISCARDED_LOSER_CANARY";
-    const acceptedFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        expected: "self-signed" | "letsencrypt" | "custom";
-        discardedCanary?: string;
-    }> = [
-        {
-            name: "later snake spelling wins",
-            input: { tlsMode: "custom", tls_mode: "letsencrypt" },
-            expected: "letsencrypt"
-        },
-        {
-            name: "later canonical spelling wins",
-            input: { tls_mode: "letsencrypt", tlsMode: "custom" },
-            expected: "custom"
-        },
-        {
-            name: "an earlier malformed canonical loser keeps the established request behavior",
-            input: {
-                tlsMode: { marker: discardedCanary },
-                tls_mode: "custom"
-            },
-            expected: "custom",
-            discardedCanary
-        }
-    ];
-
-    for (const fixture of acceptedFixtures) {
-        const observed = observedSetup({
-            tlsMode: "self-signed",
-            tls_mode: "custom"
-        });
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(observed.svc.get().tlsMode, fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(observed.svc.get(), "tls_mode"),
-            false,
-            `${fixture.name}: the compatibility alias is retired`
-        );
-        assert.deepEqual(
-            observed.effects,
-            {
-                writeAttempts: 1,
-                committedWrites: 1,
-                postCommit: 2
-            },
-            fixture.name
-        );
-        assert.deepEqual(
-            observed.changes.map(event => event.map(change => change.key)),
-            [["tlsMode", "tls_mode"]],
-            fixture.name
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.tlsMode, fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, "tls_mode"), false, fixture.name);
-        assert.deepEqual(
-            configUpdateEvents(observed.emitted),
-            [{ event: "config-update", data: toLegacyConfigResponse(data) }],
-            fixture.name
-        );
-        assert.equal(
-            (observed.emitted[0]?.data as Record<string, unknown>).tls_mode,
-            fixture.expected,
-            `${fixture.name}: the compatibility event projects canonical runtime authority`
-        );
-        if (fixture.discardedCanary) {
-            assert.equal(
-                JSON.stringify({
-                    response,
-                    stored: observed.svc.get(),
-                    emitted: observed.emitted,
-                    logs: observed.logs
-                }).includes(fixture.discardedCanary),
-                false,
-                `${fixture.name}: the discarded malformed value is not reflected`
-            );
-        }
-    }
-
-    const malformedCanary = "ADMIN_TLS_MODE_MALFORMED_WINNER_CANARY";
-    const passwordCanary = "ADMIN_TLS_MODE_PASSWORD_CANARY";
-    for (const fixture of [
-        {
-            name: "later malformed canonical winner",
-            input: {
-                tls_mode: "letsencrypt",
-                tlsMode: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later malformed snake winner",
-            input: {
-                tlsMode: "custom",
-                tls_mode: malformedCanary,
-                password: passwordCanary
-            }
-        }
-    ]) {
-        const observed = observedSetup({
-            password: "before-password",
-            tlsMode: "self-signed",
-            tls_mode: "custom"
-        });
-        const before = structuredClone(observed.svc.get());
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(observed.effects.writeAttempts, 1, `${fixture.name}: the store validates once`);
-        assert.equal(observed.effects.committedWrites, 0, `${fixture.name}: no write commits`);
-        assert.equal(observed.effects.postCommit, 0, `${fixture.name}: no compatibility publication runs`);
-        assert.deepEqual(observed.svc.get(), before, `${fixture.name}: the mixed patch remains atomic`);
-        assert.deepEqual(observed.changes, [], `${fixture.name}: no config event is published`);
-        assert.deepEqual(observed.emitted, [], `${fixture.name}: no compatibility event is published`);
-        assert.deepEqual(observed.logs, [], `${fixture.name}: the fixed validation failure is not logged`);
-        assert.equal(observed.svc.get().password, "before-password", `${fixture.name}: password is unchanged`);
-        const observable = JSON.stringify({ response, stored: observed.svc.get(), emitted: observed.emitted });
-        assert.equal(observable.includes(malformedCanary), false, `${fixture.name}: malformed input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password input is not reflected`);
-    }
-});
-
-test("admin-update-config preserves independent TLS certificate-path order and atomic rejection", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-tls-certificate-path-contract-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { writeAttempts: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.writeAttempts += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: Array<Array<{ key: string }>> = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const discardedCanary = "ADMIN_TLS_CERTIFICATE_PATH_DISCARDED_LOSER_CANARY";
-    const acceptedFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        canonicalKey: "tlsCertPath" | "tlsKeyPath";
-        aliasKey: "tls_cert_path" | "tls_key_path";
-        expected: string;
-        discardedCanary?: string;
-    }> = [
-        {
-            name: "certificate alias wins when it is later",
-            input: { tlsCertPath: "/canonical/cert.pem", tls_cert_path: "  ../alias/Cert File.pem  " },
-            canonicalKey: "tlsCertPath",
-            aliasKey: "tls_cert_path",
-            expected: "  ../alias/Cert File.pem  "
-        },
-        {
-            name: "certificate canonical spelling wins when it is later",
-            input: { tls_cert_path: "/alias/cert.pem", tlsCertPath: "./canonical/Cert File.pem\n" },
-            canonicalKey: "tlsCertPath",
-            aliasKey: "tls_cert_path",
-            expected: "./canonical/Cert File.pem\n"
-        },
-        {
-            name: "certificate malformed canonical loser keeps established request behavior",
-            input: {
-                tlsCertPath: { marker: discardedCanary },
-                tls_cert_path: "certificate-only.pem"
-            },
-            canonicalKey: "tlsCertPath",
-            aliasKey: "tls_cert_path",
-            expected: "certificate-only.pem",
-            discardedCanary
-        },
-        {
-            name: "key alias wins when it is later",
-            input: { tlsKeyPath: "/canonical/key.pem", tls_key_path: "  ../alias/Key File.pem  " },
-            canonicalKey: "tlsKeyPath",
-            aliasKey: "tls_key_path",
-            expected: "  ../alias/Key File.pem  "
-        },
-        {
-            name: "key canonical spelling wins when it is later",
-            input: { tls_key_path: "/alias/key.pem", tlsKeyPath: "" },
-            canonicalKey: "tlsKeyPath",
-            aliasKey: "tls_key_path",
-            expected: ""
-        },
-        {
-            name: "key malformed canonical loser keeps established request behavior",
-            input: {
-                tlsKeyPath: { marker: discardedCanary },
-                tls_key_path: "key-only.pem\n"
-            },
-            canonicalKey: "tlsKeyPath",
-            aliasKey: "tls_key_path",
-            expected: "key-only.pem\n",
-            discardedCanary
-        }
-    ];
-
-    for (const fixture of acceptedFixtures) {
-        const observed = observedSetup({
-            tlsCertPath: "/before/cert.pem",
-            tls_cert_path: "/before/legacy-cert.pem",
-            tlsKeyPath: "/before/key.pem",
-            tls_key_path: "/before/legacy-key.pem"
-        });
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 200, fixture.name);
-        assert.equal(observed.svc.get()[fixture.canonicalKey], fixture.expected, fixture.name);
-        assert.equal(
-            Object.hasOwn(observed.svc.get(), fixture.aliasKey),
-            false,
-            `${fixture.name}: the compatibility alias is retired`
-        );
-        const otherAlias = fixture.aliasKey === "tls_cert_path" ? "tls_key_path" : "tls_cert_path";
-        assert.equal(
-            observed.svc.get()[otherAlias],
-            otherAlias === "tls_cert_path" ? "/before/legacy-cert.pem" : "/before/legacy-key.pem",
-            `${fixture.name}: the independent path alias is untouched`
-        );
-        assert.deepEqual(
-            observed.effects,
-            {
-                writeAttempts: 1,
-                committedWrites: 1,
-                postCommit: 2
-            },
-            fixture.name
-        );
-        assert.deepEqual(
-            observed.changes.map(event => event.map(change => change.key).sort()),
-            [[fixture.canonicalKey, fixture.aliasKey].sort()],
-            fixture.name
-        );
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data[fixture.canonicalKey], fixture.expected, fixture.name);
-        assert.equal(Object.hasOwn(data, fixture.aliasKey), false, fixture.name);
-        assert.deepEqual(
-            configUpdateEvents(observed.emitted),
-            [{ event: "config-update", data: toLegacyConfigResponse(data) }],
-            fixture.name
-        );
-        assert.equal(
-            (observed.emitted[0]?.data as Record<string, unknown>)[fixture.aliasKey],
-            fixture.expected,
-            `${fixture.name}: compatibility projection preserves the exact canonical path`
-        );
-        if (fixture.discardedCanary) {
-            assert.equal(
-                JSON.stringify({
-                    response,
-                    stored: observed.svc.get(),
-                    emitted: observed.emitted,
-                    logs: observed.logs
-                }).includes(fixture.discardedCanary),
-                false,
-                `${fixture.name}: the discarded malformed value is not reflected`
-            );
-        }
-    }
-
-    const malformedCanary = "ADMIN_TLS_CERTIFICATE_PATH_MALFORMED_WINNER_CANARY";
-    const passwordCanary = "ADMIN_TLS_CERTIFICATE_PATH_PASSWORD_CANARY";
-    for (const fixture of [
-        {
-            name: "later malformed canonical certificate winner",
-            input: {
-                tls_cert_path: "/valid/cert.pem",
-                tlsCertPath: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later malformed certificate alias winner",
-            input: {
-                tlsCertPath: "/valid/cert.pem",
-                tls_cert_path: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later malformed canonical key winner",
-            input: {
-                tls_key_path: "/valid/key.pem",
-                tlsKeyPath: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "later malformed key alias winner",
-            input: {
-                tlsKeyPath: "/valid/key.pem",
-                tls_key_path: { marker: malformedCanary },
-                password: passwordCanary
-            }
-        }
-    ]) {
-        const observed = observedSetup({
-            password: "before-password",
-            tlsCertPath: "/before/cert.pem",
-            tls_cert_path: "/before/legacy-cert.pem",
-            tlsKeyPath: "/before/key.pem",
-            tls_key_path: "/before/legacy-key.pem"
-        });
-        const before = structuredClone(observed.svc.get());
-        const response = await executeOperation(
-            observed.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: observed.logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, fixture.name);
-        assert.deepEqual(
-            response.error,
-            {
-                message: "configuration patch validation failed",
-                type: "validation",
-                retryable: false
-            },
-            fixture.name
-        );
-        assert.equal(observed.effects.writeAttempts, 1, `${fixture.name}: the store validates once`);
-        assert.equal(observed.effects.committedWrites, 0, `${fixture.name}: no write commits`);
-        assert.equal(observed.effects.postCommit, 0, `${fixture.name}: no compatibility publication runs`);
-        assert.deepEqual(observed.svc.get(), before, `${fixture.name}: the mixed password patch remains atomic`);
-        assert.deepEqual(observed.changes, [], `${fixture.name}: no config event is published`);
-        assert.deepEqual(observed.emitted, [], `${fixture.name}: no compatibility event is published`);
-        assert.deepEqual(observed.logs, [], `${fixture.name}: the fixed validation failure is not logged`);
-        assert.equal(observed.svc.get().password, "before-password", `${fixture.name}: password is unchanged`);
-        const observable = JSON.stringify({ response, stored: observed.svc.get(), emitted: observed.emitted });
-        assert.equal(observable.includes(malformedCanary), false, `${fixture.name}: malformed input is not reflected`);
-        assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password input is not reflected`);
-    }
-});
-
-test("admin-update-config gives canonical proxy values precedence independent of request order", async () => {
-    const fixtures: Array<{ input: Record<string, unknown>; expected: string | null }> = [
-        { input: { proxyService: "Zrok" }, expected: "Zrok" },
-        { input: { proxy_service: null }, expected: null },
-        { input: { proxy_service: "" }, expected: "" },
-        {
-            input: { proxyService: "lan-url", proxy_service: "Zrok" },
-            expected: "lan-url"
-        },
-        {
-            input: { proxy_service: "Zrok", proxyService: "lan-url" },
-            expected: "lan-url"
-        },
-        {
-            input: { proxyService: null, proxy_service: "lan-url" },
-            expected: null
-        },
-        {
-            input: { proxy_service: "lan-url", proxyService: null },
-            expected: null
-        },
-        {
-            input: { proxyService: "", proxy_service: "lan-url" },
-            expected: ""
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const { svc, emitted, byName } = setup({
-            proxy_service: "stale-legacy-label"
-        });
-        const response = await executeOperation(
+        const { svc, emitted, byName } = setup();
+        const saved = await executeOperation(
             byName("admin-update-config"),
-            { input: fixture.input, credential: "pw", trusted: true },
+            { input: { [key]: valid }, credential: "pw", trusted: true },
             ctx,
             auth
         );
+        assert.equal(saved.status, 200, `${key}: the valid save succeeds`);
+        assert.deepEqual((svc.get() as unknown as Record<string, unknown>)[key], valid, `${key}: stored exactly`);
+        assert.deepEqual((saved.data as Record<string, unknown>)[key], valid, `${key}: returned exactly`);
+        assertConfigSnapshots(emitted, 1, `${key}: the save publishes one snapshot`);
+    }
+});
 
-        assert.equal(response.status, 200);
-        assert.equal(svc.get().proxyService, fixture.expected);
-        assert.equal(Object.hasOwn(svc.get(), "proxy_service"), false, "a successful write removes the legacy alias");
-        const data = response.data as Record<string, unknown>;
-        assert.equal(data.proxyService, fixture.expected);
-        assert.equal(Object.hasOwn(data, "proxy_service"), false);
-        assertConfigPublicationPairs(emitted, 1);
-        const legacyEvent = emitted[0]?.data as Record<string, unknown>;
-        assert.equal(legacyEvent.proxy_service, fixture.expected);
-        assert.equal(Object.hasOwn(legacyEvent, "proxyService"), false);
-        const observable = JSON.stringify({ response, emitted, stored: svc.get() });
-        assert.equal(observable.includes("stale-legacy-label"), false, "a valid write retires the old alias");
+test("admin-update-config allows Private API disablement but rejects re-enablement", async () => {
+    for (const key of ["enablePrivateApi", "enableFtPrivateApi"] as const) {
+        const { svc, emitted, byName } = setup({ [key]: false });
+        const disabled = await executeOperation(
+            byName("admin-update-config"),
+            { input: { [key]: false }, credential: "pw", trusted: true },
+            ctx,
+            auth
+        );
+        assert.equal(disabled.status, 200, `${key}: turning the retired switch off is allowed`);
+
+        for (const value of [true, "true", { enabled: true }]) {
+            const before = structuredClone(svc.get());
+            const rejected = await executeOperation(
+                byName("admin-update-config"),
+                { input: { [key]: value }, credential: "pw", trusted: true },
+                ctx,
+                auth
+            );
+            assert.equal(rejected.status, 400, `${key}:${JSON.stringify(value)}`);
+            assert.equal(rejected.error?.type, "validation", `${key}:${JSON.stringify(value)}`);
+            assert.deepEqual(svc.get(), before, `${key}:${JSON.stringify(value)}: nothing is saved`);
+        }
+        assert.equal(svc.get()[key], false);
+        assertConfigSnapshots(emitted, 1, `${key}: only the accepted write publishes a snapshot`);
+    }
+});
+
+test("admin-update-config repairs the auto-start methods older builds stored", async () => {
+    for (const [stored, repaired] of [
+        ["launch-agent", "login-item"],
+        ["none", "unset"]
+    ] as const) {
+        const { svc, byName } = setup({ autoStartMethod: stored === "none" ? "login-item" : "unset" });
+        const response = await executeOperation(
+            byName("admin-update-config"),
+            { input: { autoStartMethod: stored }, credential: "pw", trusted: true },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 200, stored);
+        assert.equal(svc.get().autoStartMethod, repaired, `${stored} keeps its historical safe coercion`);
+        assert.equal((response.data as Record<string, unknown>).autoStartMethod, repaired);
     }
 });
 
@@ -6032,44 +2532,16 @@ test("admin-update-config rejects malformed proxy values before mixed-field pers
     const passwordCanary = "ADMIN_PROXY_PASSWORD_CANARY";
     const fixtures: Array<{ name: string; input: Record<string, unknown> }> = [
         {
-            name: "canonical proxy",
+            name: "number",
             input: { proxyService: 42, password: passwordCanary }
         },
         {
-            name: "legacy proxy",
-            input: { proxy_service: { marker: privateCanary }, password: passwordCanary }
+            name: "array",
+            input: { proxyService: [privateCanary], password: passwordCanary }
         },
         {
-            name: "legacy-first valid alias cannot hide malformed canonical",
-            input: {
-                proxy_service: "Zrok",
-                proxyService: [privateCanary],
-                password: passwordCanary
-            }
-        },
-        {
-            name: "canonical-first malformed value cannot be hidden by a valid alias",
-            input: {
-                proxyService: [privateCanary],
-                proxy_service: "Zrok",
-                password: passwordCanary
-            }
-        },
-        {
-            name: "canonical-first valid value cannot hide a malformed alias",
-            input: {
-                proxyService: "Zrok",
-                proxy_service: { marker: privateCanary },
-                password: passwordCanary
-            }
-        },
-        {
-            name: "legacy-first malformed alias cannot be hidden by a valid canonical value",
-            input: {
-                proxy_service: { marker: privateCanary },
-                proxyService: "Zrok",
-                password: passwordCanary
-            }
+            name: "object",
+            input: { proxyService: { marker: privateCanary }, password: passwordCanary }
         }
     ];
 
@@ -6101,209 +2573,10 @@ test("admin-update-config rejects malformed proxy values before mixed-field pers
         );
         assert.deepEqual(svc.get(), before, `${fixture.name}: the whole mixed patch stays uncommitted`);
         assert.deepEqual(changes, [], `${fixture.name}: no config-changed event is published`);
-        assert.deepEqual(emitted, [], `${fixture.name}: no config-update event is published`);
+        assert.deepEqual(emitted, [], `${fixture.name}: no config event is published`);
         const observable = JSON.stringify({ response, changes, emitted, stored: svc.get() });
         assert.equal(observable.includes(privateCanary), false, `${fixture.name}: proxy input is not reflected`);
         assert.equal(observable.includes(passwordCanary), false, `${fixture.name}: password input is not reflected`);
-    }
-});
-
-test("admin-update-config canonicalizes safe server-address winners and rejects unsafe winners atomically", async () => {
-    function observedSetup(initial: unknown) {
-        const logs: string[] = [];
-        const logger = createConsoleLogger("admin-server-address-contract-test", {
-            level: "trace",
-            sink: (_level, line) => logs.push(line)
-        });
-        const store = new InMemoryConfigStore(initial);
-        const effects = { storageEntries: 0, committedWrites: 0, postCommit: 0 };
-        const originalSetConfig = store.setConfig.bind(store);
-        store.setConfig = async patch => {
-            effects.storageEntries += 1;
-            const committed = await originalSetConfig(patch);
-            effects.committedWrites += 1;
-            return committed;
-        };
-        const bus = new EventBus<ConfigEvents>();
-        const changes: Array<Array<{ key: string }>> = [];
-        bus.on("config-changed", event => changes.push(event));
-        const svc = new ConfigService(store, bus, logger);
-        const emitted: Array<{ event: string; data: unknown }> = [];
-        const operation = buildAdminOperations({
-            configService: svc,
-            version: "2.0.0",
-            startedAt: 0,
-            emit: (event, data) => {
-                effects.postCommit += 1;
-                emitted.push({ event, data });
-            }
-        }).find(candidate => candidate.name === "admin-update-config")!;
-        return { svc, effects, changes, emitted, logs, logger, operation };
-    }
-
-    const safeAliasWinner = "HTTP://192.168.50.12:4321";
-    const healthy = observedSetup({
-        serverAddress: "https://canonical-before.example.test",
-        server_address: "https://legacy-before.example.test"
-    });
-    const healthyResponse = await executeOperation(
-        healthy.operation,
-        {
-            input: {
-                serverAddress: "https://safe-canonical-loser.example.test",
-                server_address: safeAliasWinner
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger: healthy.logger },
-        auth
-    );
-
-    assert.equal(healthyResponse.status, 200, "a safe effective alias write succeeds");
-    assert.equal(
-        healthy.svc.get().serverAddress,
-        safeAliasWinner,
-        "the effective alias moves exactly to canonical storage"
-    );
-    assert.equal(Object.hasOwn(healthy.svc.get(), "server_address"), false, "the persisted alias is retired");
-    assert.equal(healthy.effects.storageEntries, 1, "the accepted patch enters storage exactly once");
-    assert.equal(healthy.effects.committedWrites, 1, "the accepted patch commits exactly once");
-    assert.deepEqual(
-        healthy.changes.map(event => event.map(change => change.key).sort()),
-        [["serverAddress", "server_address"]],
-        "one config event reports only the canonical change and alias deletion"
-    );
-    const healthyData = healthyResponse.data as Record<string, unknown>;
-    assert.equal(healthyData.serverAddress, safeAliasWinner, "the response stays canonical and exact");
-    assert.equal(Object.hasOwn(healthyData, "server_address"), false, "the response omits the retired alias");
-    assert.equal(healthy.effects.postCommit, 2, "both committed config views publish after commit");
-    assert.deepEqual(configUpdateEvents(healthy.emitted), [
-        { event: "config-update", data: toLegacyConfigResponse(healthyData) }
-    ]);
-    assert.equal(
-        (healthy.emitted[0]?.data as Record<string, unknown>).server_address,
-        safeAliasWinner,
-        "the compatibility event uses the fixed legacy spelling"
-    );
-    assert.equal(Object.hasOwn(healthy.emitted[0]?.data as object, "serverAddress"), false);
-
-    const malformedLoserCanary = "ADMIN_SERVER_ADDRESS_EARLIER_MALFORMED_LOSER_CANARY";
-    const malformedLoser = observedSetup({
-        serverAddress: "https://before.example.test",
-        server_address: "https://legacy-before.example.test"
-    });
-    const malformedLoserWinner = "http://10.20.30.40:8765";
-    const malformedLoserResponse = await executeOperation(
-        malformedLoser.operation,
-        {
-            input: {
-                serverAddress: { marker: malformedLoserCanary },
-                server_address: malformedLoserWinner
-            },
-            credential: "pw",
-            trusted: true
-        },
-        { logger: malformedLoser.logger },
-        auth
-    );
-
-    assert.equal(
-        malformedLoserResponse.status,
-        200,
-        "the generic request boundary keeps its established earlier-malformed-loser behavior"
-    );
-    assert.equal(malformedLoser.svc.get().serverAddress, malformedLoserWinner, "the later safe alias wins exactly");
-    assert.equal(Object.hasOwn(malformedLoser.svc.get(), "server_address"), false, "the alias is retired");
-    assert.equal(malformedLoser.effects.storageEntries, 1, "the effective safe value reaches storage once");
-    assert.equal(malformedLoser.effects.committedWrites, 1, "the effective safe value commits once");
-    assert.deepEqual(
-        malformedLoser.changes.map(event => event.map(change => change.key).sort()),
-        [["serverAddress", "server_address"]],
-        "the accepted compatibility write emits one exact config event"
-    );
-    assertConfigPublicationPairs(malformedLoser.emitted, 1, "the accepted write publishes both config views");
-    const malformedLoserObservable = JSON.stringify({
-        response: malformedLoserResponse,
-        stored: malformedLoser.svc.get(),
-        emitted: malformedLoser.emitted,
-        logs: malformedLoser.logs
-    });
-    assert.equal(
-        malformedLoserObservable.includes(malformedLoserCanary),
-        false,
-        "the discarded malformed loser is not reflected"
-    );
-
-    const unsafeWinnerCanary = "ADMIN_SERVER_ADDRESS_UNSAFE_WINNER_CANARY";
-    const typeWinnerCanary = "ADMIN_SERVER_ADDRESS_TYPE_WINNER_CANARY";
-    const rejectionFixtures: Array<{
-        name: string;
-        input: Record<string, unknown>;
-        canaries: string[];
-    }> = [
-        {
-            name: "later unsafe alias winner",
-            input: {
-                serverAddress: "https://safe-loser.example.test",
-                server_address: `http://${unsafeWinnerCanary}.example.test:1234`,
-                password: "ADMIN_SERVER_ADDRESS_UNSAFE_PASSWORD_CANARY"
-            },
-            canaries: [unsafeWinnerCanary, "ADMIN_SERVER_ADDRESS_UNSAFE_PASSWORD_CANARY"]
-        },
-        {
-            name: "later non-string canonical winner",
-            input: {
-                server_address: "https://safe-loser.example.test",
-                serverAddress: { marker: typeWinnerCanary },
-                password: "ADMIN_SERVER_ADDRESS_TYPE_PASSWORD_CANARY"
-            },
-            canaries: [typeWinnerCanary, "ADMIN_SERVER_ADDRESS_TYPE_PASSWORD_CANARY"]
-        }
-    ];
-
-    for (const fixture of rejectionFixtures) {
-        const rejected = observedSetup({
-            password: "before-password",
-            serverAddress: "https://before.example.test",
-            server_address: "http://historical-public.example.test:1234"
-        });
-        const before = structuredClone(rejected.svc.get());
-        const response = await executeOperation(
-            rejected.operation,
-            { input: fixture.input, credential: "pw", trusted: true },
-            { logger: rejected.logger },
-            auth
-        );
-
-        assert.equal(response.status, 400, `${fixture.name}: fixed validation status`);
-        assert.deepEqual(response.error, {
-            message: "configuration patch validation failed",
-            type: "validation",
-            retryable: false
-        });
-        assert.equal(
-            rejected.effects.storageEntries,
-            0,
-            `${fixture.name}: validation precedes the Vault/storage boundary`
-        );
-        assert.equal(rejected.effects.committedWrites, 0, `${fixture.name}: nothing commits`);
-        assert.deepEqual(rejected.svc.get(), before, `${fixture.name}: the mixed patch stays atomic`);
-        assert.deepEqual(rejected.changes, [], `${fixture.name}: no config event`);
-        assert.deepEqual(rejected.emitted, [], `${fixture.name}: no legacy event`);
-        assert.equal(rejected.effects.postCommit, 0, `${fixture.name}: no post-commit publication`);
-        assert.deepEqual(rejected.logs, [], `${fixture.name}: the fixed validation rejection is not logged`);
-        assert.equal(rejected.svc.get().password, "before-password", `${fixture.name}: the password is unchanged`);
-        const observable = JSON.stringify({
-            response,
-            stored: rejected.svc.get(),
-            changes: rejected.changes,
-            emitted: rejected.emitted,
-            logs: rejected.logs
-        });
-        for (const canary of fixture.canaries) {
-            assert.equal(observable.includes(canary), false, `${fixture.name}: private input is not reflected`);
-        }
     }
 });
 
@@ -6331,8 +2604,8 @@ test("admin-update-config rejects unsafe server addresses without persistence, e
             input: { serverAddress: "http://[::ffff:8.8.8.8]:1234" }
         },
         {
-            name: "leading-whitespace legacy public HTTP",
-            input: { server_address: "  http://public.example.test:1234" }
+            name: "leading-whitespace public HTTP",
+            input: { serverAddress: "  http://public.example.test:1234" }
         },
         {
             name: "malformed URL",
@@ -6344,7 +2617,7 @@ test("admin-update-config rejects unsafe server addresses without persistence, e
         },
         {
             name: "non-HTTP scheme",
-            input: { server_address: "ftp://public.example.test/config" }
+            input: { serverAddress: "ftp://public.example.test/config" }
         },
         {
             name: "public HTTPS userinfo",
@@ -6352,7 +2625,7 @@ test("admin-update-config rejects unsafe server addresses without persistence, e
         },
         {
             name: "private HTTP userinfo",
-            input: { server_address: `http://admin:${credentialCanary}@192.168.1.5:1234` }
+            input: { serverAddress: `http://admin:${credentialCanary}@192.168.1.5:1234` }
         },
         {
             name: "empty userinfo marker",
@@ -6424,8 +2697,8 @@ test("admin-update-config accepts public HTTPS and private or loopback HTTP serv
             expected: "http://localhost:1234"
         },
         {
-            name: "private HTTP through legacy spelling",
-            input: { server_address: "HTTP://192.168.1.5:1234" },
+            name: "private HTTP with an upper-case scheme",
+            input: { serverAddress: "HTTP://192.168.1.5:1234" },
             expected: "HTTP://192.168.1.5:1234"
         },
         {
@@ -6464,35 +2737,3 @@ test("admin-update-config accepts public HTTPS and private or loopback HTTP serv
     }
 });
 
-test("ConfigService validates both server-address aliases and permits an undefined legacy tombstone", async () => {
-    const unsafeCanary = "CONFIG_SERVICE_SERVER_ADDRESS_CANARY";
-    const mixedPatches = [
-        {
-            serverAddress: "https://safe.example.test",
-            server_address: `https://admin:${unsafeCanary}@public.example.test`
-        },
-        {
-            serverAddress: `http://${unsafeCanary}.public.example.test`,
-            server_address: "http://192.168.1.5:1234"
-        }
-    ];
-
-    for (const patch of mixedPatches) {
-        const { svc, bus } = setup({ serverAddress: "https://before.example.test" });
-        const before = structuredClone(svc.get());
-        const changes: unknown[] = [];
-        bus.on("config-changed", event => changes.push(event));
-
-        await assert.rejects(() => svc.update(patch as unknown as Parameters<ConfigService["update"]>[0]), ZodError);
-
-        assert.deepEqual(svc.get(), before, "neither conflicting alias may be persisted");
-        assert.deepEqual(changes, [], "a rejected mixed-alias patch must not emit");
-    }
-
-    const { svc, bus } = setup({ serverAddress: "https://before.example.test" });
-    const changes: unknown[] = [];
-    bus.on("config-changed", event => changes.push(event));
-    const after = await svc.update({ server_address: undefined } as unknown as Parameters<ConfigService["update"]>[0]);
-    assert.equal(after.serverAddress, "https://before.example.test");
-    assert.deepEqual(changes, [], "an undefined retired alias is an inert tombstone");
-});

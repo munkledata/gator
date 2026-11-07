@@ -395,35 +395,18 @@ describe("updateConfig", () => {
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
-    it("ignores old stored aliases in an otherwise valid update confirmation", async () => {
+    it("rejects a snake_case spelling in an update confirmation like any unknown field", async () => {
         requestMock.mockResolvedValue({
             ...SANITIZED_CONFIG_FIXTURE,
-            autoStartMethod: "unset",
             tunnelProvider: "lan",
-            proxyService: "Zrok",
-            // ROUND7-STEP-C: old stored aliases with historical values; the dashboard ignores them.
-            auto_start_method: "launch-agent",
-            tunnel_provider: "cloudflare",
-            proxy_service: null
+            tunnel_provider: "cloudflare"
         });
 
-        const result = await Ipc.updateConfig({ autoCaffeinate: true });
-
-        expect(result).toMatchObject({
-            autoStartMethod: "unset",
-            tunnelProvider: "lan",
-            proxyService: "Zrok"
-        });
-        // The fixture also carries the computed tutorial_is_done the daemon sends on every read.
-        for (const alias of ["auto_start_method", "tunnel_provider", "proxy_service", "tutorial_is_done"]) {
-            expect(result).not.toHaveProperty(alias);
-        }
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ autoCaffeinate: true });
-        expect(requestMock).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/config",
-            { autoCaffeinate: true }
+        await expect(Ipc.updateConfig({ autoCaffeinate: true })).rejects.toThrow(
+            "The server returned an invalid response for admin-update-config"
         );
+
+        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ autoCaffeinate: true });
         expect(invokeMock).not.toHaveBeenCalled();
     });
 

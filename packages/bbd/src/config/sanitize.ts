@@ -79,7 +79,6 @@ type ResponseField = keyof typeof SanitizedConfigResultSchema.shape;
 const COMPUTED_RESPONSE_FIELDS = [
     "passwordConfigured",
     "tutorialIsDone",
-    "tutorial_is_done",
     "notifications"
 ] as const satisfies readonly ResponseField[];
 type CopiedResponseField = Exclude<ResponseField, (typeof COMPUTED_RESPONSE_FIELDS)[number]>;
@@ -87,13 +86,11 @@ type CopiedResponseField = Exclude<ResponseField, (typeof COMPUTED_RESPONSE_FIEL
 /**
  * Fields that sanitizeConfig copies from the stored config: every field of the shared config
  * response contract (SanitizedConfigResultSchema in @bluebubbles/admin-contract) except the
- * computed ones above, in the contract's order. That order puts the canonical camelCase names
- * first, then the reviewed snake_case aliases, which are sent so an old config.db still drives the
- * current dashboard. Adding a top-level field to the contract therefore publishes its stored value,
- * so the contract is the one list of top-level fields to review. `satisfies` makes bbd's typecheck
- * (`tsc --noEmit`, run by CI and `npm run check`) fail if the contract gains a copied field that
- * Config does not have. bbd's build (esbuild) does not check types, so the build alone would not
- * catch it.
+ * computed ones above, in the contract's order. Adding a top-level field to the contract therefore
+ * publishes its stored value, so the contract is the one list of top-level fields to review.
+ * `satisfies` makes bbd's typecheck (`tsc --noEmit`, run by CI and `npm run check`) fail if the
+ * contract gains a copied field that Config does not have. bbd's build (esbuild) does not check
+ * types, so the build alone would not catch it.
  *
  * Deliberately absent from the contract: every credential, plus transient `permissions` /
  * `privateApiRequirements` data (those come from dedicated live-status operations, not config).
@@ -131,7 +128,7 @@ function pickOwn(source: unknown, keys: readonly string[]): Record<string, unkno
             // Accessors are never part of the public data contract. Reading the descriptor lets
             // us reject one without invoking its getter.
             if (!Object.hasOwn(descriptor, "value")) return null;
-            // `undefined` is the in-memory tombstone used while retiring a legacy alias. JSON
+            // `undefined` is the in-memory tombstone that clears an optional setting. JSON
             // persistence drops it; omit it here as well so an immediate response behaves exactly
             // like a response after restart.
             if (descriptor.value !== undefined) picked[key] = descriptor.value;
@@ -155,17 +152,8 @@ export function sanitizeConfig(config: Config): Record<string, unknown> {
     out.passwordConfigured = config.password.length > 0;
     const canonicalSmbUrl = normalizeCredentialFreeSmbUrl(out.messageBackupSmbUrl);
     if (canonicalSmbUrl === null || canonicalSmbUrl === "") out.messageBackupSmbUrl = "";
-
-    if (Object.prototype.hasOwnProperty.call(out, "message_backup_smb_url")) {
-        const legacySmbUrl = normalizeCredentialFreeSmbUrl(out.message_backup_smb_url);
-        if (legacySmbUrl === null) delete out.message_backup_smb_url;
-        else if (legacySmbUrl === "") out.message_backup_smb_url = "";
-    }
-    // Old clients still consume both spellings, but neither persisted alias is authoritative. Emit
-    // one consistent compatibility value derived only from the typed current setup state.
-    const tutorialIsDone = out.setupState === "complete";
-    out.tutorialIsDone = tutorialIsDone;
-    out.tutorial_is_done = tutorialIsDone;
+    // The older spelling of the setup decision, derived only from the typed current setup state.
+    out.tutorialIsDone = out.setupState === "complete";
     const notificationSource = pickOwn(config, CONFIG_NOTIFICATION_CONTAINER_KEYS)?.notifications;
     const notifications = pickOwn(notificationSource, PUBLIC_NOTIFICATION_KEYS);
     const nested = pickOwn(notificationSource, NOTIFICATION_CONTAINER_KEYS);

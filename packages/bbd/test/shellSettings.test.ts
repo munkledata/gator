@@ -24,42 +24,6 @@ test("readShellSettings only treats a strict boolean true as on (not truthy junk
     assert.equal(s.startMinimized, false);
 });
 
-test("readShellSettings preserves canonical-only Hide Dock behavior for boot and live reads", () => {
-    assert.equal(
-        readUntypedShellSettings({ hide_dock_icon: true }).hideDockIcon,
-        false,
-        "an alias-only persisted value remains dashboard data, not a shell fallback"
-    );
-    assert.equal(
-        readUntypedShellSettings({ hideDockIcon: true, hide_dock_icon: false }).hideDockIcon,
-        true,
-        "canonical true hides the Dock even when the dashboard projects the opposing alias"
-    );
-    assert.equal(
-        readUntypedShellSettings({ hideDockIcon: false, hide_dock_icon: true }).hideDockIcon,
-        false,
-        "canonical false shows the Dock even when the dashboard projects the opposing alias"
-    );
-});
-
-test("readShellSettings preserves the canonical-only start-minimized boot behavior", () => {
-    assert.equal(
-        readUntypedShellSettings({ start_minimized: true }).startMinimized,
-        false,
-        "a persisted legacy alias remains dashboard compatibility data, not a shell fallback"
-    );
-    assert.equal(
-        readUntypedShellSettings({ startMinimized: true, start_minimized: false }).startMinimized,
-        true,
-        "the shell keeps reading canonical even when the dashboard projects an opposing alias"
-    );
-    assert.equal(
-        readUntypedShellSettings({ startMinimized: false, start_minimized: true }).startMinimized,
-        false,
-        "the canonical false remains authoritative for the shell"
-    );
-});
-
 test("readShellSettings no longer reports the removed Auto Lock setting", () => {
     // The shell ignores Auto Lock (macOS no longer ships the lock tool it used), so the daemon
     // stops sending it, whichever spelling an old config still holds.

@@ -50,42 +50,17 @@ test("update broadcasts only the changed keys on the bus", async () => {
 
     const svc = new ConfigService(new InMemoryConfigStore({
         cloudflareDdnsZone: "canonical-before.example.test",
-        cloudflare_ddns_zone: "legacy-before.example.test",
-        rcs_discovery_minutes: Number.MAX_VALUE,
-        // The canonical gate starts off (its default has been on since Nov 2026); the enabled alias
-        // row beside it must not turn it on, and the later save of `true` is then a real change.
-        rcsReconcileEnabled: false,
-        rcs_reconcile_enabled: true,
-        auto_start: true,
-        auto_start_method: "launch-agent",
-        encrypt_coms: true
+        // The reconcile gate starts off (its default has been on since Nov 2026), so the later save
+        // of `true` is a real change.
+        rcsReconcileEnabled: false
     }), bus, silent);
-    assert.equal(svc.get().rcsDiscoveryMinutes, 5, "an alias-only cadence leaves the canonical runtime default intact");
-    assert.equal(svc.get().rcs_discovery_minutes, Number.MAX_VALUE, "the unbounded alias remains exact");
-    assert.equal(svc.get().rcsReconcileEnabled, false, "an enabled alias row cannot turn the canonical gate on");
-    assert.equal(svc.get().rcs_reconcile_enabled, true, "the independent compatibility flag remains exact");
-    assert.equal(svc.get().autoStart, false, "an alias-only auto-start toggle leaves the canonical default off");
-    assert.equal(svc.get().autoStartMethod, "unset", "the current auto-start method remains authoritative");
-    assert.equal(svc.get().auto_start, true, "the independent auto-start compatibility flag remains exact");
-    assert.equal(svc.get().auto_start_method, "launch-agent", "the shipped method alias remains exact");
-    assert.equal(svc.get().encryptComs, false, "an alias-only encryption flag leaves the runtime default off");
-    assert.equal(svc.get().encrypt_coms, true, "the independent encryption compatibility flag remains exact");
     await svc.update({ socketPort: 5555 });
     assert.deepEqual(seen, [[{ key: "socketPort" }]], "the existing single-key event stays unchanged");
 
     const before = structuredClone(svc.get());
-    const committed = await svc.update({
-        cloudflareDdnsZone: "  Current.Example.TEST.  ",
-        cloudflare_ddns_zone: undefined
-    });
+    const committed = await svc.update({ cloudflareDdnsZone: "  Current.Example.TEST.  " });
 
-    assert.equal(committed.cloudflareDdnsZone, "  Current.Example.TEST.  ", "the canonical value stays exact");
-    assert.equal(Object.hasOwn(committed, "cloudflare_ddns_zone"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        seen.map(changes => changes.map(change => change.key).sort()),
-        [["socketPort"], ["cloudflareDdnsZone", "cloudflare_ddns_zone"]],
-        "only the canonical mutation and durable alias deletion are announced"
-    );
+    assert.equal(committed.cloudflareDdnsZone, "  Current.Example.TEST.  ", "the value stays exact");
     assert.equal(committed.socketPort, 5555, "the earlier unrelated setting stays committed");
     assert.equal(committed.cloudflareDdnsRecord, before.cloudflareDdnsRecord, "the DNS record is untouched");
     assert.equal(committed.cloudflareDdnsApiToken, before.cloudflareDdnsApiToken, "the API token is untouched");
@@ -95,474 +70,97 @@ test("update broadcasts only the changed keys on the bus", async () => {
         "the timer interval is untouched"
     );
 
-    const cadenceCommitted = await svc.update({
-        rcsDiscoveryMinutes: Number.MAX_VALUE,
-        rcs_discovery_minutes: undefined
-    });
-    assert.equal(cadenceCommitted.rcsDiscoveryMinutes, Number.MAX_VALUE, "the canonical cadence commits exactly");
-    assert.equal(
-        Object.hasOwn(cadenceCommitted, "rcs_discovery_minutes"),
-        false,
-        "the discovery alias tombstone becomes absence"
-    );
-    assert.deepEqual(
-        seen.map(changes => changes.map(change => change.key).sort()),
-        [
-            ["socketPort"],
-            ["cloudflareDdnsZone", "cloudflare_ddns_zone"],
-            ["rcsDiscoveryMinutes", "rcs_discovery_minutes"]
-        ],
-        "the cadence save announces only its canonical mutation and durable alias deletion"
-    );
-
-    const reconcileCommitted = await svc.update({
-        rcsReconcileEnabled: true,
-        rcs_reconcile_enabled: undefined
-    });
-    assert.equal(reconcileCommitted.rcsReconcileEnabled, true, "the canonical reconcile flag commits exactly");
-    assert.equal(
-        Object.hasOwn(reconcileCommitted, "rcs_reconcile_enabled"),
-        false,
-        "the reconcile alias tombstone becomes absence"
-    );
-    assert.deepEqual(
-        seen.map(changes => changes.map(change => change.key).sort()),
-        [
-            ["socketPort"],
-            ["cloudflareDdnsZone", "cloudflare_ddns_zone"],
-            ["rcsDiscoveryMinutes", "rcs_discovery_minutes"],
-            ["rcsReconcileEnabled", "rcs_reconcile_enabled"]
-        ],
-        "the reconcile save announces only its canonical mutation and durable alias deletion"
-    );
-
-    const encryptCommitted = await svc.update({
-        encryptComs: true,
-        encrypt_coms: undefined
-    });
-    assert.equal(encryptCommitted.encryptComs, true, "the canonical encryption flag commits exactly");
-    assert.equal(
-        Object.hasOwn(encryptCommitted, "encrypt_coms"),
-        false,
-        "the encryption alias tombstone becomes absence"
-    );
-    assert.deepEqual(
-        seen.map(changes => changes.map(change => change.key).sort()),
-        [
-            ["socketPort"],
-            ["cloudflareDdnsZone", "cloudflare_ddns_zone"],
-            ["rcsDiscoveryMinutes", "rcs_discovery_minutes"],
-            ["rcsReconcileEnabled", "rcs_reconcile_enabled"],
-            ["encryptComs", "encrypt_coms"]
-        ],
-        "the encryption save announces only its canonical mutation and durable alias deletion"
-    );
-
-    const autoStartCommitted = await svc.update({
-        autoStart: true,
-        auto_start: undefined
-    });
-    assert.equal(autoStartCommitted.autoStart, true, "the canonical legacy toggle commits exactly");
+    await svc.update({ rcsDiscoveryMinutes: Number.MAX_VALUE });
+    await svc.update({ rcsReconcileEnabled: true });
+    await svc.update({ encryptComs: true });
+    const autoStartCommitted = await svc.update({ autoStart: true });
     assert.equal(autoStartCommitted.autoStartMethod, "unset", "the existing host method remains authoritative");
-    assert.equal(Object.hasOwn(autoStartCommitted, "auto_start"), false, "the alias tombstone becomes absence");
-    assert.equal(
-        autoStartCommitted.auto_start_method,
-        "launch-agent",
-        "the independent method alias is not consumed by a toggle save"
-    );
+    const methodCommitted = await svc.update({ autoStartMethod: "login-item" });
+
+    assert.equal(methodCommitted.rcsDiscoveryMinutes, Number.MAX_VALUE, "the cadence commits exactly");
+    assert.equal(methodCommitted.rcsReconcileEnabled, true);
+    assert.equal(methodCommitted.encryptComs, true);
+    assert.equal(methodCommitted.autoStart, true);
+    assert.equal(methodCommitted.autoStartMethod, "login-item");
     assert.deepEqual(
-        seen.map(changes => changes.map(change => change.key).sort()),
+        seen.map(changes => changes.map(change => change.key)),
         [
             ["socketPort"],
-            ["cloudflareDdnsZone", "cloudflare_ddns_zone"],
-            ["rcsDiscoveryMinutes", "rcs_discovery_minutes"],
-            ["rcsReconcileEnabled", "rcs_reconcile_enabled"],
-            ["encryptComs", "encrypt_coms"],
-            ["autoStart", "auto_start"]
+            ["cloudflareDdnsZone"],
+            ["rcsDiscoveryMinutes"],
+            ["rcsReconcileEnabled"],
+            ["encryptComs"],
+            ["autoStart"],
+            ["autoStartMethod"]
         ],
-        "the legacy toggle save announces only its canonical mutation and durable alias deletion"
-    );
-
-    const autoStartMethodCommitted = await svc.update({
-        autoStartMethod: "login-item",
-        auto_start_method: undefined
-    });
-    assert.equal(autoStartMethodCommitted.autoStartMethod, "login-item", "the canonical host method commits exactly");
-    assert.equal(
-        Object.hasOwn(autoStartMethodCommitted, "auto_start_method"),
-        false,
-        "the method alias tombstone becomes absence"
-    );
-    assert.deepEqual(
-        seen.map(changes => changes.map(change => change.key).sort()),
-        [
-            ["socketPort"],
-            ["cloudflareDdnsZone", "cloudflare_ddns_zone"],
-            ["rcsDiscoveryMinutes", "rcs_discovery_minutes"],
-            ["rcsReconcileEnabled", "rcs_reconcile_enabled"],
-            ["encryptComs", "encrypt_coms"],
-            ["autoStart", "auto_start"],
-            ["autoStartMethod", "auto_start_method"]
-        ],
-        "the method save announces only its canonical mutation and durable alias deletion"
+        "each save announces only its own setting"
     );
 });
 
-test("direct auto-start method alias updates remain projection-only and reject unshipped values", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const store = new InMemoryConfigStore({
-        autoStartMethod: "login-item",
-        auto_start_method: "launch-agent"
-    });
-    const svc = new ConfigService(store, bus, silent);
+test("direct updates accept each setting's valid values and reject malformed ones atomically", async () => {
+    const cases: ReadonlyArray<readonly [keyof Config, unknown, readonly unknown[]]> = [
+        ["enablePrivateApi", true, ["true", 1, null, { enabled: true }]],
+        ["enableFtPrivateApi", true, ["true", 1, null, { enabled: true }]],
+        ["tlsEnabled", true, ["true", 1, null, { enabled: true }]],
+        ["tlsPort", 10443, [0, 65536, 9443.5, "9443", null, { port: 9443 }]],
+        ["tlsMode", "letsencrypt", ["unsupported", "", true, 1, null, { mode: "custom" }]],
+        ["tlsCertPath", "  ./current/Certificate File.pem  ", [false, 1, null, { path: "/cert.pem" }]],
+        ["tlsKeyPath", "./current/Private Key.pem\n", [true, 2, null, ["/key.pem"]]],
+        ["tlsDomain", "  Canonical.Example.TEST\n", [{ domain: "malformed.example.test" }, 1, null]],
+        ["tunnelProvider", "zrok", ["ngrok", "", true, 1, null, { provider: "zrok" }]],
+        ["rcsEnabled", true, ["true", 1, null]],
+        ["rcsPingMinutes", 30, [0, 240, 1.5, "30", null]]
+    ];
+    for (const [key, valid, malformed] of cases) {
+        const bus = new EventBus<ConfigEvents>();
+        const events: Array<Array<{ key: string }>> = [];
+        bus.on("config-changed", changes => events.push(changes));
+        const svc = new ConfigService(new InMemoryConfigStore(), bus, silent);
 
-    const projected = await svc.update({ auto_start_method: "none" });
-    assert.equal(projected.autoStartMethod, "login-item", "direct alias cannot change canonical host authority");
-    assert.equal(projected.auto_start_method, "none", "the shipped alias commits byte-exactly");
-    assert.deepEqual(events, [[{ key: "auto_start_method" }]], "only the projection leaf is announced");
+        const before = structuredClone(svc.get());
+        for (const value of malformed) {
+            await assert.rejects(
+                () => svc.update({ [key]: value } as never),
+                error => error instanceof z.ZodError
+            );
+            assert.deepEqual(svc.get(), before, `${key}:${String(value)}: rejection is atomic`);
+        }
+        assert.deepEqual(events, [], `${key}: rejections publish no event`);
 
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of ["launchd", true, null, { method: "login-item" }]) {
-        await assert.rejects(
-            () => svc.update({ auto_start_method: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 1, `${String(value)}: rejection publishes no event`);
+        const committed = await svc.update({ [key]: valid } as never);
+        assert.deepEqual(committed[key], valid, `${key}: the valid value commits exactly`);
+        assert.deepEqual(events, [[{ key }]], `${key}: only the changed setting is announced`);
     }
 
-    const retired = await svc.update({ autoStartMethod: "unset", auto_start_method: undefined });
-    assert.equal(retired.autoStartMethod, "unset");
-    assert.equal(Object.hasOwn(retired, "auto_start_method"), false);
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["auto_start_method"], ["autoStartMethod", "auto_start_method"]],
-        "canonical save and alias deletion share one event"
+    const overflow = new ConfigService(new InMemoryConfigStore(), new EventBus<ConfigEvents>(), silent);
+    const beforeOverflow = structuredClone(overflow.get());
+    await assert.rejects(
+        () => overflow.update({ rcsPingMinutes: 240, autoCaffeinate: true }),
+        error => error instanceof z.ZodError
     );
+    assert.deepEqual(overflow.get(), beforeOverflow, "a mixed write with one malformed value is atomic");
 });
 
-test("direct FaceTime Private API alias updates stay projection-only and reject invalid values atomically", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        enableFtPrivateApi: false,
-        enable_ft_private_api: false
-    }), bus, silent);
-
-    const projected = await svc.update({ enable_ft_private_api: true });
-    assert.equal(projected.enableFtPrivateApi, false, "a direct alias cannot enable the runtime helper");
-    assert.equal(projected.enable_ft_private_api, true, "the healthy compatibility value remains visible");
-    assert.deepEqual(events, [[{ key: "enable_ft_private_api" }]], "only the projection leaf is announced");
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of ["true", 1, null, { enabled: true }]) {
-        await assert.rejects(
-            () => svc.update({ enable_ft_private_api: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 1, `${String(value)}: rejection publishes no event`);
-    }
-
-    const retired = await svc.update({
-        enableFtPrivateApi: true,
-        enable_ft_private_api: undefined
-    });
-    assert.equal(retired.enableFtPrivateApi, true, "the canonical runtime gate commits exactly");
-    assert.equal(Object.hasOwn(retired, "enable_ft_private_api"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["enable_ft_private_api"], ["enableFtPrivateApi", "enable_ft_private_api"]],
-        "the canonical enable and alias retirement share one event"
-    );
-});
-
-test("direct Messages Private API alias updates stay projection-only and reject invalid values atomically", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        enablePrivateApi: false,
-        enable_private_api: false
-    }), bus, silent);
-
-    const projected = await svc.update({ enable_private_api: true });
-    assert.equal(projected.enablePrivateApi, false, "a direct alias cannot enable the runtime helper");
-    assert.equal(projected.enable_private_api, true, "the healthy compatibility value remains visible");
-    assert.deepEqual(events, [[{ key: "enable_private_api" }]], "only the projection leaf is announced");
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of ["true", 1, null, { enabled: true }]) {
-        await assert.rejects(
-            () => svc.update({ enable_private_api: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 1, `${String(value)}: rejection publishes no event`);
-    }
-
-    const retired = await svc.update({
-        enablePrivateApi: true,
-        enable_private_api: undefined
-    });
-    assert.equal(retired.enablePrivateApi, true, "the canonical runtime gate commits exactly");
-    assert.equal(Object.hasOwn(retired, "enable_private_api"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["enable_private_api"], ["enablePrivateApi", "enable_private_api"]],
-        "the canonical enable and alias retirement share one event"
-    );
-});
-
-test("direct TLS-enable alias updates stay projection-only and reject invalid values atomically", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        tlsEnabled: false,
-        tls_enabled: false
-    }), bus, silent);
-
-    const projected = await svc.update({ tls_enabled: true });
-    assert.equal(projected.tlsEnabled, false, "a direct alias cannot enable the HTTPS listener");
-    assert.equal(projected.tls_enabled, true, "the healthy compatibility value remains visible");
-    assert.deepEqual(events, [[{ key: "tls_enabled" }]], "only the projection leaf is announced");
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of ["true", 1, null, { enabled: true }]) {
-        await assert.rejects(
-            () => svc.update({ tls_enabled: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 1, `${String(value)}: rejection publishes no event`);
-    }
-
-    const retired = await svc.update({
-        tlsEnabled: true,
-        tls_enabled: undefined
-    });
-    assert.equal(retired.tlsEnabled, true, "the canonical listener gate commits exactly");
-    assert.equal(Object.hasOwn(retired, "tls_enabled"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["tls_enabled"], ["tlsEnabled", "tls_enabled"]],
-        "the canonical enable and alias retirement share one event"
-    );
-});
-
-test("direct TLS-port alias updates stay projection-only and reject invalid values atomically", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        tlsPort: 1235,
-        tls_port: 8443
-    }), bus, silent);
-
-    assert.equal(svc.get().tlsPort, 1235, "the split canonical listener port remains authoritative");
-    assert.equal(svc.get().tls_port, 8443, "the independent compatibility port remains exact");
-
-    const projected = await svc.update({ tls_port: 9443 });
-    assert.equal(projected.tlsPort, 1235, "a direct alias cannot change the HTTPS listener port");
-    assert.equal(projected.tls_port, 9443, "the healthy compatibility value remains visible");
-    assert.deepEqual(events, [[{ key: "tls_port" }]], "only the projection leaf is announced");
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of [0, 65536, 9443.5, "9443", null, { port: 9443 }]) {
-        await assert.rejects(
-            () => svc.update({ tls_port: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 1, `${String(value)}: rejection publishes no event`);
-    }
-
-    const retired = await svc.update({
-        tlsPort: 10443,
-        tls_port: undefined
-    });
-    assert.equal(retired.tlsPort, 10443, "the canonical listener port commits exactly");
-    assert.equal(Object.hasOwn(retired, "tls_port"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["tls_port"], ["tlsPort", "tls_port"]],
-        "the canonical update and alias retirement share one event"
-    );
-});
-
-test("direct TLS-mode alias updates stay projection-only and reject invalid values atomically", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        tlsMode: "self-signed",
-        tls_mode: "letsencrypt"
-    }), bus, silent);
-
-    assert.equal(svc.get().tlsMode, "self-signed", "the split canonical certificate mode remains authoritative");
-    assert.equal(svc.get().tls_mode, "letsencrypt", "the independent compatibility mode remains exact");
-
-    const projected = await svc.update({ tls_mode: "custom" });
-    assert.equal(projected.tlsMode, "self-signed", "a direct alias cannot change the runtime certificate mode");
-    assert.equal(projected.tls_mode, "custom", "the healthy compatibility value remains visible");
-    assert.deepEqual(events, [[{ key: "tls_mode" }]], "only the projection leaf is announced");
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of ["unsupported", "", true, 1, null, { mode: "custom" }]) {
-        await assert.rejects(
-            () => svc.update({ tls_mode: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 1, `${String(value)}: rejection publishes no event`);
-    }
-
-    const retired = await svc.update({
-        tlsMode: "letsencrypt",
-        tls_mode: undefined
-    });
-    assert.equal(retired.tlsMode, "letsencrypt", "the canonical certificate mode commits exactly");
-    assert.equal(Object.hasOwn(retired, "tls_mode"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["tls_mode"], ["tlsMode", "tls_mode"]],
-        "the canonical update and alias retirement share one event"
-    );
-});
-
-test("direct TLS certificate-path aliases stay independent, exact, projection-only, and atomic", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        tlsCertPath: "/canonical/before-cert.pem",
-        tls_cert_path: "  ../legacy/Before Cert.pem  ",
-        tlsKeyPath: "/canonical/before-key.pem",
-        tls_key_path: "../legacy/Before Key.pem\n"
-    }), bus, silent);
-
-    assert.equal(svc.get().tlsCertPath, "/canonical/before-cert.pem", "canonical cert path stays authoritative");
-    assert.equal(svc.get().tlsKeyPath, "/canonical/before-key.pem", "canonical key path stays authoritative");
-    assert.equal(svc.get().tls_cert_path, "  ../legacy/Before Cert.pem  ", "cert alias stays exact");
-    assert.equal(svc.get().tls_key_path, "../legacy/Before Key.pem\n", "key alias stays exact");
-
-    const certProjected = await svc.update({ tls_cert_path: "  ./projected/Cert Only.pem  " });
-    assert.equal(certProjected.tlsCertPath, "/canonical/before-cert.pem", "cert alias cannot select a runtime file");
-    assert.equal(certProjected.tls_cert_path, "  ./projected/Cert Only.pem  ", "cert alias update stays exact");
-    assert.equal(certProjected.tls_key_path, "../legacy/Before Key.pem\n", "cert update does not inspect its pair");
-
-    const keyProjected = await svc.update({ tls_key_path: "" });
-    assert.equal(keyProjected.tlsKeyPath, "/canonical/before-key.pem", "key alias cannot select a runtime file");
-    assert.equal(keyProjected.tls_key_path, "", "empty key alias remains a valid exact string");
-    assert.equal(keyProjected.tls_cert_path, "  ./projected/Cert Only.pem  ", "key update does not inspect its pair");
-    assert.deepEqual(
-        events,
-        [[{ key: "tls_cert_path" }], [{ key: "tls_key_path" }]],
-        "each direct alias update announces only its independent projection leaf"
-    );
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const [key, value] of [
-        ["tls_cert_path", false],
-        ["tls_cert_path", 1],
-        ["tls_cert_path", null],
-        ["tls_cert_path", { path: "/cert.pem" }],
-        ["tls_key_path", true],
-        ["tls_key_path", 2],
-        ["tls_key_path", null],
-        ["tls_key_path", ["/key.pem"]]
+test("direct updates repair the removed values older builds stored", async () => {
+    for (const [key, stored, repaired] of [
+        ["tunnelProvider", "cloudflare", "none"],
+        ["autoStartMethod", "launch-agent", "login-item"],
+        ["autoStartMethod", "none", "unset"]
     ] as const) {
-        await assert.rejects(
-            () => svc.update({ [key]: value } as never),
-            error => error instanceof z.ZodError
+        const bus = new EventBus<ConfigEvents>();
+        const events: Array<Array<{ key: string }>> = [];
+        bus.on("config-changed", changes => events.push(changes));
+        const initial = key === "tunnelProvider" ? { tunnelProvider: "lan" } : { autoStartMethod: "login-item" };
+        const svc = new ConfigService(new InMemoryConfigStore(initial), bus, silent);
+
+        const committed = await svc.update({ [key]: stored } as never);
+        assert.equal(committed[key], repaired, `${key}:${stored} keeps its historical safe coercion`);
+        assert.deepEqual(
+            events,
+            committed[key] === initial[key as keyof typeof initial] ? [] : [[{ key }]],
+            `${key}:${stored}: only a real change is announced`
         );
-        assert.deepEqual(svc.get(), beforeRejected, `${key}:${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 2, `${key}:${String(value)}: rejection publishes no event`);
     }
-
-    const nextCertPath = "  ./current/Certificate File.pem  ";
-    const nextKeyPath = "./current/Private Key.pem\n";
-    const retired = await svc.update({
-        tlsCertPath: nextCertPath,
-        tls_cert_path: undefined,
-        tlsKeyPath: nextKeyPath,
-        tls_key_path: undefined
-    });
-    assert.equal(retired.tlsCertPath, nextCertPath, "canonical certificate path commits exactly");
-    assert.equal(retired.tlsKeyPath, nextKeyPath, "canonical key path commits exactly");
-    assert.equal(Object.hasOwn(retired, "tls_cert_path"), false, "certificate alias tombstone becomes absence");
-    assert.equal(Object.hasOwn(retired, "tls_key_path"), false, "key alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [
-            ["tls_cert_path"],
-            ["tls_key_path"],
-            ["tlsCertPath", "tlsKeyPath", "tls_cert_path", "tls_key_path"].sort()
-        ],
-        "the exact canonical updates and both alias retirements share one event"
-    );
-});
-
-test("direct tunnel-provider alias updates stay projection-only and preserve canonical legacy coercion", async () => {
-    const bus = new EventBus<ConfigEvents>();
-    const events: Array<Array<{ key: string }>> = [];
-    bus.on("config-changed", changes => events.push(changes));
-    const svc = new ConfigService(new InMemoryConfigStore({
-        tunnelProvider: "lan",
-        tunnel_provider: "none"
-    }), bus, silent);
-
-    const zrokProjection = await svc.update({ tunnel_provider: "zrok" });
-    assert.equal(zrokProjection.tunnelProvider, "lan", "an alias cannot select the runtime tunnel provider");
-    assert.equal(zrokProjection.tunnel_provider, "zrok", "the current alias value remains exact");
-
-    const cloudflareProjection = await svc.update({ tunnel_provider: "cloudflare" });
-    assert.equal(
-        cloudflareProjection.tunnelProvider,
-        "lan",
-        "the removed provider alias cannot change canonical runtime authority"
-    );
-    assert.equal(
-        cloudflareProjection.tunnel_provider,
-        "cloudflare",
-        "the shipped Cloudflare alias remains available for legacy display normalization"
-    );
-    assert.deepEqual(
-        events,
-        [[{ key: "tunnel_provider" }], [{ key: "tunnel_provider" }]],
-        "each direct alias update announces only the projection leaf"
-    );
-
-    const beforeRejected = structuredClone(svc.get());
-    for (const value of ["ngrok", "", true, 1, null, { provider: "zrok" }]) {
-        await assert.rejects(
-            () => svc.update({ tunnel_provider: value } as never),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${String(value)}: rejection is atomic`);
-        assert.equal(events.length, 2, `${String(value)}: rejection publishes no event`);
-    }
-
-    const retired = await svc.update({
-        tunnelProvider: "zrok",
-        tunnel_provider: undefined
-    });
-    assert.equal(retired.tunnelProvider, "zrok", "the canonical runtime provider commits exactly");
-    assert.equal(Object.hasOwn(retired, "tunnel_provider"), false, "the alias tombstone becomes absence");
-    assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["tunnel_provider"], ["tunnel_provider"], ["tunnelProvider", "tunnel_provider"]],
-        "the canonical selection and alias retirement share one event"
-    );
-
-    const coerced = await svc.update({ tunnelProvider: "cloudflare" } as never);
-    assert.equal(coerced.tunnelProvider, "none", "the removed canonical value keeps its historical safe coercion");
-    assert.equal(Object.hasOwn(coerced, "tunnel_provider"), false, "canonical coercion does not recreate the alias");
-    assert.deepEqual(events.at(-1), [{ key: "tunnelProvider" }], "only the coerced canonical change is announced");
 });
 
 test("server-address policy keeps historical strings loadable and protects new direct writes", async () => {
@@ -576,23 +174,18 @@ test("server-address policy keeps historical strings loadable and protects new d
     }
 
     const historicalCanonical = "http://public-legacy.example.test:1234";
-    const historicalAlias = "https://admin:legacy-password@legacy.example.test:4321";
-    const store = new CountingConfigStore({
-        serverAddress: historicalCanonical,
-        server_address: historicalAlias
-    });
+    const store = new CountingConfigStore({ serverAddress: historicalCanonical });
     const bus = new EventBus<ConfigEvents>();
     const events: Array<Array<{ key: string }>> = [];
     bus.on("config-changed", changes => events.push(changes));
     const svc = new ConfigService(store, bus, silent);
 
     assert.equal(svc.get().serverAddress, historicalCanonical, "the historical canonical string remains exact");
-    assert.equal(svc.get().server_address, historicalAlias, "the historical alias string remains exact");
 
     let postCommitCalls = 0;
     const rejectedPatches = [
         { serverAddress: "http://new-public.example.test:1234" },
-        { server_address: "https://admin:new-password@new-public.example.test:4321" }
+        { serverAddress: "https://admin:new-password@new-public.example.test:4321" }
     ];
     for (const patch of rejectedPatches) {
         await assert.rejects(
@@ -603,25 +196,20 @@ test("server-address policy keeps historical strings loadable and protects new d
         );
     }
 
-    assert.equal(store.writes, 0, "unsafe direct writes in either spelling stop before storage");
+    assert.equal(store.writes, 0, "unsafe direct writes stop before storage");
     assert.equal(events.length, 0, "unsafe direct writes emit no config event");
     assert.equal(postCommitCalls, 0, "rejected writes invoke no supplied post-commit callback");
-    assert.equal(svc.get().serverAddress, historicalCanonical, "rejections keep the canonical history intact");
-    assert.equal(svc.get().server_address, historicalAlias, "rejections keep the alias history intact");
+    assert.equal(svc.get().serverAddress, historicalCanonical, "rejections keep the history intact");
 
     const safeCanonical = "HTTPS://public.example.test:8443";
-    const committed = await svc.update({
-        serverAddress: safeCanonical,
-        server_address: undefined
-    });
+    const committed = await svc.update({ serverAddress: safeCanonical });
 
     assert.equal(store.writes, 1, "the safe replacement commits exactly once");
     assert.equal(committed.serverAddress, safeCanonical, "the safe canonical address commits exactly");
-    assert.equal(Object.hasOwn(committed, "server_address"), false, "the historical alias tombstone is durable");
     assert.deepEqual(
-        events.map(changes => changes.map(change => change.key).sort()),
-        [["serverAddress", "server_address"]],
-        "only the canonical replacement and alias deletion are announced"
+        events.map(changes => changes.map(change => change.key)),
+        [["serverAddress"]],
+        "only the replacement is announced"
     );
     assert.equal(postCommitCalls, 0, "the safe write adds no post-commit effect when none is supplied");
 });
@@ -1144,7 +732,7 @@ test("updateFromCurrent rejects unknown builder keys and recovers the shared que
     assert.deepEqual(captured.calls, [{ message: "config changed; changed_count=1", args: [] }]);
 });
 
-test("the closed key table retains known tombstones and Zrok enablement while rejecting retired tokens", async () => {
+test("the closed key table keeps tombstones and Zrok enablement and rejects snake_case and retired keys", async () => {
     const tokenCanary = "ACTIVE_ZROK_TOKEN_CANARY";
     const aliasTokenCanary = "ACTIVE_ZROK_ALIAS_TOKEN_CANARY";
     const bus = new EventBus<ConfigEvents>();
@@ -1152,31 +740,30 @@ test("the closed key table retains known tombstones and Zrok enablement while re
     bus.on("config-changed", changes => events.push(changes.map(change => change.key).sort()));
     const captured = recordingLogger();
     const svc = new ConfigService(
-        new InMemoryConfigStore({ cloudflare_ddns_zone: "stale.example.test" }),
+        new InMemoryConfigStore({ hideDockIcon: true }),
         bus,
         captured.logger
     );
 
     const committed = await svc.update({
-        cloudflare_ddns_zone: undefined,
-        enableZrok: true,
-        enable_zrok: false
+        hideDockIcon: undefined,
+        enableZrok: true
     });
 
-    assert.equal(Object.hasOwn(committed, "cloudflare_ddns_zone"), false);
-    assert.equal((committed as Record<string, unknown>).enableZrok, true);
-    assert.equal((committed as Record<string, unknown>).enable_zrok, false);
-    assert.deepEqual(events, [[
-        "cloudflare_ddns_zone",
-        "enableZrok",
-        "enable_zrok"
-    ].sort()]);
+    assert.equal(Object.hasOwn(committed, "hideDockIcon"), false, "the undefined tombstone clears the setting");
+    assert.equal(committed.enableZrok, true);
+    assert.deepEqual(events, [["enableZrok", "hideDockIcon"]]);
 
     for (const [key, value] of [
         ["zrokToken", tokenCanary],
         ["zrok_token", aliasTokenCanary],
         ["zrokToken", undefined],
-        ["zrok_token", undefined]
+        ["zrok_token", undefined],
+        // The snake_case spellings older dashboards wrote are unknown keys now.
+        ["enable_zrok", false],
+        ["socket_port", 4321],
+        ["cloudflare_ddns_zone", undefined],
+        ["tutorial_is_done", true]
     ] as const) {
         const before = structuredClone(svc.get());
         await assert.rejects(
@@ -1185,7 +772,7 @@ test("the closed key table retains known tombstones and Zrok enablement while re
         );
         assert.deepEqual(svc.get(), before, `${key}: rejection is atomic`);
     }
-    assert.equal(events.length, 1, "retired-token writes publish no events");
+    assert.equal(events.length, 1, "rejected writes publish no events");
 });
 
 test("config logs report only an aggregate count before sanitizer processing", async () => {
@@ -1289,7 +876,7 @@ test("update rejects an invalid patch and emits nothing", async () => {
     await assert.rejects(() => svc.update({ socketPort: 999999 }));
     const before = structuredClone(svc.get());
     await assert.rejects(
-        () => svc.update({ cloudflare_ddns_zone: { marker: "CONFIG_DDNS_ZONE_REJECTION_CANARY" } } as never),
+        () => svc.update({ cloudflareDdnsZone: { marker: "CONFIG_DDNS_ZONE_REJECTION_CANARY" } } as never),
         error => error instanceof z.ZodError
     );
     for (const value of [
@@ -1305,21 +892,15 @@ test("update rejects an invalid patch and emits nothing", async () => {
         { minutes: 5 }
     ]) {
         await assert.rejects(
-            () => svc.update({ rcs_discovery_minutes: value } as never),
+            () => svc.update({ rcsDiscoveryMinutes: value } as never),
             error => error instanceof z.ZodError
         );
     }
     await assert.rejects(
-        () => svc.update({ rcs_reconcile_enabled: "true" } as never),
+        () => svc.update({ rcsReconcileEnabled: "true" } as never),
         error => error instanceof z.ZodError
     );
-    for (const key of ["encryptComs", "encrypt_coms"] as const) {
-        await assert.rejects(
-            () => svc.update({ [key]: "true" } as never),
-            error => error instanceof z.ZodError
-        );
-    }
-    for (const key of ["autoStart", "auto_start"] as const) {
+    for (const key of ["encryptComs", "autoStart"] as const) {
         await assert.rejects(
             () => svc.update({ [key]: "true" } as never),
             error => error instanceof z.ZodError
@@ -1333,17 +914,11 @@ test("update rejects an invalid patch and emits nothing", async () => {
                 issue.message.includes("reserved paired-device credential format")
             )
     );
-    for (const value of ["launchd", true, 1, null, { method: "login-item" }]) {
-        await assert.rejects(
-            () => svc.update({ auto_start_method: value } as never),
-            error => error instanceof z.ZodError
-        );
-    }
-    assert.deepEqual(svc.get(), before, "malformed compatibility aliases cannot mutate any setting");
+    assert.deepEqual(svc.get(), before, "malformed values cannot mutate any setting");
     assert.equal(emitted, 0, "no config-changed event on a rejected update");
 });
 
-test("proxy-service updates preserve reviewed legacy strings, null, and alias tombstones", async () => {
+test("proxy-service updates preserve reviewed legacy strings, null, and the clearing tombstone", async () => {
     class CountingConfigStore extends InMemoryConfigStore {
         writes = 0;
 
@@ -1364,25 +939,19 @@ test("proxy-service updates preserve reviewed legacy strings, null, and alias to
         undefined
     ] as const;
 
-    for (const key of ["proxyService", "proxy_service"] as const) {
-        for (const value of accepted) {
-            const initial = value === undefined ? { [key]: "stale-value" } : undefined;
-            const store = new CountingConfigStore(initial);
-            const svc = new ConfigService(store, new EventBus<ConfigEvents>(), silent);
-            const updated = await svc.update({ [key]: value } as Partial<Config>);
+    for (const value of accepted) {
+        const initial = value === undefined ? { proxyService: "stale-value" } : undefined;
+        const store = new CountingConfigStore(initial);
+        const svc = new ConfigService(store, new EventBus<ConfigEvents>(), silent);
+        const updated = await svc.update({ proxyService: value });
 
-            assert.equal(store.writes, 1, `${key}:${String(value)} reaches storage once`);
-            assert.equal(
-                (updated as Record<string, unknown>)[key],
-                value,
-                `${key}:${String(value)} is not remapped`
-            );
-            assert.equal(
-                Object.hasOwn(updated, key),
-                value !== undefined,
-                `${key}:${String(value)} preserves presence or removes the tombstone target`
-            );
-        }
+        assert.equal(store.writes, 1, `${String(value)} reaches storage once`);
+        assert.equal(updated.proxyService, value, `${String(value)} is not remapped`);
+        assert.equal(
+            Object.hasOwn(updated, "proxyService"),
+            value !== undefined,
+            `${String(value)} preserves presence or removes the tombstone target`
+        );
     }
 
     const derived = new ConfigService(
@@ -1393,19 +962,13 @@ test("proxy-service updates preserve reviewed legacy strings, null, and alias to
     await derived.updateFromCurrent(() => ({ proxyService: "LAN-URL" }));
     assert.equal(derived.get().proxyService, "LAN-URL", "current-derived writes use the same validator");
 
-    const retirement = new ConfigService(
-        new InMemoryConfigStore({
-            proxy_service: "stale-legacy-label"
-        }),
+    const replacement = new ConfigService(
+        new InMemoryConfigStore({ proxyService: "stale-label" }),
         new EventBus<ConfigEvents>(),
         silent
     );
-    const retired = await retirement.update({
-        proxyService: "Zrok",
-        proxy_service: undefined
-    } as Partial<Config>);
-    assert.equal(retired.proxyService, "Zrok", "a valid patch replaces a stale canonical value");
-    assert.equal(Object.hasOwn(retired, "proxy_service"), false, "the alias tombstone is retained");
+    const replaced = await replacement.update({ proxyService: "Zrok" });
+    assert.equal(replaced.proxyService, "Zrok", "a valid patch replaces a stale value");
 });
 
 test("malformed proxy-service values fail before storage, logs, or publication and do not poison later writes", async () => {
@@ -1421,7 +984,7 @@ test("malformed proxy-service values fail before storage, logs, or publication a
     const privateCanary = "PROXY_SERVICE_PRIVATE_CANARY";
     const rejected = [42, true, [], { marker: privateCanary }] as const;
 
-    for (const key of ["proxyService", "proxy_service"] as const) {
+    for (const key of ["proxyService"] as const) {
         for (const value of rejected) {
             const store = new CountingConfigStore({ proxyService: "Zrok" });
             const before = structuredClone(store.getConfig());
@@ -1463,7 +1026,7 @@ test("malformed proxy-service values fail before storage, logs, or publication a
     derivedBus.on("config-changed", changes => derivedEvents.push(changes));
     const derived = new ConfigService(derivedStore, derivedBus, silent);
     const rejectedDerived = derived.updateFromCurrent(
-        () => ({ proxy_service: { marker: privateCanary } }) as unknown as Partial<Config>
+        () => ({ proxyService: { marker: privateCanary } }) as unknown as Partial<Config>
     );
     const recoveredDerived = derived.update({ proxyService: "Zrok" });
 
@@ -1491,16 +1054,12 @@ test("SMB configuration accepts existing credential-free address forms without r
         "smb://nas/share/@archive",
         "smb://nas/%3Fencoded-path-byte"
     ];
-    const keys = ["messageBackupSmbUrl", "message_backup_smb_url"] as const;
-
     for (const value of accepted) {
         const expectedNormalized = normalizeCredentialFreeSmbUrl(value);
         assert.notEqual(expectedNormalized, null, `${value || "<empty>"} should be accepted`);
-        for (const key of keys) {
-            const svc = new ConfigService(new InMemoryConfigStore(), new EventBus<ConfigEvents>(), silent);
-            await svc.update({ [key]: value } as Partial<Config>);
-            assert.equal(svc.get()[key], value, `${key}: a safe display value is not rewritten on save`);
-        }
+        const svc = new ConfigService(new InMemoryConfigStore(), new EventBus<ConfigEvents>(), silent);
+        await svc.update({ messageBackupSmbUrl: value });
+        assert.equal(svc.get().messageBackupSmbUrl, value, "a safe display value is not rewritten on save");
     }
     assert.equal(normalizeCredentialFreeSmbUrl("   "), "", "space-only input is the cleared setting");
 });
@@ -1533,26 +1092,10 @@ test("SMB configuration rejects credential and URL-side-data spellings before st
         "smb://[broken/share",
         42
     ];
-    const rejected: Array<Record<string, unknown>> = unsafeValues.flatMap(value => [
-        { messageBackupSmbUrl: value },
-        { message_backup_smb_url: value }
-    ]);
-    rejected.push(
-        {
-            messageBackupSmbUrl: "smb://nas/safe",
-            message_backup_smb_url: `smb://user:${privateCanary}@nas/share`
-        },
-        {
-            messageBackupSmbUrl: `smb://user:${privateCanary}@nas/share`,
-            message_backup_smb_url: "//legacy-nas/safe"
-        }
-    );
+    const rejected: Array<Record<string, unknown>> = unsafeValues.map(value => ({ messageBackupSmbUrl: value }));
 
     for (const patch of rejected) {
-        const store = new CountingConfigStore({
-            messageBackupSmbUrl: "smb://existing/backups",
-            message_backup_smb_url: "//legacy/backups"
-        });
+        const store = new CountingConfigStore({ messageBackupSmbUrl: "smb://existing/backups" });
         const before = structuredClone(store.getConfig());
         const bus = new EventBus<ConfigEvents>();
         let emitted = 0;
@@ -1596,8 +1139,6 @@ test("replacing an old unsafe SMB URL reports only its changed key", async () =>
 
 test("sanitizeConfig suppresses unsafe SMB URLs already present in legacy configuration", () => {
     const privateCanary = "SMB_LEGACY_PRIVATE_CANARY";
-    const safeCanonical = "  SMB://Canonical-NAS:445/Backup Folder/Nightly/  ";
-    const safeAlias = "  //legacy-nas/Backup Folder/  ";
     const unsafeValues = [
         `smb://user:${privateCanary}@nas/share`,
         `//user:${privateCanary}@nas/share`,
@@ -1610,145 +1151,16 @@ test("sanitizeConfig suppresses unsafe SMB URLs already present in legacy config
     for (const unsafe of unsafeValues) {
         const safe = sanitizeConfig({
             ...new InMemoryConfigStore().getConfig(),
-            messageBackupSmbUrl: unsafe,
-            message_backup_smb_url: unsafe
+            messageBackupSmbUrl: unsafe
         } as Config);
-        assert.equal(safe.messageBackupSmbUrl, "", "the required canonical field fails closed to unset");
-        assert.equal(safe.message_backup_smb_url, undefined, "an unsafe optional legacy alias is omitted");
+        assert.equal(safe.messageBackupSmbUrl, "", "the required field fails closed to unset");
         assert.equal(JSON.stringify(safe).includes(privateCanary), false);
         assert.equal(JSON.stringify(safe).includes(unsafe), false);
-
-        const unsafeCanonicalOnly = sanitizeConfig({
-            ...new InMemoryConfigStore().getConfig(),
-            messageBackupSmbUrl: unsafe,
-            message_backup_smb_url: safeAlias
-        } as Config);
-        assert.equal(unsafeCanonicalOnly.messageBackupSmbUrl, "", "canonical filtering is independent");
-        assert.equal(
-            unsafeCanonicalOnly.message_backup_smb_url,
-            safeAlias,
-            "a healthy alias spelling remains exact"
-        );
-
-        const unsafeAliasOnly = sanitizeConfig({
-            ...new InMemoryConfigStore().getConfig(),
-            messageBackupSmbUrl: safeCanonical,
-            message_backup_smb_url: unsafe
-        } as Config);
-        assert.equal(unsafeAliasOnly.messageBackupSmbUrl, safeCanonical, "a healthy canonical spelling remains exact");
-        assert.equal(
-            Object.hasOwn(unsafeAliasOnly, "message_backup_smb_url"),
-            false,
-            "alias filtering is independent"
-        );
-        const independentlyFiltered = JSON.stringify({ unsafeCanonicalOnly, unsafeAliasOnly });
-        assert.equal(independentlyFiltered.includes(privateCanary), false);
-        assert.equal(independentlyFiltered.includes(unsafe), false);
     }
 
     const ordinary = sanitizeConfig({
         ...new InMemoryConfigStore().getConfig(),
-        messageBackupSmbUrl: "smb://nas/Backups",
-        message_backup_smb_url: "//legacy-nas/backups"
+        messageBackupSmbUrl: "  SMB://Canonical-NAS:445/Backup Folder/Nightly/  "
     } as Config);
-    assert.equal(ordinary.messageBackupSmbUrl, "smb://nas/Backups");
-    assert.equal(ordinary.message_backup_smb_url, "//legacy-nas/backups");
-});
-
-test("ARCH-04 product-independent aliases stay projection-only until a canonicalized save", async () => {
-    const fixtures: ReadonlyArray<{
-        label: string;
-        canonicalKey: "tlsDomain" | "rcsEnabled" | "rcsPingMinutes";
-        aliasKey: "tls_domain" | "rcs_enabled" | "rcs_ping_minutes";
-        canonicalDefault: string | boolean | number;
-        aliasValue: string | boolean | number;
-        directAliasValue: string | boolean | number;
-        canonicalValue: string | boolean | number;
-        malformedValue: unknown;
-    }> = [
-        {
-            label: "TLS domain",
-            canonicalKey: "tlsDomain",
-            aliasKey: "tls_domain",
-            canonicalDefault: "",
-            aliasValue: "  Legacy.Example.TEST\n",
-            directAliasValue: "replacement.alias.example.test",
-            canonicalValue: "canonical.example.test",
-            malformedValue: { domain: "malformed.example.test" }
-        },
-        {
-            label: "RCS enablement",
-            canonicalKey: "rcsEnabled",
-            aliasKey: "rcs_enabled",
-            canonicalDefault: false,
-            aliasValue: false,
-            directAliasValue: true,
-            canonicalValue: true,
-            malformedValue: "true"
-        },
-        {
-            label: "RCS ping cadence",
-            canonicalKey: "rcsPingMinutes",
-            aliasKey: "rcs_ping_minutes",
-            canonicalDefault: 20,
-            aliasValue: 120,
-            directAliasValue: 60,
-            canonicalValue: 30,
-            malformedValue: 240
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const store = new InMemoryConfigStore({ [fixture.aliasKey]: fixture.aliasValue });
-        const bus = new EventBus<ConfigEvents>();
-        const events: string[][] = [];
-        bus.on("config-changed", changes => events.push(changes.map(change => change.key).sort()));
-        const svc = new ConfigService(store, bus, silent);
-
-        assert.equal(svc.get()[fixture.canonicalKey], fixture.canonicalDefault, `${fixture.label}: default authority`);
-        assert.equal(svc.get()[fixture.aliasKey], fixture.aliasValue, `${fixture.label}: historical alias projects`);
-
-        const direct = await svc.update({
-            [fixture.aliasKey]: fixture.directAliasValue
-        } as Partial<Config>);
-        assert.equal(
-            direct[fixture.canonicalKey],
-            fixture.canonicalDefault,
-            `${fixture.label}: direct alias mutation cannot gain authority`
-        );
-        assert.equal(direct[fixture.aliasKey], fixture.directAliasValue, `${fixture.label}: direct alias stays exact`);
-        assert.deepEqual(events, [[fixture.aliasKey]], `${fixture.label}: direct mutation announces only the alias`);
-
-        const beforeRejected = structuredClone(svc.get());
-        await assert.rejects(
-            () => svc.update({ [fixture.aliasKey]: fixture.malformedValue } as unknown as Partial<Config>),
-            error => error instanceof z.ZodError
-        );
-        assert.deepEqual(svc.get(), beforeRejected, `${fixture.label}: malformed write is atomic`);
-        assert.deepEqual(events, [[fixture.aliasKey]], `${fixture.label}: rejected write emits no event`);
-
-        if (fixture.canonicalKey === "rcsPingMinutes") {
-            await assert.rejects(
-                () => svc.update({ rcsPingMinutes: 240, autoCaffeinate: true }),
-                error => error instanceof z.ZodError
-            );
-            assert.deepEqual(svc.get(), beforeRejected, "RCS cadence: mixed canonical overflow is atomic");
-            assert.deepEqual(events, [[fixture.aliasKey]], "RCS cadence: mixed rejection emits no event");
-        }
-
-        const committed = await svc.update({
-            [fixture.canonicalKey]: fixture.canonicalValue,
-            [fixture.aliasKey]: undefined
-        } as Partial<Config>);
-        assert.equal(committed[fixture.canonicalKey], fixture.canonicalValue, `${fixture.label}: canonical committed`);
-        assert.equal(Object.hasOwn(committed, fixture.aliasKey), false, `${fixture.label}: alias retired`);
-        assert.deepEqual(
-            events,
-            [
-                [fixture.aliasKey],
-                [fixture.aliasKey, fixture.canonicalKey].sort()
-            ],
-            `${fixture.label}: canonical mutation and alias retirement are the only changed keys`
-        );
-    }
+    assert.equal(ordinary.messageBackupSmbUrl, "  SMB://Canonical-NAS:445/Backup Folder/Nightly/  ");
 });

@@ -17,7 +17,6 @@ import {
     type BackendOptions,
     type RendererLogEntry
 } from "../src/backend";
-import { toLegacyConfigResponse } from "../src/config/configCompatibility";
 import { ApplicationDatabase } from "../src/data/config-db/ApplicationDatabase";
 import { DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
@@ -38,7 +37,11 @@ import { MANUAL_ROUTE_CONTRACTS } from "../src/api/manualOpenApi";
 import type { DdnsFetch } from "../src/networking/CloudflareDdns";
 import { AcmeService } from "../src/networking/AcmeService";
 import { CertificateService } from "../src/networking/CertificateService";
-import { FIND_MY_KEYS_IMPORT_FIXTURE, FIND_MY_KEYS_STATUS_FIXTURE } from "@bluebubbles/admin-contract";
+import {
+    FIND_MY_KEYS_IMPORT_FIXTURE,
+    FIND_MY_KEYS_STATUS_FIXTURE,
+    isAcceptedConfigPatchKey
+} from "@bluebubbles/admin-contract";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const realNotificationDispatch = NotificationRegistry.prototype.dispatch;
@@ -77,51 +80,23 @@ test("only string proxy values can opt the primary listener into LAN exposure", 
 
     assert.equal(isLanProxyMode({ proxyService: "lan-url" }), true);
     assert.equal(isLanProxyMode({ proxyService: "LAN-URL" }), true, "historical casing remains accepted");
-    assert.equal(isLanProxyMode({ proxy_service: "lan-url" }), true, "the healthy legacy fallback remains accepted");
-    assert.equal(
-        isLanProxyMode({ proxyService: null, proxy_service: "lan-url" }),
-        false,
-        "an explicit canonical clear prevents a stale LAN alias from broadening exposure"
-    );
-    assert.equal(
-        isLanProxyMode({ proxyService: undefined, proxy_service: "lan-url" }),
-        true,
-        "the internal canonical deletion marker leaves a healthy legacy fallback available"
-    );
-    assert.equal(
-        isLanProxyMode({ proxyService: "Zrok", proxy_service: "lan-url" }),
-        false,
-        "an existing non-null canonical value keeps its historical precedence"
-    );
-    assert.equal(
-        isLanProxyMode({ proxyService: "lan-url", proxy_service: "Zrok" }),
-        true,
-        "the reverse healthy collision keeps canonical LAN exposure"
-    );
-    assert.equal(
-        isLanProxyMode({ proxyService: "lan-url", proxy_service: null }),
-        true,
-        "a legacy null does not override an existing non-null canonical LAN value"
-    );
+    assert.equal(isLanProxyMode({ proxyService: null }), false, "an explicit clear keeps the loopback bind");
+    assert.equal(isLanProxyMode({ proxyService: undefined }), false, "an absent value keeps the loopback bind");
+    assert.equal(isLanProxyMode({ proxyService: "Zrok" }), false, "another label keeps the loopback bind");
     assert.equal(
         probeMalformedConfig({ tunnelProvider: "lan" }),
         false,
         "the canonical tunnel label is not listener-exposure authority"
     );
     assert.equal(
-        probeMalformedConfig({ tunnel_provider: "lan" }),
+        probeMalformedConfig({ proxy_service: "lan-url" }),
         false,
-        "the projection-only tunnel alias cannot broaden listener exposure"
+        "the old snake_case spelling is no fallback"
     );
     assert.equal(
         probeMalformedConfig({ proxyService: { provider: "lan-url" } }),
         false,
         "an object cannot opt into LAN"
-    );
-    assert.equal(
-        probeMalformedConfig({ proxyService: { provider: "invalid" }, proxy_service: "lan-url" }),
-        false,
-        "a malformed canonical value cannot reveal a valid LAN alias"
     );
     assert.equal(
         probeMalformedConfig({ proxyService: ["lan-url"] }),
@@ -251,13 +226,30 @@ function deferred<T>(): {
 
 const nextTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
 
-async function seedStoredConfig(
-    userDataPath: string,
-    patch: Parameters<DrizzleConfigStore["setConfig"]>[0]
-): Promise<void> {
+/**
+ * Seed the stored config row. The store writes every camelCase key. A snake_case key is no config key
+ * any more, so it goes straight into the raw row, the way an older build stored it; the next load
+ * removes it again.
+ */
+async function seedStoredConfig(userDataPath: string, patch: Record<string, unknown>): Promise<void> {
+    const storePatch: Record<string, unknown> = {};
+    const rawOnly: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(patch)) {
+        if (isAcceptedConfigPatchKey(key)) storePatch[key] = value;
+        else rawOnly[key] = value;
+    }
     const database = new ApplicationDatabase(path.join(userDataPath, "config.db"));
     try {
-        await new DrizzleConfigStore(database.connection).setConfig(patch);
+        await new DrizzleConfigStore(database.connection).setConfig(
+            storePatch as Parameters<DrizzleConfigStore["setConfig"]>[0]
+        );
+        if (Object.keys(rawOnly).length > 0) {
+            const sqlite = database.connection.sqlite;
+            const row = sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as { value: string };
+            sqlite
+                .prepare("UPDATE config SET value = ? WHERE key = 'config'")
+                .run(JSON.stringify({ ...(JSON.parse(row.value) as Record<string, unknown>), ...rawOnly }));
+        }
     } finally {
         database.close();
     }
@@ -1834,13 +1826,6 @@ test("canonical public Zrok intent erases stale reserved fields and still target
             "the authenticated UI-facing config cannot advertise the stale alias"
         );
         assert.notEqual(projected?.serverAddress, staleAlias);
-        const legacyProjected = toLegacyConfigResponse(projected ?? {});
-        assert.equal(legacyProjected.server_address, freshAddress, "the legacy UI projection carries the fresh URL");
-        assert.equal(
-            Object.hasOwn(legacyProjected, "serverAddress"),
-            false,
-            "the legacy UI projection does not expose the canonical spelling"
-        );
 
         const rawDatabase = new Database(path.join(dir, "config.db"), { readonly: true });
         try {
@@ -2097,11 +2082,6 @@ test("a stored tunnel-provider alias is dropped on load and only a canonical sav
         const aliasOnlyConfig = await readConfig();
         assert.equal(aliasOnlyConfig.tunnelProvider, "none", "the alias cannot select the runtime tunnel");
         assert.equal(Object.hasOwn(aliasOnlyConfig, "tunnel_provider"), false, "the load drops the stored alias");
-        assert.equal(
-            toLegacyConfigResponse(aliasOnlyConfig).tunnel_provider,
-            "none",
-            "the dashboard projection shows the runtime's tunnel"
-        );
         assert.equal((await readServerInfo()).proxy_service, null, "server info follows canonical runtime authority");
         assert.deepEqual(
             await startZrok(),
@@ -2119,9 +2099,9 @@ test("a stored tunnel-provider alias is dropped on load and only a canonical sav
         const savedResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tunnel_provider: "zrok" })
+            body: JSON.stringify({ tunnelProvider: "zrok" })
         });
-        assert.equal(savedResponse.status, 200, "the generic snake-case save succeeds");
+        assert.equal(savedResponse.status, 200, "the generic save succeeds");
         const savedConfig = ((await savedResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(savedConfig.tunnelProvider, "zrok", "the request boundary commits the canonical provider");
         assert.equal(Object.hasOwn(savedConfig, "tunnel_provider"), false, "the alias is retired in the same commit");
@@ -2158,7 +2138,7 @@ test("a stored tunnel-provider alias is dropped on load and only a canonical sav
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                tunnel_provider: { marker: malformedCanary },
+                tunnelProvider: { marker: malformedCanary },
                 password: passwordCanary
             })
         });
@@ -2402,17 +2382,6 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
         }
         assert.deepEqual(
             {
-                tls_enabled: toLegacyConfigResponse(aliasOnlyConfig).tls_enabled,
-                tls_port: toLegacyConfigResponse(aliasOnlyConfig).tls_port,
-                tls_mode: toLegacyConfigResponse(aliasOnlyConfig).tls_mode,
-                tls_cert_path: toLegacyConfigResponse(aliasOnlyConfig).tls_cert_path,
-                tls_key_path: toLegacyConfigResponse(aliasOnlyConfig).tls_key_path
-            },
-            { tls_enabled: false, tls_port: 1235, tls_mode: "self-signed", tls_cert_path: "", tls_key_path: "" },
-            "the dashboard projection shows the settings the runtime uses"
-        );
-        assert.deepEqual(
-            {
                 configuredEnabled: running.tlsStatus.configuredEnabled,
                 configuredPort: running.tlsStatus.configuredPort,
                 configuredMode: running.tlsStatus.configuredMode,
@@ -2463,9 +2432,9 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
         const modeResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tls_mode: desiredMode })
+            body: JSON.stringify({ tlsMode: desiredMode })
         });
-        assert.equal(modeResponse.status, 200, "the generic snake-case mode save succeeds");
+        assert.equal(modeResponse.status, 200, "the generic mode save succeeds");
         const modeConfig = ((await modeResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(modeConfig.tlsMode, desiredMode, "the request boundary commits the canonical mode");
         assert.equal(Object.hasOwn(modeConfig, "tls_mode"), false, "the mode alias is retired in the same commit");
@@ -2502,9 +2471,9 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
         const portResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tls_port: desiredPort })
+            body: JSON.stringify({ tlsPort: desiredPort })
         });
-        assert.equal(portResponse.status, 200, "the generic snake-case port save succeeds");
+        assert.equal(portResponse.status, 200, "the generic port save succeeds");
         const portConfig = ((await portResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(portConfig.tlsPort, desiredPort, "the request boundary commits the canonical port");
         assert.equal(Object.hasOwn(portConfig, "tls_port"), false, "the port alias is retired in the same commit");
@@ -2541,9 +2510,9 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
         const certPathResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tls_cert_path: desiredCertPath })
+            body: JSON.stringify({ tlsCertPath: desiredCertPath })
         });
-        assert.equal(certPathResponse.status, 200, "the generic snake-case certificate-path save succeeds");
+        assert.equal(certPathResponse.status, 200, "the generic certificate-path save succeeds");
         const certPathConfig = ((await certPathResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(certPathConfig.tlsCertPath, desiredCertPath, "the request boundary commits the canonical path");
         assert.equal(
@@ -2595,9 +2564,9 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
         const keyPathResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tls_key_path: desiredKeyPath })
+            body: JSON.stringify({ tlsKeyPath: desiredKeyPath })
         });
-        assert.equal(keyPathResponse.status, 200, "the generic snake-case key-path save succeeds");
+        assert.equal(keyPathResponse.status, 200, "the generic key-path save succeeds");
         const keyPathConfig = ((await keyPathResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(keyPathConfig.tlsCertPath, desiredCertPath, "the canonical certificate path remains exact");
         assert.equal(keyPathConfig.tlsKeyPath, desiredKeyPath, "the request boundary commits the canonical key path");
@@ -2647,9 +2616,9 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
         const savedResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tls_enabled: true })
+            body: JSON.stringify({ tlsEnabled: true })
         });
-        assert.equal(savedResponse.status, 200, "the generic snake-case save succeeds");
+        assert.equal(savedResponse.status, 200, "the generic save succeeds");
         const savedConfig = ((await savedResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(savedConfig.tlsEnabled, true, "the request boundary commits canonical enablement");
         assert.equal(Object.hasOwn(savedConfig, "tls_enabled"), false, "the alias is retired in the same commit");
@@ -2710,7 +2679,7 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                tls_port: { marker: portMalformedCanary },
+                tlsPort: { marker: portMalformedCanary },
                 password: portPasswordCanary
             })
         });
@@ -2779,7 +2748,7 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                tls_mode: { marker: modeMalformedCanary },
+                tlsMode: { marker: modeMalformedCanary },
                 password: modePasswordCanary
             })
         });
@@ -2848,7 +2817,7 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                tls_cert_path: { marker: certPathMalformedCanary },
+                tlsCertPath: { marker: certPathMalformedCanary },
                 password: certPathPasswordCanary
             })
         });
@@ -2926,11 +2895,11 @@ test("stored TLS aliases are dropped on load and canonical TLS saves stay restar
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                tls_enabled: false,
-                tls_port: 1235,
-                tls_mode: "self-signed",
-                tls_cert_path: "",
-                tls_key_path: ""
+                tlsEnabled: false,
+                tlsPort: 1235,
+                tlsMode: "self-signed",
+                tlsCertPath: "",
+                tlsKeyPath: ""
             })
         });
         assert.equal(disabledResponse.status, 200, "canonical TLS settings can be returned to their boot values");
@@ -3239,10 +3208,6 @@ test("ARCH-04 runtime boundary drops stored product-independent aliases and acts
         for (const alias of ["tls_domain", "rcs_enabled", "rcs_ping_minutes"] as const) {
             assert.equal(Object.hasOwn(aliasOnlyConfig, alias), false, `the load drops the stored ${alias} alias`);
         }
-        const legacyProjection = toLegacyConfigResponse(aliasOnlyConfig);
-        assert.equal(legacyProjection.tls_domain, "", "the dashboard sees the runtime's TLS identity");
-        assert.equal(legacyProjection.rcs_enabled, false, "the dashboard sees the runtime's RCS gate");
-        assert.equal(legacyProjection.rcs_ping_minutes, 20, "the dashboard sees the runtime's RCS cadence");
         assert.deepEqual(
             await readRcsStatus(),
             {
@@ -3271,9 +3236,9 @@ test("ARCH-04 runtime boundary drops stored product-independent aliases and acts
         const tlsSave = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ tls_domain: savedDomain })
+            body: JSON.stringify({ tlsDomain: savedDomain })
         });
-        assert.equal(tlsSave.status, 200, "the real local-admin route accepts the historical TLS spelling");
+        assert.equal(tlsSave.status, 200, "the real local-admin route accepts the TLS domain save");
         const tlsSavedConfig = ((await tlsSave.json()) as { data: Record<string, unknown> }).data;
         assert.equal(tlsSavedConfig.tlsDomain, savedDomain, "the save preserves the exact TLS string canonically");
         assert.equal(Object.hasOwn(tlsSavedConfig, "tls_domain"), false, "the TLS alias retires in the same commit");
@@ -3296,7 +3261,7 @@ test("ARCH-04 runtime boundary drops stored product-independent aliases and acts
         const rcsEnabledSave = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ rcs_enabled: true })
+            body: JSON.stringify({ rcsEnabled: true })
         });
         assert.equal(rcsEnabledSave.status, 200, "the real local-admin route accepts the historical RCS gate");
         const rcsEnabledConfig = ((await rcsEnabledSave.json()) as { data: Record<string, unknown> }).data;
@@ -3339,7 +3304,7 @@ test("ARCH-04 runtime boundary drops stored product-independent aliases and acts
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                rcs_ping_minutes: 240,
+                rcsPingMinutes: 240,
                 password: rejectedPasswordCanary
             })
         });
@@ -3382,7 +3347,7 @@ test("ARCH-04 runtime boundary drops stored product-independent aliases and acts
         const rcsPingSave = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ rcs_ping_minutes: aliasPingMinutes })
+            body: JSON.stringify({ rcsPingMinutes: aliasPingMinutes })
         });
         assert.equal(rcsPingSave.status, 200, "the real local-admin route accepts the historical RCS cadence");
         const rcsPingConfig = ((await rcsPingSave.json()) as { data: Record<string, unknown> }).data;
@@ -3526,7 +3491,7 @@ test("stored auto-start aliases are dropped and the live method stays in charge 
         const rejected = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ auto_start: malformedCanary })
+            body: JSON.stringify({ autoStart: malformedCanary })
         });
         assert.equal(rejected.status, 400, "a malformed effective alias is rejected");
         assert.equal((await rejected.text()).includes(malformedCanary), false, "the invalid value is not reflected");
@@ -3535,9 +3500,9 @@ test("stored auto-start aliases are dropped and the live method stays in charge 
         const savedToggle = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ auto_start: true })
+            body: JSON.stringify({ autoStart: true })
         });
-        assert.equal(savedToggle.status, 200, "the legacy snake-case save succeeds");
+        assert.equal(savedToggle.status, 200, "the legacy toggle save succeeds");
         const toggleConfig = ((await savedToggle.json()) as { data: Record<string, unknown> }).data;
         assert.equal(toggleConfig.autoStart, true, "the save commits the canonical legacy toggle");
         assert.equal(toggleConfig.autoStartMethod, "unset", "the save does not promote an existing method");
@@ -3549,7 +3514,7 @@ test("stored auto-start aliases are dropped and the live method stays in charge 
         const savedMethod = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ auto_start_method: "launch-agent" })
+            body: JSON.stringify({ autoStartMethod: "launch-agent" })
         });
         assert.equal(savedMethod.status, 200, "the current method save succeeds");
         const methodConfig = ((await savedMethod.json()) as { data: Record<string, unknown> }).data;
@@ -3563,7 +3528,7 @@ test("stored auto-start aliases are dropped and the live method stays in charge 
         const failSafeMethod = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ auto_start_method: { marker: malformedCanary } })
+            body: JSON.stringify({ autoStartMethod: { marker: malformedCanary } })
         });
         assert.equal(failSafeMethod.status, 200, "generic unknown methods retain canonical fail-safe coercion");
         const failSafeConfig = ((await failSafeMethod.json()) as { data: Record<string, unknown> }).data;
@@ -3580,7 +3545,7 @@ test("stored auto-start aliases are dropped and the live method stays in charge 
         const legacyNone = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ auto_start_method: "none" })
+            body: JSON.stringify({ autoStartMethod: "none" })
         });
         assert.equal(legacyNone.status, 200, "the retired migration sentinel remains accepted");
         const legacyNoneConfig = ((await legacyNone.json()) as { data: Record<string, unknown> }).data;
@@ -3737,18 +3702,8 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const beforeConfig = await readConfig();
         assert.equal(beforeConfig.enablePrivateApi, false, "alias-only boot keeps Messages runtime disabled");
         assert.equal(Object.hasOwn(beforeConfig, "enable_private_api"), false, "the load drops the Messages alias");
-        assert.equal(
-            toLegacyConfigResponse(beforeConfig).enable_private_api,
-            false,
-            "legacy projection shows the runtime's Messages value"
-        );
         assert.equal(beforeConfig.enableFtPrivateApi, false, "alias-only boot keeps canonical runtime disabled");
         assert.equal(Object.hasOwn(beforeConfig, "enable_ft_private_api"), false, "the load drops the FaceTime alias");
-        assert.equal(
-            toLegacyConfigResponse(beforeConfig).enable_ft_private_api,
-            false,
-            "legacy projection shows the runtime's FaceTime value"
-        );
         const beforeStatus = await readPrivateApiStatus();
         assert.equal(beforeStatus.enabled, false, "Messages status follows canonical authority instead of its alias");
         assert.equal(
@@ -3766,7 +3721,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const messagesEnabledResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ enable_private_api: true })
+            body: JSON.stringify({ enablePrivateApi: true })
         });
         assert.equal(messagesEnabledResponse.status, 400, "the retired Messages gate is disable-only");
         const messagesEnabledConfig = await readConfig();
@@ -3791,7 +3746,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const messagesDisabledResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ enable_private_api: false })
+            body: JSON.stringify({ enablePrivateApi: false })
         });
         assert.equal(messagesDisabledResponse.status, 200, "the generic Messages disable succeeds");
         const messagesDisabledConfig = ((await messagesDisabledResponse.json()) as { data: Record<string, unknown> })
@@ -3816,7 +3771,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                enable_private_api: messagesMalformedCanary,
+                enablePrivateApi: messagesMalformedCanary,
                 password: "rejected-private-api-password"
             })
         });
@@ -3854,7 +3809,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const enabledResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ enable_ft_private_api: true })
+            body: JSON.stringify({ enableFtPrivateApi: true })
         });
         assert.equal(enabledResponse.status, 400, "the retired FaceTime gate is disable-only");
         const enabledConfig = await readConfig();
@@ -3883,7 +3838,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const disabledResponse = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ enable_ft_private_api: false })
+            body: JSON.stringify({ enableFtPrivateApi: false })
         });
         assert.equal(disabledResponse.status, 200, "the generic disable succeeds");
         const disabledConfig = ((await disabledResponse.json()) as { data: Record<string, unknown> }).data;
@@ -3900,7 +3855,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
             method: "POST",
             headers: localHeaders,
             body: JSON.stringify({
-                enable_ft_private_api: malformedCanary,
+                enableFtPrivateApi: malformedCanary,
                 password: "rejected-ft-private-api-password"
             })
         });
@@ -4321,7 +4276,7 @@ test("typed FCM credentials and per-device encryption activate live without a re
         const enabledEncryption = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: localHeaders,
-            body: JSON.stringify({ encrypt_coms: true })
+            body: JSON.stringify({ encryptComs: true })
         });
         assert.equal(enabledEncryption.status, 200);
         const enabledConfig = ((await enabledEncryption.json()) as { data: Record<string, unknown> }).data;
@@ -5248,7 +5203,7 @@ test(
                 const change = await fetch(`http://127.0.0.1:${running.port}/api/v1/admin/config`, {
                     method: "POST",
                     headers: { "content-type": "application/json", "x-bbd-local-auth": "tls-runtime-local-token" },
-                    body: JSON.stringify({ tls_port: desiredPort })
+                    body: JSON.stringify({ tlsPort: desiredPort })
                 });
                 assert.equal(change.status, 200, "TLS port configuration changes remain restart-only");
                 assert.equal(running.tlsStatus.configuredPort, desiredPort);
@@ -5362,10 +5317,10 @@ test(
                                 "content-type": "application/json",
                                 "x-bbd-local-auth": `tls-identity-${fixture.name}`
                             },
-                            body: JSON.stringify({ server_address: savedAddress })
+                            body: JSON.stringify({ serverAddress: savedAddress })
                         });
                         const savedData = (await saved.json()) as { data: Record<string, unknown> };
-                        assert.equal(saved.status, 200, "a secure legacy-spelling server-address save succeeds");
+                        assert.equal(saved.status, 200, "a secure server-address save succeeds");
                         assert.equal(
                             savedData.data.serverAddress,
                             savedAddress,
@@ -5428,7 +5383,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
         const rejected = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
-            body: JSON.stringify({ hide_dock_icon: malformedCanary, password: "rejected-password" })
+            body: JSON.stringify({ hideDockIcon: malformedCanary, password: "rejected-password" })
         });
         assert.equal(rejected.status, 400, "a malformed live-shell write is rejected at the typed boundary");
         assert.equal((await rejected.text()).includes(malformedCanary), false, "the invalid value is not reflected");
@@ -5441,7 +5396,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
         const setMinimized = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
-            body: JSON.stringify({ start_minimized: true })
+            body: JSON.stringify({ startMinimized: true })
         });
         assert.equal(setMinimized.status, 200, "the boot-only preference is still writable at runtime");
         assert.equal(running.shellSettings.startMinimized, false, "the captured boot setting does not change live");
@@ -5451,7 +5406,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
         const setHidden = await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
-            body: JSON.stringify({ hide_dock_icon: true })
+            body: JSON.stringify({ hideDockIcon: true })
         });
         assert.equal(setHidden.status, 200, "set-config accepted on the local-trusted channel");
         // The daemon pushed the new shell settings so the shell hides the Dock live — no relaunch.
@@ -5461,7 +5416,7 @@ test("toggling Hide Dock Icon at runtime pushes updated shell settings to the ho
         await fetch(`${base}/api/v1/admin/config`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
-            body: JSON.stringify({ hide_dock_icon: false })
+            body: JSON.stringify({ hideDockIcon: false })
         });
         assert.deepEqual(pushed, [
             { hideDockIcon: true, startMinimized: true },
@@ -5757,9 +5712,9 @@ test("a stored Find My startup alias is dropped at boot, and only a restarted ca
         const saved = await fetch(`http://127.0.0.1:${running.port}/api/v1/admin/config`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bbd-local-auth": localAuthToken },
-            body: JSON.stringify({ open_findmy_on_startup: true })
+            body: JSON.stringify({ openFindmyOnStartup: true })
         });
-        assert.equal(saved.status, 200, "the generic snake-case save succeeds");
+        assert.equal(saved.status, 200, "the generic save succeeds");
         const savedEnvelope = (await saved.json()) as { data: Record<string, unknown> };
         assert.equal(savedEnvelope.data.openFindmyOnStartup, true, "the write commits canonical true");
         assert.equal(
@@ -5859,9 +5814,9 @@ test("socket-port save keeps the live loopback listener and applies only after r
         const saved = await fetch(`http://127.0.0.1:${originalPort}/api/v1/admin/config`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bbd-local-auth": localAuthToken },
-            body: JSON.stringify({ socket_port: targetPort })
+            body: JSON.stringify({ socketPort: targetPort })
         });
-        assert.equal(saved.status, 200, "the trusted generic snake-case save succeeds");
+        assert.equal(saved.status, 200, "the trusted generic save succeeds");
         const savedEnvelope = (await saved.json()) as { data: Record<string, unknown> };
         assert.equal(savedEnvelope.data.socketPort, targetPort, "the save commits the canonical port");
         assert.equal(Object.hasOwn(savedEnvelope.data, "socket_port"), false, "the successful write retires the alias");
@@ -5996,7 +5951,7 @@ test(
                     "content-type": "application/json",
                     "x-bbd-local-auth": "backend-callback-local-token"
                 },
-                body: JSON.stringify({ hide_dock_icon: true })
+                body: JSON.stringify({ hideDockIcon: true })
             });
             assert.equal(config.status, 200, "the contained config-listener rejection does not fail the write");
 
@@ -6071,7 +6026,7 @@ test("composition-root shutdown bounds and safely summarizes pending config work
                 "content-type": "application/json",
                 "x-bbd-local-auth": "backend-stop-local-token"
             },
-            body: JSON.stringify({ hide_dock_icon: true })
+            body: JSON.stringify({ hideDockIcon: true })
         });
         assert.equal(response.status, 200);
         await waitFor(() => callbackStarted, "pending config callback was not accepted");

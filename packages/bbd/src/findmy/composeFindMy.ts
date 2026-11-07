@@ -77,7 +77,7 @@ export function composeFindMy(options: FindMyCompositionOptions): FindMyComposit
         name: "findmy",
         start: () => {
             const config = options.configStore.getConfig();
-            if (config.openFindmyOnStartup ?? config.open_findmy_on_startup) {
+            if (config.openFindmyOnStartup) {
                 launcher.startStartupLaunch();
             }
             return findmy.start();

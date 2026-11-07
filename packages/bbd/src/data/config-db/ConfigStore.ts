@@ -91,7 +91,7 @@ export interface ConfigPersistence extends ConfigStore {
      * Kept in its OWN row, deliberately outside the config object. Secrets stored here are
      * ciphertext (see `secretEnvelope.ts`), but keeping them off `Config` means the config schema
      * is untouched, `sanitizeConfig` needs no new entry, and no read path — `GET /config`, admin
-     * `get-config`, the `config-update` broadcast — can ever serialize them by accident. The
+     * `get-config`, the `config-snapshot` broadcast — can ever serialize them by accident. The
      * secret's own path stays blanked from the config blob exactly as before.
      */
     getSecretsBlob(): Record<string, string>;

@@ -55,14 +55,12 @@ test("sanitizeConfig strips the SMB password but keeps the other backup settings
         messageBackupDestinationType: "smb",
         messageBackupSmbUrl: "smb://nas/backups",
         messageBackupSmbUsername: "gator",
-        messageBackupSmbPassword: "hunter2",
-        // Simulate the snake_case passthrough surface a legacy writer could leave behind.
-        message_backup_smb_password: "hunter2"
+        messageBackupSmbPassword: "hunter2"
     });
 
     const safe = sanitizeConfig(config) as Record<string, unknown>;
     assert.equal(safe.messageBackupSmbPassword, undefined);
-    assert.equal(safe.message_backup_smb_password, undefined);
+    assert.equal(JSON.stringify(safe).includes("hunter2"), false, "the password appears under no name");
     assert.equal(safe.messageBackupSmbUrl, "smb://nas/backups");
     assert.equal(safe.messageBackupSmbUsername, "gator");
     assert.equal(safe.messageBackupEnabled, true);

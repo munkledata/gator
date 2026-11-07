@@ -4,8 +4,7 @@ import type { Config } from "../config/configSchema";
  * The subset of config that only the Electron SHELL can act on (dock/window/OS behaviors the
  * headless daemon has no way to apply). The daemon reads these from its config and reports them
  * to the shell in the `ready` message it posts on boot; the shell applies them when it creates
- * the window. Config keys are camelCase here (the admin `set-config` handler snake→camelCases the
- * UI's `hide_dock_icon` etc. before they land in the store).
+ * the window.
  */
 
 export interface ShellSettings {

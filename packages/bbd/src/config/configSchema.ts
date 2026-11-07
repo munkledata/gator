@@ -4,8 +4,6 @@ import {
     CONFIG_PORT_MAX,
     CONFIG_PORT_MIN,
     isAcceptedConfigPatchKey,
-    LEGACY_AUTO_START_METHOD_VALUES,
-    LEGACY_TUNNEL_PROVIDER_VALUES,
     MESSAGE_BACKUP_DESTINATION_TYPE_VALUES,
     MESSAGE_BACKUP_INTERVAL_VALUES,
     RCS_PING_MINUTES_MAX,
@@ -35,12 +33,12 @@ import {
 
 export const ProviderNameSchema = z.enum(["fcm", "webpush"]);
 
-/** Primary listener port shared by canonical runtime config and its legacy dashboard alias. */
+/** Primary listener port. */
 const SocketPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
 
 /**
- * Public-address storage shape shared by canonical config and its legacy dashboard alias.
- * Secure-URL policy stays at ConfigService so historical strings remain boot-recoverable.
+ * Public-address storage shape. Secure-URL policy stays at ConfigService so historical strings
+ * remain boot-recoverable.
  */
 const ServerAddressSchema = z.string();
 
@@ -62,98 +60,89 @@ const StartMinimizedSchema = z.boolean();
 /** Shipped FaceTime event-mode flag; runtime disposition remains separate compatibility work. */
 const FaceTimeCallingSchema = z.boolean();
 
-/** Find My startup preference shared by canonical runtime config and its legacy dashboard alias. */
+/** Find My startup preference. */
 const OpenFindmyOnStartupSchema = z.boolean();
 
-/** Legacy Keep Awake dashboard alias; canonical runtime settings remain authoritative. */
-const AutoCaffeinateAliasSchema = z.boolean();
-
-/** Legacy auto-start toggle shared by canonical migration state and its dashboard alias. */
+/** Legacy auto-start toggle; coerceLegacy carries a stored true forward into autoStartMethod. */
 const AutoStartSchema = z.boolean();
 
 /** Current host-login modes accepted by the canonical runtime setting. */
 const AutoStartMethodSchema = z.enum(AUTO_START_METHOD_VALUES);
 
-/** Exact auto-start method values shipped by the retired dashboard/database contract. */
-const LegacyAutoStartMethodAliasSchema = z.enum(LEGACY_AUTO_START_METHOD_VALUES);
-
-/** Messages Private API opt-in shared by canonical runtime config and its dashboard alias. */
+/** Messages Private API opt-in. */
 const EnablePrivateApiSchema = z.boolean();
 
-/** FaceTime Private API opt-in shared by canonical runtime config and its dashboard alias. */
+/** FaceTime Private API opt-in. */
 const EnableFtPrivateApiSchema = z.boolean();
 
 /** Current tunnel modes accepted by the daemon's runtime authority. */
 const TunnelProviderSchema = z.enum(TUNNEL_PROVIDER_VALUES);
 
-/** Exact compatibility labels recognized by the dashboard, including removed Cloudflare mode. */
-const LegacyTunnelProviderAliasSchema = z.enum(LEGACY_TUNNEL_PROVIDER_VALUES);
-
-/** Public Zrok admission shared by the two historical runtime spellings. */
+/** Public Zrok admission (enableZrok). */
 const ZrokEnabledSchema = z.boolean();
 
-/** Built-in HTTPS admission shared by canonical runtime config and its dashboard alias. */
+/** Built-in HTTPS admission. */
 const TlsEnabledSchema = z.boolean();
 
-/** Built-in HTTPS listener port shared by canonical runtime config and its dashboard alias. */
+/** Built-in HTTPS listener port. */
 const TlsPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
 
-/** Built-in HTTPS certificate source shared by canonical runtime config and its dashboard alias. */
+/** Built-in HTTPS certificate source. */
 const TlsModeSchema = z.enum(TLS_MODE_VALUES);
 
-/** Built-in HTTPS certificate/key paths shared by canonical runtime config and dashboard aliases. */
+/** Built-in HTTPS certificate/key paths. */
 const TlsCertificateFilePathSchema = z.string();
 
-/** Message Backup scheduler admission shared by canonical runtime config and its dashboard alias. */
+/** Message Backup scheduler admission. */
 const MessageBackupEnabledSchema = z.boolean();
 
-/** Message Backup destination mode shared by canonical runtime config and its dashboard alias. */
+/** Message Backup destination mode. */
 const MessageBackupDestinationTypeSchema = z.enum(MESSAGE_BACKUP_DESTINATION_TYPE_VALUES);
 
-/** Message Backup folder path shared by canonical runtime config and its legacy dashboard alias. */
+/** Message Backup folder path. */
 const MessageBackupFolderPathSchema = z.string();
 
 /**
- * Message Backup SMB address storage shape shared by canonical config and its dashboard alias.
- * Credential-free URL policy remains at ConfigService, sanitizeConfig, and the mount boundary so
- * historical strings stay boot-compatible and recoverable without becoming public or mountable.
+ * Message Backup SMB address storage shape. Credential-free URL policy remains at ConfigService,
+ * sanitizeConfig, and the mount boundary so historical strings stay boot-compatible and
+ * recoverable without becoming public or mountable.
  */
 const MessageBackupSmbUrlSchema = z.string();
 
-/** Message Backup SMB username shared by canonical runtime config and its legacy dashboard alias. */
+/** Message Backup SMB username. */
 const MessageBackupSmbUsernameSchema = z.string();
 
-/** Message Backup SMB credential shared by the canonical vault path and its write-only alias. */
+/** Message Backup SMB credential; the vault stores it. */
 const MessageBackupSmbPasswordSchema = z.string();
 
-/** Message Backup cadence shared by canonical runtime config and its legacy dashboard alias. */
+/** Message Backup cadence. */
 const MessageBackupIntervalSchema = z.enum(MESSAGE_BACKUP_INTERVAL_VALUES);
 
-/** Message Backup snapshot retention shared by canonical runtime config and its dashboard alias. */
+/** Message Backup snapshot retention. */
 const MessageBackupRetainSnapshotsSchema = WholeNumberSchema.min(1);
 
-/** ACME account email shared by canonical runtime config and its legacy dashboard alias. */
+/** ACME account email. */
 const AcmeEmailSchema = z.string();
 
-/** ACME directory selection shared by canonical runtime config and its legacy dashboard alias. */
+/** ACME directory selection. */
 const AcmeStagingSchema = z.boolean();
 
-/** Cloudflare DDNS enablement shared by canonical runtime config and its legacy dashboard alias. */
+/** Cloudflare DDNS enablement. */
 const CloudflareDdnsEnabledSchema = z.boolean();
 
-/** Cloudflare API credential shared by the canonical vault path and its write-only alias. */
+/** Cloudflare API credential; the vault stores it. */
 const CloudflareDdnsApiTokenSchema = z.string();
 
-/** Cloudflare DDNS record name shared by canonical runtime config and its legacy dashboard alias. */
+/** Cloudflare DDNS record name. */
 const CloudflareDdnsRecordSchema = z.string();
 
-/** Cloudflare DDNS zone name shared by canonical runtime config and its legacy dashboard alias. */
+/** Cloudflare DDNS zone name. */
 const CloudflareDdnsZoneSchema = z.string();
 
-/** Cloudflare DDNS proxy mode shared by canonical runtime config and its legacy dashboard alias. */
+/** Cloudflare DDNS proxy mode. */
 const CloudflareDdnsProxiedSchema = z.boolean();
 
-/** Cloudflare DDNS cadence shared by canonical runtime config and its legacy dashboard alias. */
+/** Cloudflare DDNS cadence. */
 const CloudflareDdnsIntervalSecondsSchema = z
     .number()
     .finite()
@@ -161,15 +150,15 @@ const CloudflareDdnsIntervalSecondsSchema = z
     .min(CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS)
     .max(CLOUDFLARE_DDNS_MAX_INTERVAL_SECONDS);
 
-/** RCS recovered-history admission shared by canonical runtime config and its legacy dashboard alias. */
+/** RCS recovered-history admission. */
 const RcsReconcileEnabledSchema = z.boolean();
 /** FP-006 owner switch for the restored iMessage helper features; see IMessageRestoredFeatures.ts. */
 const IMessageRestoredFeaturesEnabledSchema = z.boolean();
 
-/** FCM payload-encryption gate shared by canonical runtime config and its legacy dashboard alias. */
+/** FCM payload-encryption gate. */
 const EncryptComsSchema = z.boolean();
 
-/** RCS discovery cadence shared by canonical runtime config and its legacy dashboard alias. */
+/** RCS discovery cadence. */
 const RcsDiscoveryMinutesSchema = WholeNumberSchema.min(1);
 
 /**
@@ -181,46 +170,12 @@ const RcsPingMinutesSchema = z.number().int().min(1).max(RCS_PING_MINUTES_MAX);
 /** The exact pre-range policy, used only to recognize values an older build validly persisted. */
 const PreviouslyAcceptedRcsPingMinutesSchema = WholeNumberSchema.min(1);
 
-/**
- * Remaining product-independent dashboard aliases and the exact schemas shared with their
- * canonical runtime fields. Keep this table leaf-oriented: persisted repair may retire one
- * malformed projection without changing either healthy siblings or canonical runtime authority.
- */
-const ProductIndependentAliasSchemas = {
-    tls_domain: z.string(),
-    rcs_enabled: z.boolean(),
-    rcs_ping_minutes: RcsPingMinutesSchema
-} as const;
-
-/** Legacy dashboard logging aliases; canonical runtime settings remain authoritative. */
-const PersistLogsAliasSchema = z.boolean();
-const ErrorLogIngestionEnabledAliasSchema = z.boolean();
-/** Legacy dashboard alias for the Apple screening exposure switch. */
-const ExposeAppleScreeningAliasSchema = z.boolean();
-
 /** Version of the JSON configuration payload stored in the `config` row. */
 export const CURRENT_CONFIG_SCHEMA_VERSION = 1 as const;
 
 /** Authoritative first-run state. Legacy tutorial booleans are migrated into this field. */
 export const SetupStateSchema = z.enum(SETUP_STATE_VALUES);
 export type SetupState = z.infer<typeof SetupStateSchema>;
-
-/**
- * The final reviewed spellings that previously depended on the root passthrough surface.
- *
- * Keep every leaf optional: none receives an alias default, and the two Zrok leaves retain their
- * historical absence semantics. Generic unknown-field handling remains a separate migration batch.
- */
-const RemainingAcceptedConfigSchemas = {
-    config_schema_version: z.literal(CURRENT_CONFIG_SCHEMA_VERSION),
-    setup_state: SetupStateSchema,
-    tutorialIsDone: z.boolean(),
-    tutorial_is_done: z.boolean(),
-    cloudflare_ddns_api_token: CloudflareDdnsApiTokenSchema,
-    message_backup_smb_password: MessageBackupSmbPasswordSchema,
-    enableZrok: ZrokEnabledSchema,
-    enable_zrok: ZrokEnabledSchema
-} as const;
 
 /** Whether a payload came from an absent row or an already-persisted installation. */
 export type ConfigPayloadProvenance = "fresh" | "persisted";
@@ -285,218 +240,128 @@ const ConfigSchemaCore = z
         // Deliberately required rather than field-defaulted: persisted payloads must pass through
         // migrateConfigPayload, where row provenance can be considered before defaults erase it.
         configSchemaVersion: z.literal(CURRENT_CONFIG_SCHEMA_VERSION),
-        // Projection-only schema metadata. The canonical field above remains the sole version
-        // authority, including future-version rejection before any persisted rewrite.
-        config_schema_version: RemainingAcceptedConfigSchemas.config_schema_version.optional(),
         setupState: SetupStateSchema,
-        // Projection-only setup metadata. Direct dashboard writes canonicalize this spelling before
-        // storage; a raw persisted alias never overrides the canonical setup decision.
-        setup_state: RemainingAcceptedConfigSchemas.setup_state.optional(),
-        // Temporary setup compatibility leaves. Persisted rows migrate valid v0 booleans into
-        // setupState and remove both spellings; direct current callers retain valid typed values.
-        tutorialIsDone: RemainingAcceptedConfigSchemas.tutorialIsDone.optional(),
-        tutorial_is_done: RemainingAcceptedConfigSchemas.tutorial_is_done.optional(),
+        // Temporary setup compatibility leaf. Persisted rows migrate a valid v0 boolean into
+        // setupState and remove it; direct current callers retain a valid typed value.
+        tutorialIsDone: z.boolean().optional(),
         socketPort: SocketPortSchema.default(1234),
-        socket_port: SocketPortSchema.optional(),
         serverAddress: ServerAddressSchema.default(""),
-        server_address: ServerAddressSchema.optional(),
         password: z.string().default(""),
         autoCaffeinate: z.boolean().default(false),
-        auto_caffeinate: AutoCaffeinateAliasSchema.optional(),
         // Legacy on/off auto-start toggle. Superseded by `autoStartMethod` below (coerceLegacy
         // migrates a stored canonical `autoStart: true` forward only when the method is absent).
-        // Keep the snake alias independent so typing storage cannot create a host login item.
         autoStart: AutoStartSchema.default(false),
-        auto_start: AutoStartSchema.optional(),
-        // "Auto Start Method" — the dropdown. The UI writes snake_case `auto_start_method`;
-        // set-config camelCases it to `autoStartMethod`. 'unset' = off, 'login-item' = start at
-        // login. (A former 'launch-agent'/crash-persistent option was removed — coerceLegacy folds
-        // it into 'login-item'.) Consumed by AutoStartService (host-platform/autoStart.ts) via the
+        // "Auto Start Method" — the dropdown. 'unset' = off, 'login-item' = start at login. (A
+        // former 'launch-agent'/crash-persistent option was removed — coerceLegacy folds it into
+        // 'login-item'.) Consumed by AutoStartService (host-platform/autoStart.ts) via the
         // config-changed bus in backend.ts.
         autoStartMethod: AutoStartMethodSchema.default("unset"),
-        // Preserve the exact retired values for legacy projection only. The alias is never promoted
-        // into canonical host authority; current UI normalization owns its display compatibility.
-        auto_start_method: LegacyAutoStartMethodAliasSchema.optional(),
         // Retain historical values so an older saved `true` remains visible and can be turned off.
-        // Neither spelling has runtime authority, and the public write path rejects new `true` values.
+        // Neither setting has runtime authority, and the public write path rejects new `true` values.
         enablePrivateApi: EnablePrivateApiSchema.default(false),
-        enable_private_api: EnablePrivateApiSchema.optional(),
         enableFtPrivateApi: EnableFtPrivateApiSchema.default(false),
-        // Retained projection-only spelling for disabling an older FaceTime value.
-        enable_ft_private_api: EnableFtPrivateApiSchema.optional(),
         // Retained as a typed persistence/client-compatibility field. Sensitive FCM payloads no
         // longer derive a key from the shared password: enrolled devices use their random V2 key,
         // while devices without one receive metadata-only wakes regardless of this legacy toggle.
         encryptComs: EncryptComsSchema.default(false),
-        encrypt_coms: EncryptComsSchema.optional(),
         // Cloudflare tunnel was removed as an option; a legacy stored "cloudflare" is
         // coerced to "none" by parseConfig's preprocess so it can't fail the enum on boot.
         tunnelProvider: TunnelProviderSchema.default("none"),
-        // Preserve the four dashboard compatibility values for projection only. The alias is never
-        // promoted into canonical tunnel authority or normalized from "cloudflare" to "none".
-        tunnel_provider: LegacyTunnelProviderAliasSchema.optional(),
-        // Both historical enablement spellings still have live runtime authority. Type them
-        // independently without adding defaults or changing canonical/alias collision behavior.
-        enableZrok: RemainingAcceptedConfigSchemas.enableZrok.optional(),
-        enable_zrok: RemainingAcceptedConfigSchemas.enable_zrok.optional(),
-        // Both spellings remain typed while the legacy dashboard compatibility boundary exists.
+        // The Zrok enablement command still has live runtime authority. No default: absence stays
+        // distinct from an explicit false.
+        enableZrok: ZrokEnabledSchema.optional(),
         // Do not narrow this to an enum: older builds persisted several provider display labels.
         proxyService: ProxyServiceSchema.optional(),
-        proxy_service: ProxyServiceSchema.optional(),
-        // The current dashboard still reads and writes the snake_case spelling. Type both leaves
-        // without inventing a daemon/shell effect or changing healthy legacy collision behavior.
+        // A typed legacy UI preference with no daemon or shell effect.
         startViaTerminal: StartViaTerminalSchema.optional(),
-        start_via_terminal: StartViaTerminalSchema.optional(),
         // The retired server used this flag to switch its main Dynamic-DNS listener to HTTPS. The
         // current daemon's separate TLS listener is controlled only by tlsEnabled/tlsMode below.
-        // Type both historical leaves without mapping them onto that security-sensitive runtime.
+        // Keep this historical leaf typed without mapping it onto that security-sensitive runtime.
         useCustomCertificate: UseCustomCertificateSchema.optional(),
-        use_custom_certificate: UseCustomCertificateSchema.optional(),
-        // Preserve the shell's canonical-only boot/live read and the dashboard's legacy alias
-        // projection; typing storage must not make an alias-only persisted value hide the Dock.
+        // The Electron shell reads this at boot and live; absence means off.
         hideDockIcon: HideDockIconSchema.optional(),
-        hide_dock_icon: HideDockIconSchema.optional(),
-        // Preserve the shell's canonical-only boot read and the dashboard's legacy alias projection;
-        // this slice types storage but does not reconcile those established consumer semantics.
+        // The Electron shell reads this at boot; absence means off.
         startMinimized: StartMinimizedSchema.optional(),
-        start_minimized: StartMinimizedSchema.optional(),
         // This shipped setting selected legacy versus lifecycle FaceTime events in the retired
-        // backend. Keep both public spellings typed without inventing behavior in the new daemon.
+        // backend. Keep it typed without inventing behavior in the new daemon.
         facetimeCalling: FaceTimeCallingSchema.optional(),
-        facetime_calling: FaceTimeCallingSchema.optional(),
         // Cloudflare dynamic DNS — keep a custom-domain A record pointed at the
-        // server's current public IP (for a home/dynamic-IP server). Flat keys so the
-        // UI's snake_case <-> camelCase mapping round-trips them like the other config.
+        // server's current public IP (for a home/dynamic-IP server).
         cloudflareDdnsEnabled: CloudflareDdnsEnabledSchema.default(false),
-        cloudflare_ddns_enabled: CloudflareDdnsEnabledSchema.optional(),
         cloudflareDdnsApiToken: CloudflareDdnsApiTokenSchema.default(""),
-        // Accepted only as a write compatibility leaf. Generic admin writes map it to the
-        // canonical vault path, while raw persisted aliases are cleanup-only.
-        cloudflare_ddns_api_token: RemainingAcceptedConfigSchemas.cloudflare_ddns_api_token.optional(),
         cloudflareDdnsRecord: CloudflareDdnsRecordSchema.default(""),
-        cloudflare_ddns_record: CloudflareDdnsRecordSchema.optional(),
         cloudflareDdnsZone: CloudflareDdnsZoneSchema.default(""),
-        cloudflare_ddns_zone: CloudflareDdnsZoneSchema.optional(),
         cloudflareDdnsProxied: CloudflareDdnsProxiedSchema.default(false),
-        cloudflare_ddns_proxied: CloudflareDdnsProxiedSchema.optional(),
         cloudflareDdnsIntervalSeconds: CloudflareDdnsIntervalSecondsSchema.default(
             CLOUDFLARE_DDNS_DEFAULT_INTERVAL_SECONDS
         ),
-        cloudflare_ddns_interval_seconds: CloudflareDdnsIntervalSecondsSchema.optional(),
         // Built-in TLS: when enabled, bbd serves HTTPS on tlsPort (0.0.0.0) for remote
         // clients, in addition to the primary plain-HTTP listener (loopback by default, or
         // all interfaces after an explicit LAN choice).
         tlsEnabled: TlsEnabledSchema.default(false),
-        // Preserve the dashboard's historical wire spelling as projection-only storage. Only the
-        // canonical setting may expose the dedicated HTTPS listener on all network interfaces.
-        tls_enabled: TlsEnabledSchema.optional(),
         tlsPort: TlsPortSchema.default(1235),
-        // Preserve the dashboard's historical wire spelling as projection-only storage. Only the
-        // canonical setting selects the dedicated HTTPS listener's next-boot port.
-        tls_port: TlsPortSchema.optional(),
         // How the cert is sourced: a self-signed cert (default; triggers client trust
         // warnings), a real Let's Encrypt cert via the Cloudflare dns-01 challenge, or a
         // user-supplied cert/key on disk.
         tlsMode: TlsModeSchema.default("self-signed"),
-        // Preserve the dashboard's historical wire spelling as projection-only storage. Only the
-        // canonical setting selects the certificate source used by the HTTPS listener.
-        tls_mode: TlsModeSchema.optional(),
         tlsCertPath: TlsCertificateFilePathSchema.default(""),
-        // Preserve the dashboard's historical wire spelling as projection-only storage. Only the
-        // canonical path can select the certificate file read when the HTTPS listener starts.
-        tls_cert_path: TlsCertificateFilePathSchema.optional(),
         tlsKeyPath: TlsCertificateFilePathSchema.default(""),
-        // Preserve the dashboard's historical wire spelling as projection-only storage. Only the
-        // canonical path can select the private-key file read when the HTTPS listener starts.
-        tls_key_path: TlsCertificateFilePathSchema.optional(),
         // The certificate domain (CN/SAN). Empty -> derived from serverAddress's host.
-        tlsDomain: ProductIndependentAliasSchemas.tls_domain.default(""),
-        // Preserve the exact historical projection string. Only the canonical domain participates
-        // in certificate identity selection or issuance.
-        tls_domain: ProductIndependentAliasSchemas.tls_domain.optional(),
+        tlsDomain: z.string().default(""),
         // Let's Encrypt (dns-01): the account email and a staging toggle for testing.
         // Issuance reuses the Cloudflare DDNS token + zone for the _acme-challenge record.
         acmeEmail: AcmeEmailSchema.default(""),
-        acme_email: AcmeEmailSchema.optional(),
         acmeStaging: AcmeStagingSchema.default(false),
-        acme_staging: AcmeStagingSchema.optional(),
         // RCS bridge (Google Messages web-pairing sidecar). Off by default — enabling it
         // spawns the supervised `gator-rcs` child (see rcs/RcsSidecarService.ts). rcsPingMinutes
         // is the libgm liveness-ping cadence handed to the sidecar (NotifyDittoActivity default 20).
-        rcsEnabled: ProductIndependentAliasSchemas.rcs_enabled.default(false),
-        // Keep the dashboard projection independent: only the canonical value starts or stops the
-        // supervised sidecar.
-        rcs_enabled: ProductIndependentAliasSchemas.rcs_enabled.optional(),
-        rcsPingMinutes: ProductIndependentAliasSchemas.rcs_ping_minutes.default(20),
-        // Keep the dashboard projection independent: only the canonical cadence can restart or
-        // configure the supervised sidecar.
-        rcs_ping_minutes: ProductIndependentAliasSchemas.rcs_ping_minutes.optional(),
+        rcsEnabled: z.boolean().default(false),
+        rcsPingMinutes: RcsPingMinutesSchema.default(20),
         // The forward reconciler (rcs/RcsReconciler.ts) — the periodic "what does the phone have
         // that I don't?" sweep. DEFAULT FALSE ON PURPOSE: it is the first RCS component that
         // WRITES recovered history rather than only recording facts. It shipped dark at first; since
         // the Nov 2026 review it is on by default, because the live stream alone loses any text that
         // arrives while the sidecar restarts. Turning it off needs no redeploy and no restart.
         rcsReconcileEnabled: RcsReconcileEnabledSchema.default(true),
-        rcs_reconcile_enabled: RcsReconcileEnabledSchema.optional(),
         // FP-006: the owner's switch for the restored iMessage features (group tapbacks, replies,
         // edits, effects, read state, cards, multi-file attachments, subjects). DEFAULT FALSE. Each
         // feature is advertised only when this is on AND the running helper is a listed FP-006
         // build (private-api/IMessageRestoredFeatures.ts). Read on every server-info and request.
         imessageRestoredFeaturesEnabled: IMessageRestoredFeaturesEnabledSchema.default(false),
-        imessage_restored_features_enabled: IMessageRestoredFeaturesEnabledSchema.optional(),
         // Minutes between conversation-list discoveries. The sweep itself runs every 60s off
         // stored state; this only bounds how often we re-ask the phone for the conversation list.
         rcsDiscoveryMinutes: RcsDiscoveryMinutesSchema.default(5),
-        rcs_discovery_minutes: RcsDiscoveryMinutesSchema.optional(),
         // Briefly launch Find My.app at startup so Apple refreshes the device/item coordinate
-        // caches (the only lever on macOS 14.4+). The dashboard persists the snake_case
-        // `open_findmy_on_startup`; this typed key is what the daemon reads.
+        // caches (the only lever on macOS 14.4+).
         openFindmyOnStartup: OpenFindmyOnStartupSchema.default(false),
-        open_findmy_on_startup: OpenFindmyOnStartupSchema.optional(),
         // Message backup — periodic archive of chat.db snapshots, per-conversation JSON
         // exports, and incremental attachment copies to a local folder or an SMB share the
-        // daemon mounts itself (message-backup/MessageBackupService.ts). Flat keys so the
-        // UI's snake_case <-> camelCase mapping round-trips them like the other config.
+        // daemon mounts itself (message-backup/MessageBackupService.ts).
         messageBackupEnabled: MessageBackupEnabledSchema.default(false),
-        message_backup_enabled: MessageBackupEnabledSchema.optional(),
         messageBackupDestinationType: MessageBackupDestinationTypeSchema.default("folder"),
-        message_backup_destination_type: MessageBackupDestinationTypeSchema.optional(),
         messageBackupFolderPath: MessageBackupFolderPathSchema.default(""),
-        message_backup_folder_path: MessageBackupFolderPathSchema.optional(),
         // e.g. "smb://server/share" (a Windows-style "//server/share" is normalized on use).
         messageBackupSmbUrl: MessageBackupSmbUrlSchema.default(""),
-        message_backup_smb_url: MessageBackupSmbUrlSchema.optional(),
         messageBackupSmbUsername: MessageBackupSmbUsernameSchema.default(""),
-        message_backup_smb_username: MessageBackupSmbUsernameSchema.optional(),
         // Vaulted in the macOS Keychain (VaultedConfigStore) and stripped from every
         // config read path (sanitize.ts).
         messageBackupSmbPassword: MessageBackupSmbPasswordSchema.default(""),
-        // Accepted only as a write compatibility leaf. Generic admin writes map it to the
-        // canonical vault path, while raw persisted aliases are cleanup-only.
-        message_backup_smb_password: RemainingAcceptedConfigSchemas.message_backup_smb_password.optional(),
         messageBackupInterval: MessageBackupIntervalSchema.default("daily"),
-        message_backup_interval: MessageBackupIntervalSchema.optional(),
         messageBackupRetainSnapshots: MessageBackupRetainSnapshotsSchema.default(7),
-        message_backup_retain_snapshots: MessageBackupRetainSnapshotsSchema.optional(),
         // Warn/error/fatal lines always go to the rolling file in the app's logs dir. When on,
         // include lower-level entries that reach the log buffer too. Applied at boot; toggling it
         // takes effect on the next restart.
         persistLogs: z.boolean().default(false),
-        // Keep the dashboard alias optional: synthesizing false would override a healthy canonical
-        // true in the established legacy projection even when no alias was persisted.
-        persist_logs: PersistLogsAliasSchema.optional(),
         // Accept client error-report uploads (POST /api/v1/error-reports) and write categorized
         // (fingerprinted) logs to <userData>/error-reports. Off by default — opt-in on the receiving
         // side (like persistLogs); the server advertises `supports_error_log_upload` = this flag, so
         // the app only uploads once the operator turns it on. Applied live (no restart).
         errorLogIngestionEnabled: z.boolean().default(false),
-        error_log_ingestion_enabled: ErrorLogIngestionEnabledAliasSchema.optional(),
         // Send Apple's Messages screening flags to clients: `isFiltered` on chats (chat.is_filtered)
         // and `isSpam` on messages (message.is_spam). Off by default; while off the fields are
         // omitted entirely and server info advertises `supports_apple_screening: false`. Applied
         // live (no restart).
         exposeAppleScreening: z.boolean().default(false),
-        expose_apple_screening: ExposeAppleScreeningAliasSchema.optional(),
         notifications: NotificationsConfigSchema
     })
     // Persisted-load migration removes arbitrary historical leaves into storage-private quarantine
@@ -505,15 +370,12 @@ const ConfigSchemaCore = z
     // Shallow config patches use explicit undefined as an in-memory deletion marker, and zod keeps
     // an optional field that the input set to explicit undefined as an own undefined key. Drop
     // every such key here. Only optional fields can be undefined at this point: zod has already
-    // filled every defaulted field and rejected an undefined required one. Proxy alone has reviewed
-    // canonical precedence; the typed compatibility fields keep their established collision behavior.
+    // filled every defaulted field and rejected an undefined required one.
     .transform(config => {
         const normalized = { ...config };
-        const hasDefinedCanonicalProxyService = normalized.proxyService !== undefined;
         for (const key of Object.keys(normalized) as Array<keyof typeof normalized>) {
             if (normalized[key] === undefined) delete normalized[key];
         }
-        if (hasDefinedCanonicalProxyService) delete normalized.proxy_service;
         return normalized;
     })
     .prefault({ configSchemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, setupState: "required" });
@@ -726,7 +588,9 @@ function unknownConfigFieldsError(): z.ZodError {
  * Split a raw payload before any compatibility repair. Persisted JSON may contain historical
  * top-level fields that this build does not understand; direct/fresh callers may not. The twelve
  * retired identity, Zrok and Auto Lock inputs remain in the migration half so their established
- * safety cleanup still runs instead of quietly archiving them.
+ * safety cleanup still runs instead of quietly archiving them. A persisted row's snake_case aliases
+ * also go to the migration half, where withoutPersistedSnakeCaseAliases removes them; a direct or
+ * fresh payload that names one is rejected like any other unknown field.
  */
 function prepareConfigPayload(
     input: unknown,
@@ -756,7 +620,11 @@ function prepareConfigPayload(
                     continue;
                 }
                 const entry: [string, unknown] = [key, descriptor.value];
-                if (isAcceptedConfigPatchKey(key) || isRetiredConfigKey(key)) {
+                if (
+                    isAcceptedConfigPatchKey(key) ||
+                    isRetiredConfigKey(key) ||
+                    (quarantineUnknownFields && isSnakeCaseAliasConfigKey(key))
+                ) {
                     migrationEntries.push(entry);
                 } else if (quarantineUnknownFields) {
                     quarantineEntries.push(entry);
@@ -799,9 +667,9 @@ function configPayloadVersion(payload: Record<string, unknown>): 0 | typeof CURR
 }
 
 /**
- * Read the historical setup flag using the same precedence as the compatibility boundary:
- * an actual boolean snake_case value wins over camelCase. Non-boolean passthrough data is not
- * trustworthy setup evidence and is treated as absent.
+ * Read the historical setup flag with the precedence earlier builds used: an actual boolean
+ * snake_case value (possible only in a persisted version-0 row) wins over camelCase. Non-boolean
+ * passthrough data is not trustworthy setup evidence and is treated as absent.
  */
 function legacyTutorialSetupState(payload: Record<string, unknown>): SetupState | undefined {
     const value =
@@ -821,7 +689,9 @@ function withoutLegacyTutorialFields(payload: Record<string, unknown>): Record<s
 
 /**
  * The 50 snake_case spellings ("aliases") that older dashboards stored next to the camelCase
- * settings. A persisted load removes every one of them; see withoutPersistedSnakeCaseAliases.
+ * settings. They are not config keys: only a persisted load accepts them, as input for
+ * withoutPersistedSnakeCaseAliases, which removes every one of them. A direct write that names one
+ * is rejected like any other unknown field.
  */
 const SNAKE_CASE_ALIAS_CONFIG_KEYS = [
     // Setup and version metadata: only the camelCase keys decide setup and the payload version.
@@ -878,7 +748,12 @@ const SNAKE_CASE_ALIAS_CONFIG_KEYS = [
     "persist_logs",
     "error_log_ingestion_enabled",
     "expose_apple_screening"
-] as const satisfies readonly (keyof Config)[];
+] as const;
+const SNAKE_CASE_ALIAS_CONFIG_KEY_SET: ReadonlySet<string> = new Set(SNAKE_CASE_ALIAS_CONFIG_KEYS);
+
+function isSnakeCaseAliasConfigKey(key: string): boolean {
+    return SNAKE_CASE_ALIAS_CONFIG_KEY_SET.has(key);
+}
 
 /**
  * Leave one spelling for every setting in a persisted row. This runs before every other repair.

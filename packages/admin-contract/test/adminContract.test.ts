@@ -30,7 +30,6 @@ import {
     ClearLogsResultSchema,
     CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE,
     CloudflareDdnsSyncResultSchema,
-    CONFIG_PATCH_KEY_FAMILIES,
     type ConfigPatch,
     CONTACTS_SUCCESS_FIXTURE,
     CONTACT_PERMISSION_SUCCESS_FIXTURE,
@@ -221,16 +220,12 @@ const retiredConfigKeys = Object.keys(retiredConfigValues) as RetiredConfigKey[]
 const retiredConfigPatchKeysAreAbsent: readonly Exclude<RetiredConfigKey, keyof ConfigPatch>[] = retiredConfigKeys;
 
 const nonResultConfigPatchKeys = [
-    "config_schema_version",
-    "setup_state",
     "password",
     "cloudflareDdnsApiToken",
-    "cloudflare_ddns_api_token",
-    "messageBackupSmbPassword",
-    "message_backup_smb_password"
+    "messageBackupSmbPassword"
 ] as const satisfies readonly (keyof ConfigPatch)[];
 
-const runtimeOnlyConfigPatchKeys = ["enableZrok", "enable_zrok"] as const;
+const runtimeOnlyConfigPatchKeys = ["enableZrok"] as const;
 const unadvertisedRuntimeOnlyConfigPatchKeys: readonly Exclude<
     (typeof runtimeOnlyConfigPatchKeys)[number],
     keyof ConfigPatch
@@ -980,7 +975,6 @@ test("browser route descriptors retain exactly three enumerable own fields", () 
 test("dashboard event registry retains its exact frozen browser-safe wire descriptors", () => {
     assert.deepEqual(AdminDashboardEvents, {
         newLog: { name: "new-log" },
-        configUpdate: { name: "config-update" },
         configSnapshot: { name: "config-snapshot" },
         newAlert: { name: "new-alert" },
         refreshAlerts: { name: "refresh-alerts" },
@@ -997,7 +991,6 @@ test("dashboard event registry retains its exact frozen browser-safe wire descri
     const names = Object.values(AdminDashboardEvents).map(event => event.name);
     const exactNames = [
         "new-log",
-        "config-update",
         "config-snapshot",
         "new-alert",
         "refresh-alerts",
@@ -1142,62 +1135,25 @@ test("admin single-device removal binds the result to the requested ID", async (
     assert.equal(mutationError.operation, "admin-remove-device");
 });
 
-test("config patch key families explicitly and uniquely cover the frozen update surface", () => {
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 52);
-
-    const pairedFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias !== null);
-    const spellingIndependentFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias === null);
-    assert.equal(pairedFamilies.length, 50);
-    assert.deepEqual(spellingIndependentFamilies, [
-        { canonical: "notifications", alias: null },
-        { canonical: "password", alias: null }
-    ]);
-
-    const canonicalKeys = CONFIG_PATCH_KEY_FAMILIES.map(family => family.canonical);
-    const aliasKeys = pairedFamilies.map(family => family.alias);
-    assert.equal(new Set(canonicalKeys).size, canonicalKeys.length, "canonical roles are unique");
-    assert.equal(new Set(aliasKeys).size, aliasKeys.length, "alias roles are unique");
-
-    const aliasKeySet = new Set<AcceptedConfigPatchKey>(aliasKeys);
+test("config patch keys name every setting once, in camelCase", () => {
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
+    assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length, "every key appears once");
     assert.deepEqual(
-        canonicalKeys.filter(key => aliasKeySet.has(key)),
+        ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !/^[a-z][a-zA-Z]*$/.test(key)),
         [],
-        "no physical key has both canonical and alias roles"
+        "every accepted key is a camelCase name"
     );
-
-    const physicalKeys = CONFIG_PATCH_KEY_FAMILIES.flatMap(family =>
-        family.alias === null ? [family.canonical] : [family.canonical, family.alias]
-    );
-    assert.equal(physicalKeys.length, 102);
-    assert.equal(new Set(physicalKeys).size, physicalKeys.length, "every physical key appears once");
-    assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
-
-    const familyByCanonical = new Map(CONFIG_PATCH_KEY_FAMILIES.map(family => [family.canonical, family] as const));
     assert.deepEqual(
-        (
-            [
-                "configSchemaVersion",
-                "setupState",
-                "cloudflareDdnsApiToken",
-                "messageBackupSmbPassword",
-                "enableZrok"
-            ] as const
-        ).map(key => familyByCanonical.get(key)),
-        [
-            { canonical: "configSchemaVersion", alias: "config_schema_version" },
-            { canonical: "setupState", alias: "setup_state" },
-            { canonical: "cloudflareDdnsApiToken", alias: "cloudflare_ddns_api_token" },
-            { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" },
-            { canonical: "enableZrok", alias: "enable_zrok" }
-        ],
-        "metadata, active secrets, and runtime Zrok enablement families remain explicit"
+        ACCEPTED_CONFIG_PATCH_KEYS.slice(-5),
+        ["cloudflareDdnsApiToken", "messageBackupSmbPassword", "enableZrok", "notifications", "password"],
+        "the two vaulted secrets, the Zrok command, notifications and the password remain explicit"
     );
 });
 
 test("config schemas expose the exact finite update surface while keeping legacy reads open", async () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
-    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 94);
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
+    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 49);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(configPatchTypeIsCoveredByTable, true);
     assert.deepEqual(unadvertisedRuntimeOnlyConfigPatchKeys, runtimeOnlyConfigPatchKeys);
@@ -1227,7 +1183,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
     ]) {
         assert.equal(isAcceptedConfigPatchKey(key), false, key);
         for (const value of ["PRIVATE_UNKNOWN_CONFIG_CANARY", undefined]) {
-            const input = Object.defineProperty({ setup_state: "complete" }, key, {
+            const input = Object.defineProperty({ setupState: "complete" }, key, {
                 value,
                 enumerable: true,
                 configurable: true,
@@ -1245,11 +1201,8 @@ test("config schemas expose the exact finite update surface while keeping legacy
     const privateWritePatch = {
         password: "PRIVATE_PASSWORD_CANARY",
         cloudflareDdnsApiToken: "PRIVATE_CF_CANONICAL_CANARY",
-        cloudflare_ddns_api_token: "PRIVATE_CF_ALIAS_CANARY",
         messageBackupSmbPassword: "PRIVATE_SMB_CANONICAL_CANARY",
-        message_backup_smb_password: "PRIVATE_SMB_ALIAS_CANARY",
         enableZrok: true,
-        enable_zrok: false,
         notifications: {
             defaultProvider: "fcm",
             fcm: {
@@ -1264,23 +1217,29 @@ test("config schemas expose the exact finite update surface while keeping legacy
         }
     };
     assert.deepEqual(UpdateConfigInputSchema.parse(privateWritePatch), privateWritePatch);
-    for (const input of [
-        {
-            tlsEnabled: "PRIVATE_EARLIER_MALFORMED_CANONICAL_LOSER",
-            tls_enabled: true
-        },
-        {
-            tls_enabled: true,
-            tlsEnabled: "PRIVATE_LATER_MALFORMED_CANONICAL_WINNER"
-        }
+    assert.deepEqual(
+        UpdateConfigInputSchema.parse({ tlsEnabled: "PRIVATE_MALFORMED_VALUE_FOR_BBD" }),
+        { tlsEnabled: "PRIVATE_MALFORMED_VALUE_FOR_BBD" },
+        "the shared boundary leaves malformed values to BBD authority"
+    );
+    // Older dashboards wrote these snake_case spellings. Each is now an unknown key in both directions.
+    for (const snakeKey of [
+        "config_schema_version",
+        "setup_state",
+        "tutorial_is_done",
+        "socket_port",
+        "proxy_service",
+        "enable_zrok",
+        "cloudflare_ddns_api_token",
+        "message_backup_smb_password"
     ]) {
-        const parsed = UpdateConfigInputSchema.parse(input);
-        assert.deepEqual(
-            Object.keys(parsed),
-            Object.keys(input),
-            "the contract preserves canonical/alias request order for downstream winner selection"
+        assert.equal(isAcceptedConfigPatchKey(snakeKey), false, snakeKey);
+        assert.equal(UpdateConfigInputSchema.safeParse({ [snakeKey]: true }).success, false, snakeKey);
+        assert.equal(
+            SanitizedConfigResultSchema.safeParse({ ...SANITIZED_CONFIG_FIXTURE, [snakeKey]: true }).success,
+            false,
+            snakeKey
         );
-        assert.deepEqual(parsed, input, "the shared boundary leaves malformed-loser values to BBD authority");
     }
     assert.deepEqual(SanitizedConfigResultSchema.parse(SANITIZED_CONFIG_FIXTURE), SANITIZED_CONFIG_FIXTURE);
     assert.equal(SanitizedConfigResultSchema.safeParse({ ...SANITIZED_CONFIG_FIXTURE, socketPort: 0 }).success, false);
@@ -1307,7 +1266,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         );
         for (const value of [retiredConfigValues[retiredKey], undefined]) {
             const rejected = UpdateConfigInputSchema.safeParse({
-                setup_state: "complete",
+                setupState: "complete",
                 [retiredKey]: value
             });
             assert.equal(rejected.success, false, `${retiredKey}: every own retired value rejects`);
@@ -1327,13 +1286,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         }
     }
 
-    for (const secretField of [
-        "password",
-        "cloudflareDdnsApiToken",
-        "cloudflare_ddns_api_token",
-        "messageBackupSmbPassword",
-        "message_backup_smb_password"
-    ]) {
+    for (const secretField of ["password", "cloudflareDdnsApiToken", "messageBackupSmbPassword"]) {
         assert.equal(
             SanitizedConfigResultSchema.safeParse({
                 ...SANITIZED_CONFIG_FIXTURE,
@@ -1343,10 +1296,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
             secretField
         );
     }
-    for (const [privateField, value] of [
-        ["enableZrok", true],
-        ["enable_zrok", false]
-    ] as const) {
+    for (const [privateField, value] of [["enableZrok", true]] as const) {
         assert.equal(
             SanitizedConfigResultSchema.safeParse({
                 ...SANITIZED_CONFIG_FIXTURE,
@@ -1370,34 +1320,29 @@ test("config schemas expose the exact finite update surface while keeping legacy
         false
     );
     assert.equal(
-        SanitizedConfigResultSchema.safeParse({
-            ...SANITIZED_CONFIG_FIXTURE,
-            auto_start_method: "launch-agent",
-            tunnel_provider: "cloudflare",
-            proxyService: null,
-            proxy_service: null
-        }).success,
+        SanitizedConfigResultSchema.safeParse({ ...SANITIZED_CONFIG_FIXTURE, proxyService: null }).success,
         true,
-        "reviewed historical aliases retain their compatibility values"
+        "a stored null proxy selection is returned as null"
     );
 
-    for (const alias of ["unset", "login-item", "none", "launch-agent"] as const) {
-        const response = { ...SANITIZED_CONFIG_FIXTURE, auto_start_method: alias };
-        assert.equal(SanitizedConfigResultSchema.safeParse(response).success, true, `${alias}: server schema`);
+    for (const method of ["unset", "login-item"] as const) {
+        const response = { ...SANITIZED_CONFIG_FIXTURE, autoStartMethod: method };
+        assert.equal(SanitizedConfigResultSchema.safeParse(response).success, true, `${method}: server schema`);
         assertDetachedEqual(
             await createAdminContractClient(async () => response).getConfig(),
             response,
-            `${alias}: dependency-free browser guard`
+            `${method}: dependency-free browser guard`
         );
     }
 
-    for (const alias of ["launchd", "", true, 1, null, { method: "login-item" }]) {
-        const response = { ...SANITIZED_CONFIG_FIXTURE, auto_start_method: alias };
-        assert.equal(SanitizedConfigResultSchema.safeParse(response).success, false, `${String(alias)}: server schema`);
+    // "none" and "launch-agent" were stored by older builds; the daemon repairs them before any read.
+    for (const method of ["none", "launch-agent", "launchd", "", true, 1, null, { method: "login-item" }]) {
+        const response = { ...SANITIZED_CONFIG_FIXTURE, autoStartMethod: method };
+        assert.equal(SanitizedConfigResultSchema.safeParse(response).success, false, `${String(method)}: server schema`);
         await assert.rejects(
             createAdminContractClient(async () => response).getConfig(),
             error => error instanceof AdminContractViolationError && error.operation === "get-config",
-            `${String(alias)}: dependency-free browser guard`
+            `${String(method)}: dependency-free browser guard`
         );
     }
 
@@ -1429,61 +1374,37 @@ test("config schemas expose the exact finite update surface while keeping legacy
         );
     }
 
-    for (const alias of ["cloudflare", "zrok", "lan", "none"] as const) {
-        const response = { ...SANITIZED_CONFIG_FIXTURE, tunnel_provider: alias };
-        assert.equal(SanitizedConfigResultSchema.safeParse(response).success, true, `${alias}: alias server schema`);
-        assertDetachedEqual(
-            await createAdminContractClient(async () => response).getConfig(),
-            response,
-            `${alias}: alias dependency-free browser guard`
-        );
-    }
-
-    for (const alias of ["ngrok", "", true, 1, null, { provider: "zrok" }]) {
-        const response = { ...SANITIZED_CONFIG_FIXTURE, tunnel_provider: alias };
-        assert.equal(
-            SanitizedConfigResultSchema.safeParse(response).success,
-            false,
-            `${String(alias)}: alias server schema`
-        );
-        await assert.rejects(
-            createAdminContractClient(async () => response).getConfig(),
-            error => error instanceof AdminContractViolationError && error.operation === "get-config",
-            `${String(alias)}: alias dependency-free browser guard`
-        );
-    }
-
-    for (const key of ["enable_private_api", "enable_ft_private_api", "tls_enabled"] as const) {
-        for (const alias of [false, true]) {
-            const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: alias };
+    for (const key of ["enablePrivateApi", "enableFtPrivateApi", "tlsEnabled"] as const) {
+        for (const enabled of [false, true]) {
+            const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: enabled };
             assert.equal(
                 SanitizedConfigResultSchema.safeParse(response).success,
                 true,
-                `${key}:${alias}: server schema`
+                `${key}:${enabled}: server schema`
             );
             assertDetachedEqual(
                 await createAdminContractClient(async () => response).getConfig(),
                 response,
-                `${key}:${alias}: dependency-free browser guard`
+                `${key}:${enabled}: dependency-free browser guard`
             );
         }
 
-        for (const alias of [0, 1, "true", null, { enabled: true }]) {
-            const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: alias };
+        for (const enabled of [0, 1, "true", null, { enabled: true }]) {
+            const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: enabled };
             assert.equal(
                 SanitizedConfigResultSchema.safeParse(response).success,
                 false,
-                `${key}:${String(alias)}: server schema`
+                `${key}:${String(enabled)}: server schema`
             );
             await assert.rejects(
                 createAdminContractClient(async () => response).getConfig(),
                 error => error instanceof AdminContractViolationError && error.operation === "get-config",
-                `${key}:${String(alias)}: dependency-free browser guard`
+                `${key}:${String(enabled)}: dependency-free browser guard`
             );
         }
     }
 
-    for (const key of ["rcsPingMinutes", "rcs_ping_minutes"] as const) {
+    for (const key of ["rcsPingMinutes"] as const) {
         for (const minutes of [1, 239]) {
             const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: minutes };
             assert.equal(
@@ -1513,7 +1434,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         }
     }
 
-    for (const key of ["tlsPort", "tls_port"] as const) {
+    for (const key of ["tlsPort"] as const) {
         for (const port of [1, 1235, 65_535]) {
             const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: port };
             assert.equal(
@@ -1555,7 +1476,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         }
     }
 
-    for (const key of ["tlsMode", "tls_mode"] as const) {
+    for (const key of ["tlsMode"] as const) {
         for (const mode of ["self-signed", "letsencrypt", "custom"] as const) {
             const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: mode };
             assert.equal(
@@ -1595,7 +1516,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         }
     }
 
-    for (const key of ["tlsCertPath", "tls_cert_path", "tlsKeyPath", "tls_key_path"] as const) {
+    for (const key of ["tlsCertPath", "tlsKeyPath"] as const) {
         for (const filePath of [
             "",
             "  ../Certificates/Certificate File.pem  ",
@@ -1637,55 +1558,56 @@ test("config schemas expose the exact finite update surface while keeping legacy
 
 test("ConfigPatch covers every reviewed dashboard key without advertising runtime-only fields", () => {
     const dashboardPatch = {
-        config_schema_version: 1,
-        setup_state: "complete",
-        socket_port: 1234,
-        server_address: "https://example.test",
+        configSchemaVersion: 1,
+        setupState: "complete",
+        socketPort: 1234,
+        serverAddress: "https://example.test",
         password: "write-only",
-        auto_caffeinate: true,
-        auto_start: true,
-        auto_start_method: "login-item",
-        enable_private_api: true,
-        enable_ft_private_api: true,
-        encrypt_coms: true,
-        tunnel_provider: "none",
-        cloudflare_ddns_enabled: true,
-        cloudflare_ddns_api_token: "write-only",
-        cloudflare_ddns_record: "bb.example.test",
-        cloudflare_ddns_zone: "example.test",
-        cloudflare_ddns_proxied: false,
-        cloudflare_ddns_interval_seconds: 300,
-        tls_enabled: true,
-        tls_port: 1235,
-        tls_mode: "self-signed",
-        tls_cert_path: "/tmp/cert.pem",
-        tls_key_path: "/tmp/key.pem",
-        tls_domain: "bb.example.test",
-        acme_email: "owner@example.test",
-        acme_staging: false,
-        rcs_enabled: true,
-        rcs_ping_minutes: 20,
-        rcs_reconcile_enabled: true,
-        rcs_discovery_minutes: 5,
-        open_findmy_on_startup: true,
-        message_backup_enabled: true,
-        message_backup_destination_type: "folder",
-        message_backup_folder_path: "/tmp/backups",
-        message_backup_smb_url: "smb://nas/backups",
-        message_backup_smb_username: "owner",
-        message_backup_smb_password: "write-only",
-        message_backup_interval: "daily",
-        message_backup_retain_snapshots: 7,
-        persist_logs: true,
-        error_log_ingestion_enabled: true,
-        expose_apple_screening: true,
-        tutorial_is_done: true,
-        proxy_service: "Dynamic DNS",
-        start_minimized: true,
-        start_via_terminal: true,
-        use_custom_certificate: true,
-        facetime_calling: true,
-        hide_dock_icon: true,
+        autoCaffeinate: true,
+        autoStart: true,
+        autoStartMethod: "login-item",
+        enablePrivateApi: true,
+        enableFtPrivateApi: true,
+        encryptComs: true,
+        tunnelProvider: "none",
+        cloudflareDdnsEnabled: true,
+        cloudflareDdnsApiToken: "write-only",
+        cloudflareDdnsRecord: "bb.example.test",
+        cloudflareDdnsZone: "example.test",
+        cloudflareDdnsProxied: false,
+        cloudflareDdnsIntervalSeconds: 300,
+        tlsEnabled: true,
+        tlsPort: 1235,
+        tlsMode: "self-signed",
+        tlsCertPath: "/tmp/cert.pem",
+        tlsKeyPath: "/tmp/key.pem",
+        tlsDomain: "bb.example.test",
+        acmeEmail: "owner@example.test",
+        acmeStaging: false,
+        rcsEnabled: true,
+        rcsPingMinutes: 20,
+        rcsReconcileEnabled: true,
+        imessageRestoredFeaturesEnabled: true,
+        rcsDiscoveryMinutes: 5,
+        openFindmyOnStartup: true,
+        messageBackupEnabled: true,
+        messageBackupDestinationType: "folder",
+        messageBackupFolderPath: "/tmp/backups",
+        messageBackupSmbUrl: "smb://nas/backups",
+        messageBackupSmbUsername: "owner",
+        messageBackupSmbPassword: "write-only",
+        messageBackupInterval: "daily",
+        messageBackupRetainSnapshots: 7,
+        persistLogs: true,
+        errorLogIngestionEnabled: true,
+        exposeAppleScreening: true,
+        tutorialIsDone: true,
+        proxyService: "Dynamic DNS",
+        startMinimized: true,
+        startViaTerminal: true,
+        useCustomCertificate: true,
+        facetimeCalling: true,
+        hideDockIcon: true,
         notifications: {
             defaultProvider: "fcm",
             fcm: { enabled: true, oauthClientId: "client-id" },
@@ -1693,9 +1615,12 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         }
     } satisfies ConfigPatch;
 
-    assert.equal(Object.keys(dashboardPatch).length, 50);
-    assert.equal(dashboardPatch.config_schema_version, 1);
-    assert.equal(dashboardPatch.setup_state, "complete");
+    assert.equal(Object.keys(dashboardPatch).length, 51);
+    assert.deepEqual(
+        Object.keys(dashboardPatch).sort(),
+        ACCEPTED_CONFIG_PATCH_KEYS.filter(key => key !== "enableZrok").sort(),
+        "the typed patch names every accepted key except the runtime-only Zrok command"
+    );
 });
 
 test("typed client uses reviewed routes and returns the daemon's answer", async () => {
@@ -1856,9 +1781,8 @@ test("config client preserves reviewed private keys while detaching input and fu
         throw new Error("unexpected config transport call");
     });
     const mutablePatch = {
-        setup_state: "complete" as const,
+        setupState: "complete" as const,
         enableZrok: true,
-        enable_zrok: false,
         notifications: {
             defaultProvider: "fcm",
             fcm: {
@@ -1878,9 +1802,8 @@ test("config client preserves reviewed private keys while detaching input and fu
     const read = await client.getConfig();
 
     assert.deepEqual(transportedSnapshot, {
-        setup_state: "complete",
+        setupState: "complete",
         enableZrok: true,
-        enable_zrok: false,
         notifications: {
             defaultProvider: "fcm",
             fcm: {
@@ -1913,23 +1836,23 @@ test("config update rejects hostile and non-JSON input before transport without 
             return "must-not-be-read";
         }
     });
-    const nonEnumerable = { setup_state: "complete" };
+    const nonEnumerable = { setupState: "complete" };
     Object.defineProperty(nonEnumerable, "PRIVATE_CONFIG_INPUT_HIDDEN", {
         value: true,
         enumerable: false
     });
     const symbol = {
-        setup_state: "complete",
+        setupState: "complete",
         [Symbol("PRIVATE_CONFIG_INPUT_SYMBOL")]: true
     };
     const customPrototype = Object.assign(Object.create({ PRIVATE_CONFIG_INPUT_PROTOTYPE: true }), {
-        setup_state: "complete"
+        setupState: "complete"
     });
     const cycle: Record<string, unknown> = {};
     cycle.self = cycle;
     const sparse = new Array(1);
     const unknownOwnKey = (key: string, value: unknown): Record<string, unknown> =>
-        Object.defineProperty({ setup_state: "complete" }, key, {
+        Object.defineProperty({ setupState: "complete" }, key, {
             value,
             enumerable: true,
             configurable: true,
@@ -1938,7 +1861,7 @@ test("config update rejects hostile and non-JSON input before transport without 
     const hostileInputs = [
         accessor,
         new Proxy(
-            { setup_state: "complete" },
+            { setupState: "complete" },
             {
                 ownKeys() {
                     throw new Error("PRIVATE_CONFIG_INPUT_PROXY");
@@ -1951,7 +1874,7 @@ test("config update rejects hostile and non-JSON input before transport without 
         { password: 42n },
         { socketPort: Number.NaN },
         { tlsPort: Number.POSITIVE_INFINITY },
-        { setup_state: undefined },
+        { setupState: undefined },
         { notifications: { nested: undefined } },
         { notifications: sparse },
         { notifications: cycle },
@@ -1968,11 +1891,11 @@ test("config update rejects hostile and non-JSON input before transport without 
         unknownOwnKey("prototype", "PRIVATE_PROTOTYPE_CANARY"),
         unknownOwnKey("prototype", undefined),
         ...retiredConfigKeys.map(key => ({
-            setup_state: "complete",
+            setupState: "complete",
             [key]: retiredConfigValues[key]
         })),
         ...retiredConfigKeys.map(key => ({
-            setup_state: "complete",
+            setupState: "complete",
             [key]: undefined
         }))
     ];
@@ -2027,7 +1950,7 @@ test("config results reject strict-shape drift and hostile graphs with fixed pri
             [
                 "admin-update-config",
                 (client: ReturnType<typeof createAdminContractClient>) =>
-                    client.updateConfig({ setup_state: "complete" })
+                    client.updateConfig({ setupState: "complete" })
             ]
         ] as const) {
             const error = await invoke(createAdminContractClient(async () => output)).catch(reason => reason as Error);
@@ -2080,7 +2003,7 @@ test("config results reject strict-shape drift and hostile graphs with fixed pri
             [
                 "admin-update-config",
                 (client: ReturnType<typeof createAdminContractClient>) =>
-                    client.updateConfig({ setup_state: "complete" })
+                    client.updateConfig({ setupState: "complete" })
             ]
         ] as const) {
             const error = await invoke(createAdminContractClient(async () => output)).catch(reason => reason as Error);

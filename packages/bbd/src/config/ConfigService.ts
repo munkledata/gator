@@ -19,9 +19,9 @@ import type { ConfigStore } from "../data/config-db/ConfigStore";
 import type { EventBus } from "../core/bus";
 import type { Logger } from "../core/logger";
 
-const SMB_URL_PATCH_KEYS = ["messageBackupSmbUrl", "message_backup_smb_url"] as const;
-const PROXY_SERVICE_PATCH_KEYS = ["proxyService", "proxy_service"] as const;
-const SERVER_ADDRESS_PATCH_KEYS = ["serverAddress", "server_address"] as const;
+const SMB_URL_PATCH_KEY = "messageBackupSmbUrl" as const;
+const PROXY_SERVICE_PATCH_KEY = "proxyService" as const;
+const SERVER_ADDRESS_PATCH_KEY = "serverAddress" as const;
 const SERVER_PASSWORD_PATCH_KEY = "password" as const;
 const CredentialFreeSmbUrlSchema = z.unknown().refine(
     value => normalizeCredentialFreeSmbUrl(value) !== null,
@@ -170,27 +170,24 @@ export class ConfigService {
             // bootable and can update unrelated settings, but cannot save another weak password.
             ServerPasswordPatchValueSchema.parse(patchRecord[SERVER_PASSWORD_PATCH_KEY]);
         }
-        for (const key of SERVER_ADDRESS_PATCH_KEYS) {
-            if (Object.prototype.hasOwnProperty.call(patchRecord, key)) {
-                // Keep URL policy at the persistence boundary. A ZodError is intentional: admin
-                // config surfaces map it to their fixed validation response without reflecting the URL.
-                SecureServerAddressSchema.parse(patchRecord[key]);
-            }
+        if (Object.prototype.hasOwnProperty.call(patchRecord, SERVER_ADDRESS_PATCH_KEY)) {
+            // Keep URL policy at the persistence boundary. A ZodError is intentional: admin
+            // config surfaces map it to their fixed validation response without reflecting the URL.
+            SecureServerAddressSchema.parse(patchRecord[SERVER_ADDRESS_PATCH_KEY]);
         }
-        for (const key of PROXY_SERVICE_PATCH_KEYS) {
-            if (Object.prototype.hasOwnProperty.call(patchRecord, key)) {
-                // Historical provider labels remain open-ended strings; null clears the setting,
-                // and undefined is the internal tombstone used to retire a snake_case alias. Keep
-                // new writes strict here while an older malformed passthrough row remains repairable.
-                ProxyServicePatchValueSchema.parse(patchRecord[key]);
-            }
+        if (Object.prototype.hasOwnProperty.call(patchRecord, PROXY_SERVICE_PATCH_KEY)) {
+            // Historical provider labels remain open-ended strings; null clears the setting, and
+            // undefined is the internal deletion marker. Keep new writes strict here while an older
+            // malformed passthrough row remains repairable.
+            ProxyServicePatchValueSchema.parse(patchRecord[PROXY_SERVICE_PATCH_KEY]);
         }
-        for (const key of SMB_URL_PATCH_KEYS) {
-            if (Object.prototype.hasOwnProperty.call(patchRecord, key) && patchRecord[key] !== undefined) {
-                // A ZodError is intentional: both admin config surfaces already map that reviewed
-                // class to their fixed 400 validation response without reflecting the submitted URL.
-                CredentialFreeSmbUrlSchema.parse(patchRecord[key]);
-            }
+        if (
+            Object.prototype.hasOwnProperty.call(patchRecord, SMB_URL_PATCH_KEY) &&
+            patchRecord[SMB_URL_PATCH_KEY] !== undefined
+        ) {
+            // A ZodError is intentional: both admin config surfaces already map that reviewed
+            // class to their fixed 400 validation response without reflecting the submitted URL.
+            CredentialFreeSmbUrlSchema.parse(patchRecord[SMB_URL_PATCH_KEY]);
         }
     }
 
