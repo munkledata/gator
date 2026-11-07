@@ -41,6 +41,7 @@ vi.mock("lib/adminContractClient", async importOriginal => {
 });
 
 import { apiClient, isAdminRouteBridgeAvailable } from "lib/apiClient";
+import { setConfig } from "../../slices/ConfigSlice";
 import { AutoCaffeinateField } from "./AutoCaffeinateField";
 
 function deferred<T>() {
@@ -743,6 +744,50 @@ describe("AutoCaffeinateField manual recovery", () => {
         expect(reconcileKeepAwake).not.toHaveBeenCalled();
 
         write.resolve(confirmedAutoCaffeinate(true));
+        await waitFor(() => expect(screen.getByRole("checkbox", { name: "Keep macOS Awake" })).toBeEnabled());
+        expect(reconcileKeepAwake).not.toHaveBeenCalled();
+    });
+
+    test("a toggle in the same event as an apply sends no save", async () => {
+        const action = deferred<KeepAwakeRuntimeStatus>();
+        getKeepAwakeStatus.mockResolvedValueOnce(keepAwakeStatus("failed", true));
+        reconcileKeepAwake.mockReturnValueOnce(action.promise);
+        renderWithProviders(<AutoCaffeinateField />, {
+            preloadedState: { config: { autoCaffeinate: true } }
+        });
+        const apply = await screen.findByRole("button", { name: "Apply saved preference" });
+
+        // The second click comes before React renders the apply as busy, so the checkbox is still enabled.
+        act(() => {
+            fireEvent.click(apply);
+            fireEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
+        });
+        expect(reconcileKeepAwake).toHaveBeenCalledTimes(1);
+        expect(configWriteCalls()).toEqual([]);
+
+        action.resolve(keepAwakeStatus("running", true));
+        expect(await screen.findByText("Apply request completed. Review the observed state.")).toBeInTheDocument();
+        expect(configWriteCalls()).toEqual([]);
+    });
+
+    test("an apply in the same event as a save of the preference sends no apply", async () => {
+        const write = deferred<Record<string, unknown>>();
+        vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
+        getKeepAwakeStatus.mockResolvedValueOnce(keepAwakeStatus("failed", true));
+        const { store } = renderWithProviders(<AutoCaffeinateField />, {
+            preloadedState: { config: { autoCaffeinate: true } }
+        });
+        const apply = await screen.findByRole("button", { name: "Apply saved preference" });
+
+        // One event, no render in between: the click handler still sees the field as before the save.
+        act(() => {
+            store.dispatch(setConfig({ name: "autoCaffeinate", value: false }));
+            apply.click();
+        });
+        expect(configWriteCalls()).toEqual([["POST", "/api/v1/admin/config", { autoCaffeinate: false }]]);
+        expect(reconcileKeepAwake).not.toHaveBeenCalled();
+
+        write.resolve(confirmedAutoCaffeinate(false));
         await waitFor(() => expect(screen.getByRole("checkbox", { name: "Keep macOS Awake" })).toBeEnabled());
         expect(reconcileKeepAwake).not.toHaveBeenCalled();
     });

@@ -4,14 +4,15 @@ import type { KeepAwakeRuntimeState, KeepAwakeRuntimeStatus } from '@bluebubbles
 import { adminContractClient } from 'lib/adminContractClient';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
+import { useAdminAction } from '../../hooks/UseAdminAction';
+import { useConfigSaveState } from '../../hooks/UseConfigSaveState';
+import { useStatusRead } from '../../hooks/UseStatusRead';
 import { setConfig } from '../../slices/ConfigSlice';
-import { withTimeout } from '../../utils/TimeoutUtils';
+import type { ConfigKey } from '../../configContract';
 import { KEEP_AWAKE_CHECKBOX_ID } from './FieldIds';
 
 const KEEP_AWAKE_STATUS_POLL_INTERVAL_MS = 5000;
-const KEEP_AWAKE_STATUS_REQUEST_TIMEOUT_MS = 4000;
 const KEEP_AWAKE_STATUS_ERROR = 'Live keep-awake status is unavailable. Try again.';
-const KEEP_AWAKE_STATUS_TIMEOUT = Symbol('keep-awake-status-timeout');
 const KEEP_AWAKE_RECONCILE_UNCONFIRMED =
     'The keep-awake action was not confirmed. Check the live status before trying again.';
 const KEEP_AWAKE_RECONCILE_STATES = new Set<KeepAwakeRuntimeState>([
@@ -31,35 +32,15 @@ const KEEP_AWAKE_STATE_LABELS: Record<KeepAwakeRuntimeState, string> = {
     failed: 'Process not running'
 };
 
+const KEEP_AWAKE_KEYS = ['autoCaffeinate'] as const satisfies readonly ConfigKey[];
+// The native confirmation can outlive Settings or the walkthrough, so applying is one action for the
+// whole page (see UseAdminAction.ts): coming back cannot open a second prompt or lose the result.
+const KEEP_AWAKE_RECONCILE = 'keep-awake-reconcile';
+
 type KeepAwakeStatusFreshness = 'checking' | 'current' | 'stale' | 'unavailable';
-type KeepAwakeStatusRefreshReason = 'initial' | 'poll' | 'manual' | 'save-settlement' | 'reconcile-settlement';
-type KeepAwakeReconcileFeedback = 'pending' | 'completed' | 'unconfirmed';
-type KeepAwakeReconcileOutcome = { kind: 'resolved'; result: KeepAwakeRuntimeStatus } | { kind: 'unconfirmed' };
 
-interface KeepAwakeReconcileTask {
-    promise: Promise<KeepAwakeReconcileOutcome>;
-}
-
-// The native confirmation can outlive either Settings or the walkthrough. Keep one task for the
-// loaded renderer so a route remount cannot open a duplicate prompt or lose an already-settled result.
-let activeKeepAwakeReconcileTask: KeepAwakeReconcileTask | null = null;
-
-const acquireKeepAwakeReconcileTask = (): KeepAwakeReconcileTask => {
-    if (activeKeepAwakeReconcileTask) return activeKeepAwakeReconcileTask;
-    const task: KeepAwakeReconcileTask = {
-        promise: Promise.resolve()
-            .then(() => adminContractClient.reconcileKeepAwake())
-            .then(
-                result => ({ kind: 'resolved', result }) as const,
-                () => ({ kind: 'unconfirmed' }) as const
-            )
-    };
-    activeKeepAwakeReconcileTask = task;
-    return task;
-};
-
-const withKeepAwakeStatusDeadline = (request: Promise<KeepAwakeRuntimeStatus>): Promise<KeepAwakeRuntimeStatus> =>
-    withTimeout(request, KEEP_AWAKE_STATUS_REQUEST_TIMEOUT_MS, KEEP_AWAKE_STATUS_TIMEOUT);
+const readKeepAwakeStatus = (): Promise<KeepAwakeRuntimeStatus> => adminContractClient.getKeepAwakeStatus();
+const reconcileKeepAwake = (): Promise<KeepAwakeRuntimeStatus> => adminContractClient.reconcileKeepAwake();
 
 export interface AutoCaffeinateFieldProps {
     helpText?: string;
@@ -71,189 +52,57 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
     const keepAwakeConfigured = useAppSelector(state =>
         Object.prototype.hasOwnProperty.call(state.config, 'autoCaffeinate')
     );
-    const mutationStatus = useAppSelector(state => state.configMutations.autoCaffeinate?.status);
-    const savePending = mutationStatus === 'pending';
-    const saveAdmissionRef = React.useRef(false);
+    const save = useConfigSaveState(KEEP_AWAKE_KEYS);
     const restoreFocusRef = React.useRef(false);
     const checkboxRef = React.useRef<HTMLInputElement>(null);
     const helpId = React.useId();
-    const inheritedReconcileTask = React.useRef(activeKeepAwakeReconcileTask).current;
-    const [runtimeStatus, setRuntimeStatus] = React.useState<KeepAwakeRuntimeStatus | null>(null);
-    const [statusFreshness, setStatusFreshness] = React.useState<KeepAwakeStatusFreshness>('checking');
-    const [statusPending, setStatusPending] = React.useState(!savePending && inheritedReconcileTask === null);
-    const [announceStatusFailure, setAnnounceStatusFailure] = React.useState(false);
-    const [reconcilePending, setReconcilePending] = React.useState(inheritedReconcileTask !== null);
-    const [reconcileFeedback, setReconcileFeedback] = React.useState<KeepAwakeReconcileFeedback | null>(
-        inheritedReconcileTask ? 'pending' : null
-    );
-    const runtimeStatusRef = React.useRef<KeepAwakeRuntimeStatus | null>(null);
-    const statusMountedRef = React.useRef(false);
-    const statusRequestGenerationRef = React.useRef(0);
-    const statusActiveGenerationRef = React.useRef<number | null>(null);
-    const statusRequestRef = React.useRef<Promise<KeepAwakeRuntimeStatus> | null>(null);
-    const statusPollingPausedRef = React.useRef(false);
-    const savePendingRef = React.useRef(savePending);
+    const [reconcileResult, setReconcileResult] = React.useState<'completed' | 'unconfirmed' | null>(null);
     const refreshAfterSaveRef = React.useRef(false);
-    const reconcileTaskRef = React.useRef<KeepAwakeReconcileTask | null>(inheritedReconcileTask);
-    const reconcileMountedRef = React.useRef(false);
-    const reconcileObservationGenerationRef = React.useRef(0);
-    const reconcilePendingRef = React.useRef(reconcilePending);
     const recoveryButtonRef = React.useRef<HTMLButtonElement>(null);
     const statusRefreshButtonRef = React.useRef<HTMLButtonElement>(null);
     const keepAwakeStatusRegionRef = React.useRef<HTMLDivElement | null>(null);
     const restoreRecoveryFocusRef = React.useRef(false);
-    savePendingRef.current = savePending;
-    reconcilePendingRef.current = reconcilePending;
 
-    const getKeepAwakeStatusRequest = React.useCallback((): Promise<KeepAwakeRuntimeStatus> => {
-        const existing = statusRequestRef.current;
-        if (existing) return existing;
-
-        const request = withKeepAwakeStatusDeadline(
-            Promise.resolve().then(() => adminContractClient.getKeepAwakeStatus())
-        );
-        statusRequestRef.current = request;
-        const clearRequest = (): void => {
-            if (statusRequestRef.current === request) statusRequestRef.current = null;
-        };
-        void request.then(clearRequest, clearRequest);
-        return request;
-    }, []);
-
-    const acceptRuntimeStatus = React.useCallback((nextStatus: KeepAwakeRuntimeStatus): void => {
-        runtimeStatusRef.current = nextStatus;
-        statusPollingPausedRef.current = false;
-        setRuntimeStatus(nextStatus);
-        setStatusFreshness('current');
-        setAnnounceStatusFailure(false);
-    }, []);
-
-    const refreshRuntimeStatus = React.useCallback(
-        (reason: KeepAwakeStatusRefreshReason): void => {
-            if (!statusMountedRef.current || savePendingRef.current || reconcilePendingRef.current) return;
-            if (reason === 'poll' && statusPollingPausedRef.current) return;
-            if (statusActiveGenerationRef.current !== null) return;
-
-            const request = getKeepAwakeStatusRequest();
-            if (reason !== 'poll') statusPollingPausedRef.current = false;
-            const generation = ++statusRequestGenerationRef.current;
-            statusActiveGenerationRef.current = generation;
-            if (reason === 'manual') {
-                keepAwakeStatusRegionRef.current?.focus({ preventScroll: true });
+    const reconcile = useAdminAction(KEEP_AWAKE_RECONCILE, reconcileKeepAwake, {
+        // Runs after the field has rendered, so `status` below is set by then.
+        onSettled: outcome => {
+            if (outcome.ok) {
+                status.accept(outcome.result);
+                setReconcileResult('completed');
+                return;
             }
-            setStatusPending(true);
-            if (runtimeStatusRef.current === null) setStatusFreshness('checking');
-            if (reason === 'initial' || reason === 'manual') setAnnounceStatusFailure(false);
-
-            void request
-                .then(nextStatus => {
-                    if (!statusMountedRef.current || generation !== statusRequestGenerationRef.current) return;
-                    acceptRuntimeStatus(nextStatus);
-                })
-                .catch(error => {
-                    if (!statusMountedRef.current || generation !== statusRequestGenerationRef.current) return;
-                    if (error === KEEP_AWAKE_STATUS_TIMEOUT) statusPollingPausedRef.current = true;
-                    setStatusFreshness(runtimeStatusRef.current === null ? 'unavailable' : 'stale');
-                    if (reason === 'initial' || reason === 'manual') setAnnounceStatusFailure(true);
-                })
-                .finally(() => {
-                    if (statusMountedRef.current && generation === statusRequestGenerationRef.current) {
-                        statusActiveGenerationRef.current = null;
-                        setStatusPending(false);
-                    }
-                });
-        },
-        [acceptRuntimeStatus, getKeepAwakeStatusRequest]
-    );
-
-    const invalidateRuntimeStatusRead = React.useCallback((): void => {
-        statusRequestGenerationRef.current += 1;
-        statusActiveGenerationRef.current = null;
-        statusRequestRef.current = null;
-        setStatusPending(false);
-        setAnnounceStatusFailure(false);
-        if (runtimeStatusRef.current !== null) setStatusFreshness('stale');
-    }, []);
-
-    const observeReconcileTask = React.useCallback(
-        (task: KeepAwakeReconcileTask): void => {
-            const observationGeneration = ++reconcileObservationGenerationRef.current;
-            reconcileTaskRef.current = task;
-            reconcilePendingRef.current = true;
-            statusPollingPausedRef.current = true;
-            setReconcilePending(true);
-            setReconcileFeedback('pending');
-            invalidateRuntimeStatusRead();
-
-            void task.promise.then(outcome => {
-                if (
-                    !reconcileMountedRef.current ||
-                    reconcileTaskRef.current !== task ||
-                    observationGeneration !== reconcileObservationGenerationRef.current
-                )
-                    return;
-
-                reconcileTaskRef.current = null;
-                if (activeKeepAwakeReconcileTask === task) activeKeepAwakeReconcileTask = null;
-                reconcilePendingRef.current = false;
-                statusPollingPausedRef.current = false;
-                setReconcilePending(false);
-
-                if (outcome.kind === 'resolved') {
-                    acceptRuntimeStatus(outcome.result);
-                    setReconcileFeedback('completed');
-                    return;
-                }
-
-                setStatusFreshness(runtimeStatusRef.current === null ? 'unavailable' : 'stale');
-                setReconcileFeedback('unconfirmed');
-                refreshRuntimeStatus('reconcile-settlement');
-            });
-        },
-        [acceptRuntimeStatus, invalidateRuntimeStatusRead, refreshRuntimeStatus]
-    );
+            setReconcileResult('unconfirmed');
+            status.refresh({ quiet: true });
+        }
+    });
+    // No reads while the preference saves or an apply runs; their settlement reads (or brings) the status.
+    const status = useStatusRead(readKeepAwakeStatus, {
+        pollMs: KEEP_AWAKE_STATUS_POLL_INTERVAL_MS,
+        paused: save.pending || reconcile.busy
+    });
+    const { refresh: refreshStatus, invalidate: invalidateStatus } = status;
+    const runtimeStatus = status.value;
+    const statusFreshness: KeepAwakeStatusFreshness =
+        runtimeStatus === null ? (status.failed ? 'unavailable' : 'checking') : status.fresh ? 'current' : 'stale';
+    const reconcileFeedback = reconcile.busy ? 'pending' : reconcileResult;
 
     React.useEffect(() => {
-        statusMountedRef.current = true;
-        refreshRuntimeStatus('initial');
-        const intervalId = setInterval(() => refreshRuntimeStatus('poll'), KEEP_AWAKE_STATUS_POLL_INTERVAL_MS);
-        return () => {
-            clearInterval(intervalId);
-            statusMountedRef.current = false;
-            statusRequestGenerationRef.current += 1;
-            statusActiveGenerationRef.current = null;
-        };
-    }, [refreshRuntimeStatus]);
-
-    React.useEffect(() => {
-        reconcileMountedRef.current = true;
-        const task = reconcileTaskRef.current ?? activeKeepAwakeReconcileTask;
-        if (task) observeReconcileTask(task);
-        return () => {
-            reconcileMountedRef.current = false;
-            reconcileObservationGenerationRef.current += 1;
-        };
-    }, [observeReconcileTask]);
-
-    React.useEffect(() => {
-        if (savePending) {
-            setReconcileFeedback(null);
+        if (save.pending) {
+            setReconcileResult(null);
             refreshAfterSaveRef.current = true;
-            invalidateRuntimeStatusRead();
+            invalidateStatus();
             return;
         }
-        if (refreshAfterSaveRef.current && (mutationStatus === 'confirmed' || mutationStatus === 'failed')) {
+        if (refreshAfterSaveRef.current && (save.confirmed || save.failed)) {
             refreshAfterSaveRef.current = false;
-            statusPollingPausedRef.current = false;
-            refreshRuntimeStatus('save-settlement');
+            refreshStatus({ quiet: true });
         }
-    }, [invalidateRuntimeStatusRead, mutationStatus, refreshRuntimeStatus, savePending]);
+    }, [invalidateStatus, refreshStatus, save.confirmed, save.failed, save.pending]);
 
     React.useEffect(() => {
-        if (reconcilePending || statusPending || !restoreRecoveryFocusRef.current) return;
+        if (reconcile.busy || status.pending || !restoreRecoveryFocusRef.current) return;
         restoreRecoveryFocusRef.current = false;
         queueMicrotask(() => {
-            if (!reconcileMountedRef.current) return;
             if (
                 !document.activeElement ||
                 document.activeElement === document.body ||
@@ -262,12 +111,10 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                 (recoveryButtonRef.current ?? statusRefreshButtonRef.current)?.focus();
             }
         });
-    }, [reconcilePending, statusPending]);
+    }, [reconcile.busy, status.pending]);
 
     React.useEffect(() => {
-        if (savePending) return;
-        saveAdmissionRef.current = false;
-        if (!restoreFocusRef.current) return;
+        if (save.pending || !restoreFocusRef.current) return;
         restoreFocusRef.current = false;
         if (
             !document.activeElement ||
@@ -276,61 +123,53 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
         ) {
             checkboxRef.current?.focus();
         }
-    }, [savePending]);
+    }, [save.pending]);
 
+    // pendingNow() and busyNow() also see a save or an apply started earlier in this same event.
     const onKeepAwakeChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        if (
-            !keepAwakeConfigured ||
-            saveAdmissionRef.current ||
-            savePending ||
-            reconcilePendingRef.current ||
-            activeKeepAwakeReconcileTask !== null
-        )
-            return;
-        saveAdmissionRef.current = true;
+        if (!keepAwakeConfigured || save.pendingNow() || reconcile.busyNow()) return;
         restoreFocusRef.current = document.activeElement === event.currentTarget;
-        setReconcileFeedback(null);
+        setReconcileResult(null);
         refreshAfterSaveRef.current = true;
-        invalidateRuntimeStatusRead();
+        invalidateStatus();
         dispatch(setConfig({ name: 'autoCaffeinate', value: event.currentTarget.checked }));
     };
 
+    const refreshLiveStatus = (): void => {
+        if (save.pendingNow() || reconcile.busyNow()) return;
+        keepAwakeStatusRegionRef.current?.focus({ preventScroll: true });
+        refreshStatus();
+    };
+
     const requestReconcile = (event: React.MouseEvent<HTMLButtonElement>): void => {
-        const currentStatus = runtimeStatusRef.current;
         if (
             !isAdminRouteBridgeAvailable() ||
-            !reconcileMountedRef.current ||
-            reconcilePendingRef.current ||
-            reconcileTaskRef.current ||
-            activeKeepAwakeReconcileTask ||
-            savePendingRef.current ||
-            saveAdmissionRef.current ||
-            statusActiveGenerationRef.current !== null ||
+            save.pendingNow() ||
+            status.pending ||
             statusFreshness !== 'current' ||
-            currentStatus === null ||
-            !KEEP_AWAKE_RECONCILE_STATES.has(currentStatus.state)
+            runtimeStatus === null ||
+            !KEEP_AWAKE_RECONCILE_STATES.has(runtimeStatus.state)
         )
             return;
-
+        if (!reconcile.start()) return;
         restoreRecoveryFocusRef.current = document.activeElement === event.currentTarget;
-        const task = acquireKeepAwakeReconcileTask();
-        observeReconcileTask(task);
+        invalidateStatus();
     };
 
     const adminRouteBridgeAvailable = isAdminRouteBridgeAvailable();
     const hasRecoverableRuntimeStatus = Boolean(
         runtimeStatus && statusFreshness === 'current' && KEEP_AWAKE_RECONCILE_STATES.has(runtimeStatus.state)
     );
-    const showRecoveryControl = adminRouteBridgeAvailable && (reconcilePending || hasRecoverableRuntimeStatus);
+    const showRecoveryControl = adminRouteBridgeAvailable && (reconcile.busy || hasRecoverableRuntimeStatus);
     const showDesktopRecoveryNotice = !adminRouteBridgeAvailable && hasRecoverableRuntimeStatus;
 
     return (
-        <Box role="group" aria-label="Keep macOS Awake setting" aria-busy={savePending || reconcilePending}>
+        <Box role="group" aria-label="Keep macOS Awake setting" aria-busy={save.pending || reconcile.busy}>
             <Checkbox
                 ref={checkboxRef}
                 id={KEEP_AWAKE_CHECKBOX_ID}
                 checked={keepAwake}
-                disabled={savePending || reconcilePending}
+                disabled={save.pending || reconcile.busy}
                 onChange={onKeepAwakeChange}
                 label="Keep macOS Awake"
                 aria-describedby={helpId}
@@ -342,17 +181,17 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                     </Text>
                 )}
             </Text>
-            {mutationStatus === 'pending' && (
+            {save.pending && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Saving keep-awake preference…
                 </Text>
             )}
-            {mutationStatus === 'confirmed' && (
+            {save.confirmed && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Keep-awake preference saved.
                 </Text>
             )}
-            {mutationStatus === 'failed' && (
+            {save.failed && (
                 <Text role="alert" fz="xs" c="red">
                     The keep-awake update could not be confirmed. Reload the dashboard to check the saved preference.
                 </Text>
@@ -362,7 +201,7 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                 mt={8}
                 role="region"
                 aria-label="Keep-awake runtime status"
-                aria-busy={statusPending || reconcilePending}
+                aria-busy={status.pending || reconcile.busy}
                 tabIndex={-1}
             >
                 <Text fz="xs" fw={500}>
@@ -370,12 +209,12 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                 </Text>
                 {runtimeStatus === null ? (
                     <Text fz="xs" c={statusFreshness === 'unavailable' ? 'red' : 'dimmed'}>
-                        {reconcilePending
+                        {reconcile.busy
                             ? 'Waiting for the keep-awake action to finish…'
-                            : savePending
+                            : save.pending
                               ? 'Waiting for the preference update before checking live status…'
                               : statusFreshness === 'unavailable'
-                                ? announceStatusFailure
+                                ? status.alert
                                     ? 'No confirmed live keep-awake status is available.'
                                     : KEEP_AWAKE_STATUS_ERROR
                                 : 'Checking live keep-awake status…'}
@@ -395,7 +234,7 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                         Status may be out of date. Refresh to try again.
                     </Text>
                 )}
-                {announceStatusFailure && (
+                {status.alert && (
                     <Text role="alert" fz="xs" c="red">
                         {KEEP_AWAKE_STATUS_ERROR}
                     </Text>
@@ -426,9 +265,9 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                     mt={4}
                     size="xs"
                     variant="subtle"
-                    disabled={statusPending || savePending || reconcilePending}
+                    disabled={status.pending || save.pending || reconcile.busy}
                     aria-label="Refresh live keep-awake status"
-                    onClick={() => refreshRuntimeStatus('manual')}
+                    onClick={refreshLiveStatus}
                 >
                     Refresh live status
                 </Button>
@@ -444,8 +283,8 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
                             mt={4}
                             size="xs"
                             variant="light"
-                            loading={reconcilePending}
-                            disabled={statusPending || savePending || reconcilePending}
+                            loading={reconcile.busy}
+                            disabled={status.pending || save.pending || reconcile.busy}
                             onClick={requestReconcile}
                         >
                             Apply saved preference
