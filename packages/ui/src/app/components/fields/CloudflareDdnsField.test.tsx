@@ -82,6 +82,8 @@ vi.mock("../../utils/ToastUtils", () => ({
 
 import { apiClient } from "lib/apiClient";
 import { adminContractClient } from "lib/adminContractClient";
+import { configItem } from "../../configContract";
+import { setConfig } from "../../slices/ConfigSlice";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 import { CloudflareDdnsField } from "./CloudflareDdnsField";
 
@@ -145,6 +147,29 @@ describe("CloudflareDdnsField", () => {
         resolvePublicIp({ ip: "1.2.3.4" });
         await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
         expect(screen.getByText("Current public IP: 1.2.3.4")).toBeInTheDocument();
+    });
+
+    test("keeps checking the public IP for as long as the lookup takes", async () => {
+        vi.useFakeTimers();
+        try {
+            const lookup = deferred<{ ip: string }>();
+            publicIpPromise = lookup.promise;
+            renderWithProviders(<CloudflareDdnsField />);
+
+            await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+            expect(screen.getByText("Current public IP: Checking…")).toBeInTheDocument();
+            await act(async () => { lookup.resolve({ ip: "1.2.3.4" }); });
+            expect(screen.getByText("Current public IP: 1.2.3.4")).toBeInTheDocument();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    test("shows Unavailable when the server knows no public address", async () => {
+        publicIpPromise = Promise.resolve({ ip: null });
+        renderWithProviders(<CloudflareDdnsField />);
+
+        expect(await screen.findByText("Current public IP: Unavailable")).toBeInTheDocument();
     });
 
     test("omits the current-IP text when the public IP lookup fails", async () => {
@@ -629,7 +654,7 @@ describe("CloudflareDdnsField", () => {
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
     });
 
-    test("releases an unconfirmed sync lease only after settlement and admits one retry", async () => {
+    test("a second click during an unconfirmed sync sends nothing, and one retry goes out after it ends", async () => {
         const firstRequest = deferred<CloudflareDdnsSyncResult>();
         syncPromise = firstRequest.promise;
         renderWithProviders(<CloudflareDdnsField />, { preloadedState: configuredState });
@@ -712,6 +737,22 @@ describe("CloudflareDdnsField", () => {
 
         fireEvent.click(button);
         await waitFor(() => expect(adminContractClient.syncCloudflareDdns).toHaveBeenCalledExactlyOnceWith());
+    });
+
+    test("a sync in the same event as a Cloudflare settings save sends nothing", async () => {
+        vi.mocked(apiClient.request).mockImplementationOnce(() => new Promise(() => undefined));
+        const { store } = renderWithProviders(<CloudflareDdnsField />, { preloadedState: configuredState });
+        await screen.findByText("Current public IP: 1.2.3.4");
+        const button = screen.getByRole("button", { name: "Update DNS now" });
+
+        // One event, no render in between: the click handler still sees the field as before the save.
+        act(() => {
+            store.dispatch(setConfig(configItem("cloudflareDdnsProxied", true)));
+            button.click();
+        });
+        expect(configWritePatches()).toEqual([{ cloudflareDdnsProxied: true }]);
+        expect(adminContractClient.syncCloudflareDdns).not.toHaveBeenCalled();
+        expect(button).toBeDisabled();
     });
 
     test("blocks sync after an unconfirmed Cloudflare config write without reflecting its error", () => {

@@ -12,7 +12,10 @@ import {
 import { adminContractClient } from 'lib/adminContractClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useAdminAction } from '../../hooks/UseAdminAction';
+import { useConfigSaveState } from '../../hooks/UseConfigSaveState';
 import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
+import { useStatusRead } from '../../hooks/UseStatusRead';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
 
@@ -32,42 +35,13 @@ const CLOUDFLARE_CONFIG_KEYS = [
     'cloudflareDdnsIntervalSeconds'
 ] as const satisfies readonly ConfigKey[];
 
-type CloudflareDdnsSyncOutcome =
-    | { kind: 'resolved'; result: CloudflareDdnsSyncResult }
-    | { kind: 'unconfirmed' };
+// A manual sync can outlive the walkthrough or the Settings page, so it is one action for the whole
+// page (see UseAdminAction.ts): coming back cannot send a second DNS update or lose the result.
+const CLOUDFLARE_DDNS_SYNC = 'cloudflare-ddns-sync';
 
-interface CloudflareDdnsSyncTask {
-    promise: Promise<CloudflareDdnsSyncOutcome>;
-    acknowledged: boolean;
-    isSettled: () => boolean;
-}
-
-// Manual sync can outlive either the walkthrough or Settings route. Keep one loaded-renderer task
-// until a mounted field applies its sanitized outcome, so remounting cannot admit a duplicate DNS
-// mutation or lose the result that explains what happened.
-let activeCloudflareDdnsSyncTask: CloudflareDdnsSyncTask | null = null;
-
-const acquireCloudflareDdnsSyncTask = (): CloudflareDdnsSyncTask => {
-    if (activeCloudflareDdnsSyncTask) return activeCloudflareDdnsSyncTask;
-
-    let settled = false;
-    const outcome = Promise.resolve()
-        .then(() => adminContractClient.syncCloudflareDdns())
-        .then(
-            result => ({ kind: 'resolved', result } as const),
-            () => ({ kind: 'unconfirmed' } as const)
-        );
-    const task: CloudflareDdnsSyncTask = {
-        acknowledged: false,
-        isSettled: () => settled,
-        promise: outcome.then(result => {
-            settled = true;
-            return result;
-        })
-    };
-    activeCloudflareDdnsSyncTask = task;
-    return task;
-};
+const syncCloudflareDdns = (): Promise<CloudflareDdnsSyncResult> => adminContractClient.syncCloudflareDdns();
+// The server answers ip: null when it knows no public address; that shows as Unavailable.
+const readPublicIp = async (): Promise<string | null> => (await adminContractClient.getPublicIp()).ip;
 
 /**
  * Cloudflare dynamic DNS — for a home/dynamic-IP server on a custom domain.
@@ -83,37 +57,43 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
     const proxied: boolean = (useAppSelector(s => s.config.cloudflareDdnsProxied) ?? false);
     const interval: number = (useAppSelector(s => s.config.cloudflareDdnsIntervalSeconds) ?? 300);
     const configMutations = useAppSelector(s => s.configMutations);
-    const configSavePending = CLOUDFLARE_CONFIG_KEYS.some(
-        key => configMutations[key]?.status === 'pending'
-    );
-    const configSaveFailed = CLOUDFLARE_CONFIG_KEYS.some(
-        key => configMutations[key]?.status === 'failed'
-    );
-    // Each control is disabled while its own setting saves.
-    const saving = (key: ConfigKey): boolean => configMutations[key]?.status === 'pending';
-    const rememberFocus = useSaveFocusReturn(configSavePending);
-    const inheritedSyncTask = activeCloudflareDdnsSyncTask;
+    const configSave = useConfigSaveState(CLOUDFLARE_CONFIG_KEYS);
+    const rememberFocus = useSaveFocusReturn(configSave.pending);
 
     const [token, setToken] = useState(apiToken);
     const [rec, setRec] = useState(record);
     const [intervalInput, setIntervalInput] = useState(String(interval));
     const [intervalError, setIntervalError] = useState('');
-    const [publicIp, setPublicIp] = useState<string | null>(null);
-    const [publicIpLoading, setPublicIpLoading] = useState(true);
-    const [syncing, setSyncing] = useState(inheritedSyncTask !== null);
-    const [syncMessage, setSyncMessage] = useState<string | null>(
-        inheritedSyncTask ? DNS_SYNC_PROGRESS : null
-    );
+    const [syncMessage, setSyncMessage] = useState<string | null>(null);
     const [recordError, setRecordError] = useState('');
     const recordRef = useRef<HTMLInputElement>(null);
     const cloudflareRegionRef = useRef<HTMLDivElement | null>(null);
-    const publicIpVersion = useRef(0);
-    const syncPredatesPublicIpReadRef = useRef(false);
-    const syncTaskRef = useRef<CloudflareDdnsSyncTask | null>(inheritedSyncTask);
-    const syncMountedRef = useRef(false);
-    const configSaveAdmittedRef = useRef(false);
     const enabledHelpId = useId();
     const proxiedHelpId = useId();
+
+    const publicIp = useStatusRead(readPublicIp, { timeoutMs: null });
+    const sync = useAdminAction(CLOUDFLARE_DDNS_SYNC, syncCloudflareDdns, {
+        onSettled: outcome => {
+            if (!outcome.ok) {
+                setSyncMessage(DNS_SYNC_UNCONFIRMED);
+                if (outcome.announce) {
+                    showErrorToast({ id: 'ddns', duration: 6000, description: DNS_SYNC_UNCONFIRMED });
+                }
+                return;
+            }
+
+            const result = outcome.result;
+            // A sync that ended before this field mounted is older than the lookup the mount started.
+            if ('ip' in result && !outcome.adopted) publicIp.accept(result.ip);
+            setSyncMessage(result.message);
+            if (!outcome.announce) return;
+            if (result.ok) {
+                showSuccessToast({ id: 'ddns', duration: 5000, description: result.message });
+            } else {
+                showErrorToast({ id: 'ddns', duration: 6000, description: result.message });
+            }
+        }
+    });
 
     useEffect(() => { setToken(apiToken); }, [apiToken]);
     useEffect(() => { setIntervalInput(String(interval)); }, [interval]);
@@ -121,113 +101,31 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
         setRec(record);
         if (record.trim().length > 0) setRecordError('');
     }, [record]);
-    useEffect(() => {
-        let active = true;
-        const syncTaskAtReadAdmission = syncTaskRef.current ?? activeCloudflareDdnsSyncTask;
-        if (syncTaskAtReadAdmission) syncTaskRef.current = syncTaskAtReadAdmission;
-        syncPredatesPublicIpReadRef.current = syncTaskAtReadAdmission?.isSettled() ?? false;
-        const version = ++publicIpVersion.current;
-        setPublicIpLoading(true);
-        adminContractClient.getPublicIp()
-            .then(result => {
-                if (active && version === publicIpVersion.current) setPublicIp(result.ip);
-            })
-            .catch(() => {
-                if (active && version === publicIpVersion.current) setPublicIp(null);
-            })
-            .finally(() => {
-                if (active) setPublicIpLoading(false);
-            });
-        return () => { active = false; };
-    }, []);
-
-    const observeSyncTask = React.useCallback((task: CloudflareDdnsSyncTask): void => {
-        setSyncing(true);
-        setSyncMessage(DNS_SYNC_PROGRESS);
-        void task.promise.then(outcome => {
-            if (!syncMountedRef.current || syncTaskRef.current !== task) return;
-
-            syncTaskRef.current = null;
-            setSyncing(false);
-            const shouldAnnounce = !task.acknowledged;
-            if (shouldAnnounce) {
-                task.acknowledged = true;
-                if (activeCloudflareDdnsSyncTask === task) activeCloudflareDdnsSyncTask = null;
-            }
-
-            if (outcome.kind === 'unconfirmed') {
-                setSyncMessage(DNS_SYNC_UNCONFIRMED);
-                if (shouldAnnounce) {
-                    showErrorToast({ id: 'ddns', duration: 6000, description: DNS_SYNC_UNCONFIRMED });
-                }
-                return;
-            }
-
-            const result = outcome.result;
-            if ('ip' in result && !syncPredatesPublicIpReadRef.current) {
-                publicIpVersion.current += 1;
-                setPublicIp(result.ip);
-                setPublicIpLoading(false);
-            }
-            setSyncMessage(result.message);
-            if (!shouldAnnounce) return;
-            if (result.ok) {
-                showSuccessToast({ id: 'ddns', duration: 5000, description: result.message });
-            } else {
-                showErrorToast({ id: 'ddns', duration: 6000, description: result.message });
-            }
-        });
-    }, []);
-
-    useEffect(() => {
-        syncMountedRef.current = true;
-        const task = syncTaskRef.current ?? activeCloudflareDdnsSyncTask;
-        if (task) {
-            syncTaskRef.current = task;
-            observeSyncTask(task);
-        }
-        return () => {
-            syncMountedRef.current = false;
-        };
-    }, [observeSyncTask]);
 
     const save = <K extends ConfigKey>(name: K, value: ConfigValueMap[K]): void => {
         rememberFocus();
-        configSaveAdmittedRef.current = true;
         dispatch(setConfig(configItem(name, value)));
-        // The listener publishes `pending` synchronously from this action. Retain this separate
-        // same-turn fence until the current JavaScript stack unwinds so another handler cannot
-        // start a sync from the render that predates that Redux update.
-        queueMicrotask(() => {
-            configSaveAdmittedRef.current = false;
-        });
     };
 
     const hasUnsavedConfigDraft = token.trim().length > 0 ||
         rec.trim() !== record ||
         intervalInput !== String(interval);
-    const configSaveInProgress = configSavePending ||
+    const configSaveInProgress = configSave.pending ||
         hasUnsavedConfigDraft;
-    const configBlocksSync = configSaveInProgress || configSaveFailed;
+    const configBlocksSync = configSaveInProgress || configSave.failed;
+    const shownSyncMessage = sync.busy ? DNS_SYNC_PROGRESS : syncMessage;
 
     const syncNow = (): void => {
-        if (syncTaskRef.current || activeCloudflareDdnsSyncTask) return;
         if (rec.trim().length === 0) {
             const message = 'Enter the Cloudflare subdomain to update.';
             setRecordError(message);
             recordRef.current?.focus();
             return;
         }
-        if (configSaveAdmittedRef.current || configSaveInProgress) {
-            return;
-        }
-        if (configSaveFailed) return;
-
-        const task = acquireCloudflareDdnsSyncTask();
-        syncPredatesPublicIpReadRef.current = false;
-        syncTaskRef.current = task;
+        // pendingNow() also sees a setting saved earlier in this same event, before React shows it.
+        if (configSave.pendingNow() || configBlocksSync) return;
+        if (!sync.start()) return;
         cloudflareRegionRef.current?.focus({ preventScroll: true });
-        observeSyncTask(task);
     };
 
     return (
@@ -235,12 +133,12 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
             ref={cloudflareRegionRef}
             role='region'
             aria-label='Cloudflare DDNS status and settings'
-            aria-busy={publicIpLoading || syncing || configSavePending}
+            aria-busy={publicIp.pending || sync.busy || configSave.pending}
             tabIndex={-1}
         >
             <Switch
                 checked={enabled}
-                disabled={saving('cloudflareDdnsEnabled')}
+                disabled={configSave.saving('cloudflareDdnsEnabled')}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflareDdnsEnabled', e.target.checked)}
                 label='Keep a Cloudflare DNS record pointed at this server'
                 aria-describedby={enabledHelpId}
@@ -251,14 +149,14 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
             </Text>
             <Box role='status' aria-live='polite' aria-atomic={true}>
                 <Text fz='xs' c='dimmed' mt={4}>
-                    Current public IP: {publicIpLoading ? 'Checking…' : publicIp ?? 'Unavailable'}
+                    Current public IP: {publicIp.pending ? 'Checking…' : publicIp.value ?? 'Unavailable'}
                 </Text>
-                {syncMessage ? <Text fz='xs' c='dimmed' mt={4}>{syncMessage}</Text> : null}
-                {!syncing && configSaveInProgress ? (
+                {shownSyncMessage ? <Text fz='xs' c='dimmed' mt={4}>{shownSyncMessage}</Text> : null}
+                {!sync.busy && configSaveInProgress ? (
                     <Text fz='xs' c='dimmed' mt={4}>{CONFIG_SAVE_PROGRESS}</Text>
                 ) : null}
             </Box>
-            {configSaveFailed ? <Text role='alert' fz='xs' c='red.4' mt={4}>{CONFIG_SAVE_ERROR}</Text> : null}
+            {configSave.failed ? <Text role='alert' fz='xs' c='red.4' mt={4}>{CONFIG_SAVE_ERROR}</Text> : null}
 
             {enabled ? (
                 <Box mt={12}>
@@ -269,7 +167,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         type='password'
                         maw='24em'
                         value={token}
-                        disabled={saving('cloudflareDdnsApiToken')}
+                        disabled={configSave.saving('cloudflareDdnsApiToken')}
                         placeholder='Token scoped to Zone · DNS · Edit'
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => setToken(e.target.value)}
                         onBlur={() => {
@@ -287,7 +185,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         mt={12}
                         maw='24em'
                         value={rec}
-                        disabled={saving('cloudflareDdnsRecord')}
+                        disabled={configSave.saving('cloudflareDdnsRecord')}
                         placeholder='bb.example.com'
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                             setRecordError('');
@@ -315,7 +213,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                             max={MAX_DDNS_INTERVAL_SECONDS}
                             step={1}
                             value={intervalInput}
-                            disabled={saving('cloudflareDdnsIntervalSeconds')}
+                            disabled={configSave.saving('cloudflareDdnsIntervalSeconds')}
                             error={intervalError || undefined}
                             errorProps={{ role: 'alert' }}
                             onChange={event => {
@@ -354,7 +252,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         <Switch
                             mb={8}
                             checked={proxied}
-                            disabled={saving('cloudflareDdnsProxied')}
+                            disabled={configSave.saving('cloudflareDdnsProxied')}
                             onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflareDdnsProxied', e.target.checked)}
                             label='Proxy through Cloudflare'
                             aria-describedby={proxiedHelpId}
@@ -369,8 +267,8 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         type='button'
                         mt={16}
                         variant='default'
-                        loading={syncing}
-                        disabled={syncing || configBlocksSync}
+                        loading={sync.busy}
+                        disabled={sync.busy || configBlocksSync}
                         onClick={syncNow}
                     >
                         Update DNS now
