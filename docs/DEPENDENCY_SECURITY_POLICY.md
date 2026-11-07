@@ -101,7 +101,7 @@ current packaged payload match the native manifest.
 One Private API artifact is now admitted: the macOS 26+ Messages helper at the exact
 `private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in the
 hash-pinned repository bundle
-`provenance/bluebubbles-helper/bluebubbles-helper-7c48f212b46bc744844865902653bf8ba1e0d9f3.bundle`
+`provenance/bluebubbles-helper/bluebubbles-helper-beeb4ad26586a998ac510ee1bcb91693f1ed3ace.bundle`
 because the reviewed revision is not published by the historical upstream remote. The build command,
 unsigned and signed hashes, ARM64e architecture, protocol-v3 Messages role, install name, Apple
 Development Team ID, hardened-runtime flag, empty entitlement set, Apache-2.0 helper license, and
@@ -111,17 +111,18 @@ retains the socket peer-PID and effective-user checks without using the macOS-27
 call. Earlier artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and existing-chat
 JPEG/PNG and PDF acceptance.
 The current repository artifact is the FP-006 helper built from, and pinned at, source revision
-`7c48f212b46bc744844865902653bf8ba1e0d9f3`: signed SHA-256
-`ed4117045188c819b4fcf207a1c9bc58f4aaa3552d8b4b0d3dac493b69a9c8ce`, unsigned SHA-256
-`8915be4535869ab7ade56fb8586ad858ec1e23ce590efddd6e95f9a8ff86a1ae`, size 675888 bytes, Mach-O
-UUID `885644D2-7047-3B51-B704-B6C773188681`. Its complete source bundle has SHA-256
-`5676676ff1110bfde23b607410bdf040d8ed3a6aeb96786212a5962b8d08a50b`. It keeps every reviewed
+`beeb4ad26586a998ac510ee1bcb91693f1ed3ace`: signed SHA-256
+`0e1d86ee03d261dd76f325d6651833a3d468c4f1415a54d4ecabe65b84458518`, unsigned SHA-256
+`c1d8fc43855ab8d6d69a6b184644c73206201e6463d07a3b02aff6dbea204b3b`, size 676608 bytes, Mach-O
+UUID `635982AB-88C1-30E6-8662-14A937F158A8`. Its complete source bundle has SHA-256
+`afb2413cd1714780d13ed3ace34b2d1fb77765e27272daf948677c083f3037c5`. It keeps every reviewed
 command, adds the FP-006 restore commands and the exact group create and group name removal
 commands, and lets reviewed group commands accept `any;+;` addresses through a stricter
-exact-group proof. The helper validator passed 336 checks with zero failures and all 133 checked
-selectors resolved; source review and Apple Development signature verification passed. No package,
-installation, or live check has run against these bytes yet; every FP-006 capability still defaults
-to off.
+exact-group proof. Its FP-006 attachment caps are 1000 MiB per file and 1000 MiB per message
+(previously 100 MiB and 200 MiB). The helper validator passed 336 checks with zero failures and
+all 133 checked selectors resolved; source review and Apple Development signature verification
+passed. No package, installation, or live check has run against these bytes yet; every FP-006
+capability still defaults to off.
 
 The preceding artifact is source revision
 `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, signed SHA-256

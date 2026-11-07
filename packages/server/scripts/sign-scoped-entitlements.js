@@ -41,8 +41,8 @@ const JIT_HELPER_PATHS = new Set([
 ]);
 const MESSAGES_HELPER_PACKAGED_PATH = "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
-const MESSAGES_HELPER_SOURCE_SIZE = 675_888;
-const MESSAGES_HELPER_SOURCE_SHA256 = "ed4117045188c819b4fcf207a1c9bc58f4aaa3552d8b4b0d3dac493b69a9c8ce";
+const MESSAGES_HELPER_SOURCE_SIZE = 676_608;
+const MESSAGES_HELPER_SOURCE_SHA256 = "0e1d86ee03d261dd76f325d6651833a3d468c4f1415a54d4ecabe65b84458518";
 const MESSAGES_HELPER_TRANSFORM_KINDS = ["developer-id-resign-v1", "local-adhoc-resign-v1"];
 const NATIVE_MANIFEST_PATH = "Contents/Resources/appResources/native-binary-manifest.json";
 const MAX_NATIVE_MANIFEST_BYTES = 1024 * 1024;

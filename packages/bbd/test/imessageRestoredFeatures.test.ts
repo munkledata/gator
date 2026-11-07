@@ -127,9 +127,9 @@ test("FP-006 switches all default to false: only the FP-006 helper build is list
     assert.deepEqual(
         [...FP006_MESSAGES_HELPER_SHA256S],
         [
-            "ed4117045188c819b4fcf207a1c9bc58f4aaa3552d8b4b0d3dac493b69a9c8ce",
+            "0e1d86ee03d261dd76f325d6651833a3d468c4f1415a54d4ecabe65b84458518",
             // The same build after Gator.app's local-adhoc-resign-v1 packaging: the digest bbd receives.
-            "7b3fc2cdc0556b98055be63aba07974a3f7de89b17fdf600c437541f06118f43"
+            "e4c3a601e04bc043e8e2a334b3b7d7bb08f31e75313a9b3aa5bada699676da7a"
         ]
     );
     const pinnedHelper = createIMessageRestoredFeatureGate({
@@ -150,7 +150,7 @@ test("FP-006 gate opens for the helper digest Gator.app ships (packaged), using 
     // Production 2.0.44 receives the packaged digest, not the Apple Development-signed one, so the
     // default list must admit it or every restored switch silently stays off.
     const packaged = createIMessageRestoredFeatureGate({
-        helperSha256: "7b3fc2cdc0556b98055be63aba07974a3f7de89b17fdf600c437541f06118f43",
+        helperSha256: "e4c3a601e04bc043e8e2a334b3b7d7bb08f31e75313a9b3aa5bada699676da7a",
         ownerEnabled: () => true,
         helperConnected: () => true
     });
