@@ -519,7 +519,11 @@ export const RCS_STATUS_RUNNING_FIXTURE = canonicalFixture(RcsStatusResultSchema
     phoneID: "pixel-9",
     lastPhoneResponse: "2026-08-05T12:34:56Z",
     phoneResponding: true,
-    browserActive: true
+    browserActive: true,
+    // A message at 12:33:10Z; the last refresh and cookie check, at 12:31:02Z, found a 4-minute-old cookie.
+    lastMessageReceivedAt: 1_785_933_190_000,
+    lastScheduledRefresh: { result: "applied", at: 1_785_933_062_000 },
+    firefoxCookie: { checkedAt: 1_785_933_062_000, ageMs: 240_000, stale: false }
 });
 
 export const RCS_STATUS_UNREACHABLE_FIXTURE = canonicalFixture(RcsStatusResultSchema, {

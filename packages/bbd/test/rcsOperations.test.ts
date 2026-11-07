@@ -106,6 +106,7 @@ function setup(
         databaseCleanupWait?: Promise<void>;
         onDatabaseCleanup?: () => void;
         readCookies?: RcsOperationDeps["readCookies"];
+        lastMessageReceivedAt?: RcsOperationDeps["lastMessageReceivedAt"];
         controlTimeoutMs?: number;
         statusTimeoutMs?: number;
         /** Runs when the control plane restarts the sidecar, e.g. to make the new process healthy. */
@@ -220,6 +221,7 @@ function setup(
         fetchImpl,
         ...(opts.controlTimeoutMs !== undefined ? { controlTimeoutMs: opts.controlTimeoutMs } : {}),
         ...(opts.statusTimeoutMs !== undefined ? { statusTimeoutMs: opts.statusTimeoutMs } : {}),
+        ...(opts.lastMessageReceivedAt !== undefined ? { lastMessageReceivedAt: opts.lastMessageReceivedAt } : {}),
         readCookies:
             opts.readCookies ??
             (() => {
@@ -1301,10 +1303,135 @@ test("rcs-status maps the sidecar /status response and tags availability/enabled
             phoneID: "pixel-9",
             lastPhoneResponse,
             phoneResponding: true,
-            browserActive: true
+            browserActive: true,
+            lastMessageReceivedAt: null,
+            lastScheduledRefresh: null,
+            firefoxCookie: null
         });
         const call = t.calls.find(c => c.url.endsWith("/status"))!;
         assert.equal(call.auth, "Bearer SEKRET");
+    }
+});
+
+/** The daemon's own part of a running status, as rcs-status answers it. */
+async function statusHealth(t: ReturnType<typeof setup>): Promise<Record<string, unknown>> {
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    const data = r.data as Record<string, unknown>;
+    assert.equal(data.state, "paired", "a valid running status, not the unreachable fallback");
+    return {
+        lastMessageReceivedAt: data.lastMessageReceivedAt,
+        lastScheduledRefresh: data.lastScheduledRefresh,
+        firefoxCookie: data.firefoxCookie
+    };
+}
+
+/** Assert a time the daemon stamped with Date.now() between `before` and now. */
+function assertStampedSince(value: unknown, before: number, name: string): void {
+    assert.ok(typeof value === "number" && value >= before && value <= Date.now(), `${name} = ${String(value)}`);
+}
+
+test("rcs-status reports the last incoming message, the scheduled refresh and the Firefox cookie age", async () => {
+    let lastMessageReceivedAt: number | null = null;
+    let jar: ReturnType<RcsOperationDeps["readCookies"]> = completeFirefoxJar();
+    const t = setup({
+        responders: {
+            "/status": { body: restoredStatus(true) },
+            "/reauth-cookies": { body: { ok: true, connected: true } }
+        },
+        readCookies: () => jar,
+        lastMessageReceivedAt: () => lastMessageReceivedAt
+    });
+    assert.deepEqual(await statusHealth(t), {
+        lastMessageReceivedAt: null,
+        lastScheduledRefresh: null,
+        firefoxCookie: null
+    });
+
+    lastMessageReceivedAt = 1_785_933_190_000;
+    const before = Date.now();
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    let health = await statusHealth(t);
+    assert.equal(health.lastMessageReceivedAt, 1_785_933_190_000);
+    const refresh = health.lastScheduledRefresh as { result: string; at: unknown };
+    assert.equal(refresh.result, "applied");
+    assertStampedSince(refresh.at, before, "lastScheduledRefresh.at");
+    const cookie = health.firefoxCookie as { checkedAt: unknown; ageMs: unknown; stale: unknown };
+    assert.deepEqual({ ageMs: cookie.ageMs, stale: cookie.stale }, { ageMs: 1_000, stale: false });
+    assertStampedSince(cookie.checkedAt, before, "firefoxCookie.checkedAt");
+
+    // A failed refresh still read Firefox, so it reports that read's age and staleness.
+    jar = { ...completeFirefoxJar(true), missing: ["SID"] };
+    assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "missing-cookies", stale: true });
+    health = await statusHealth(t);
+    assert.equal((health.lastScheduledRefresh as { result: string }).result, "missing-cookies");
+    assert.deepEqual(
+        { ...(health.firefoxCookie as Record<string, unknown>), checkedAt: 0 },
+        { checkedAt: 0, ageMs: 60 * 60_000, stale: true }
+    );
+
+    // The phone's refresh reads Firefox too, but it is not the scheduled refresh.
+    jar = completeFirefoxJar();
+    const scheduled = health.lastScheduledRefresh;
+    const phone = await executeOperation(t.by("rcs-reauth-now"), trustedReq({}), t.ctx, auth);
+    assert.equal(phone.status, 200);
+    health = await statusHealth(t);
+    assert.deepEqual(health.lastScheduledRefresh, scheduled);
+    assert.deepEqual((health.firefoxCookie as { ageMs: unknown }).ageMs, 1_000);
+
+    // Times, an age and fixed words only: no cookie value, profile name or bearer.
+    assert.doesNotMatch(JSON.stringify(health), /sid-value|primary\.default|SEKRET/);
+});
+
+test("a sidecar /status document cannot supply the daemon's own health fields", async () => {
+    const t = setup({
+        responders: {
+            "/status": {
+                body: {
+                    ...restoredStatus(true),
+                    lastMessageReceivedAt: 1,
+                    lastScheduledRefresh: { result: "applied", at: 1 },
+                    firefoxCookie: { checkedAt: 1, ageMs: 1, stale: false }
+                }
+            }
+        },
+        lastMessageReceivedAt: () => null
+    });
+    assert.deepEqual(await statusHealth(t), {
+        lastMessageReceivedAt: null,
+        lastScheduledRefresh: null,
+        firefoxCookie: null
+    });
+});
+
+test("a refresh that never reads Firefox reports no cookie age, and an odd age reads as unknown", async () => {
+    let reads = 0;
+    const unpaired = setup({
+        stageAccepted: false,
+        responders: { "/status": { body: restoredStatus(true) } },
+        readCookies: () => {
+            reads += 1;
+            return completeFirefoxJar();
+        }
+    });
+    assert.deepEqual(await unpaired.triggerFirefoxRefresh(), { result: "unpaired", stale: false });
+    assert.equal(reads, 0);
+    const health = await statusHealth(unpaired);
+    assert.equal((health.lastScheduledRefresh as { result: string }).result, "unpaired");
+    assert.equal(health.firefoxCookie, null);
+
+    for (const rotatingAgeMs of [-1, 1.5, Number.NaN, null]) {
+        const t = setup({
+            responders: {
+                "/status": { body: restoredStatus(true) },
+                "/reauth-cookies": { body: { ok: true, connected: true } }
+            },
+            readCookies: () => ({ ...completeFirefoxJar(), rotatingAgeMs })
+        });
+        assert.deepEqual(await t.triggerFirefoxRefresh(), { result: "applied", stale: false });
+        const cookie = (await statusHealth(t)).firefoxCookie as { ageMs: unknown } | null;
+        assert.ok(cookie !== null, `the read is still reported: ${String(rotatingAgeMs)}`);
+        assert.equal(cookie.ageMs, null, String(rotatingAgeMs));
     }
 });
 

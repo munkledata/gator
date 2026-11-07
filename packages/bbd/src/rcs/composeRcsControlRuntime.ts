@@ -300,6 +300,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
             readFirefoxGoogleCookies({
                 privateTemporaryDirectory: options.privateTemporaryDirectory
             }),
+        lastMessageReceivedAt: () => listener.lastMessageReceivedAt(),
         invalidateInFlightReconciliation: () => reconciler.invalidateInFlight(),
         closePhoneEpochGate: closePhoneEpoch,
         startClosed: true,

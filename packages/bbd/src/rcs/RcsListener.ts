@@ -467,6 +467,8 @@ export class RcsListener implements Service {
     #lastAlert: string | null = null;
     /** The down-alert type we last pushed for, so we don't re-notify until a recovery clears it. */
     #pushedDownAlert: string | null = null;
+    /** When a new incoming message from the live stream was last stored (Unix ms); for the RCS status. */
+    #lastMessageReceivedAt: number | null = null;
     /**
      * paired-phone/message key → the app's send-attempt correlation, remembered from earlier
      * OUTBOUND frames so a later status-only `failed` update (which libgm may send without the tmpID)
@@ -737,6 +739,15 @@ export class RcsListener implements Service {
     /** The most recent bridge alert type seen (e.g. `GAIA_LOGGED_OUT`), or null. For server-health. */
     lastAlert(): string | null {
         return this.#lastAlert;
+    }
+
+    /**
+     * When a new incoming message from the live event stream was last stored (Unix ms), or null
+     * since start. The RCS status shows it as a sign that messages still flow. Messages sent from
+     * the paired account itself, protocol notices, and recovered or backfilled messages do not count.
+     */
+    lastMessageReceivedAt(): number | null {
+        return this.#lastMessageReceivedAt;
     }
 
     /**
@@ -1141,6 +1152,7 @@ export class RcsListener implements Service {
         const conv = conversation ?? this.#syntheticConv(msg, !lookupFailed);
         // Google's protocol notices stay stored but are never sent to the app (see rcsHiddenNotices).
         if (isHiddenRcsNotice(msg.statusRaw, conv.isGroup)) return;
+        if (isNew && !msg.senderIsMe) this.#lastMessageReceivedAt = Date.now();
         const chat = mapRcsConversationToChat(conv, providerEpoch);
         const dto = {
             ...mapRcsMessageToMessageV1(this.#cachedMessageForFanout(msg), providerEpoch, chat),

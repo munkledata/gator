@@ -131,6 +131,7 @@ import {
     RCS_REAUTH_COOKIES_MAX_LENGTH,
     RCS_REAUTH_COOKIES_STAGED_FIXTURE,
     RCS_REAUTH_MESSAGE_MAX_LENGTH,
+    RCS_REFRESH_RESULTS,
     RCS_UNPAIR_SUCCESS_FIXTURE,
     RcsPairStartInputSchema,
     RcsPairStartResultSchema,
@@ -2893,7 +2894,10 @@ test("RCS status is an exact state union with relational flags", async () => {
                 phoneID: "pixel-9",
                 lastPhoneResponse: "2026-08-05T12:34:56Z",
                 phoneResponding: true,
-                browserActive: true
+                browserActive: true,
+                lastMessageReceivedAt: null,
+                lastScheduledRefresh: null,
+                firefoxCookie: null
             }
         },
         {
@@ -2903,7 +2907,10 @@ test("RCS status is an exact state union with relational flags", async () => {
                 phoneID: "pixel-9",
                 lastPhoneResponse: "2026-08-05T12:34:56Z",
                 phoneResponding: true,
-                browserActive: true
+                browserActive: true,
+                lastMessageReceivedAt: null,
+                lastScheduledRefresh: null,
+                firefoxCookie: null
             }
         }
     ];
@@ -2986,6 +2993,51 @@ test("RCS status is an exact state union with relational flags", async () => {
     });
     assert.deepEqual(await client.getRcsStatus(), RCS_STATUS_RUNNING_FIXTURE);
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.getRcsStatus)]);
+});
+
+test("RCS status carries the daemon's own health as times, a cookie age and fixed result words", () => {
+    const refresh = { result: "applied", at: 1_785_933_062_000 };
+    const cookie = { checkedAt: 1_785_933_062_000, ageMs: 240_000, stale: false };
+    const accepted: unknown[] = [
+        RCS_STATUS_RUNNING_FIXTURE,
+        // Nothing has happened yet since the daemon started.
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastMessageReceivedAt: null, lastScheduledRefresh: null, firefoxCookie: null },
+        ...RCS_REFRESH_RESULTS.map(result => ({ ...RCS_STATUS_RUNNING_FIXTURE, lastScheduledRefresh: { ...refresh, result } })),
+        // Firefox had no rotating cookie, and a cookie old enough to look stuck.
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, ageMs: null } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, ageMs: 3_600_000, stale: true } }
+    ];
+    for (const status of accepted) {
+        assert.deepEqual(RcsStatusResultSchema.parse(status), status);
+    }
+
+    const privateCanary = "RCS_HEALTH_PRIVATE_CANARY";
+    const rejected: unknown[] = [
+        // Times are integer Unix milliseconds, like every other dashboard time.
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastMessageReceivedAt: "2026-08-05T12:33:10Z" },
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastMessageReceivedAt: -1 },
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastMessageReceivedAt: 1.5 },
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastScheduledRefresh: { ...refresh, at: "2026-08-05T12:31:02Z" } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, checkedAt: -1 } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, ageMs: -1 } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, ageMs: 0.5 } },
+        // Only the fixed result words, and no other key: never cookie text or error prose.
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastScheduledRefresh: { ...refresh, result: "succeeded" } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastScheduledRefresh: { ...refresh, message: privateCanary } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, value: privateCanary } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { ...cookie, stale: "false" } },
+        // Each part is complete or null.
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastScheduledRefresh: { result: "applied" } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, firefoxCookie: { checkedAt: cookie.checkedAt, ageMs: cookie.ageMs } },
+        { ...RCS_STATUS_RUNNING_FIXTURE, lastScheduledRefresh: {} },
+        // The health belongs to a running bridge that answered; other states have none.
+        { ...RCS_STATUS_UNREACHABLE_FIXTURE, lastMessageReceivedAt: null },
+        { ...RCS_STATUS_STARTING_FIXTURE, lastScheduledRefresh: null },
+        { ...RCS_STATUS_DISABLED_FIXTURE, firefoxCookie: null }
+    ];
+    for (const status of rejected) {
+        assert.equal(RcsStatusResultSchema.safeParse(status).success, false, JSON.stringify(status));
+    }
 });
 
 test("RCS schemas require every state key and keep the pair and re-auth cookie rules", () => {

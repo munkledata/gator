@@ -17,6 +17,15 @@ export const RCS_SIDECAR_STATES = [
     "paired",
     "failed"
 ] as const;
+/** The fixed result words of the daemon's Firefox cookie refresh. The RCS status reports the timer's last one. */
+export const RCS_REFRESH_RESULTS = [
+    "applied",
+    "staged",
+    "disabled",
+    "unpaired",
+    "missing-cookies",
+    "unavailable"
+] as const;
 
 /** Browser-safe equivalent of the short single/composite emoji shown during RCS pairing. */
 export function isRcsPairingEmoji(value: unknown): value is string {

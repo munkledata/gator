@@ -285,7 +285,17 @@ function runFixture(
     });
     beforeStart?.(cache);
     listener.start();
-    return { cache, emitted, relayed, notifyCalls, bridgeDown, sendErrors, prefetched, stop: () => listener.stop() };
+    return {
+        listener,
+        cache,
+        emitted,
+        relayed,
+        notifyCalls,
+        bridgeDown,
+        sendErrors,
+        prefetched,
+        stop: () => listener.stop()
+    };
 }
 
 function msgLine(over: Record<string, unknown>): string {
@@ -895,6 +905,42 @@ test("RcsListener stores Google's protocol notices but never sends them to the a
     } finally {
         await h.stop();
         h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener remembers when it last stored a new incoming message, and nothing else counts", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-last-received-"));
+    // Our own message and a hidden protocol notice: neither is a received message.
+    const quiet = runFixture(
+        [
+            msgLine({ messageID: "own", senderIsMe: true, sender: "me", status: "sent", statusRaw: "OUTGOING_COMPLETE" }),
+            msgLine({
+                messageID: "dm-switch",
+                statusRaw: "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT",
+                text: "Texting with Example (SMS/MMS)"
+            })
+        ],
+        dir
+    );
+    try {
+        await waitFor(() => Boolean(quiet.cache.getMessage("own") && quiet.cache.getMessage("dm-switch")));
+        assert.ok(quiet.cache.getMessage("own") && quiet.cache.getMessage("dm-switch"), "both frames were stored");
+        assert.equal(quiet.listener.lastMessageReceivedAt(), null);
+    } finally {
+        await quiet.stop();
+        quiet.cache.close();
+    }
+
+    const before = Date.now();
+    const incoming = runFixture([msgLine({ messageID: "in1" })], dir);
+    try {
+        await waitFor(() => incoming.emitted.some(e => e.event === "new-message"));
+        const at = incoming.listener.lastMessageReceivedAt();
+        assert.ok(at !== null && at >= before && at <= Date.now(), `lastMessageReceivedAt = ${String(at)}`);
+    } finally {
+        await incoming.stop();
+        incoming.cache.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

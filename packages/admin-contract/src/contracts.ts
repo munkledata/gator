@@ -71,6 +71,7 @@ import {
     RCS_REAUTH_COOKIES_MAX_LENGTH,
     RCS_REAUTH_MESSAGE_MAX_LENGTH,
     RCS_PAIRING_FAILURE_MESSAGE,
+    RCS_REFRESH_RESULTS,
     RCS_SIDECAR_STATES,
     RCS_STATUS_LAUNCH_FAILED_MESSAGE,
     RCS_STATUS_UNREACHABLE_MESSAGE,
@@ -105,6 +106,7 @@ export {
     RCS_REAUTH_COOKIES_MAX_LENGTH,
     RCS_REAUTH_MESSAGE_MAX_LENGTH,
     RCS_PAIRING_FAILURE_MESSAGE,
+    RCS_REFRESH_RESULTS,
     RCS_SIDECAR_STATES,
     RCS_STATUS_LAUNCH_FAILED_MESSAGE,
     RCS_STATUS_UNREACHABLE_MESSAGE,
@@ -1387,6 +1389,29 @@ const RcsStatusLaunchFailedSchema = z
     })
     .strict();
 
+/** The daemon's last 5-minute Firefox cookie refresh: its result word and when it finished. */
+const RcsScheduledRefreshSchema = z
+    .object({
+        result: z.enum(RCS_REFRESH_RESULTS),
+        at: UnixTimeMillisecondsSchema
+    })
+    .strict();
+export type RcsScheduledRefresh = z.infer<typeof RcsScheduledRefreshSchema>;
+
+/**
+ * The daemon's last read of Firefox's cookie jar: when it read it, how old Google's rotating
+ * sign-in cookie was then (null when Firefox had none), and whether that age means Firefox's
+ * Google tab looks stuck. An age only: never a cookie name or value.
+ */
+const RcsFirefoxCookieSchema = z
+    .object({
+        checkedAt: UnixTimeMillisecondsSchema,
+        ageMs: NonNegativeSafeIntegerSchema.nullable(),
+        stale: z.boolean()
+    })
+    .strict();
+export type RcsFirefoxCookie = z.infer<typeof RcsFirefoxCookieSchema>;
+
 const RcsStatusRunningSchema = z
     .object({
         available: z.literal(true),
@@ -1400,7 +1425,13 @@ const RcsStatusRunningSchema = z
             .string()
             .refine(isRcsLastPhoneResponse, "lastPhoneResponse must be empty or a bounded offset-aware timestamp"),
         phoneResponding: z.boolean(),
-        browserActive: z.boolean()
+        browserActive: z.boolean(),
+        // These three come from the daemon itself, not the sidecar. Each is null until it first
+        // happens after the daemon starts.
+        /** When the daemon last stored a new incoming RCS message from the bridge. */
+        lastMessageReceivedAt: UnixTimeMillisecondsSchema.nullable(),
+        lastScheduledRefresh: RcsScheduledRefreshSchema.nullable(),
+        firefoxCookie: RcsFirefoxCookieSchema.nullable()
     })
     .strict()
     .superRefine((status, context) => {

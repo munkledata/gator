@@ -8,6 +8,7 @@ import {
     RCS_PAIRING_FAILURE_MESSAGE,
     RCS_STATUS_UNAVAILABLE_FIXTURE,
     RCS_UNPAIR_SUCCESS_FIXTURE,
+    RCS_REFRESH_RESULTS,
     RCS_SIDECAR_STATES,
     RCS_STATUS_LAUNCH_FAILED_MESSAGE,
     RCS_STATUS_UNREACHABLE_MESSAGE,
@@ -21,8 +22,10 @@ import {
     RcsReauthCookiesResultSchema,
     RcsStatusInputSchema,
     RcsStatusResultSchema,
+    type RcsFirefoxCookie,
     type RcsPairStartResult,
     type RcsPairStatusResult,
+    type RcsScheduledRefresh,
     type RcsStatusResult,
     type RcsUnpairResult
 } from "@bluebubbles/admin-contract";
@@ -33,8 +36,11 @@ import { formatSafeErrorMetadata } from "../../core/safeError";
 import { readBoundedResponseText } from "../../networking/outboundRequest";
 import { buildCookieHeader, IDENTITY_COOKIES, type CookieJar } from "../../rcs/firefoxCookies";
 
-/** The fixed result words of the server-owned Firefox refresh. Logs and callers see only these. */
-export type RcsRefreshActionResult = "applied" | "staged" | "disabled" | "unpaired" | "missing-cookies" | "unavailable";
+/**
+ * The fixed result words of the server-owned Firefox refresh. Logs and callers see only these, and
+ * the RCS status reports the scheduled refresh's last one, so the list lives in the shared contract.
+ */
+export type RcsRefreshActionResult = (typeof RCS_REFRESH_RESULTS)[number];
 
 /** What one Firefox refresh did, and whether Firefox's cookies looked stale. */
 export interface RcsRefreshOutcome {
@@ -154,6 +160,8 @@ export interface RcsOperationDeps {
     fetchImpl?: typeof fetch;
     /** Process-owned reader for the server's Firefox profile. */
     readCookies: () => CookieJar;
+    /** When the listener last stored a new incoming message (Unix ms), or null; the status reports it. */
+    lastMessageReceivedAt?: () => number | null;
     /** Per-call sidecar timeouts. Default {@link SIDECAR_CONTROL_TIMEOUT_MS} /
      * {@link SIDECAR_STATUS_TIMEOUT_MS}; tests shorten them so the wedged-bridge guard runs in
      * milliseconds instead of a real minute. */
@@ -590,6 +598,16 @@ interface FirefoxSignInMemory {
     fingerprint: string | null;
 }
 
+/**
+ * What the RCS status reports about the daemon's own Firefox refreshes, in memory only: the
+ * scheduled refresh's last result word and time, and the last cookie-jar read's time, rotating
+ * cookie age and staleness. Times and fixed words only: never a cookie name or value.
+ */
+interface RcsRefreshHealth {
+    lastScheduledRefresh: RcsScheduledRefresh | null;
+    firefoxCookie: RcsFirefoxCookie | null;
+}
+
 /** Hash only the identity cookies, so Google's routine cookie renewals never change the result. */
 function identityFingerprint(cookies: Record<string, string>): string {
     return createHash("sha256")
@@ -633,9 +651,14 @@ function rememberAcceptedSignIn(deps: RcsOperationDeps, memory: FirefoxSignInMem
  * password-authenticated phone operation and the daemon's own 5-minute timer call this exact
  * action, and neither caller ever handles a cookie.
  * The caller must hold the shared RCS control FIFO while this runs. `signIn` is the control
- * plane's memory of the last sign-in the sidecar accepted (see {@link FirefoxSignInMemory}).
+ * plane's memory of the last sign-in the sidecar accepted (see {@link FirefoxSignInMemory}), and
+ * `health` is where each cookie-jar read leaves its time and cookie age for the status.
  */
-async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInMemory): Promise<ReauthNowResult> {
+async function refreshFromFirefox(
+    deps: RcsOperationDeps,
+    signIn: FirefoxSignInMemory,
+    health: RcsRefreshHealth
+): Promise<ReauthNowResult> {
     if (!deps.enabled()) {
         throw new RcsUnavailableError(
             "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first.",
@@ -652,6 +675,13 @@ async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInM
     }
 
     const jar = deps.readCookies();
+    const ageMs = jar.rotatingAgeMs;
+    health.firefoxCookie = {
+        checkedAt: Date.now(),
+        // Checked here, so an odd Firefox timestamp can never make the whole status invalid.
+        ageMs: ageMs !== null && Number.isSafeInteger(ageMs) && ageMs >= 0 ? ageMs : null,
+        stale: jar.stale
+    };
     // Keep diagnostics aggregate-only: even Firefox profile names and raw cookie metadata are local
     // account data and do not belong in a log sink.
     deps.logger.info(
@@ -740,7 +770,10 @@ async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInM
 
 export interface RcsControlPlane {
     operations: Operation[];
-    /** Fixed-result trigger used by the daemon's scheduled refresh. Never throws. */
+    /**
+     * Fixed-result trigger used by the daemon's scheduled refresh. Never throws. The RCS status
+     * reports its last result and when it finished.
+     */
     triggerFirefoxRefresh(): Promise<RcsRefreshOutcome>;
     /** Run automatic local maintenance only when no pair, unpair, or reauth work owns the gate. */
     tryRunMaintenance(work: () => Promise<void>): Promise<boolean>;
@@ -771,6 +804,8 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     const runExclusive = createExclusiveRunner();
     // The last sign-in a Firefox refresh handed over successfully. Memory only; never exposed.
     const firefoxSignIn: FirefoxSignInMemory = { fingerprint: null };
+    // What the status reports about the Firefox refreshes. Memory only; times and fixed words.
+    const refreshHealth: RcsRefreshHealth = { lastScheduledRefresh: null, firefoxCookie: null };
     let controlMutationRevision = 0;
     const newGeneration = (): RcsControlGeneration => ({
         pending: new Set(),
@@ -918,7 +953,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                 runExclusive.run(async () => {
                     assertOwned(owned);
                     beforeRefresh?.();
-                    return await refreshFromFirefox(deps, firefoxSignIn);
+                    return await refreshFromFirefox(deps, firefoxSignIn, refreshHealth);
                 })
             )
         );
@@ -934,6 +969,20 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
         );
         return refresh;
     };
+    /**
+     * Check a running sidecar's /status fields as the public status. The daemon's own health
+     * fields come last, so the sidecar's document can never supply them.
+     */
+    const runningStatus = (sidecarFields: Record<string, unknown>) =>
+        RcsStatusResultSchema.safeParse({
+            ...sidecarFields,
+            available: true,
+            enabled: true,
+            running: true,
+            lastMessageReceivedAt: deps.lastMessageReceivedAt?.() ?? null,
+            lastScheduledRefresh: refreshHealth.lastScheduledRefresh,
+            firefoxCookie: refreshHealth.firefoxCookie
+        });
     const logStartupRecovery = (result: "applied" | "staged" | "unavailable" | "scheduling-unavailable"): void => {
         try {
             deps.logger.info(`rcs startup recovery; result=${result}`);
@@ -981,12 +1030,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                         !deps.rcs.acceptsRecoveryCookies()
                     ) return;
                     const fields = detachSidecarStatusRecord(raw);
-                    const status = RcsStatusResultSchema.safeParse({
-                        ...fields,
-                        available: true,
-                        enabled: true,
-                        running: true
-                    });
+                    const status = runningStatus(fields ?? {});
                     if (!fields || !status.success || !("phoneID" in status.data)) {
                         throw unavailable();
                     }
@@ -1111,12 +1155,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                         if (!statusFields) {
                             throw new RcsUnavailableError("The RCS bridge returned an invalid status document.");
                         }
-                        const status = RcsStatusResultSchema.safeParse({
-                            ...statusFields,
-                            available: true,
-                            enabled: true,
-                            running: true
-                        });
+                        const status = runningStatus(statusFields);
                         if (!status.success || !("phoneID" in status.data)) {
                             throw new RcsUnavailableError("The RCS bridge returned an invalid status document.");
                         }
@@ -1491,22 +1530,26 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     ];
 
     const triggerFirefoxRefresh = async (): Promise<RcsRefreshOutcome> => {
+        let outcome: RcsRefreshOutcome;
         try {
             const result = await refreshForHttp();
-            return {
+            outcome = {
                 result: result.staged === true ? "staged" : "applied",
                 stale: result.stale
             };
         } catch (error) {
             if (error instanceof RcsUnavailableError) {
-                return { result: error.reason, stale: error.stale };
+                outcome = { result: error.reason, stale: error.stale };
+            } else if (error instanceof RcsNotPairedError) {
+                outcome = { result: "unpaired", stale: error.stale };
+            } else {
+                deps.logger.warn(`rcs local refresh failed; ${formatSafeErrorMetadata(error)}`);
+                outcome = { result: "unavailable", stale: false };
             }
-            if (error instanceof RcsNotPairedError) {
-                return { result: "unpaired", stale: error.stale };
-            }
-            deps.logger.warn(`rcs local refresh failed; ${formatSafeErrorMetadata(error)}`);
-            return { result: "unavailable", stale: false };
         }
+        // Only the daemon's 5-minute timer calls this, so this is the timer's last run.
+        refreshHealth.lastScheduledRefresh = { result: outcome.result, at: Date.now() };
+        return outcome;
     };
 
     return { operations, triggerFirefoxRefresh, tryRunMaintenance, service };
