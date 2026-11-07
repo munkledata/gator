@@ -13,7 +13,9 @@ import {
     List,
     Group,
     Flex,
+    Table,
 } from '@mantine/core';
+import type { RcsScheduledRefresh } from '@bluebubbles/admin-contract';
 import { AiOutlineInfoCircle, AiOutlineWarning, FaGoogle, FiTrash } from 'app/components/UiIcon';
 import { ApiError } from 'lib/apiClient';
 
@@ -104,11 +106,113 @@ const CookieInstructions = (): React.JSX.Element => (
     </Stack>
 );
 
+/** The running bridge's status: the only one that carries the phone and the daemon's health fields. */
+type RunningRcsStatus = Extract<RcsStatus, { phoneID: string }>;
+
+/** What the daemon's last automatic Firefox cookie refresh did, in plain words. */
+const REFRESH_RESULT_TEXT: Record<RcsScheduledRefresh['result'], string> = {
+    applied: 'Fresh cookies applied',
+    staged: 'Fresh cookies saved for the next reconnect',
+    disabled: 'Skipped: RCS was off',
+    unpaired: 'Skipped: the bridge was not paired',
+    'missing-cookies': 'Failed: Firefox is not fully signed in to Google',
+    unavailable: 'Failed: the bridge could not take the cookies'
+};
+
+const plural = (count: number, unit: string): string => `${count} ${unit}${count === 1 ? '' : 's'}`;
+
+/** A duration rounded down to whole minutes, hours or days, such as "5 minutes". */
+const durationText = (ms: number): string => {
+    const minutes = Math.floor(Math.max(0, ms) / 60_000);
+    if (minutes < 1) return 'less than a minute';
+    if (minutes < 60) return plural(minutes, 'minute');
+    const hours = Math.floor(minutes / 60);
+    return hours < 24 ? plural(hours, 'hour') : plural(Math.floor(hours / 24), 'day');
+};
+
+/** How long ago a Unix-millisecond time was, such as "5 minutes ago". */
+const timeAgo = (atMs: number, nowMs: number): string =>
+    nowMs - atMs < 60_000 ? 'just now' : `${durationText(nowMs - atMs)} ago`;
+
+/** The phone's own signals: libgm's responding flag and when the phone last sent the bridge anything. */
+const phoneText = (status: RunningRcsStatus, nowMs: number): string => {
+    const heardMs = status.lastPhoneResponse ? Date.parse(status.lastPhoneResponse) : Number.NaN;
+    const lastHeard = Number.isFinite(heardMs) ? `last heard from ${timeAgo(heardMs, nowMs)}` : null;
+    if (status.phoneResponding === false) return lastHeard ? `Not responding; ${lastHeard}` : 'Not responding';
+    return lastHeard ? `Responding; ${lastHeard}` : 'Not heard from since the bridge connected';
+};
+
+const HealthRow = ({ label, children }: { label: string; children: React.ReactNode }): React.JSX.Element => (
+    <Table.Tr>
+        <Table.Th scope="row" w={210}>{label}</Table.Th>
+        <Table.Td>{children}</Table.Td>
+    </Table.Tr>
+);
+
+/**
+ * The paired bridge's health in one table: the connection, the phone, the last incoming message,
+ * the Firefox cookie the server copies, and the automatic refresh that copies it. Times show as
+ * "5 minutes ago", counted from `now`, when this status arrived; the page polls every 3 seconds.
+ * Never a cookie, a phone number or message text: the daemon sends only times, an age and words.
+ */
+const RcsHealthView = ({ status, now }: { status: RunningRcsStatus; now: number }): React.JSX.Element => {
+    const lastMessageAt = status.lastMessageReceivedAt ?? null;
+    const cookie = status.firefoxCookie ?? null;
+    const refresh = status.lastScheduledRefresh ?? null;
+    const refreshFailed = refresh?.result === 'missing-cookies' || refresh?.result === 'unavailable';
+    return (
+        <Table variant="vertical" layout="fixed" withTableBorder aria-label="RCS health">
+            <Table.Tbody>
+                <HealthRow label="Connection">
+                    <Group gap="xs">
+                        <Badge
+                            role="status"
+                            aria-label={`RCS bridge is paired and ${status.connected ? 'connected' : 'disconnected'}`}
+                            color={status.connected ? 'green' : 'yellow'}
+                            variant="light"
+                        >
+                            {status.connected ? 'Connected' : 'Disconnected'}
+                        </Badge>
+                        {status.connected ? null : (
+                            <Text span size="sm">The phone may be offline or the cookies expired.</Text>
+                        )}
+                    </Group>
+                </HealthRow>
+                <HealthRow label="Phone">{phoneText(status, now)}</HealthRow>
+                <HealthRow label="Last message received">
+                    {lastMessageAt === null ? 'None since the server started' : timeAgo(lastMessageAt, now)}
+                </HealthRow>
+                <HealthRow label="Firefox cookie age">
+                    {cookie === null
+                        ? 'Not checked yet'
+                        : cookie.ageMs === null
+                            ? `Cookie not found in Firefox (checked ${timeAgo(cookie.checkedAt, now)})`
+                            : `${durationText(cookie.ageMs)} (checked ${timeAgo(cookie.checkedAt, now)})`}
+                    {cookie?.stale ? (
+                        <Text span c="orange"> Stale: Firefox&apos;s Google tab may be stuck.</Text>
+                    ) : null}
+                </HealthRow>
+                <HealthRow label="Automatic cookie refresh">
+                    {refresh === null ? 'Not run yet' : (
+                        <Text span c={refreshFailed ? 'orange' : undefined}>
+                            {`${REFRESH_RESULT_TEXT[refresh.result]}, ${timeAgo(refresh.at, now)}`}
+                        </Text>
+                    )}
+                </HealthRow>
+                <HealthRow label="Browser session">{status.browserActive ? 'Active' : 'Not active'}</HealthRow>
+                <HealthRow label="Phone ID">{status.phoneID || 'unknown'}</HealthRow>
+            </Table.Tbody>
+        </Table>
+    );
+};
+
 export const RcsLayout = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
     const preferenceMutation = useAppSelector(state => state.configMutations.rcs_enabled);
     const authoritativePreference = useAppSelector(state => state.config.rcs_enabled);
     const [status, setStatus] = useState<RcsStatus | null>(null);
+    // When the shown status arrived, so its times read as "5 minutes ago" without a clock in render.
+    const [statusReceivedAt, setStatusReceivedAt] = useState(0);
     const [pair, setPair] = useState<RcsPairStatus | null>(null);
     const [cookies, setCookies] = useState('');
     const [busy, setBusy] = useState(false);
@@ -166,6 +270,7 @@ export const RcsLayout = (): React.JSX.Element => {
             ) return;
             latestStatusRef.current = nextStatus;
             setStatus(nextStatus);
+            setStatusReceivedAt(Date.now());
             setStatusLoadState('ready');
         } finally {
             if (foregroundOwner !== null && statusForegroundOwnerRef.current === foregroundOwner) {
@@ -513,25 +618,9 @@ export const RcsLayout = (): React.JSX.Element => {
         // `paired` can flip true a beat BEFORE the emoji is confirmed, so an in-flight
         // `awaiting_emoji`/`pairing` state wins over this branch — otherwise the user sees the
         // paired/"session stale" view (blank Phone ID) instead of the "tap this emoji" screen.
-        const liveness = status.connected ? 'Connected' : 'Disconnected (phone may be offline or cookies expired)';
         body = (
             <Stack>
-                <Group
-                    role="status"
-                    aria-label={`RCS bridge is paired and ${status.connected ? 'connected' : 'disconnected'}`}
-                >
-                    <Badge color="green" size="lg">Paired</Badge>
-                    <Badge color={status.connected ? 'green' : 'yellow'} size="lg" variant="light">{liveness}</Badge>
-                </Group>
-                <Box>
-                    <Text><b>Phone ID:</b> {status.phoneID ?? 'unknown'}</Text>
-                    {status.phoneResponding !== undefined ? (
-                        <Text><b>Phone responding:</b> {status.phoneResponding ? 'yes' : 'no'}</Text>
-                    ) : null}
-                    {status.browserActive !== undefined ? (
-                        <Text><b>Browser session active:</b> {status.browserActive ? 'yes' : 'no'}</Text>
-                    ) : null}
-                </Box>
+                <RcsHealthView status={status} now={statusReceivedAt} />
                 {!status.connected ? (
                     // ----- Paired but disconnected → session expired: re-authenticate WITHOUT re-pairing -----
                     // Distinct from the unpaired pairing flow: no emoji tap, just fresh cookies applied to

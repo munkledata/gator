@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { SANITIZED_CONFIG_FIXTURE } from "@bluebubbles/admin-contract";
+import { RCS_STATUS_RUNNING_FIXTURE, SANITIZED_CONFIG_FIXTURE } from "@bluebubbles/admin-contract";
 import { act, fireEvent, renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
@@ -656,7 +656,7 @@ describe("RcsLayout", () => {
         getRcsPairStatus.mockResolvedValue({ state: "awaiting_cookies" });
         renderWithProviders(<RcsLayout />);
 
-        expect(await screen.findByText("Paired")).toBeInTheDocument();
+        expect(await screen.findByRole("table", { name: "RCS health" })).toBeInTheDocument();
         expect(screen.getByText("Connected")).toBeInTheDocument();
         expect(screen.getByText("phone-abc")).toBeInTheDocument();
         expect(screen.getByRole("status", { name: "RCS bridge is paired and connected" })).toBeInTheDocument();
@@ -717,6 +717,86 @@ describe("RcsLayout", () => {
             description: "Unpaired from Google Messages and cleared the local RCS cache."
         });
         expect(showErrorToast).not.toHaveBeenCalled();
+    });
+
+    // The health view reads its times against the moment the status arrived.
+    const healthRow = (label: string): HTMLElement =>
+        screen.getByRole("rowheader", { name: label }).closest("tr") as HTMLElement;
+
+    test("the paired view shows one health table instead of separate badges and lines", async () => {
+        // Two minutes after the fixture's last phone response (2026-08-05T12:34:56Z).
+        vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-08-05T12:36:56Z"));
+        getRcsStatus.mockResolvedValue(RCS_STATUS_RUNNING_FIXTURE);
+        renderWithoutStatusPoll();
+
+        const table = await screen.findByRole("table", { name: "RCS health" });
+        expect(screen.getByRole("status", { name: "RCS bridge is paired and connected" })).toHaveTextContent("Connected");
+        expect(healthRow("Connection")).toHaveTextContent("Connected");
+        expect(healthRow("Phone")).toHaveTextContent("Responding; last heard from 2 minutes ago");
+        // The fixture's message arrived at 12:33:10Z, and its refresh and cookie check ran at 12:31:02Z.
+        expect(healthRow("Last message received")).toHaveTextContent("3 minutes ago");
+        expect(healthRow("Firefox cookie age")).toHaveTextContent("4 minutes (checked 5 minutes ago)");
+        expect(healthRow("Automatic cookie refresh")).toHaveTextContent("Fresh cookies applied, 5 minutes ago");
+        expect(healthRow("Browser session")).toHaveTextContent("Active");
+        expect(healthRow("Phone ID")).toHaveTextContent("pixel-9");
+        expect(table.querySelectorAll("tr")).toHaveLength(7);
+
+        // The old separate strings are gone, and no raw number reaches the page.
+        expect(screen.queryByText("Paired")).not.toBeInTheDocument();
+        expect(screen.queryByText(/Phone responding:|Browser session active:/)).not.toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent(/1785933|240000/);
+        expect(screen.getByRole("button", { name: "Unpair" })).toBeInTheDocument();
+    });
+
+    test("the health view says when nothing has happened yet and flags a stale cookie or failed refresh", async () => {
+        const now = Date.parse("2026-08-05T12:36:56Z");
+        vi.spyOn(Date, "now").mockReturnValue(now);
+        getRcsStatus
+            .mockResolvedValueOnce({
+                ...RCS_STATUS_RUNNING_FIXTURE,
+                connected: false,
+                lastPhoneResponse: "",
+                browserActive: false,
+                lastMessageReceivedAt: null,
+                lastScheduledRefresh: null,
+                firefoxCookie: null
+            })
+            .mockResolvedValueOnce({
+                ...RCS_STATUS_RUNNING_FIXTURE,
+                phoneResponding: false,
+                lastScheduledRefresh: { result: "missing-cookies", at: now - 30_000 },
+                firefoxCookie: { checkedAt: now - 30_000, ageMs: 50 * 60_000, stale: true }
+            })
+            .mockResolvedValueOnce({
+                ...RCS_STATUS_RUNNING_FIXTURE,
+                firefoxCookie: { checkedAt: now - 2 * 3_600_000, ageMs: null, stale: false }
+            });
+        const poll = renderWithoutStatusPoll();
+
+        expect(await screen.findByRole("status", { name: "RCS bridge is paired and disconnected" })).toBeInTheDocument();
+        expect(healthRow("Connection")).toHaveTextContent("DisconnectedThe phone may be offline or the cookies expired.");
+        expect(healthRow("Phone")).toHaveTextContent("Not heard from since the bridge connected");
+        expect(healthRow("Last message received")).toHaveTextContent("None since the server started");
+        expect(healthRow("Firefox cookie age")).toHaveTextContent("Not checked yet");
+        expect(healthRow("Automatic cookie refresh")).toHaveTextContent("Not run yet");
+        expect(healthRow("Browser session")).toHaveTextContent("Not active");
+        // The re-authenticate panel and its actions stay as they were.
+        expect(screen.getByText(/Session expired — re-authenticate/)).toBeInTheDocument();
+
+        act(() => poll());
+        await waitFor(() => expect(healthRow("Phone")).toHaveTextContent("Not responding; last heard from 2 minutes ago"));
+        expect(healthRow("Firefox cookie age")).toHaveTextContent(
+            "50 minutes (checked just now) Stale: Firefox's Google tab may be stuck."
+        );
+        expect(healthRow("Automatic cookie refresh")).toHaveTextContent(
+            "Failed: Firefox is not fully signed in to Google, just now"
+        );
+
+        act(() => poll());
+        await waitFor(() =>
+            expect(healthRow("Firefox cookie age")).toHaveTextContent("Cookie not found in Firefox (checked 2 hours ago)")
+        );
+        expect(healthRow("Firefox cookie age")).not.toHaveTextContent("Stale");
     });
 
     test("traps focus and returns it to Unpair after keyboard cancellation", async () => {
