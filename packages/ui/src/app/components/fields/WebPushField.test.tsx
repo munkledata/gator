@@ -234,6 +234,34 @@ describe("WebPushField", () => {
         await waitFor(() => expect(generateVapidKeys).toHaveBeenCalledTimes(2));
     });
 
+    test("clicks in one event, before React renders the first, start one write", async () => {
+        const generation = deferred<{ success: true; publicKey: string }>();
+        vi.mocked(getVapidPublicKey).mockResolvedValue(configured as never);
+        vi.mocked(generateVapidKeys).mockReturnValueOnce(generation.promise);
+        renderWithProviders(<WebPushField />);
+        await screen.findByText("Enabled");
+        const regenerate = screen.getByRole("button", { name: "Regenerate keys" });
+        const disable = screen.getByRole("button", { name: "Disable" });
+
+        // One event, no render in between: the later clicks still find both buttons enabled.
+        act(() => {
+            regenerate.click();
+            disable.click();
+            regenerate.click();
+        });
+        expect(generateVapidKeys).toHaveBeenCalledTimes(1);
+        expect(disableWebPush).not.toHaveBeenCalled();
+        expect(regenerate).toBeDisabled();
+
+        generation.resolve({ success: true, publicKey: "ROTATED_KEY" });
+        await waitFor(() =>
+            expect(screen.getByRole("region", { name: "Web Push configuration" })).toHaveAttribute("aria-busy", "false")
+        );
+        expect(generateVapidKeys).toHaveBeenCalledTimes(1);
+        expect(disableWebPush).not.toHaveBeenCalled();
+        expect(showSuccessToast).toHaveBeenCalledTimes(1);
+    });
+
     test("clicking Generate from a focused edited subject performs the one atomic generation write", async () => {
         const updated = {
             ...configured,

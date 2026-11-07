@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
     Box,
     Text,
@@ -18,6 +18,8 @@ import {
     disableWebPush,
     WebPushStatus
 } from '../../utils/IpcUtils';
+import { useAdminAction } from '../../hooks/UseAdminAction';
+import { useStatusRead } from '../../hooks/UseStatusRead';
 import { showSuccessToast } from '../../utils/ToastUtils';
 
 function isAsciiSpacesOnly(value: string): boolean {
@@ -68,52 +70,38 @@ const SUBJECT_REQUIRED_ERROR = (
     'The contact subject cannot be empty or only spaces. Restore the saved subject or enter a valid value.'
 );
 type WebPushMutation = 'generate' | 'disable' | 'subject';
-type WebPushMutationOutcome = {
-    mutationConfirmed: boolean;
-    statusLoaded: true;
-    status: WebPushStatus;
-} | {
-    mutationConfirmed: boolean;
-    statusLoaded: false;
-};
-type WebPushMutationTask = {
-    kind: WebPushMutation;
-    previousStatus: WebPushStatus | null;
-    pendingSubject: string;
-    request: Promise<WebPushMutationOutcome>;
+/** `status` is null when the status could not be read again after the write. */
+type WebPushWriteOutcome = { mutationConfirmed: boolean; status: WebPushStatus | null };
+
+// Generating keys, disabling and saving the subject are one action for the whole page (see
+// UseAdminAction.ts): coming back cannot start a second key rotation or another overlapping write.
+const WEB_PUSH_WRITE = 'web-push-write';
+
+const writeWebPush = (kind: WebPushMutation, subject: string): Promise<unknown> => {
+    if (kind === 'generate') return generateVapidKeys(isAsciiSpacesOnly(subject) ? undefined : subject);
+    if (kind === 'disable') return disableWebPush();
+    return setWebPushSubject(subject);
 };
 
-// A route mount does not own a physical mutation. Keep the write and its authoritative reread
-// together so navigation cannot reopen a second key rotation or another overlapping write.
-let webPushMutationTask: WebPushMutationTask | null = null;
-
-const startWebPushMutation = (
+// The write and the re-read that shows what it did are one call, so the re-read also happens while the
+// page is away. `before`, the status the write started from, only travels with the action: a copy of
+// the field shown again meanwhile has read nothing itself.
+const writeAndReread = async (
     kind: WebPushMutation,
-    previousStatus: WebPushStatus | null,
-    pendingSubject: string,
-    write: () => Promise<unknown>
-): WebPushMutationTask => {
-    if (webPushMutationTask) return webPushMutationTask;
-    const request = Promise.resolve().then(async (): Promise<WebPushMutationOutcome> => {
-        let mutationConfirmed = true;
-        try {
-            await write();
-        } catch {
-            mutationConfirmed = false;
-        }
-        try {
-            return {
-                mutationConfirmed,
-                statusLoaded: true,
-                status: await getVapidPublicKey()
-            };
-        } catch {
-            return { mutationConfirmed, statusLoaded: false };
-        }
-    });
-    const task = { kind, previousStatus, pendingSubject, request };
-    webPushMutationTask = task;
-    return task;
+    _before: WebPushStatus,
+    subject: string
+): Promise<WebPushWriteOutcome> => {
+    let mutationConfirmed = true;
+    try {
+        await writeWebPush(kind, subject);
+    } catch {
+        mutationConfirmed = false;
+    }
+    try {
+        return { mutationConfirmed, status: await getVapidPublicKey() };
+    } catch {
+        return { mutationConfirmed, status: null };
+    }
 };
 
 /**
@@ -123,156 +111,88 @@ const startWebPushMutation = (
  * (provider "webpush"). The server holds the private key; only the public key is shown.
  */
 export const WebPushField = (): React.JSX.Element => {
-    const inheritedMutationRef = useRef<WebPushMutationTask | null>(webPushMutationTask);
-    const [status, setStatus] = useState<WebPushStatus | null>(
-        () => inheritedMutationRef.current?.previousStatus ?? null
-    );
-    const [subject, setSubject] = useState(
-        () => inheritedMutationRef.current?.pendingSubject ?? ''
-    );
-    const [statusState, setStatusState] = useState<'loading' | 'ready' | 'error'>('loading');
-    const [activeMutation, setActiveMutation] = useState<WebPushMutation | null>(
-        () => inheritedMutationRef.current?.kind ?? null
-    );
-    const observedMutationRef = useRef<WebPushMutationTask | null>(null);
-    const statusRequestRef = useRef<Promise<boolean> | null>(null);
-    const statusFailureMessageRef = useRef(STATUS_LOAD_ERROR);
-    const mountedRef = useRef(true);
     const webPushRegionRef = useRef<HTMLDivElement | null>(null);
-    const [operationError, setOperationError] = useState<string | null>(null);
+    // The subject as edited; null shows the saved one.
+    const [subjectDraft, setSubjectDraft] = useState<string | null>(null);
     const [subjectError, setSubjectError] = useState<string | null>(null);
+    // The write returned no confirmation, though the status was read again.
+    const [writeError, setWriteError] = useState<string | null>(null);
+    // The write's re-read failed: until a read succeeds, the status from before the write is shown as
+    // unavailable and a failed retry repeats this message.
+    const [rereadFailure, setRereadFailure] = useState<{ before: WebPushStatus; message: string } | null>(null);
 
-    const refresh = useCallback((failureMessage?: string, claimFocus = false): Promise<boolean> => {
-        if (statusRequestRef.current) return statusRequestRef.current;
-        const ownedFailureMessage = failureMessage ?? statusFailureMessageRef.current;
-
-        const request = Promise.resolve().then(async (): Promise<boolean> => {
-            try {
-                const nextStatus = await getVapidPublicKey();
-                if (!mountedRef.current) return false;
-                setStatus(nextStatus);
-                setSubject(nextStatus.subject ?? '');
-                setStatusState('ready');
-                statusFailureMessageRef.current = STATUS_LOAD_ERROR;
-                return true;
-            } catch {
-                if (!mountedRef.current) return false;
-                // Preserve the last known status and the uncertainty context across every retry.
-                setStatusState('error');
-                setOperationError(ownedFailureMessage);
-                statusFailureMessageRef.current = ownedFailureMessage;
-                return false;
-            }
-        });
-        const ownedRequest = request.finally(() => {
-            if (statusRequestRef.current === ownedRequest) statusRequestRef.current = null;
-        });
-        statusRequestRef.current = ownedRequest;
-        if (claimFocus) webPushRegionRef.current?.focus({ preventScroll: true });
-        if (mountedRef.current) {
-            setStatusState('loading');
-            setOperationError(null);
-        }
-        return ownedRequest;
-    }, []);
-
-    const observeMutation = useCallback(async (task: WebPushMutationTask): Promise<void> => {
-        let applied = false;
-        if (mountedRef.current) {
-            setActiveMutation(task.kind);
-            setStatusState('loading');
-            setOperationError(null);
-            setSubjectError(null);
-        }
-        try {
-            const outcome = await task.request;
-            if (!mountedRef.current) return;
-            if (outcome.statusLoaded) {
-                setStatus(outcome.status);
-                setSubject(outcome.status.subject ?? '');
-                setStatusState('ready');
-                statusFailureMessageRef.current = STATUS_LOAD_ERROR;
-                if (outcome.mutationConfirmed) {
-                    if (task.kind === 'generate') {
+    const write = useAdminAction(WEB_PUSH_WRITE, writeAndReread, {
+        // Runs after the field has rendered, so `statusRead` below is set by then.
+        onSettled: outcome => {
+            const [kind, before] = outcome.args;
+            // writeAndReread answers every failure itself; a rejection would mean nothing was confirmed.
+            const { mutationConfirmed, status: reread } = outcome.ok
+                ? outcome.result
+                : { mutationConfirmed: false, status: null };
+            setSubjectDraft(null);
+            if (reread) {
+                statusRead.accept(reread);
+                if (mutationConfirmed) {
+                    if (kind === 'generate' && outcome.announce) {
                         showSuccessToast({ id: 'webpush', description: 'Web Push keys generated.' });
                     }
-                } else if (task.kind === 'generate') {
-                    setOperationError(GENERATE_UNCONFIRMED_ERROR);
-                } else if (task.kind === 'disable') {
-                    setOperationError(DISABLE_UNCONFIRMED_ERROR);
+                } else if (kind === 'generate') {
+                    setWriteError(GENERATE_UNCONFIRMED_ERROR);
+                } else if (kind === 'disable') {
+                    setWriteError(DISABLE_UNCONFIRMED_ERROR);
                 } else {
                     setSubjectError(SUBJECT_SAVE_ERROR);
                 }
-            } else {
-                const failureMessage = task.kind === 'generate'
-                    ? outcome.mutationConfirmed ? GENERATE_RELOAD_ERROR : GENERATE_UNCONFIRMED_RELOAD_ERROR
-                    : task.kind === 'disable'
-                        ? outcome.mutationConfirmed ? DISABLE_RELOAD_ERROR : DISABLE_UNCONFIRMED_RELOAD_ERROR
-                        : outcome.mutationConfirmed ? SUBJECT_RELOAD_ERROR : SUBJECT_UNCONFIRMED_RELOAD_ERROR;
-                setStatus(task.previousStatus);
-                setSubject(task.previousStatus?.subject ?? '');
-                setStatusState('error');
-                setOperationError(failureMessage);
-                statusFailureMessageRef.current = failureMessage;
+                return;
             }
-            applied = true;
-        } finally {
-            if (applied && webPushMutationTask === task) webPushMutationTask = null;
-            if (observedMutationRef.current === task) {
-                observedMutationRef.current = null;
-                if (mountedRef.current) setActiveMutation(null);
-            }
+            const message = kind === 'generate'
+                ? mutationConfirmed ? GENERATE_RELOAD_ERROR : GENERATE_UNCONFIRMED_RELOAD_ERROR
+                : kind === 'disable'
+                    ? mutationConfirmed ? DISABLE_RELOAD_ERROR : DISABLE_UNCONFIRMED_RELOAD_ERROR
+                    : mutationConfirmed ? SUBJECT_RELOAD_ERROR : SUBJECT_UNCONFIRMED_RELOAD_ERROR;
+            setRereadFailure({ before, message });
         }
-    }, []);
+    });
+    // No deadline, as before. No first read while a write runs: its own re-read brings the status.
+    const statusRead = useStatusRead(getVapidPublicKey, { timeoutMs: null, paused: write.busy });
 
-    useEffect(() => {
-        mountedRef.current = true;
-        // Retain the exact task seen during render so settlement before this effect cannot strand
-        // the remounted field in its initial busy state.
-        const inheritedMutation = (
-            inheritedMutationRef.current ?? webPushMutationTask ?? observedMutationRef.current
-        );
-        inheritedMutationRef.current = null;
-        if (inheritedMutation) {
-            if (observedMutationRef.current !== inheritedMutation) {
-                observedMutationRef.current = inheritedMutation;
-                void observeMutation(inheritedMutation);
-            }
-        } else {
-            void refresh();
-        }
-        return () => {
-            mountedRef.current = false;
-        };
-    }, [observeMutation, refresh]);
+    const running = write.running;
+    // A write's re-read failed and no read has succeeded since.
+    const unresolvedReread = rereadFailure && !statusRead.fresh ? rereadFailure : null;
+    // While a write runs, and after its re-read failed, the status shown is the one it started from.
+    const status = running ? running.args[1] : unresolvedReread?.before ?? statusRead.value;
+    const subject = running ? running.args[2] : subjectDraft ?? status?.subject ?? '';
+    const activeMutation = running?.args[0] ?? null;
+    const statusState: 'loading' | 'ready' | 'error' = running || statusRead.pending
+        ? 'loading'
+        : statusRead.failed || unresolvedReread
+            ? 'error'
+            : 'ready';
+    const operationError = statusState === 'error'
+        ? unresolvedReread?.message ?? STATUS_LOAD_ERROR
+        : statusState === 'ready' ? writeError : null;
 
-    const beginMutation = (kind: WebPushMutation, write: () => Promise<unknown>): boolean => {
-        if (webPushMutationTask) return false;
-        const task = startWebPushMutation(kind, status, subject, write);
+    const startWrite = (kind: WebPushMutation): void => {
+        if (status === null || !write.start(kind, status, subject)) return;
         webPushRegionRef.current?.focus({ preventScroll: true });
-        setActiveMutation(kind);
-        setStatusState('loading');
-        setOperationError(null);
+        statusRead.invalidate();
+        setWriteError(null);
         setSubjectError(null);
-        observedMutationRef.current = task;
-        void observeMutation(task);
-        return true;
+        setRereadFailure(null);
     };
 
-    const generate = (): void => {
-        void beginMutation(
-            'generate',
-            () => generateVapidKeys(isAsciiSpacesOnly(subject) ? undefined : subject)
-        );
-    };
+    const generate = (): void => startWrite('generate');
 
-    const disable = (): void => {
-        void beginMutation('disable', disableWebPush);
-    };
+    const disable = (): void => startWrite('disable');
 
     const saveSubject = (): void => {
         if (isAsciiSpacesOnly(subject)) return;
-        void beginMutation('subject', () => setWebPushSubject(subject));
+        startWrite('subject');
+    };
+
+    const retryStatus = (): void => {
+        webPushRegionRef.current?.focus({ preventScroll: true });
+        statusRead.refresh();
     };
 
     const configured = status?.configured ?? false;
@@ -344,7 +264,7 @@ export const WebPushField = (): React.JSX.Element => {
                             size='xs'
                             variant='light'
                             mt='sm'
-                            onClick={() => void refresh(statusFailureMessageRef.current, true)}
+                            onClick={retryStatus}
                         >
                             Retry status check
                         </Button>
@@ -361,7 +281,7 @@ export const WebPushField = (): React.JSX.Element => {
                 errorProps={{ role: 'alert' }}
                 disabled={statusState !== 'ready' || mutationPending}
                 onChange={e => {
-                    setSubject(e.currentTarget.value);
+                    setSubjectDraft(e.currentTarget.value);
                     setSubjectError(null);
                 }}
                 mb={6}
@@ -377,7 +297,7 @@ export const WebPushField = (): React.JSX.Element => {
                     !subjectDirty ||
                     !subjectSaveable
                 }
-                onClick={() => void saveSubject()}
+                onClick={saveSubject}
                 mb={12}
             >
                 Save subject
@@ -419,7 +339,7 @@ export const WebPushField = (): React.JSX.Element => {
                         mutationPending ||
                         (subjectDirty && !subjectSaveable)
                     }
-                    onClick={() => void generate()}
+                    onClick={generate}
                 >
                     {configured
                         ? enabled
@@ -434,7 +354,7 @@ export const WebPushField = (): React.JSX.Element => {
                         color='red'
                         loading={activeMutation === 'disable'}
                         disabled={statusState !== 'ready' || mutationPending || subjectDirty}
-                        onClick={() => void disable()}
+                        onClick={disable}
                     >
                         Disable
                     </Button>
