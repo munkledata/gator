@@ -43,7 +43,8 @@ export interface BackendApiRuntimeOptions {
     privateTemporaryDirectory: string;
     configStore: TlsCompositionOptions["configStore"];
     configService: TlsCompositionOptions["configService"];
-    emitToAuthed: TlsCompositionOptions["emit"];
+    /** Config events from Let's Encrypt issuance; production sends them only to the dashboard's socket. */
+    emitConfig: TlsCompositionOptions["emit"];
 }
 
 export interface BackendApiRuntimeComposition {
@@ -105,7 +106,7 @@ export function composeBackendApiRuntime(
         privateTemporaryDirectory: options.privateTemporaryDirectory,
         configStore: options.configStore,
         configService: options.configService,
-        emit: options.emitToAuthed,
+        emit: options.emitConfig,
         logger: options.logger,
         createListener: tlsApiListener.createListener
     });

@@ -89,8 +89,8 @@ export interface NotificationsCompositionOptions {
     redirectUri: string;
     /** Dashboard-only events such as the live OAuth setup state. */
     emitToAuthed: (event: string, data: unknown) => void;
-    /** Credential-free config projections; production keeps them dashboard/compatibility-only. */
-    emitConfig?: (event: string, data: unknown) => void;
+    /** Credential-free config snapshots; production sends them only to the dashboard's socket. */
+    emitConfig: (event: string, data: unknown) => void;
     logger: Logger;
     firebaseSetupFetch?: OAuthFetch;
     fcmFetch?: FcmFetch;
@@ -567,13 +567,13 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
     const fcmFirebaseMutations = createFcmFirebaseMutationCoordinator({
         configService: options.configService,
         firebaseSetup,
-        emit: options.emitConfig ?? options.emitToAuthed,
+        emit: options.emitConfig,
         logger: options.logger
     });
     saveProvisionedServiceAccount = account => fcmFirebaseMutations.saveProvisionedServiceAccount(account);
     const webPushMutations = createWebPushMutationCoordinator({
         configService: options.configService,
-        emit: options.emitConfig ?? options.emitToAuthed
+        emit: options.emitConfig
     });
 
     const webPushTransport = createWebPushTransport({

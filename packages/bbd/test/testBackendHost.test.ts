@@ -84,10 +84,12 @@ function availableLoopbackPort(): Promise<number> {
 
 async function connectSocketWithAuth(
     host: TestBackendHost,
-    auth: { password?: string; token?: string }
+    auth: { password?: string; token?: string },
+    extraHeaders: Record<string, string> = {}
 ): Promise<Socket> {
     const socket = io(host.baseUrl, {
         auth,
+        extraHeaders,
         autoConnect: false,
         reconnection: false,
         transports: ["websocket"]
@@ -117,6 +119,12 @@ async function connectSocketWithAuth(
 
 async function connectSocket(host: TestBackendHost): Promise<Socket> {
     return await connectSocketWithAuth(host, { password: host.password });
+}
+
+/** Connect the way the dashboard does: no auth object, and the session header Electron injects. */
+async function connectDashboardSocket(host: TestBackendHost): Promise<Socket> {
+    assert.ok(host.uiSessionToken, "the host was created with a dashboard session");
+    return await connectSocketWithAuth(host, {}, { "x-bbd-ui-session": host.uiSessionToken });
 }
 
 async function callSocket(socket: Socket, operation: OperationDescriptor, input: unknown = {}): Promise<unknown> {
@@ -1753,11 +1761,12 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
     let host: TestBackendHost | null = null;
     let deviceSocket: Socket | null = null;
     let compatibilitySocket: Socket | null = null;
+    let dashboardSocket: Socket | null = null;
     let ownedRoot: string | undefined;
     let cancelDisconnectWait: (() => void) | undefined;
 
     try {
-        host = await TestBackendHost.create();
+        host = await TestBackendHost.create({ uiSessionToken: `test-ui-session-${randomBytes(16).toString("hex")}` });
         ownedRoot = host.userDataPath;
 
         for (const operation of adminInventory) {
@@ -2149,12 +2158,17 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         }
 
         compatibilitySocket = await connectSocket(host);
-        const scopedConfigEvents: unknown[] = [];
-        const onScopedConfigUpdate = (value: unknown): void => {
-            scopedConfigEvents.push(value);
+        dashboardSocket = await connectDashboardSocket(host);
+        const undeliveredConfigEvents: string[] = [];
+        const onDeviceConfigSnapshot = (): void => {
+            undeliveredConfigEvents.push("device");
         };
-        deviceSocket.on("config-snapshot", onScopedConfigUpdate);
-        const compatibilityConfigUpdate = nextSocketEvent(compatibilitySocket, "config-snapshot");
+        const onSharedPasswordConfigSnapshot = (): void => {
+            undeliveredConfigEvents.push("shared password");
+        };
+        deviceSocket.on("config-snapshot", onDeviceConfigSnapshot);
+        compatibilitySocket.on("config-snapshot", onSharedPasswordConfigSnapshot);
+        const dashboardConfigSnapshot = nextSocketEvent(dashboardSocket, "config-snapshot");
         const configMutation = await host.fetch(
             AdminDashboardOperations.updateConfig.path,
             {
@@ -2165,13 +2179,19 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
             "local-admin"
         );
         assert.equal(configMutation.status, 200);
-        await compatibilityConfigUpdate;
-        await new Promise<void>(resolve => setImmediate(resolve));
-        deviceSocket.off("config-snapshot", onScopedConfigUpdate);
+        const snapshot = (await dashboardConfigSnapshot) as { config: { startMinimized?: boolean } };
+        assert.equal(snapshot.config.startMinimized, true, "the dashboard's socket receives the committed config");
+        // The server sent the snapshot before it answers these calls, and each connection keeps its
+        // order, so a snapshot sent to either socket would have arrived before its answer.
+        for (const socket of [compatibilitySocket, deviceSocket]) {
+            await callSocket(socket, { name: "server-info", method: "GET", path: "/api/v1/server/info" });
+        }
+        deviceSocket.off("config-snapshot", onDeviceConfigSnapshot);
+        compatibilitySocket.off("config-snapshot", onSharedPasswordConfigSnapshot);
         assert.deepEqual(
-            scopedConfigEvents,
+            undeliveredConfigEvents,
             [],
-            "sanitized config broadcasts remain in the compatibility/dashboard room"
+            "config snapshots reach only the dashboard's socket, never the shared password or a device"
         );
 
         const disconnected = new Promise<string>((resolve, reject) => {
@@ -2331,6 +2351,7 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
     } finally {
         cancelDisconnectWait?.();
         compatibilitySocket?.disconnect();
+        dashboardSocket?.disconnect();
         deviceSocket?.disconnect();
         await host?.close();
         if (ownedRoot) assert.equal(fs.existsSync(ownedRoot), false, "credential lifecycle host removes its root");

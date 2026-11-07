@@ -141,7 +141,7 @@ export function composeBackendOperationRuntime(
         initialConfig: options.notificationsConfig,
         redirectUri: `http://127.0.0.1:${options.port}/oauth/callback`,
         emitToAuthed,
-        emitConfig: emitToAuthed,
+        emitConfig: authenticatedSockets.emitToDashboard,
         logger: options.logger,
         firebaseSetupFetch: options.firebaseSetupFetch,
         fcmFetch: options.fcmFetch,

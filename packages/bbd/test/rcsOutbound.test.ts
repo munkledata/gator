@@ -111,6 +111,7 @@ test("RCS send-error push requires exact messages:write authority and fails clos
         initialConfig: config.notifications,
         redirectUri: "http://127.0.0.1/oauth/callback",
         emitToAuthed: () => undefined,
+        emitConfig: () => undefined,
         logger: silent,
         fcmFetch: async () => {
             providerCalls += 1;

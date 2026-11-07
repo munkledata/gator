@@ -77,6 +77,15 @@ function createSocketOperationOwner(): SocketOperationOwner & {
  * packaged dashboard receives live logs through its narrow Electron preload bridge.
  */
 export const AUTHED_ROOM = "authed";
+
+/**
+ * Only the dashboard's own socket joins this room: the renderer session that Electron injects on
+ * the primary listener's loopback connection, never the shared password or a device. Config events
+ * go here because they carry file paths, the SMB address and user name, hostnames and the ACME
+ * email, which only the dashboard may read.
+ */
+export const DASHBOARD_ROOM = "dashboard";
+
 export const SOCKET_AUTH_PRINCIPAL_DATA_KEY = "bbdAuthPrincipal";
 
 /** Internal room name for one already-validated persisted device scope. */
@@ -409,6 +418,7 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
             for (const scope of principal.scopes) void socket.join(deviceCredentialScopeRoom(scope));
         } else {
             void socket.join(AUTHED_ROOM);
+            if (principal.kind === "ui-session") void socket.join(DASHBOARD_ROOM);
         }
 
         for (const op of registry.all()) {

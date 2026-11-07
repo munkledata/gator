@@ -17,7 +17,7 @@ import {
 import { createSafeFastifyFrameworkErrors } from "../src/api/frameworkErrors";
 import { defineOperation } from "../src/api/Operation";
 import { OperationRegistry } from "../src/api/registry";
-import { AUTHED_ROOM, deviceCredentialScopeRoom } from "../src/api/socketAdapter";
+import { AUTHED_ROOM, DASHBOARD_ROOM, deviceCredentialScopeRoom } from "../src/api/socketAdapter";
 import { SharedPasswordAuthority, createSharedPasswordVerifier } from "../src/api/sharedPasswordAuthority";
 import type { AuthConfig } from "../src/api/execute";
 import { RateLimiter, UI_SESSION_HEADER } from "../src/api/auth";
@@ -302,6 +302,50 @@ test(
         }
     }
 );
+
+for (const listener of ["primary", "tls", "tunnel"] as const) {
+    test(
+        `${listener} sends dashboard-only events to the renderer session and never to a shared-password socket`,
+        { timeout: 10_000 },
+        async () => {
+            const rendererSession = "synthetic-renderer-session";
+            const runtime = await harness({ password, uiSessionToken: rendererSession }, listener);
+            try {
+                const passwordSocket = runtime.client({ auth: { password } });
+                await connect(passwordSocket);
+                const passwordSocketEvents: unknown[] = [];
+                passwordSocket.on("config-snapshot", data => passwordSocketEvents.push(data));
+                // Only the primary listener admits the renderer session (see uiSessionAuth.test.ts).
+                const renderer =
+                    listener === "primary"
+                        ? runtime.client({ extraHeaders: { [UI_SESSION_HEADER]: rendererSession } })
+                        : null;
+                if (renderer) await connect(renderer);
+                const rendererEvent = renderer
+                    ? new Promise<unknown>(resolve => renderer.once("config-snapshot", resolve))
+                    : null;
+                assert.equal(
+                    runtime.server.sockets.adapter.rooms.get(DASHBOARD_ROOM)?.size ?? 0,
+                    renderer ? 1 : 0,
+                    "only the renderer session joins the dashboard room"
+                );
+
+                runtime.sockets.emitToDashboard("config-snapshot", { marker: "dashboard-only" });
+                // Each connection keeps its order: a dashboard event sent to the password socket
+                // would arrive before this ordinary broadcast does.
+                const ordinary = new Promise<unknown>(resolve => passwordSocket.once("ordinary-probe", resolve));
+                runtime.sockets.emitToAuthed("ordinary-probe", { marker: "ordinary" });
+                assert.deepEqual(await ordinary, { marker: "ordinary" }, "the ordinary room still works");
+                assert.deepEqual(passwordSocketEvents, [], "a shared-password socket receives no dashboard-only event");
+                if (rendererEvent) {
+                    assert.deepEqual(await rendererEvent, { marker: "dashboard-only" }, "the renderer receives it");
+                }
+            } finally {
+                await runtime.close();
+            }
+        }
+    );
+}
 
 test(
     "renderer and scoped-device admission preserve separate rooms and revoked-device rejection",

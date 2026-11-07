@@ -67,6 +67,8 @@ export interface TestBackendHostOptions {
     contactPermission?: MacPermissionStatus;
     password?: string;
     localAuthToken?: string;
+    /** The dashboard's per-boot renderer session; omission keeps that principal disabled. */
+    uiSessionToken?: string;
     /** Seed one synthetic conversation and attachment for real-composition Message Backup tests. */
     messageBackupFixture?: boolean;
     /** Bind this exact loopback port; omit for an independent OS-assigned port. */
@@ -160,6 +162,7 @@ export class TestPermissions extends MacPermissions {
 export class TestBackendHost {
     readonly password: string;
     readonly localAuthToken: string;
+    readonly uiSessionToken: string | undefined;
     readonly contacts: TestContactsSource;
     readonly permissions: TestPermissions;
 
@@ -184,6 +187,7 @@ export class TestBackendHost {
     private constructor(options: TestBackendHostOptions) {
         this.password = options.password ?? `test-password-${randomUUID()}`;
         this.localAuthToken = options.localAuthToken ?? `test-local-admin-${randomUUID()}`;
+        this.uiSessionToken = options.uiSessionToken;
         this.contacts = new TestContactsSource(options.contacts, options.avatars);
         this.permissions = new TestPermissions(options.contactPermission);
         this.#messageBackupFixture = options.messageBackupFixture ?? false;
@@ -324,6 +328,7 @@ export class TestBackendHost {
             port: this.#port,
             password: this.password,
             localAuthToken: this.localAuthToken,
+            uiSessionToken: this.uiSessionToken,
             schedulerIntervalMs: this.#schedulerIntervalMs,
             scheduledMessageNow: this.#scheduledMessageNow,
             captureScheduledMessageTick: tick => {

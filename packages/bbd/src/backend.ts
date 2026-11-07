@@ -561,7 +561,7 @@ async function composeAndStartBackend(
             configStore,
             configService,
             emitToAuthed: (event, data) => emitToDeviceScopes(["server:read"], event, data),
-            emitConfig: emitToAuthed,
+            emitConfig: authenticatedSockets.emitToDashboard,
             pushNewServer: notifications.pushNewServer,
             getLanIpv4: options.getLanIpv4,
             webPushMutations: notifications.webPushMutations,
@@ -685,7 +685,7 @@ async function composeAndStartBackend(
             privateTemporaryDirectory,
             configStore,
             configService,
-            emitToAuthed
+            emitConfig: authenticatedSockets.emitToDashboard
         });
         const { primaryHttp, tls } = apiRuntime;
         const httpService = primaryHttp.service;

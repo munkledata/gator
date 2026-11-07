@@ -7,7 +7,7 @@ import { RateLimiter, UI_SESSION_HEADER } from "../src/api/auth";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { defineOperation } from "../src/api/Operation";
 import { OperationRegistry } from "../src/api/registry";
-import { AUTHED_ROOM, mountSocket } from "../src/api/socketAdapter";
+import { AUTHED_ROOM, DASHBOARD_ROOM, mountSocket } from "../src/api/socketAdapter";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 
 const logger = createConsoleLogger("ui-session-test", { level: "fatal" });
@@ -302,12 +302,12 @@ async function callSocket(peer: ReturnType<typeof fakeSocket>, event: string, da
     });
 }
 
-test("primary Socket accepts only the injected loopback header and joins only the ordinary room", async () => {
+test("primary Socket accepts only the injected loopback header and joins the ordinary and dashboard rooms", async () => {
     const connect = socketConnector({ allowUiSession: true });
     const peer = await connect({ headers: { [UI_SESSION_HEADER]: UI_SESSION } });
 
     assert.deepEqual(peer.disconnects, []);
-    assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM]);
+    assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM, DASHBOARD_ROOM], "only the dashboard session joins its room");
     assert.deepEqual(await callSocket(peer, ordinaryOperation.name), {
         status: 200,
         message: "Success",

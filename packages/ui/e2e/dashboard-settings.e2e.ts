@@ -154,6 +154,33 @@ test("Local Port shows a validation error, retries a real save, and persists aft
     await expect(page.getByRole("spinbutton", { name: "Local Port" })).toHaveValue(String(SAVED_PORT));
 });
 
+test("a settings change saved outside the dashboard reaches the open Settings page live", async ({ page, request }) => {
+    // The page subscribes to config snapshots as it loads. Wait for Socket.IO's connect packet: the
+    // daemon sends it as it admits the socket and puts it in the dashboard room, so the save below
+    // cannot race the subscription.
+    const socketAdmitted = new Promise<void>(resolve => {
+        page.on("websocket", socket => {
+            socket.on("framereceived", frame => {
+                if (typeof frame.payload === "string" && frame.payload.startsWith("40")) resolve();
+            });
+        });
+    });
+    await page.goto("/#/settings");
+    const input = page.getByRole("spinbutton", { name: "Local Port" });
+    await expect(input).toHaveValue(String(DEFAULT_PORT));
+    await socketAdmitted;
+    let configReads = 0;
+    page.on("request", pageRequest => {
+        if (new URL(pageRequest.url()).pathname === "/api/v1/config/snapshot") configReads += 1;
+    });
+
+    const saved = await updateConfig(request, { socketPort: SAVED_PORT });
+    expect(saved.ok()).toBe(true);
+
+    await expect(input).toHaveValue(String(SAVED_PORT));
+    expect(configReads, "the change arrived as a live config-snapshot event, not by rereading").toBe(0);
+});
+
 test("Auto Start shows daemon status and reconciles through the emulated renderer bridge", async ({ page }) => {
     const initialStatus = page.waitForResponse(
         response =>

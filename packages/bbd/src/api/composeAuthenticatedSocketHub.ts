@@ -1,12 +1,19 @@
 import type { Server as SocketServer } from "socket.io";
 import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
-import { AUTHED_ROOM, SOCKET_AUTH_PRINCIPAL_DATA_KEY, deviceCredentialScopeRoom } from "./socketAdapter";
+import {
+    AUTHED_ROOM,
+    DASHBOARD_ROOM,
+    SOCKET_AUTH_PRINCIPAL_DATA_KEY,
+    deviceCredentialScopeRoom
+} from "./socketAdapter";
 
 export type AuthenticatedSocketListener = "primary" | "tls" | "tunnel";
 
 export interface AuthenticatedSocketHub {
     /** Compatibility/dashboard broadcast. Scoped device sockets deliberately do not join it. */
     readonly emitToAuthed: (event: string, data: unknown) => void;
+    /** Dashboard-only broadcast: only the dashboard's own renderer-session socket receives it. */
+    readonly emitToDashboard: (event: string, data: unknown) => void;
     /** Broadcast to compatibility sockets plus devices carrying at least one named scope. */
     readonly emitToDeviceScopes: (scopes: readonly DeviceCredentialScope[], event: string, data: unknown) => void;
     /** Publish a listener's exact Socket.IO owner without transferring its close lifecycle. */
@@ -36,6 +43,14 @@ export function composeAuthenticatedSocketHub(): AuthenticatedSocketHub {
         sockets.primary?.to(AUTHED_ROOM).emit(event, data);
         sockets.tls?.to(AUTHED_ROOM).emit(event, data);
         sockets.tunnel?.to(AUTHED_ROOM).emit(event, data);
+    };
+
+    // Sent on every listener. Only the primary listener admits the renderer session today, so the
+    // TLS and tunnel rooms stay empty, and a shared-password socket on any listener receives nothing.
+    const emitToDashboard = (event: string, data: unknown): void => {
+        sockets.primary?.to(DASHBOARD_ROOM).emit(event, data);
+        sockets.tls?.to(DASHBOARD_ROOM).emit(event, data);
+        sockets.tunnel?.to(DASHBOARD_ROOM).emit(event, data);
     };
 
     const emitToDeviceScopes = (scopes: readonly DeviceCredentialScope[], event: string, data: unknown): void => {
@@ -91,6 +106,7 @@ export function composeAuthenticatedSocketHub(): AuthenticatedSocketHub {
 
     return {
         emitToAuthed,
+        emitToDashboard,
         emitToDeviceScopes,
         disconnectDeviceCredential,
         disconnectSharedPasswordSockets,
