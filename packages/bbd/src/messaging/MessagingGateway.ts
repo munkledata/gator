@@ -21,8 +21,7 @@ import type { RcsSidecarConversation } from "../rcs/rcsTypes";
 import {
     createRcsAttemptCorrelation,
     isRcsOwnTmpId,
-    RCS_SEND_ATTEMPT_REPLAY_TTL_MS,
-    type RcsSendContent
+    RCS_SEND_ATTEMPT_REPLAY_TTL_MS
 } from "../rcs/rcsAttemptCorrelation";
 import type { RcsMediaDispatchReservation } from "../rcs/rcsMediaDispatchGate";
 
@@ -163,24 +162,20 @@ export interface MessagingGatewayDependencies {
     /** Shared capacity for every in-memory RCS media relay. */
     mediaDispatchGate?: { acquire(encodedBytes: number): () => void };
     /**
-     * Mint a short Google-shaped tmpID for one RCS send and keep the attempt envelope it stands for,
-     * with a record of what the send carries for linking Google's copy of the message, which never
-     * carries our tmpID (RcsCacheStore.mintOutboundTmpId). Undefined, or any failure, sends the
-     * envelope itself and records nothing.
+     * Mint a UUID tmpID for one RCS send and keep the attempt envelope it stands for
+     * (RcsCacheStore.mintOutboundTmpId). Google's copy of the message carries it back, which links
+     * the copy to the send. Undefined, or any failure, sends the envelope itself.
      */
-    mintRcsShortTmpId?: (input: {
+    mintRcsTmpId?: (input: {
         providerEpoch: string;
         conversationId: string;
         correlation: string;
-        content: RcsSendContent;
     }) => string | undefined;
-    /** Open a file send's record when the file is handed to gator-rcs (a text's opens when minted). */
-    openRcsSendRecord?: (tmpId: string) => void;
     /**
-     * Close a send's record when its send call fails in any way, so no later copy links to it. True
-     * when Google's copy had already taken the record, which then stays linked.
+     * Whether Google's copy of the send with this tmpID is already stored, linked to the send by the
+     * tmpID it carried back (RcsCacheStore.outboundCopyStored).
      */
-    closeRcsSendRecord?: (tmpId: string) => boolean;
+    rcsCopyStored?: (tmpId: string) => boolean;
     /** Report a detached RCS media failure using the caller's temporary message identity. */
     onRcsSendError?: (
         tempGuid: string,
@@ -367,40 +362,24 @@ interface PreparedRcsMediaDispatchAttempt {
  */
 export function createMessagingGateway(deps: MessagingGatewayDependencies): MessagingGateway {
     /**
-     * The short Google-shaped tmpID the RCS cache keeps for this attempt, with its record of what the
-     * send carries, or undefined when none can be minted: the send then carries its attempt envelope
-     * as the tmpID and is not recorded for linking.
+     * The UUID tmpID the RCS cache keeps for this attempt, or undefined when none can be minted: the
+     * send then carries its attempt envelope as the tmpID, which Google's copy does not carry back.
      */
-    const mintShortTmpId = (
-        envelope: string,
-        providerEpoch: string,
-        conversationId: string,
-        content: RcsSendContent
-    ): string | undefined => {
+    const mintTmpId = (envelope: string, providerEpoch: string, conversationId: string): string | undefined => {
         try {
-            const minted = deps.mintRcsShortTmpId?.({ providerEpoch, conversationId, correlation: envelope, content });
+            const minted = deps.mintRcsTmpId?.({ providerEpoch, conversationId, correlation: envelope });
             // An empty tmpID would let the sidecar choose its own, and the attempt would be lost.
             return isRcsOwnTmpId(minted) ? minted : undefined;
         } catch {
             return undefined;
         }
     };
-    // Recording never fails a send: the cache counts its own failures (RcsCacheStore.unrecordedSends).
-    const openSendRecord = (tmpId: string | undefined): void => {
-        if (tmpId === undefined) return;
-        try {
-            deps.openRcsSendRecord?.(tmpId);
-        } catch {
-            // See above.
-        }
-    };
-    /** Whether Google's copy had already taken the record; false when it had not, or on a failure. */
-    const closeSendRecord = (tmpId: string | undefined): boolean => {
+    /** Whether Google's copy of the send is already stored; false when it is not, or on a failure. */
+    const copyStored = (tmpId: string | undefined): boolean => {
         if (tmpId === undefined) return false;
         try {
-            return deps.closeRcsSendRecord?.(tmpId) === true;
+            return deps.rcsCopyStored?.(tmpId) === true;
         } catch {
-            // See above.
             return false;
         }
     };
@@ -489,17 +468,15 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
 
         const text = input.text ?? "";
         assertRcsDispatchReady(admission);
-        // Minted before the file is read, so its record opens only at the hand-off (beforeDispatch).
-        const shortTmpId = mintShortTmpId(correlation.wireTmpId, admission.providerEpoch, conversationId, {
-            text,
-            mimeType: input.mimeType
-        });
+        // Minted before the file is read, so a copy that arrives while the file is still being sent
+        // already finds it.
+        const tmpId = mintTmpId(correlation.wireTmpId, admission.providerEpoch, conversationId);
         const attempt = admission.transport.sendPreparedMedia({
             conversationID: conversationId,
             text,
             fileName: input.name,
             mimeType: input.mimeType,
-            tmpID: shortTmpId ?? correlation.wireTmpId,
+            tmpID: tmpId ?? correlation.wireTmpId,
             providerEpoch: admission.providerEpoch,
             prepareDataBase64: async (assertCurrent, signal) => {
                 if (input.dispatchReservation) {
@@ -517,17 +494,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 if (detached) {
                     deferred = detached.settlementOwner.deferSettlement();
                 }
-                // The last check before the hand-off passed. A file refused as busy, or whose
-                // preparation failed, never gets here, so its record never opens.
-                openSendRecord(shortTmpId);
             }
         });
-        // Any failure of the send closes its record, an unknown outcome included: the app shows that
-        // send as failed, so a late copy of it must stay a message of its own. Registered before the
-        // background report below, so by Promise FIFO ordering the record is closed before it runs.
-        let copyTookRecord = false;
+        // When the send fails in any way, an unknown outcome included, look for Google's copy of it.
+        // Registered before the background report below, so by Promise FIFO ordering the look comes
+        // first, and a copy stored up to the failure counts.
+        let copyArrived = false;
         void attempt.outcome.catch(() => {
-            copyTookRecord = closeSendRecord(shortTmpId);
+            copyArrived = copyStored(tmpId);
         });
         // The logical outcome may be force-settled during shutdown. Capacity follows the raw
         // preparation/fetch/body Promise instead and therefore cannot be released prematurely.
@@ -572,12 +546,12 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 completionFailed = true;
                                 completionError = settlementError;
                             }
-                            // Google's copy of this file already took its record, so the file reached
-                            // Google and the app already shows it as sent: reporting an unknown outcome
-                            // would mark that message failed for good. A failure Google reports later
-                            // still reaches the app as a failed frame. A refusal proves the file never
-                            // left, so a copy that took its record was another message: the app is told.
-                            if (retryable || !copyTookRecord) {
+                            // Google's copy of this file is already stored, linked by the tmpID it
+                            // carried back, so the file reached Google and the app already shows it as
+                            // sent: reporting an unknown outcome would mark that message failed for
+                            // good. A failure Google reports later still reaches the app as a failed
+                            // frame. A refusal proves the file never left, so the app is told.
+                            if (retryable || !copyArrived) {
                                 try {
                                     detached.onSendError(
                                         detached.tempGuid,
@@ -651,20 +625,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                             input.clientAttemptGeneration
                         );
                         const text = input.text ?? "";
-                        let shortTmpId: string | undefined;
                         try {
                             assertRcsDispatchReady(admission);
-                            // Minted, and its record opened, immediately before the hand-off.
-                            shortTmpId = mintShortTmpId(
-                                correlation.wireTmpId,
-                                admission.providerEpoch,
-                                conversationId,
-                                { text }
-                            );
+                            // Minted immediately before the hand-off.
+                            const tmpId = mintTmpId(correlation.wireTmpId, admission.providerEpoch, conversationId);
                             await admission.transport.sendText(
                                 conversationId,
                                 text,
-                                shortTmpId ?? correlation.wireTmpId,
+                                tmpId ?? correlation.wireTmpId,
                                 admission.providerEpoch
                             );
                             return {
@@ -676,7 +644,6 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                     : {})
                             };
                         } catch (error) {
-                            closeSendRecord(shortTmpId);
                             if (!isRetryableRcsSendError(error)) owner?.retainRejection();
                             throw error;
                         }
@@ -725,7 +692,6 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                         owner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
                         const address = input.addresses[0];
                         let initialSendAttempted = false;
-                        let shortTmpId: string | undefined;
                         try {
                             assertRcsDispatchReady(admission);
                             const conversation = await admission.transport.getOrCreateConversation(
@@ -751,17 +717,16 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 clientAttemptGeneration = correlation.clientAttemptGeneration;
                                 initialSendAttempted = true;
                                 assertRcsDispatchReady(admission);
-                                // Minted, and its record opened, immediately before the hand-off.
-                                shortTmpId = mintShortTmpId(
+                                // Minted immediately before the hand-off.
+                                const tmpId = mintTmpId(
                                     correlation.wireTmpId,
                                     admission.providerEpoch,
-                                    conversation.conversationID,
-                                    { text: input.message }
+                                    conversation.conversationID
                                 );
                                 await admission.transport.sendText(
                                     conversation.conversationID,
                                     input.message,
-                                    shortTmpId ?? correlation.wireTmpId,
+                                    tmpId ?? correlation.wireTmpId,
                                     admission.providerEpoch
                                 );
                             }
@@ -772,7 +737,6 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {})
                             };
                         } catch (error) {
-                            closeSendRecord(shortTmpId);
                             if (initialSendAttempted && !isRetryableRcsSendError(error)) {
                                 owner?.retainRejection();
                             }

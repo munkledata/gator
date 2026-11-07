@@ -315,15 +315,10 @@ export interface AttachmentUploadDeps {
         attemptGuid?: string,
         clientAttemptGeneration?: number
     ) => void;
-    /**
-     * Short Google-shaped tmpIDs for RCS uploads, with a record of what each carries
-     * (RcsCacheStore.mintOutboundTmpId).
-     */
-    mintRcsShortTmpId?: MessagingGatewayDependencies["mintRcsShortTmpId"];
-    /** Opens an upload's record when the file is handed to gator-rcs (RcsCacheStore.openOutboundSendRecord). */
-    openRcsSendRecord?: MessagingGatewayDependencies["openRcsSendRecord"];
-    /** Closes an upload's record when its send fails (RcsCacheStore.closeOutboundSendRecord). */
-    closeRcsSendRecord?: MessagingGatewayDependencies["closeRcsSendRecord"];
+    /** UUID tmpIDs for RCS uploads, each kept with the attempt it stands for (RcsCacheStore.mintOutboundTmpId). */
+    mintRcsTmpId?: MessagingGatewayDependencies["mintRcsTmpId"];
+    /** Whether Google's copy of an upload is already stored (RcsCacheStore.outboundCopyStored). */
+    rcsCopyStored?: MessagingGatewayDependencies["rcsCopyStored"];
     /**
      * Dedup cache keyed by the client `tempGuid` (share the action ops' instance). The app's
      * outgoing-queue retries an upload under the SAME tempGuid — if the first attempt actually
@@ -378,9 +373,8 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
         rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         mediaDispatchGate: rcsMediaDispatchGate,
-        mintRcsShortTmpId: deps.mintRcsShortTmpId,
-        openRcsSendRecord: deps.openRcsSendRecord,
-        closeRcsSendRecord: deps.closeRcsSendRecord,
+        mintRcsTmpId: deps.mintRcsTmpId,
+        rcsCopyStored: deps.rcsCopyStored,
         onRcsSendError: deps.onRcsSendError
     });
     const configuredRcsMediaMaxBytes = deps.rcsMediaMaxBytes ?? RCS_MEDIA_MAX_BYTES;

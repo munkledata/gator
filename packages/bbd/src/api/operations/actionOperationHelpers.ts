@@ -21,7 +21,7 @@ import {
 } from "../../messaging/MessagingGateway";
 import type { RcsSender } from "../../rcs/RcsSender";
 import { createRcsChatFinder } from "../../messaging/RcsChatFinder";
-import { RCS_TEMP_GUID_MAX_BYTES, type RcsSendContent } from "../../rcs/rcsAttemptCorrelation";
+import { RCS_TEMP_GUID_MAX_BYTES } from "../../rcs/rcsAttemptCorrelation";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../../rcs/rcsMediaDispatchGate";
 import { RcsUnavailableError } from "./rcsOperations";
@@ -86,10 +86,10 @@ export interface ChatBackReader {
 }
 
 /**
- * The narrow cache slice RCS sends need: `new-chat` persists a freshly created conversation, and
- * every send may mint a short Google-shaped tmpID with a record of what it carries
- * (RcsCacheStore.mintOutboundTmpId), which a file send opens at its hand-off and any failed send
- * closes. All three are required, so a cache wrapper without them does not compile.
+ * The narrow cache slice RCS sends need: `new-chat` persists a freshly created conversation, every
+ * send may mint a UUID tmpID for its attempt (RcsCacheStore.mintOutboundTmpId), and a file send
+ * whose background call fails asks whether Google's copy of it is already stored. All three are
+ * required, so a cache wrapper without them does not compile.
  */
 export interface RcsChatCache {
     upsertConversation(conv: RcsSidecarConversation): void;
@@ -97,11 +97,9 @@ export interface RcsChatCache {
         providerEpoch: string;
         conversationId: string;
         correlation: string;
-        content: RcsSendContent;
     }): string | undefined;
-    openOutboundSendRecord(tmpId: string): void;
-    /** True when Google's copy had already taken the record. */
-    closeOutboundSendRecord(tmpId: string): boolean;
+    /** True when Google's copy of the send with this tmpID is already stored. */
+    outboundCopyStored(tmpId: string): boolean;
 }
 
 export interface ActionOperationDeps {
@@ -275,9 +273,8 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
         rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation),
-        mintRcsShortTmpId: input => deps.rcsCache?.mintOutboundTmpId(input),
-        openRcsSendRecord: tmpId => deps.rcsCache?.openOutboundSendRecord(tmpId),
-        closeRcsSendRecord: tmpId => deps.rcsCache?.closeOutboundSendRecord(tmpId) ?? false,
+        mintRcsTmpId: input => deps.rcsCache?.mintOutboundTmpId(input),
+        rcsCopyStored: tmpId => deps.rcsCache?.outboundCopyStored(tmpId) ?? false,
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });

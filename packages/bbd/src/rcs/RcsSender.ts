@@ -349,8 +349,8 @@ interface TimedRcsResponse {
  *
  * Send correlation: libgm's `SendMessageResponse` carries ONLY a status enum — the real
  * server-assigned messageID is NOT returned synchronously; it arrives later on the sidecar's
- * `/events` stream as a `message` line (Google does not echo the tmpID we pass here, so the RCS
- * cache links that line to the send by content; see RcsCacheStore.mintOutboundTmpId). So `sendText`
+ * `/events` stream as a `message` line, which carries back the UUID tmpID we pass here, and the RCS
+ * cache links that line to the send by it (see RcsCacheStore.mintOutboundTmpId). So `sendText`
  * returns that opaque tmpID to the messaging gateway, which keeps the app-facing temp guid
  * separate; the eventual `new-message` fanout (via {@link RcsListener}) reconciles the app's
  * optimistic bubble — mirroring how the iMessage AppleScript fallback path also returns no real

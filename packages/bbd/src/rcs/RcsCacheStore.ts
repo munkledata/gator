@@ -29,13 +29,8 @@ import {
     exactRcsAttemptCorrelation,
     isRcsOwnTmpId,
     mintRcsOwnTmpId,
-    type RcsTmpIdShape,
-    rcsTmpIdShape,
     parseRcsAttemptCorrelation,
-    rcsContentKey,
-    rcsMediaKind,
-    type RcsAttemptCorrelation,
-    type RcsSendContent
+    type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
 import { openOwnerOnlySqlite, type OwnerOnlySqliteHandle } from "../data/config-db/ownerOnlySqlite";
 import { fsyncOwnerOnlyDirectory, removeOwnerOnlyFile, renameOwnerOnlyFile } from "../core/ownerOnlyFs";
@@ -88,7 +83,7 @@ export interface RcsCacheClearResult {
     cursorsRemoved: number;
     syncStatesRemoved: number;
     /**
-     * How many of the short tmp id and attachment parts tables the clear could not empty. Only a
+     * How many of the tmp id and attachment parts tables the clear could not empty. Only a
      * damaged or tampered file causes this; everything else is still cleared, and the file swap
      * replaces both.
      */
@@ -96,7 +91,7 @@ export interface RcsCacheClearResult {
 }
 
 /**
- * Say in one id-free line that a clear skipped a short tmp id or attachment parts table it could not
+ * Say in one id-free line that a clear skipped a tmp id or attachment parts table it could not
  * empty. The clear itself worked, so a logging failure never turns it into a failed one.
  */
 export function reportSkippedClearTables(
@@ -329,71 +324,8 @@ function refinesStoredCorrelation(stored: string, incoming: string): boolean {
     );
 }
 
-/** Tries before minting gives up; a 12-digit collision is already vanishingly rare. */
+/** Tries before minting gives up; a mint that repeats a taken id must never hand it out twice. */
 const OUTBOUND_TMP_ID_MINT_TRIES = 3;
-/** How long after its hand-off to gator-rcs a send's record may still take Google's copy. */
-const SEND_RECORD_LINK_WINDOW_MS = 30 * 60_000;
-/**
- * How long before a send's hand-off its copy's own timestamp (the phone's clock) may be: enough for
- * a small clock difference, never enough for an old identical message read from history.
- */
-const SEND_RECORD_COPY_LEAD_MS = 5 * 60_000;
-/** The statuses one of our sends can have; gator-rcs reports every tombstone as `received`. */
-const LINKABLE_COPY_STATUSES: ReadonlySet<string> = new Set(["sending", "sent", "delivered", "read", "failed"]);
-
-/**
- * What looking for the send of one of our own messages found (see RcsCacheStore.#claimSendRecord):
- * the attempt envelope of the send it linked to, or undefined when it found none. `caption` is true
- * when it took a captioned file's caption record, which links nothing (the caption is a message of
- * its own) but is the send's expected copy, so it counts as linked.
- */
-interface SendRecordLookup {
-    correlation: string | undefined;
-    caption?: true;
-}
-
-/**
- * The fingerprint of no words: what a file's own copy carries, since Google returns a captioned
- * file's caption as a message of its own (device check of Gator 2.0.38, 2026-10-29).
- */
-const NO_WORDS_CONTENT_KEY = rcsContentKey("");
-/** The tmp_id of a captioned file's caption record is the file's own short tmp id plus this. */
-const CAPTION_RECORD_SUFFIX = ":caption";
-/**
- * The state of an open caption record. Older builds look only for 'open', so they never take one;
- * pending, linked and closed are spelled as for any record.
- */
-const OPEN_CAPTION_STATE = "open-caption";
-
-/**
- * The send-link columns of a new rcs_outbound_tmp_ids row (see RcsCacheStore.mintOutboundTmpId): a
- * text's record opens when it is minted, a file's stays pending until its hand-off, and a row
- * without content has none, like the rows Gator 2.0.36 writes. A file's record has the fingerprint
- * of no words whatever its caption, because its copy carries none.
- */
-function sendRecordColumns(content: RcsSendContent | undefined, mintedAtMs: number) {
-    if (content === undefined) return { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null };
-    if (content.mimeType === undefined) {
-        return { contentKey: rcsContentKey(content.text), mediaKind: "", linkState: "open", handedAtMs: mintedAtMs };
-    }
-    return {
-        contentKey: NO_WORDS_CONTENT_KEY,
-        mediaKind: rcsMediaKind(content.mimeType),
-        linkState: "pending",
-        handedAtMs: null
-    };
-}
-
-/**
- * The fingerprint and file kind of a file send's caption record, or undefined for a text, a file
- * without a caption, or a caption of white space only (its fingerprint is that of no words).
- */
-function captionRecordColumns(content: RcsSendContent | undefined) {
-    if (content?.mimeType === undefined) return undefined;
-    const contentKey = rcsContentKey(content.text);
-    if (contentKey === NO_WORDS_CONTENT_KEY) return undefined;
-    return { contentKey, mediaKind: rcsMediaKind(content.mimeType) };
-}
 
 function stringOrUndefined(value: unknown): string | undefined {
     if (typeof value !== "string") return undefined;
@@ -721,19 +653,10 @@ export class RcsCacheStore {
     #closed = false;
     #conversationWritesPaused = false;
     /**
-     * RCS sends since start whose short tmp id could not be kept, so they used the long envelope;
-     * read by unrecordedSends (the hourly send-linking line) and the health detail.
+     * RCS sends since start whose UUID tmp id could not be kept, so they used the long envelope,
+     * which Google's copy does not carry back; read by the health detail.
      */
-    #shortTmpIdFallbacks = 0;
-    /** Our own messages since start whose frame carried the tmpID we minted (see upsertMessage). */
-    #echoedTmpIds = 0;
-    #lastEchoedTmpIdShape: RcsTmpIdShape | undefined;
-    /** RCS sends since start whose record could not be opened or closed (see openOutboundSendRecord). */
-    #sendRecordFailures = 0;
-    /** Our own messages since start that linked to their send when first stored (see linkedCopies). */
-    #linkedCopies = 0;
-    /** Our own messages since start that could have linked but found no send (see unmatchedCopies). */
-    #unmatchedCopies = 0;
+    #tmpIdFallbacks = 0;
 
     constructor(dbPath: string, options: RcsCacheStoreOptions = {}) {
         this.#now = options.now ?? Date.now;
@@ -997,7 +920,7 @@ export class RcsCacheStore {
     }
 
     #upsertClassifiedMessage(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
-        const { result, lookup } = this.#sqlite.transaction(() => {
+        return this.#sqlite.transaction(() => {
             const existing = this.#db
                 .select({
                     id: rcsMessagesTable.id,
@@ -1019,33 +942,18 @@ export class RcsCacheStore {
             const senderIsMe =
                 msg.senderIsMe ||
                 (existing?.senderIsMeStorageClass === "integer" && booleanFromSqliteFlag(existing.senderIsMe) === true);
-            let incomingWire = senderIsMe
+            // Google's copy of our own message carries the UUID tmpID we sent (Gator 2.0.51), which
+            // names the exact attempt; any other tmpID was made elsewhere and links nothing.
+            const incomingWire = senderIsMe
                 ? this.resolveOutboundTmpId(msg.tmpID, msg.conversationID, msg.providerEpoch)
                 : undefined;
-            // What looking for this message's send found, when it could have linked to one.
-            let lookup: SendRecordLookup | undefined;
-            if (senderIsMe && existing == null && !msg.tmpID) {
-                // Google does not return our tmpID on the frames bbd sees, so the first frame of our
-                // own message without one may be Google's copy of a recorded send. Any other tmpID was
-                // made elsewhere, and a message already stored is never linked again.
-                lookup = this.#claimSendRecord(msg);
-                incomingWire = lookup?.correlation;
-            } else if (senderIsMe && existing == null && incomingWire !== undefined && isRcsOwnTmpId(msg.tmpID)) {
-                // Google returned our own tmpID: the send it names is taken as well, so a look-alike
-                // without one never takes that send too. Counted, so the hourly send-linking line and
-                // the first-echo line can show whether Google echoes the shape we mint.
-                this.#markSendRecordTaken(msg.tmpID);
-                this.#echoedTmpIds += 1;
-                this.#lastEchoedTmpIdShape = rcsTmpIdShape(msg.tmpID);
-                lookup = { correlation: incomingWire };
-            }
             const incomingCorrelation =
                 incomingWire !== undefined && parseRcsAttemptCorrelation(incomingWire) ? incomingWire : undefined;
             const incomingPhoneId =
                 senderIsMe && isBoundedRcsPhoneId(msg.phoneID) && msg.phoneID.length > 0 ? msg.phoneID : undefined;
             const storedRawCorrelation = existing?.outboundCorrelation ?? undefined;
-            // An older Gator, running during a rollback, saves an echoed short tmp id as if it were a
-            // plain temp id. Look it up like an echo, so that send gets its exact attempt back.
+            // Gator 2.0.50 and older, running during a rollback, save an echoed UUID tmp id as if it
+            // were a plain temp id. Look it up like an echo, so that send gets its exact attempt back.
             const storedCorrelation =
                 storedRawCorrelation === undefined
                     ? undefined
@@ -1076,7 +984,7 @@ export class RcsCacheStore {
                 }
             }
             // The app learns the attempt only from a message event, so newly learning it is a change.
-            // A short id that was saved is not something the app could match, so it counts as unknown.
+            // A tmp id that was saved is not something the app could match, so it counts as unknown.
             const correlationLearned =
                 existing != null &&
                 !isExactCorrelation(storedPairIsValid ? storedRawCorrelation! : null) &&
@@ -1158,13 +1066,8 @@ export class RcsCacheStore {
                     existing.text !== row.text ||
                     correlationLearned ||
                     newMediaIds.size > 0);
-            return { result: { isNew: existing == null, changed }, lookup };
+            return { isNew: existing == null, changed };
         })();
-        // Counted only once the write is kept, so a message whose write failed counts once, when it
-        // comes again.
-        if (lookup?.correlation !== undefined || lookup?.caption) this.#linkedCopies += 1;
-        else if (lookup !== undefined) this.#unmatchedCopies += 1;
-        return result;
     }
 
     /**
@@ -1239,165 +1142,15 @@ export class RcsCacheStore {
     }
 
     /**
-     * Look for the recorded send (see mintOutboundTmpId) that a frame is Google's copy of, and take
-     * its record so no other frame can have it. Google does not return our tmpID, so the copy is
-     * matched by what was sent. The caller passes only the first frame of our own message, without a
-     * tmpID. The frame must also have a status a send has (gator-rcs reports a tombstone as
-     * `received`), name the paired phone and the pairing the cache is bound to, list at most one
-     * file and have a real timestamp. The record must be of that pairing and conversation, have the
-     * same fingerprint of the tidied text, be open, and have been handed to gator-rcs at most 30
-     * minutes ago by the server's clock and at most 5 minutes after the frame's own time, so an old
-     * identical message read from history never takes a new send. A text's record fits only a frame
-     * without a file; a file's fits a frame without one yet (a large picture's file comes later) or
-     * with one of the same broad kind. Sizes never count. A frame without a file may be a text's
-     * copy or a picture's, so when both a text's and a file's record fit it, it takes neither and
-     * stays a message of its own: it shows twice, as before linking, but never in another send's
-     * bubble. Of several of one kind, the one handed over first wins, because Google returns copies
-     * in the order it got the sends.
-     *
-     * A captioned file has two records (see mintOutboundTmpId): the file's, under the fingerprint of
-     * no words, and its caption's, under the caption's fingerprint with the file's kind. Google
-     * returns such a send as two messages, the caption alone and the file without words. The file's
-     * copy takes the file's record and links. The caption's copy takes the caption record and links
-     * to nothing, so it shows as the message of its own Google made it. A caption record counts as a
-     * file's record for the rule above, so a frame without a file that fits both a text's record and
-     * a caption record takes neither. A frame with the caption and a file of that kind (one message
-     * with both) takes the file's record and the caption record, and links; when the file's record
-     * is already taken it takes neither.
-     *
-     * Returns what the lookup found: the attempt envelope of the send whose record the frame took, or
-     * none, and whether it took a caption record. The message write counts each as linked or
-     * unmatched (see linkedCopies and unmatchedCopies). Returns undefined instead, counted as neither,
-     * when the frame fails one of its checks above or is older than any open record could fit.
-     *
-     * Runs inside the message write's transaction, in a savepoint of its own, so the claim is kept
-     * only with the message. Fail-soft like resolveOutboundTmpId: when the claim fails the frame is
-     * stored unlinked, as before, and counts as unmatched, since it may show twice; a failure that
-     * ended the whole transaction is rethrown.
-     */
-    #claimSendRecord(msg: RcsSidecarMessage): SendRecordLookup | undefined {
-        const attachments = msg.attachments ?? [];
-        if (
-            !LINKABLE_COPY_STATUSES.has(msg.status) ||
-            !isBoundedRcsPhoneId(msg.phoneID) ||
-            msg.phoneID.length === 0 ||
-            !isRcsProviderEpoch(msg.providerEpoch) ||
-            attachments.length > 1 ||
-            !(msg.timestampMs > 0)
-        ) {
-            return undefined;
-        }
-        const phoneId = msg.phoneID;
-        const providerEpoch = msg.providerEpoch;
-        try {
-            const handedFrom = this.#retentionNow() - SEND_RECORD_LINK_WINDOW_MS;
-            const handedUntil = msg.timestampMs + SEND_RECORD_COPY_LEAD_MS;
-            // A message from history, older than any open record could fit, needs no lookup.
-            if (handedUntil < handedFrom) return undefined;
-            return this.#sqlite.transaction((): SendRecordLookup | undefined => {
-                const boundEpoch = this.#sqlite
-                    .prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'")
-                    .pluck()
-                    .get();
-                const boundPhone = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").pluck().get();
-                if (boundEpoch !== providerEpoch || boundPhone !== phoneId) return undefined;
-                // An open record comes before a caption record, so a frame with a file and the caption
-                // takes a 2.0.38 file record keyed on the caption before a caption record.
-                const records = this.#sqlite
-                    .prepare(
-                        `SELECT tmp_id AS tmpId, correlation, media_kind AS mediaKind, link_state AS linkState
-                         FROM rcs_outbound_tmp_ids
-                         WHERE provider_epoch = @epoch AND conv_id = @conv AND content_key = @key
-                           AND link_state IN ('open', '${OPEN_CAPTION_STATE}') AND typeof(handed_at_ms) = 'integer'
-                           AND handed_at_ms >= @handedFrom AND handed_at_ms <= @handedUntil
-                           AND (@kind IS NULL OR media_kind = @kind)
-                         ORDER BY link_state = '${OPEN_CAPTION_STATE}', handed_at_ms, rowid`
-                    )
-                    .all({
-                        epoch: providerEpoch,
-                        conv: msg.conversationID,
-                        key: rcsContentKey(msg.text),
-                        handedFrom,
-                        handedUntil,
-                        kind: attachments[0] ? rcsMediaKind(attachments[0].mimeType) : null
-                    }) as Array<{ tmpId: unknown; correlation: unknown; mediaKind: unknown; linkState: unknown }>;
-                // Only a frame without a file can fit both a text's record and a file's. It may be the
-                // text's copy or a picture's whose file comes later, and nothing tells which, so it
-                // takes neither: a wrong pick would put it in the other send's bubble. A caption
-                // record counts as a file's here: a caption's copy and a text's look the same, and
-                // Google may return either first.
-                const fitsText = records.some(candidate => candidate.mediaKind === "");
-                const fitsFile = records.some(candidate => candidate.mediaKind !== "");
-                if (fitsText && fitsFile) return { correlation: undefined };
-                const record = records[0];
-                if (typeof record?.correlation !== "string" || typeof record.tmpId !== "string") {
-                    return { correlation: undefined };
-                }
-                const take = this.#sqlite.prepare(
-                    "UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ? AND link_state = ?"
-                );
-                // Google returns a captioned file as two messages: the caption alone, then the file
-                // without words, which takes the file's own record. The caption stays a message of
-                // its own, as Google shows it. A frame that carries the file as well (one message
-                // with both, as an MMS can be) is the whole send: it takes the file's record first,
-                // and takes nothing when another copy without words already took that record, so
-                // no two messages link to one send.
-                if (record.linkState === OPEN_CAPTION_STATE && attachments.length > 0) {
-                    const fileTmpId = record.tmpId.slice(0, -CAPTION_RECORD_SUFFIX.length);
-                    if (take.run(fileTmpId, "open").changes !== 1) return { correlation: undefined };
-                }
-                const claimed = take.run(record.tmpId, record.linkState).changes;
-                if (claimed !== 1) return { correlation: undefined };
-                if (record.linkState !== OPEN_CAPTION_STATE) return { correlation: record.correlation };
-                if (attachments.length === 0) return { correlation: undefined, caption: true };
-                return { correlation: record.correlation };
-            })();
-        } catch (error) {
-            // Only this savepoint rolled back: the frame is stored unlinked and counts as unmatched.
-            // A failure that ended the whole transaction must reach the caller.
-            if (!this.#sqlite.inTransaction) throw error;
-            return { correlation: undefined };
-        }
-    }
-
-    /**
-     * Mark taken the record of a send whose copy carried our own short tmpID, and its caption record
-     * when it has one, so a look-alike without one never takes that send as well. Only an open (or
-     * pending) record changes. Runs inside the message write's transaction and is fail-soft like
-     * #claimSendRecord: SQLite undoes only this one statement, and the copy still links through its
-     * tmpID; a failure that ended the whole transaction is rethrown.
-     */
-    #markSendRecordTaken(tmpId: string): void {
-        try {
-            this.#sqlite
-                .prepare(
-                    `UPDATE rcs_outbound_tmp_ids SET link_state = 'linked'
-                     WHERE tmp_id IN (?, ?) AND link_state IN ('pending', 'open', '${OPEN_CAPTION_STATE}')`
-                )
-                .run(tmpId, `${tmpId}${CAPTION_RECORD_SUFFIX}`);
-        } catch (error) {
-            if (!this.#sqlite.inTransaction) throw error;
-        }
-    }
-
-    /**
-     * Mint a short Google-shaped tmpID for one outbound send and keep the attempt envelope it stands
-     * for, bound to this pairing and conversation. Returns undefined (send the envelope itself)
-     * when the cache is not bound to `providerEpoch`, the input is not an attempt envelope (one that
-     * names an attempt id), or the write fails.
-     *
-     * The row is also the send's record for linking Google's copy of the message, which never
-     * carries our tmpID (see #claimSendRecord): a fingerprint of `content`'s text and, for a file,
-     * its broad kind. A text is minted immediately before it is handed to gator-rcs, so its record
-     * opens at once. A file is minted before its bytes are read, so its record stays pending until
-     * openOutboundSendRecord. A file's record has the fingerprint of no words, because Google
-     * returns its caption as a message of its own; a file with a caption gets a second row, its
-     * caption record (the tmpID plus ":caption", which is never sent), with the caption's
-     * fingerprint and the file's kind. Without `content` the row is written as Gator 2.0.36 wrote
-     * it: no state, never linked by content.
+     * Mint a UUID tmpID for one outbound send and keep the attempt envelope it stands for, bound to
+     * this pairing and conversation, so Google's copy of the message, which carries the tmpID back,
+     * links to the exact attempt (see resolveOutboundTmpId). Minted before the hand-off to
+     * gator-rcs, so even a copy that arrives before the send call returns finds it. Returns
+     * undefined (send the envelope itself) when the cache is not bound to `providerEpoch`, the input
+     * is not an attempt envelope (one that names an attempt id), or the write fails.
      */
     mintOutboundTmpId(
-        input: { providerEpoch: string; conversationId: string; correlation: string; content?: RcsSendContent },
+        input: { providerEpoch: string; conversationId: string; correlation: string },
         mint: () => string = mintRcsOwnTmpId
     ): string | undefined {
         if (
@@ -1416,16 +1169,14 @@ export class RcsCacheStore {
                 if (boundEpoch !== input.providerEpoch) return undefined;
                 const insert = this.#sqlite.prepare(
                     `INSERT OR IGNORE INTO rcs_outbound_tmp_ids
-                         (tmp_id, provider_epoch, conv_id, correlation, created_at_ms,
-                          content_key, media_kind, link_state, handed_at_ms)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                         (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
+                     VALUES (?, ?, ?, ?, ?)`
                 );
                 const createdAt = this.#retentionNow();
-                const record = sendRecordColumns(input.content, createdAt);
                 for (let attempt = 0; attempt < OUTBOUND_TMP_ID_MINT_TRIES; attempt++) {
                     const tmpId = mint();
                     if (!isRcsOwnTmpId(tmpId)) {
-                        this.#shortTmpIdFallbacks += 1;
+                        this.#tmpIdFallbacks += 1;
                         return undefined;
                     }
                     const added = insert.run(
@@ -1433,130 +1184,49 @@ export class RcsCacheStore {
                         input.providerEpoch,
                         input.conversationId,
                         input.correlation,
-                        createdAt,
-                        record.contentKey,
-                        record.mediaKind,
-                        record.linkState,
-                        record.handedAtMs
+                        createdAt
                     ).changes;
-                    if (added !== 1) continue;
-                    const caption = captionRecordColumns(input.content);
-                    if (caption) {
-                        insert.run(
-                            `${tmpId}${CAPTION_RECORD_SUFFIX}`,
-                            input.providerEpoch,
-                            input.conversationId,
-                            input.correlation,
-                            createdAt,
-                            caption.contentKey,
-                            caption.mediaKind,
-                            "pending",
-                            null
-                        );
-                    }
-                    return tmpId;
+                    if (added === 1) return tmpId;
                 }
-                this.#shortTmpIdFallbacks += 1;
+                this.#tmpIdFallbacks += 1;
                 return undefined;
             })();
         } catch {
-            this.#shortTmpIdFallbacks += 1;
+            this.#tmpIdFallbacks += 1;
             return undefined;
         }
     }
 
     /**
-     * Open a file send's record, and its caption record when it has one, when the file is handed to
-     * gator-rcs, so Google's copies may link to it from then on. Only a pending record opens, once.
-     * Fail-soft: a failure is counted (see unrecordedSends) and never fails the send.
+     * Whether Google's copy of the send `tmpId` was minted for is already stored: a message whose
+     * frame carried that tmpID back, so it holds the send's attempt envelope. A file send that
+     * finishes in the background asks this when its call to gator-rcs fails, because such a copy
+     * shows the file reached Google (see MessagingGateway). Read-only and fail-soft: false when it
+     * cannot tell.
      */
-    openOutboundSendRecord(tmpId: string): void {
-        if (!isRcsOwnTmpId(tmpId)) return;
-        try {
-            this.#sqlite
-                .prepare(
-                    `UPDATE rcs_outbound_tmp_ids
-                     SET link_state = CASE WHEN tmp_id = @tmpId THEN 'open' ELSE '${OPEN_CAPTION_STATE}' END,
-                         handed_at_ms = @now
-                     WHERE tmp_id IN (@tmpId, @captionId) AND link_state = 'pending'`
-                )
-                .run({ tmpId, captionId: `${tmpId}${CAPTION_RECORD_SUFFIX}`, now: this.#retentionNow() });
-        } catch {
-            this.#sendRecordFailures += 1;
-        }
-    }
-
-    /**
-     * Close the record of a send whose call to gator-rcs failed in any way, an unknown result such
-     * as a 504 included, so no later copy links to a send the app shows as failed, and its caption
-     * record with it. When a copy already took either one, Google got the send: nothing is closed,
-     * so the file's own copy can still link after its caption's, and this returns true. Fail-soft,
-     * like openOutboundSendRecord: a failure returns false.
-     */
-    closeOutboundSendRecord(tmpId: string): boolean {
+    outboundCopyStored(tmpId: string): boolean {
         if (!isRcsOwnTmpId(tmpId)) return false;
         try {
-            const records = [tmpId, `${tmpId}${CAPTION_RECORD_SUFFIX}`];
-            const states = this.#sqlite
-                .prepare("SELECT link_state FROM rcs_outbound_tmp_ids WHERE tmp_id IN (?, ?)")
-                .pluck()
-                .all(...records);
-            if (states.includes("linked")) return true;
-            this.#sqlite
+            const found = this.#sqlite
                 .prepare(
-                    `UPDATE rcs_outbound_tmp_ids SET link_state = 'closed'
-                     WHERE tmp_id IN (?, ?) AND link_state IN ('pending', 'open', '${OPEN_CAPTION_STATE}')`
+                    `SELECT 1 FROM rcs_messages
+                     WHERE outbound_correlation = (SELECT correlation FROM rcs_outbound_tmp_ids WHERE tmp_id = ?)
+                     LIMIT 1`
                 )
-                .run(...records);
-            return false;
+                .pluck()
+                .get(tmpId);
+            return found !== undefined;
         } catch {
-            this.#sendRecordFailures += 1;
             return false;
         }
     }
 
     /**
-     * RCS sends since start that could not be recorded for linking Google's copy: those whose short
-     * tmp id could not be kept, and those whose record could not be opened or closed.
-     */
-    get unrecordedSends(): number {
-        return this.#shortTmpIdFallbacks + this.#sendRecordFailures;
-    }
-
-    /**
-     * Our own messages since start that linked to their send when first stored: Google's copy of a
-     * send, linked by content, and a frame that carried our own short tmpID. A captioned file's
-     * caption copy that took its caption record counts here too, though it stays a message of its own.
-     */
-    get linkedCopies(): number {
-        return this.#linkedCopies;
-    }
-
-    /** Our own messages since start whose frame carried the tmpID Gator minted for the send. */
-    get echoedTmpIds(): number {
-        return this.#echoedTmpIds;
-    }
-
-    /** The shape of the last echoed tmpID, for the first-echo log line. */
-    get lastEchoedTmpIdShape(): RcsTmpIdShape | undefined {
-        return this.#lastEchoedTmpIdShape;
-    }
-
-    /**
-     * Our own messages since start that passed every check for linking when first stored (see
-     * #claimSendRecord) but found no send: none fit, both a text's record and a file's did, or the
-     * lookup failed. A message typed in Google Messages on the paired phone counts here too.
-     */
-    get unmatchedCopies(): number {
-        return this.#unmatchedCopies;
-    }
-
-    /**
-     * The attempt envelope a short tmpID stands for, only inside the pairing the cache is bound to
-     * (and the frame's own pairing, when it names one) and the conversation it was sent in. Any other
-     * tmpID passes through unchanged. Read-only and fail-soft: a short id that is unknown, or that
-     * cannot be looked up, gives undefined, and the frame is still stored. Only a failure that ended
-     * the caller's transaction is rethrown, since the caller's later writes would run outside it.
+     * The attempt envelope one of our UUID tmpIDs stands for, only inside the pairing the cache is
+     * bound to (and the frame's own pairing, when it names one) and the conversation it was sent in.
+     * Any other tmpID passes through unchanged. Read-only and fail-soft: a UUID that is unknown, or
+     * that cannot be looked up, gives undefined, and the frame is still stored. Only a failure that
+     * ended the caller's transaction is rethrown, since the caller's later writes would run outside it.
      */
     resolveOutboundTmpId(
         tmpId: string | undefined,
@@ -1664,7 +1334,7 @@ export class RcsCacheStore {
     }
 
     /**
-     * Retention for the tables an older Gator does not have (attachment parts, short tmp ids), each
+     * Retention for the tables an older Gator does not have (attachment parts, tmp ids), each
      * in its own savepoint: a table that cannot be used (missing, or without these columns) undoes only
      * its own statements, so messages, keys, reactions and conversations are still pruned. A failure
      * that ends the whole transaction is rethrown.
@@ -1683,10 +1353,8 @@ export class RcsCacheStore {
                         "DELETE FROM rcs_attachment_parts WHERE provider_epoch IS NOT (SELECT v FROM rcs_meta WHERE k = 'provider_epoch')"
                     )
                     .run().changes,
-            // Short tmp ids follow the message rules: a future time is pulled back to now, then ids
-            // older than the window, or beyond the newest maxMessages, go. A caption record sorts just
-            // below its file's record, so at the cap the file's record, which an echoed tmpID needs,
-            // is kept over its caption record.
+            // Tmp ids follow the message rules: a future time is pulled back to now, then ids older
+            // than the window, or beyond the newest maxMessages, go.
             () => {
                 this.#sqlite
                     .prepare(
@@ -1707,11 +1375,7 @@ export class RcsCacheStore {
                         .prepare(
                             `DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id IN (
                                  SELECT tmp_id FROM rcs_outbound_tmp_ids
-                                 ORDER BY created_at_ms DESC,
-                                     CASE WHEN tmp_id LIKE '%${CAPTION_RECORD_SUFFIX}'
-                                         THEN substr(tmp_id, 1, length(tmp_id) - ${CAPTION_RECORD_SUFFIX.length})
-                                         ELSE tmp_id END DESC,
-                                     tmp_id LIKE '%${CAPTION_RECORD_SUFFIX}'
+                                 ORDER BY created_at_ms DESC, tmp_id DESC
                                  LIMIT -1 OFFSET ?
                              )`
                         )
@@ -1963,7 +1627,7 @@ export class RcsCacheStore {
 
     /**
      * Shared logical erase and physical scrub for unpair and observed phone changes. It is
-     * all-or-nothing, except that a short tmp id or attachment parts table that cannot be emptied
+     * all-or-nothing, except that a tmp id or attachment parts table that cannot be emptied
      * (only a damaged or tampered file causes that) is skipped and counted in
      * `optionalTablesSkipped`; everything else is still cleared. The replacement database is a new
      * file, so it gets fresh generation and seq rows from seedForwardState, and it optionally carries
@@ -1987,7 +1651,7 @@ export class RcsCacheStore {
             // only mean something within one pairing. The file swap below would drop them too, but
             // if that swap fails, this emptied file stays in use.
             this.#sqlite.prepare("DELETE FROM rcs_expired_messages").run();
-            // Short tmp ids and attachment parts belong to the old pairing too. This build creates
+            // Tmp ids and attachment parts belong to the old pairing too. This build creates
             // both tables at startup and in every replacement file, so a delete fails only on a
             // damaged or tampered file. Each runs in a savepoint of its own, so such a table is
             // skipped and counted instead of stopping the unpair, and the file swap below replaces
@@ -2603,7 +2267,7 @@ export class RcsCacheStore {
     /** Report retained handle ownership only; schema/security verification remains startup work. */
     health(): HealthStatus {
         const open = !this.#closed && this.#sqlite.open;
-        const fallbacks = this.#shortTmpIdFallbacks;
+        const fallbacks = this.#tmpIdFallbacks;
         return open
             ? {
                   ok: true,
@@ -2611,7 +2275,7 @@ export class RcsCacheStore {
                       fallbacks === 0
                           ? "RCS cache database is open"
                           : `RCS cache database is open; ${fallbacks} RCS ${fallbacks === 1 ? "send" : "sends"} used ` +
-                            "the long tmp id because no short one could be kept",
+                            "the long tmp id because no UUID could be kept",
                   classification: { state: "healthy", requirement: "required" }
               }
             : {

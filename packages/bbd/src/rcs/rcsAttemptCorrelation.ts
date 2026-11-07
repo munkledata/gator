@@ -1,4 +1,4 @@
-import { createHash, randomInt, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
     RCS_ATTEMPT_GUID_MAX_CHARS,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX,
@@ -25,9 +25,11 @@ const MAX_V2_WIRE_TMP_ID_CHARS =
     1 +
     MAX_ENCODED_TEMP_GUID_CHARS;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-/** Google Messages' own temporary-id shape for an outbound send (libgm: `tmp_%012d`). */
+/**
+ * Google Messages' own short temporary-id shape (`tmp_%012d`), which libgm minted before v0.2608
+ * and Gator 2.0.31 to 2.0.50 sent for their own sends.
+ */
 const RCS_SHORT_TMP_ID_PATTERN = /^tmp_[0-9]{12}$/;
-const RCS_SHORT_TMP_ID_SPACE = 1_000_000_000_000;
 
 /** Confirmed RCS sends remain replayable for the same 90-day horizon as cached correlation rows. */
 export const RCS_SEND_ATTEMPT_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -77,9 +79,10 @@ function decodeCanonicalBase64Url(value: string): string | undefined {
 
 /**
  * Encode the app's logical send id plus one server-owned physical-attempt id into one attempt
- * envelope, which the RCS cache keeps for the send (see RcsCacheStore.mintOutboundTmpId), so the
- * exact attempt survives beyond the originating HTTP request without changing the sidecar protocol.
- * The envelope itself is the sidecar's opaque tmpID only when no short one can be kept.
+ * envelope, which the RCS cache keeps for the send under its UUID tmpID (see
+ * RcsCacheStore.mintOutboundTmpId), so the exact attempt survives beyond the originating HTTP request
+ * without changing the sidecar protocol. The envelope itself is the sidecar's opaque tmpID only when
+ * no UUID tmpID can be kept.
  */
 export function createRcsAttemptCorrelation(
     requestedTempGuid: string | undefined,
@@ -124,91 +127,33 @@ export function createRcsAttemptCorrelation(
 /** The UUID shape libgm (since v0.2608) and the native app use for an outbound send's temporary id. */
 const RCS_UUID_TMP_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** Whether a tmpID has Google's own short shape (`tmp_` and 12 digits). */
+/**
+ * Whether a tmpID has Google's own short shape (`tmp_` and 12 digits), such as one another Google
+ * Messages web session sent. Gator's own sends use UUIDs (see mintRcsOwnTmpId).
+ */
 export function isRcsShortTmpId(value: unknown): value is `tmp_${string}` {
     return typeof value === "string" && RCS_SHORT_TMP_ID_PATTERN.test(value);
 }
 
-/** The shapes of tmpID Gator mints for its own sends. */
-export type RcsTmpIdShape = "short" | "uuid";
-
-/** Which shape a tmpID has, or undefined for one Gator never mints (an attempt envelope, say). */
-export function rcsTmpIdShape(value: unknown): RcsTmpIdShape | undefined {
-    if (typeof value !== "string") return undefined;
-    if (RCS_SHORT_TMP_ID_PATTERN.test(value)) return "short";
-    if (RCS_UUID_TMP_ID_PATTERN.test(value)) return "uuid";
-    return undefined;
-}
-
-/** Whether a tmpID is one of Gator's own: the short shape or the UUID shape, never an envelope. */
+/** Whether a tmpID has the UUID shape Gator mints for its own sends; an envelope never does. */
 export function isRcsOwnTmpId(value: unknown): value is string {
-    return rcsTmpIdShape(value) !== undefined;
+    return typeof value === "string" && RCS_UUID_TMP_ID_PATTERN.test(value);
 }
 
 /**
- * The shape new sends mint. Since 2.0.51 (the round 3 experiment of the Nov 2026 architecture
- * review) that is the UUID shape the native app uses, which Google may echo back; setting
- * BBD_RCS_SHORT_TMP_ID=1 in the daemon's environment restores the short shape.
+ * A fresh UUID tmpID for one outbound send, the shape the native app uses. The server sends it and
+ * keeps the envelope it stands for in the RCS cache (see RcsCacheStore.mintOutboundTmpId). Google
+ * echoes it on its copy of the message (Gator 2.0.51, 2026-11-06), which links that copy to the
+ * send's exact attempt.
  */
-export function defaultRcsTmpIdShape(env: NodeJS.ProcessEnv = process.env): RcsTmpIdShape {
-    return env.BBD_RCS_SHORT_TMP_ID === "1" ? "short" : "uuid";
-}
-
-/**
- * A fresh short Google-shaped tmpID for one outbound send. Google does not echo this shape on the
- * frames bbd sees (Gator 2.0.36, 2026-10-28), so the cache links Google's copy of the message to the
- * send by content instead; a frame that does carry one still resolves to its exact attempt.
- */
-export function mintRcsShortTmpId(): string {
-    return `tmp_${randomInt(0, RCS_SHORT_TMP_ID_SPACE).toString().padStart(12, "0")}`;
-}
-
-/**
- * A fresh tmpID of the configured shape for one outbound send. The server sends it and keeps the
- * envelope it stands for in the RCS cache (see RcsCacheStore.mintOutboundTmpId).
- */
-export function mintRcsOwnTmpId(shape: RcsTmpIdShape = defaultRcsTmpIdShape()): string {
-    return shape === "short" ? mintRcsShortTmpId() : randomUUID();
-}
-
-/** The broad kind of file an RCS send carries. */
-export type RcsMediaKind = "image" | "video" | "audio" | "other";
-
-/**
- * What one RCS send hands to gator-rcs: its text (a file's caption, possibly empty) and, for a file,
- * its MIME type. The RCS cache keeps only a fingerprint of the text and the file's broad kind.
- */
-export interface RcsSendContent {
-    text: string;
-    mimeType?: string;
-}
-
-/**
- * The fingerprint the RCS cache keeps of a send's text, so Google's copy of the message can be
- * matched to the send without keeping the text: SHA-256 (hex) of the text in Unicode NFC form, with
- * every run of white space (spaces, tabs, line breaks) made one space and none left at either end.
- */
-export function rcsContentKey(text: string): string {
-    const tidied = text.normalize("NFC").replace(/\s+/g, " ").trim();
-    return createHash("sha256").update(tidied, "utf8").digest("hex");
-}
-
-/**
- * The broad kind of a file by its MIME type. Google re-encodes pictures, so a send and its copy are
- * compared only by this kind, never by exact type or size.
- */
-export function rcsMediaKind(mimeType: string): RcsMediaKind {
-    const type = mimeType.trim().toLowerCase();
-    if (type.startsWith("image/")) return "image";
-    if (type.startsWith("video/")) return "video";
-    if (type.startsWith("audio/")) return "audio";
-    return "other";
+export function mintRcsOwnTmpId(): string {
+    return randomUUID();
 }
 
 /**
  * Decode a sidecar tmpID. Plain bounded values remain compatible legacy temp ids; malformed values
  * in the reserved namespace fail closed so they are never mistaken for an exact attempt identity.
- * A short Google-shaped id is never a legacy temp id: only the RCS cache can resolve it.
+ * A short Google-shaped id is never a legacy temp id: it names a send made elsewhere.
  */
 export function parseRcsAttemptCorrelation(value: unknown): RcsAttemptCorrelation | undefined {
     if (typeof value !== "string" || value.length === 0) return undefined;
