@@ -146,6 +146,28 @@ test("a mention and bold on neighbouring runs each land on their own runs", t =>
     assert.doesNotMatch(JSON.stringify(projected), /sam@example\.com/);
 });
 
+test("only a non-empty string marks a mention; any other value is not one", t => {
+    let value: unknown;
+    t.mock.method(Unarchiver.prototype, "decodeAll", () => [
+        new NSAttributedString("Hi Sam", [
+            { range: [0, 6], attributes: { [MESSAGE_ATTRIBUTED_BODY_MENTION_KEY]: value } }
+        ])
+    ]);
+    // A real header so the blob reaches the decoder, whose output the mock above supplies.
+    const blob = Buffer.concat([TYPEDSTREAM_HEADER, Buffer.from(MESSAGE_ATTRIBUTED_BODY_MENTION_KEY)]);
+    for (value of [1, true, {}, ["sam@example.com"], null]) {
+        assert.equal(decodeAttributedBodyFormatting(blob), null, JSON.stringify(value));
+    }
+});
+
+test("a body with neither a style key nor the mention key is never decoded", t => {
+    const decodeAll = t.mock.method(Unarchiver.prototype, "decodeAll");
+    // A valid header, so only the key pre-check can keep this plain body from the decoder.
+    const blob = Buffer.concat([TYPEDSTREAM_HEADER, Buffer.from("__kIMMessagePartAttributeName plain text")]);
+    assert.equal(decodeAttributedBodyFormatting(blob), null);
+    assert.equal(decodeAll.mock.callCount(), 0, "the typedstream decoder never ran");
+});
+
 test("formatted body is omitted for plain, malformed, oversized, and retraction-evidenced messages", () => {
     assert.equal(decodeAttributedBodyFormatting(EDITED_BLOB), null);
     assert.equal(decodeAttributedBodyFormatting(Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0])), null);
