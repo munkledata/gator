@@ -1,14 +1,16 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Box, Text, TextInput, Switch, NativeSelect, Button, Group, Code, Badge, Alert } from '@mantine/core';
 import { AiOutlineInfoCircle } from 'app/components/UiIcon';
-import type { TlsMode, TlsRuntimeStatus } from '@bluebubbles/admin-contract';
+import type { IssueLetsEncryptInput, TlsMode, TlsRuntimeStatus } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { ApiError } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useAdminAction } from '../../hooks/UseAdminAction';
+import { useConfigSaveState } from '../../hooks/UseConfigSaveState';
 import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
+import { useStatusRead } from '../../hooks/UseStatusRead';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
-import { withTimeout } from '../../utils/TimeoutUtils';
 import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
 
 const MODE_OPTIONS = [
@@ -32,7 +34,6 @@ const TLS_CONFIG_SAVE_CONFIRMED =
 const TLS_CONFIG_SAVE_ERROR =
     'An HTTPS setting change could not be confirmed. The dashboard restored the previous confirmed value, but the server may already have saved the change. Reload or re-save the settings before issuing or renewing a certificate.';
 export const TLS_STATUS_VISIBLE_TIMEOUT_MS = 4_000;
-const TLS_STATUS_VISIBLE_TIMEOUT = new Error('TLS status visible timeout');
 const TLS_CONFIG_KEYS = [
     'tlsEnabled',
     'tlsMode',
@@ -43,15 +44,12 @@ const TLS_CONFIG_KEYS = [
     'tlsCertPath',
     'tlsKeyPath'
 ] as const satisfies readonly ConfigKey[];
-type TlsStatusRefreshReason = 'initial' | 'manual' | 'issuance-recovery';
+// A DNS-01 certificate request can run for minutes and outlive the page, so it is one action for the
+// whole page (see UseAdminAction.ts): coming back cannot send a second request or lose the answer.
+const TLS_CERTIFICATE_REQUEST = 'tls-certificate-request';
 
-/** Release read-only UI state without retrying or pretending the physical request was cancelled. */
-const readTlsStatusWithVisibleTimeout = (): Promise<TlsRuntimeStatus> =>
-    withTimeout(
-        Promise.resolve().then(() => adminContractClient.getTlsStatus()),
-        TLS_STATUS_VISIBLE_TIMEOUT_MS,
-        TLS_STATUS_VISIBLE_TIMEOUT
-    );
+const readTlsStatus = (): Promise<TlsRuntimeStatus> => adminContractClient.getTlsStatus();
+const requestCertificate = (input: IssueLetsEncryptInput) => adminContractClient.issueLetsEncrypt(input);
 
 /** Format an ISO expiry as a friendly date + an "in N days" / "expired" hint. */
 function expiryLabel(iso: string | null): { text: string; known: boolean; soon: boolean; expired: boolean } {
@@ -94,16 +92,10 @@ export const TlsField = (): React.JSX.Element => {
     const certPath: string = useAppSelector(s => s.config.tlsCertPath) ?? '';
     const keyPath: string = useAppSelector(s => s.config.tlsKeyPath) ?? '';
     const configMutations = useAppSelector(s => s.configMutations);
-    const configSavePending = TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'pending');
-    // Each control is disabled while its own setting saves.
-    const saving = (key: ConfigKey): boolean => configMutations[key]?.status === 'pending';
-    const rememberFocus = useSaveFocusReturn(configSavePending);
-    const configSaveFailed =
-        !configSavePending && TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'failed');
-    const configSaveConfirmed =
-        !configSavePending &&
-        !configSaveFailed &&
-        TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'confirmed');
+    const configSave = useConfigSaveState(TLS_CONFIG_KEYS);
+    const rememberFocus = useSaveFocusReturn(configSave.pending);
+    const configSaveFailed = !configSave.pending && configSave.failed;
+    const configSaveConfirmed = !configSave.pending && !configSave.failed && configSave.confirmed;
 
     const [domainInput, setDomainInput] = useState(domain);
     const [emailInput, setEmailInput] = useState(acmeEmail);
@@ -111,10 +103,8 @@ export const TlsField = (): React.JSX.Element => {
     const [keyInput, setKeyInput] = useState(keyPath);
     const [portInput, setPortInput] = useState(String(port));
     const [portError, setPortError] = useState('');
-    const [status, setStatus] = useState<TlsRuntimeStatus | null>(null);
-    const [statusPending, setStatusPending] = useState(true);
-    const [statusError, setStatusError] = useState<string | null>(null);
-    const [issuing, setIssuing] = useState(false);
+    // A TLS setting was saved since the status was last read, so the status may no longer apply.
+    const [settingsEdited, setSettingsEdited] = useState(false);
     const [domainError, setDomainError] = useState('');
     const [emailError, setEmailError] = useState('');
     const hasUnsavedConfigDraft =
@@ -123,22 +113,67 @@ export const TlsField = (): React.JSX.Element => {
             ((mode === 'letsencrypt' || mode === 'self-signed') && domainInput !== domain) ||
             (mode === 'letsencrypt' && emailInput !== acmeEmail) ||
             (mode === 'custom' && (certInput !== certPath || keyInput !== keyPath)));
-    const configSaveInProgress = configSavePending || hasUnsavedConfigDraft;
+    const configSaveInProgress = configSave.pending || hasUnsavedConfigDraft;
     const configBlocksCertificate = configSaveInProgress || configSaveFailed;
     const domainRef = useRef<HTMLInputElement>(null);
     const emailRef = useRef<HTMLInputElement>(null);
     const issueButtonRef = useRef<HTMLButtonElement>(null);
     const statusRegionRef = useRef<HTMLDivElement>(null);
     const restoreIssueFocusRef = useRef(false);
-    const mountedRef = useRef(false);
-    const statusRequestVersion = useRef(0);
-    const statusRequestRef = useRef<Promise<TlsRuntimeStatus> | null>(null);
-    const manualStatusAdmissionRef = useRef(false);
-    const issuingRef = useRef(false);
-    const configSaveAdmittedRef = useRef(false);
-    const configSaveInProgressRef = useRef(configSaveInProgress);
-    configSaveInProgressRef.current = configSaveInProgress;
+    // A TLS setting was saved while the certificate request ran: its answer's status may not reflect
+    // that save, so it is not shown, and a failure does not read the status again.
+    const savedDuringRequestRef = useRef(false);
     const enabledHelpId = useId();
+
+    const certificateRequest = useAdminAction(TLS_CERTIFICATE_REQUEST, requestCertificate, {
+        // Runs after the field has rendered, so `statusRead` below is set by then.
+        onSettled: outcome => {
+            if (outcome.announce) {
+                if (outcome.ok) {
+                    showSuccessToast({
+                        id: 'tls',
+                        duration: 7000,
+                        description: 'Certificate issued. Check HTTPS status.'
+                    });
+                } else {
+                    let type: string | undefined;
+                    try {
+                        if (outcome.error instanceof ApiError) type = outcome.error.type;
+                    } catch {
+                        // Hostile values are treated as an ordinary unclassified failure.
+                    }
+                    showErrorToast({
+                        id: 'tls',
+                        duration: 9000,
+                        description:
+                            type === 'tls_issuance_conflict'
+                                ? CERTIFICATE_ISSUANCE_CONFLICT
+                                : type === 'tls_issuance_unconfirmed'
+                                  ? CERTIFICATE_ISSUANCE_UNCONFIRMED
+                                  : CERTIFICATE_ISSUANCE_ERROR
+                    });
+                }
+            }
+            if (savedDuringRequestRef.current) return;
+            setSettingsEdited(false);
+            if (outcome.ok) {
+                // An answer that waited for this copy to mount is replaced by the read the mount starts next.
+                statusRead.accept(outcome.result.status);
+            } else {
+                // A failed request may still have changed something: read what is serving now.
+                statusRead.refresh();
+            }
+        }
+    });
+    const statusRead = useStatusRead(readTlsStatus, { timeoutMs: TLS_STATUS_VISIBLE_TIMEOUT_MS });
+    const status = statusRead.value;
+    const statusError = statusRead.pending
+        ? null
+        : settingsEdited
+          ? TLS_SETTINGS_CHANGED
+          : statusRead.failed
+            ? CERTIFICATE_STATUS_ERROR
+            : null;
 
     useEffect(() => {
         setDomainInput(domain);
@@ -161,97 +196,35 @@ export const TlsField = (): React.JSX.Element => {
             setEmailError('');
         }
     }, [mode]);
-
-    const refreshStatus = useCallback(async (reason: TlsStatusRefreshReason): Promise<void> => {
-        const manual = reason === 'manual';
-        if (!mountedRef.current) return;
-        if (
-            manual &&
-            (manualStatusAdmissionRef.current ||
-                issuingRef.current ||
-                statusRequestRef.current !== null ||
-                configSaveAdmittedRef.current ||
-                configSaveInProgressRef.current)
-        )
-            return;
-
-        let request: Promise<TlsRuntimeStatus> | null = null;
-        if (manual) {
-            // Focusing the region can synchronously blur and save a TLS input. Keep a separate
-            // admission owner through that re-entrant save, then register the exact deferred
-            // request before any version/state change or physical IPC.
-            manualStatusAdmissionRef.current = true;
-            try {
-                statusRegionRef.current?.focus({ preventScroll: true });
-                if (
-                    !issuingRef.current &&
-                    statusRequestRef.current === null &&
-                    !configSaveAdmittedRef.current &&
-                    !configSaveInProgressRef.current
-                ) {
-                    request = readTlsStatusWithVisibleTimeout();
-                    statusRequestRef.current = request;
-                }
-            } finally {
-                manualStatusAdmissionRef.current = false;
-            }
-            if (request === null) return;
-        } else {
-            request = readTlsStatusWithVisibleTimeout();
-            statusRequestRef.current = request;
-        }
-        const version = ++statusRequestVersion.current;
-        setStatusPending(true);
-        setStatusError(null);
-        try {
-            const nextStatus = await request;
-            if (!mountedRef.current || version !== statusRequestVersion.current) return;
-            setStatus(nextStatus);
-        } catch {
-            if (!mountedRef.current || version !== statusRequestVersion.current) return;
-            setStatusError(CERTIFICATE_STATUS_ERROR);
-        } finally {
-            if (statusRequestRef.current === request) statusRequestRef.current = null;
-            if (mountedRef.current && version === statusRequestVersion.current) setStatusPending(false);
-        }
-    }, []);
     useEffect(() => {
-        mountedRef.current = true;
-        void refreshStatus('initial');
-        return () => {
-            mountedRef.current = false;
-            statusRequestVersion.current += 1;
-            statusRequestRef.current = null;
-            manualStatusAdmissionRef.current = false;
-            restoreIssueFocusRef.current = false;
-        };
-    }, [refreshStatus]);
-    useEffect(() => {
-        if (issuing || !restoreIssueFocusRef.current) return;
+        if (certificateRequest.busy || !restoreIssueFocusRef.current) return;
 
         restoreIssueFocusRef.current = false;
         issueButtonRef.current?.focus({ preventScroll: true });
-    }, [issuing]);
+    }, [certificateRequest.busy]);
 
     const save = <K extends ConfigKey>(name: K, value: ConfigValueMap[K]): void => {
         rememberFocus();
-        configSaveAdmittedRef.current = true;
-        statusRequestRef.current = null;
-        ++statusRequestVersion.current;
-        setStatusPending(false);
-        setStatusError(TLS_SETTINGS_CHANGED);
-        try {
-            dispatch(setConfig(configItem(name, value)));
-        } finally {
-            queueMicrotask(() => {
-                configSaveAdmittedRef.current = false;
-            });
-        }
+        if (certificateRequest.busyNow()) savedDuringRequestRef.current = true;
+        // The status no longer says what these settings will do; a read in flight is not used.
+        setSettingsEdited(true);
+        statusRead.invalidate();
+        dispatch(setConfig(configItem(name, value)));
     };
 
-    const issueLetsEncrypt = async (): Promise<void> => {
-        if (!mountedRef.current || issuingRef.current || configSaveAdmittedRef.current || configBlocksCertificate)
-            return;
+    // pendingNow() and busyNow() also see a save or a request started earlier in this same event.
+    const refreshTlsStatus = (): void => {
+        if (certificateRequest.busyNow() || configSave.pendingNow() || configSaveInProgress) return;
+        // Focusing the region can blur a TLS input, and leaving an input saves it (even unchanged
+        // after a failed save). A read sent now would answer from before that save.
+        statusRegionRef.current?.focus({ preventScroll: true });
+        if (configSave.pendingNow()) return;
+        setSettingsEdited(false);
+        statusRead.refresh();
+    };
+
+    const issueLetsEncrypt = (): void => {
+        if (certificateRequest.busyNow() || configSave.pendingNow() || configBlocksCertificate) return;
         const missingDomain = domainInput.trim().length === 0;
         const missingEmail = emailInput.trim().length === 0;
         setDomainError(missingDomain ? 'Enter a domain.' : '');
@@ -261,54 +234,18 @@ export const TlsField = (): React.JSX.Element => {
             (missingDomain ? domainRef : emailRef).current?.focus();
             return;
         }
-        restoreIssueFocusRef.current = document.activeElement === issueButtonRef.current;
-        issuingRef.current = true;
-        statusRequestRef.current = null;
-        const issuanceVersion = ++statusRequestVersion.current;
-        setStatusPending(false);
-        setIssuing(true);
-        try {
-            const result = await adminContractClient.issueLetsEncrypt({
+        if (
+            !certificateRequest.start({
                 domain: domainInput.trim(),
                 email: emailInput.trim(),
                 staging: acmeStaging
-            });
-            if (!mountedRef.current) return;
-            if (issuanceVersion === statusRequestVersion.current) {
-                setStatus(result.status);
-                setStatusError(null);
-                setStatusPending(false);
-            }
-            showSuccessToast({
-                id: 'tls',
-                duration: 7000,
-                description: 'Certificate issued. Check HTTPS status.'
-            });
-        } catch (error) {
-            if (!mountedRef.current) return;
-            let type: string | undefined;
-            try {
-                if (error instanceof ApiError) type = error.type;
-            } catch {
-                // Hostile values are treated as an ordinary unclassified failure.
-            }
-            showErrorToast({
-                id: 'tls',
-                duration: 9000,
-                description:
-                    type === 'tls_issuance_conflict'
-                        ? CERTIFICATE_ISSUANCE_CONFLICT
-                        : type === 'tls_issuance_unconfirmed'
-                          ? CERTIFICATE_ISSUANCE_UNCONFIRMED
-                          : CERTIFICATE_ISSUANCE_ERROR
-            });
-            if (mountedRef.current && issuanceVersion === statusRequestVersion.current) {
-                await refreshStatus('issuance-recovery');
-            }
-        } finally {
-            issuingRef.current = false;
-            if (mountedRef.current) setIssuing(false);
-        }
+            })
+        )
+            return;
+        restoreIssueFocusRef.current = document.activeElement === issueButtonRef.current;
+        savedDuringRequestRef.current = false;
+        // A read in flight answers from before the certificate; the request's answer brings the status.
+        statusRead.invalidate();
     };
 
     const certificate = status?.certificate ?? null;
@@ -318,10 +255,10 @@ export const TlsField = (): React.JSX.Element => {
 
     return (
         <Box>
-            <Box role="group" aria-label="HTTPS settings" aria-busy={configSavePending}>
+            <Box role="group" aria-label="HTTPS settings" aria-busy={configSave.pending}>
                 <Switch
                     checked={enabled}
-                    disabled={saving('tlsEnabled')}
+                    disabled={configSave.saving('tlsEnabled')}
                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('tlsEnabled', e.target.checked)}
                     label="Serve HTTPS (TLS) for remote clients"
                     aria-describedby={enabledHelpId}
@@ -353,7 +290,7 @@ export const TlsField = (): React.JSX.Element => {
                                     label="Certificate type"
                                     data={MODE_OPTIONS}
                                     value={mode}
-                                    disabled={saving('tlsMode')}
+                                    disabled={configSave.saving('tlsMode')}
                                     onChange={event => {
                                         const value = event.currentTarget.value;
                                         if (value === 'self-signed' || value === 'letsencrypt' || value === 'custom') {
@@ -370,7 +307,7 @@ export const TlsField = (): React.JSX.Element => {
                                 max={65535}
                                 step={1}
                                 value={portInput}
-                                disabled={saving('tlsPort')}
+                                disabled={configSave.saving('tlsPort')}
                                 error={portError || undefined}
                                 errorProps={{ role: 'alert' }}
                                 onChange={event => {
@@ -411,7 +348,7 @@ export const TlsField = (): React.JSX.Element => {
                                     errorProps={{ role: 'alert' }}
                                     maw="24em"
                                     value={domainInput}
-                                    disabled={saving('tlsDomain')}
+                                    disabled={configSave.saving('tlsDomain')}
                                     placeholder="bb.example.com"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                                         setDomainError('');
@@ -433,7 +370,7 @@ export const TlsField = (): React.JSX.Element => {
                                 mt={12}
                                 role="group"
                                 aria-label="Let's Encrypt certificate settings"
-                                aria-busy={issuing}
+                                aria-busy={certificateRequest.busy}
                             >
                                 <Alert icon={<AiOutlineInfoCircle />} color="blue" variant="light" mb={12}>
                                     Let&apos;s Encrypt uses the <strong>DNS-01</strong> challenge via the Cloudflare API
@@ -452,7 +389,7 @@ export const TlsField = (): React.JSX.Element => {
                                     maw="24em"
                                     type="email"
                                     value={emailInput}
-                                    disabled={saving('acmeEmail')}
+                                    disabled={configSave.saving('acmeEmail')}
                                     placeholder="you@example.com"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                                         setEmailError('');
@@ -472,7 +409,7 @@ export const TlsField = (): React.JSX.Element => {
                                 <Switch
                                     mt={12}
                                     checked={acmeStaging}
-                                    disabled={saving('acmeStaging')}
+                                    disabled={configSave.saving('acmeStaging')}
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                                         save('acmeStaging', e.target.checked)
                                     }
@@ -482,9 +419,9 @@ export const TlsField = (): React.JSX.Element => {
                                     ref={issueButtonRef}
                                     type="button"
                                     mt={16}
-                                    loading={issuing}
+                                    loading={certificateRequest.busy}
                                     disabled={configBlocksCertificate}
-                                    onClick={() => issueLetsEncrypt()}
+                                    onClick={issueLetsEncrypt}
                                 >
                                     {canRenewLetsEncrypt ? 'Renew certificate now' : 'Issue certificate'}
                                 </Button>
@@ -498,7 +435,7 @@ export const TlsField = (): React.JSX.Element => {
                                     label="Certificate file (PEM)"
                                     maw="32em"
                                     value={certInput}
-                                    disabled={saving('tlsCertPath')}
+                                    disabled={configSave.saving('tlsCertPath')}
                                     placeholder="/path/to/fullchain.pem"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCertInput(e.target.value)}
                                     onBlur={() => {
@@ -518,7 +455,7 @@ export const TlsField = (): React.JSX.Element => {
                                     mt={12}
                                     maw="32em"
                                     value={keyInput}
-                                    disabled={saving('tlsKeyPath')}
+                                    disabled={configSave.saving('tlsKeyPath')}
                                     placeholder="/path/to/privkey.pem"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setKeyInput(e.target.value)}
                                     onBlur={() => {
@@ -549,7 +486,7 @@ export const TlsField = (): React.JSX.Element => {
                 p={12}
                 role="region"
                 aria-label="HTTPS runtime status"
-                aria-busy={statusPending}
+                aria-busy={statusRead.pending}
                 tabIndex={-1}
                 style={{ border: '1px solid var(--mantine-color-dark-4)', borderRadius: 8 }}
             >
@@ -558,7 +495,7 @@ export const TlsField = (): React.JSX.Element => {
                         HTTPS runtime status
                     </Text>
                     <Group gap={8}>
-                        {statusPending && status == null ? (
+                        {statusRead.pending && status == null ? (
                             <Badge color="gray" variant="light">
                                 Checking
                             </Badge>
@@ -582,18 +519,20 @@ export const TlsField = (): React.JSX.Element => {
                             type="button"
                             size="xs"
                             variant="subtle"
-                            loading={statusPending}
-                            disabled={issuing || configSaveInProgress}
-                            onClick={() => {
-                                void refreshStatus('manual');
-                            }}
+                            loading={statusRead.pending}
+                            disabled={certificateRequest.busy || configSaveInProgress}
+                            onClick={refreshTlsStatus}
                         >
                             Refresh
                         </Button>
                     </Group>
                 </Group>
                 <Text fz="xs" c="dimmed" role="status" aria-live="polite" aria-atomic={true} mb={4}>
-                    {statusPending ? 'Checking HTTPS status…' : statusError == null ? 'HTTPS status is current.' : null}
+                    {statusRead.pending
+                        ? 'Checking HTTPS status…'
+                        : statusError == null
+                          ? 'HTTPS status is current.'
+                          : null}
                 </Text>
                 {statusError ? (
                     <Text fz="sm" c="red" role="alert" mb={4}>
