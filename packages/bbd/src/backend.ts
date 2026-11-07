@@ -90,6 +90,12 @@ export interface BackendOptions {
     port?: number;
     /** Scheduler polling cadence; defaults to 15 seconds. Injectable for deterministic smoke tests. */
     schedulerIntervalMs?: number;
+    /**
+     * How often Message Backup checks whether a scheduled run is due; defaults to one minute. The E2E
+     * daemon makes it long so no scheduled run can start during a test. Keep it at or below
+     * 2,147,483,647 ms: Node runs a longer interval every millisecond instead.
+     */
+    messageBackupTickIntervalMs?: number;
     /** Shared scheduled-message clock for API validation, audit timestamps, and dispatch; defaults to `Date.now`. */
     scheduledMessageNow?: () => number;
     /**
@@ -528,6 +534,7 @@ async function composeAndStartBackend(
             messagesDirectory: messagesDir,
             userDataDirectory: userDataPath,
             appleScriptRunner: options.appleScriptRunner,
+            messageBackupTickIntervalMs: options.messageBackupTickIntervalMs,
             imessageTypingEvents: privateApi.imessageTypingEvents
         });
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;

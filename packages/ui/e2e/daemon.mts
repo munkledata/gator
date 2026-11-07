@@ -7,6 +7,7 @@ import { InMemorySecretStore } from "../../bbd/src/data/config-db/SecretStore";
 import type { AvatarSize, Contact, ContactsSource } from "../../bbd/src/contacts/ContactsService";
 import { MacPermissions, type MacPermissionStatus } from "../../bbd/src/host-platform/MacPermissions";
 import type { DdnsFetch } from "../../bbd/src/networking/CloudflareDdns";
+import type { AppleScriptRunner } from "../../bbd/src/messaging/appleScriptFallback";
 import { startAttachmentSecurityFixture } from "./attachment-security-fixture.mts";
 import { createStatsChatDbFixture } from "./stats-chat-db-fixture.mts";
 import { E2E_LOCAL_TOKEN, E2E_UI_SESSION } from "./auth-fixture.mts";
@@ -24,6 +25,19 @@ import { removeE2eTempDirOnExit } from "./e2e-temp-dir.mts";
  * header from Node-side routing. Neither credential is exposed as a window property.
  */
 const E2E_PORT = process.env.GATOR_E2E_SETUP_DAEMON === "1" ? 43112 : 43110;
+
+// Message Backup checks once a minute whether a scheduled run is due, and a backup that never ran is
+// due at once. A test that turns backups on for a moment could then see that run fail ("Last backup
+// failed") instead of the text it expects. Checking once a day keeps scheduled runs out of every
+// suite; "Back up now" still starts a run at once.
+const MESSAGE_BACKUP_TICK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+// No E2E test may make this laptop run osascript, for example to mount the SMB share a test saves.
+const refuseAppleScript: AppleScriptRunner = {
+    run: async () => {
+        throw new Error("the E2E daemon does not run AppleScript");
+    }
+};
 
 const E2E_CONTACTS: readonly Contact[] = [
     {
@@ -129,6 +143,8 @@ const running = await startBbdBackend({
     contactsSource: new E2eContactsSource(),
     permissions: new E2ePermissions(),
     secretStore: new InMemorySecretStore(),
+    appleScriptRunner: refuseAppleScript,
+    messageBackupTickIntervalMs: MESSAGE_BACKUP_TICK_INTERVAL_MS,
     autoStartReconciler: {
         apply: async () => undefined,
         status: () => ({ configuredMethod: "unset", state: "disabled_next_login" })

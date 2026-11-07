@@ -27,6 +27,8 @@ export interface BackupCompositionOptions {
     emitMessageBackupEvent: (event: string, data: unknown) => void;
     logger: Logger;
     runner?: AppleScriptRunner;
+    /** How often Message Backup checks whether a scheduled run is due; omitted means once a minute. */
+    messageBackupTickIntervalMs?: number;
 }
 
 export interface BackupComposition {
@@ -67,7 +69,8 @@ export function composeBackups(options: BackupCompositionOptions): BackupComposi
         tmpDir: options.temporaryDirectory,
         emit: options.emitMessageBackupEvent,
         logger: options.logger,
-        runner
+        runner,
+        tickIntervalMs: options.messageBackupTickIntervalMs
     });
 
     return {

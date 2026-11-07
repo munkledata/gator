@@ -53,6 +53,7 @@ export interface BackendDomainWorkflowsOptions {
     messagesDirectory: string;
     userDataDirectory: string;
     appleScriptRunner?: AppleScriptRunner;
+    messageBackupTickIntervalMs?: number;
     imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
 }
 
@@ -137,7 +138,8 @@ export function composeBackendDomainWorkflows(
         temporaryDirectory: path.join(options.userDataDirectory, "cache", "message-backup"),
         emitMessageBackupEvent: emitToAuthed,
         logger,
-        runner: options.appleScriptRunner
+        runner: options.appleScriptRunner,
+        messageBackupTickIntervalMs: options.messageBackupTickIntervalMs
     });
     registry.registerAll(withDeviceScopes(backups.operations, ["client-state:read-write"]));
 
