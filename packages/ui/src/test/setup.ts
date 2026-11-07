@@ -4,7 +4,7 @@
 // Adds custom matchers like `toBeInTheDocument()` to Vitest's `expect`.
 import "@testing-library/jest-dom/vitest";
 import { configure } from "@testing-library/react";
-import { vi } from "vitest";
+import { afterAll, vi } from "vitest";
 
 // Testing Library's findBy*/waitFor helpers default to a 1000ms internal wait. Under load
 // (e.g. the bbd suite running concurrently) a single React re-render can take longer than a
@@ -47,3 +47,14 @@ globalThis.ResizeObserver = globalThis.ResizeObserver ?? (ResizeObserverStub as 
 if (typeof Element.prototype.scrollIntoView !== "function") {
     Element.prototype.scrollIntoView = vi.fn();
 }
+
+// Mantine's Transition (use-transition.mjs) can leave a timer of up to 250 ms running after its
+// component unmounts. If Vitest deletes jsdom's window first, that timer's React update throws
+// "window is not defined" and fails the run although every test passed. So each file ends with a
+// 0.6 s wait (two animation frames plus that timer, with room to spare) while window still exists.
+// This afterAll runs after the file's own after-hooks, and uses the real setTimeout in case a test
+// left fake timers on.
+const realSetTimeout = globalThis.setTimeout;
+afterAll(async () => {
+    await new Promise(resolve => realSetTimeout(resolve, 600));
+});
