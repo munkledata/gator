@@ -8,7 +8,6 @@ import "errors"
 var errUnsupportedSecureSessionFiles = errors.New("secure RCS session files require Darwin or Linux")
 
 func loadSecureSessionJSON(string, any) error { return errUnsupportedSecureSessionFiles }
-func saveSecureSessionJSON(string, any) error { return errUnsupportedSecureSessionFiles }
 func saveSecureSessionData(string, []byte) error {
 	return errUnsupportedSecureSessionFiles
 }
