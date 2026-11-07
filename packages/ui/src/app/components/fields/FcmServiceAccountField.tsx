@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
     Box,
     Text,
@@ -22,15 +22,15 @@ import {
 import { saveFcmServiceAccount, clearFcmConfiguration } from '../../actions/FcmActions';
 import {
     getFcmStatus,
-    FcmStatus,
     setFcmOAuthClient,
     startFirebaseSetup,
     getFirebaseSetupStatus,
     openExternalUrl,
     FirebaseSetupState
 } from '../../utils/IpcUtils';
+import { useAdminAction } from '../../hooks/UseAdminAction';
+import { useStatusRead } from '../../hooks/UseStatusRead';
 import { showErrorToast } from '../../utils/ToastUtils';
-import { withTimeout } from '../../utils/TimeoutUtils';
 import { onEvent, offEvent } from 'lib/apiClient';
 import { AdminDashboardEvents, parseFirebaseSetupState } from '@bluebubbles/admin-contract';
 
@@ -38,14 +38,85 @@ const AUTOMATIC_SETUP_START_FAILED_MESSAGE = 'Automatic Firebase setup could not
 const AUTOMATIC_SETUP_FAILED_MESSAGE = 'Automatic Firebase setup failed. Try again.';
 const FCM_STATUS_LOAD_FAILED_MESSAGE = 'Firebase configuration status could not be loaded. Try again.';
 const FIREBASE_SETUP_STATUS_LOAD_FAILED_MESSAGE = 'Automatic Firebase setup status could not be loaded. Try again.';
+const INVALID_SERVICE_ACCOUNT_MESSAGE =
+    'That file is not a valid Firebase service account (need project_id, client_email, private_key).';
 export const FCM_READ_VISIBLE_TIMEOUT_MS = 4_000;
-const FCM_READ_VISIBLE_TIMEOUT = new Error('FCM read visible timeout');
+// Shown from the click until the server reports the setup's own progress.
+const OPENING_GOOGLE_SIGN_IN: FirebaseSetupState = {
+    status: 'awaiting-consent',
+    step: 'Opening Google sign-in in your browser…'
+};
 
-/** Release read-only UI state without retrying or pretending the physical request was cancelled. */
-const withFcmReadVisibleTimeout = <T,>(request: Promise<T>): Promise<T> =>
-    withTimeout(request, FCM_READ_VISIBLE_TIMEOUT_MS, FCM_READ_VISIBLE_TIMEOUT);
+// Uploading a service account, clearing it, saving the OAuth client and starting automatic setup all
+// change the server's Firebase credentials, so they are one action for the whole page (see
+// UseAdminAction.ts): one at a time, and coming back to the page cannot start another while one runs.
+const FCM_CREDENTIAL_CHANGE = 'fcm-credential-change';
 
-type StatusReadState = 'loading' | 'ready' | 'error';
+type CredentialChange =
+    | { kind: 'upload'; file: File }
+    | { kind: 'clear' }
+    | { kind: 'oauth-client'; clientId: string; clientSecret: string | undefined }
+    | { kind: 'setup' };
+
+/** What an upload found; a save that threw rejects the action instead. */
+type UploadResult = 'saved' | 'not-saved' | 'invalid' | 'unreadable';
+
+type CredentialChangeResult =
+    | { kind: 'upload'; upload: UploadResult }
+    | { kind: 'clear'; cleared: boolean }
+    | { kind: 'oauth-client' }
+    | { kind: 'setup'; opened: boolean };
+
+// What a change that rejected says, by kind (for an upload: its save threw).
+const REJECTED_CHANGE_MESSAGE: Record<CredentialChange['kind'], string> = {
+    upload: 'The service account could not be saved. Try again.',
+    clear: 'Failed to clear Firebase configuration. Try again.',
+    'oauth-client': 'The OAuth client could not be saved. Try again.',
+    setup: AUTOMATIC_SETUP_START_FAILED_MESSAGE
+};
+
+const uploadServiceAccount = async (file: File): Promise<UploadResult> => {
+    if (file.size > FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES) return 'invalid';
+    let text: string;
+    try {
+        text = await readFile(file);
+    } catch {
+        return 'unreadable';
+    }
+    const serviceAccount = parseFcmServiceAccountFile(text);
+    if (!serviceAccount) return 'invalid';
+    // saveFcmServiceAccount shows its own toasts.
+    return (await saveFcmServiceAccount(serviceAccount)) ? 'saved' : 'not-saved';
+};
+
+// Setup runs on the server once it answers with its Google consent URL. Electron main only says whether
+// the operating system took the URL; that is the one way to open it (in the desktop app window.open
+// hands a URL to the browser but always returns null, so it cannot say whether it worked).
+const startSetupInBrowser = async (): Promise<boolean> => {
+    const res = await startFirebaseSetup();
+    // A failure-shaped answer can carry exception prose from the compatibility dispatcher; it is not shown.
+    if (!res.success || !res.url) return false;
+    try {
+        return (await openExternalUrl(res.url)).success;
+    } catch {
+        return false;
+    }
+};
+
+const changeCredentials = async (change: CredentialChange): Promise<CredentialChangeResult> => {
+    switch (change.kind) {
+        case 'upload':
+            return { kind: 'upload', upload: await uploadServiceAccount(change.file) };
+        case 'clear':
+            // clearFcmConfiguration shows its own toasts.
+            return { kind: 'clear', cleared: await clearFcmConfiguration() };
+        case 'oauth-client':
+            await setFcmOAuthClient(change.clientId, change.clientSecret);
+            return { kind: 'oauth-client' };
+        case 'setup':
+            return { kind: 'setup', opened: await startSetupInBrowser() };
+    }
+};
 
 /**
  * Firebase setup, shared by the Notifications settings page and the walkthrough.
@@ -58,34 +129,16 @@ type StatusReadState = 'loading' | 'ready' | 'error';
  * that drives FCM HTTP v1.
  */
 export const FcmServiceAccountField = (): React.JSX.Element => {
-    const [status, setStatus] = useState<FcmStatus | null>(null);
-    const [setup, setSetup] = useState<FirebaseSetupState | null>(null);
-    const [statusReadState, setStatusReadState] = useState<StatusReadState>('loading');
-    const [setupReadState, setSetupReadState] = useState<StatusReadState>('loading');
-    const [statusPending, setStatusPending] = useState(true);
-    const [setupPending, setSetupPending] = useState(true);
-    const [loadErrorVersion, setLoadErrorVersion] = useState(0);
     const [clientId, setClientId] = useState('');
     const [clientSecret, setClientSecret] = useState('');
-    const [savingClient, setSavingClient] = useState(false);
-    const [clearing, setClearing] = useState(false);
     const [editingClient, setEditingClient] = useState(false);
 
     // Manual upload state
     const [isDragging, setDragging] = useState(false);
-    const [loading, setLoading] = useState(false);
     const [uploadError, setUploadError] = useState('');
     const [fileInputFocused, setFileInputFocused] = useState(false);
     const fileInput = useRef<HTMLInputElement>(null);
     const dragCounter = useRef(0);
-    const uploadInFlight = useRef(false);
-    const credentialMutationInFlight = useRef(false);
-    const clearInFlight = useRef(false);
-    const statusRequestInFlight = useRef(false);
-    const setupRequestInFlight = useRef(false);
-    const mountedRef = useRef(false);
-    const statusGeneration = useRef(0);
-    const setupGeneration = useRef(0);
     const loadAlertRef = useRef<HTMLDivElement>(null);
     const configurationRegionRef = useRef<HTMLDivElement | null>(null);
     const clientIdInputRef = useRef<HTMLInputElement>(null);
@@ -103,97 +156,111 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     const fileErrorId = useId();
     const loadAlertId = useId();
 
-    const refreshStatus = useCallback(async (supersede = false): Promise<void> => {
-        if (!mountedRef.current || (statusRequestInFlight.current && !supersede)) return;
-        const generation = ++statusGeneration.current;
-        statusRequestInFlight.current = true;
-        setStatusPending(true);
-        try {
-            const nextStatus = await withFcmReadVisibleTimeout(getFcmStatus());
-            if (!mountedRef.current || generation !== statusGeneration.current) return;
-            setStatus(nextStatus);
-            setStatusReadState('ready');
-        } catch {
-            if (!mountedRef.current || generation !== statusGeneration.current) return;
-            // Retain the last confirmed configuration rather than inventing an unconfigured state.
-            setStatusReadState('error');
-            setLoadErrorVersion(version => version + 1);
-        } finally {
-            if (generation === statusGeneration.current) {
-                statusRequestInFlight.current = false;
-                if (mountedRef.current) setStatusPending(false);
+    const credentialChange = useAdminAction(FCM_CREDENTIAL_CHANGE, changeCredentials, {
+        // Runs after the field has rendered, so the reads below are set by then.
+        onSettled: outcome => {
+            const [change] = outcome.args;
+            const reportUploadError = (description: string, toast: boolean): void => {
+                restoreUploadFocusGenerationRef.current = activeUploadFocusGenerationRef.current;
+                setUploadError(description);
+                if (toast && outcome.announce) showErrorToast({ id: 'fcm', description });
+            };
+            if (!outcome.ok) {
+                if (change.kind === 'upload') {
+                    reportUploadError(REJECTED_CHANGE_MESSAGE.upload, true);
+                } else if (outcome.announce) {
+                    showErrorToast({ id: 'fcm', description: REJECTED_CHANGE_MESSAGE[change.kind] });
+                }
+                if (change.kind === 'setup') setupRead.accept({ status: 'idle' });
+            } else {
+                const result = outcome.result;
+                if (result.kind === 'upload') {
+                    if (result.upload === 'saved') {
+                        setUploadError('');
+                        rereadStatus();
+                    } else if (result.upload === 'not-saved') {
+                        // The save action already presents the server's safe error toast.
+                        reportUploadError('The service account could not be saved. Review the error and try again.', false);
+                    } else {
+                        reportUploadError(
+                            result.upload === 'unreadable'
+                                ? 'That file could not be read. Choose a readable JSON file and try again.'
+                                : INVALID_SERVICE_ACCOUNT_MESSAGE,
+                            true
+                        );
+                    }
+                } else if (result.kind === 'clear') {
+                    if (result.cleared) rereadStatus();
+                } else if (result.kind === 'oauth-client') {
+                    setEditingClient(false);
+                    rereadStatus();
+                } else if (!result.opened) {
+                    if (outcome.announce) showErrorToast({ id: 'fcm', description: AUTOMATIC_SETUP_START_FAILED_MESSAGE });
+                    setupRead.accept({ status: 'idle' });
+                }
             }
+            if (change.kind === 'upload') activeUploadFocusGenerationRef.current = null;
         }
-    }, []);
-
-    const refreshSetupStatus = useCallback(async (): Promise<void> => {
-        if (!mountedRef.current || setupRequestInFlight.current) return;
-        const generation = ++setupGeneration.current;
-        setupRequestInFlight.current = true;
-        setSetupPending(true);
-        try {
-            const nextSetup = await withFcmReadVisibleTimeout(getFirebaseSetupStatus());
-            if (!mountedRef.current || generation !== setupGeneration.current) return;
-            setSetup(nextSetup);
-            setSetupReadState('ready');
-        } catch {
-            if (!mountedRef.current || generation !== setupGeneration.current) return;
-            // Retain a last confirmed setup state; arbitrary bridge rejection prose stays private.
-            setSetupReadState('error');
-            setLoadErrorVersion(version => version + 1);
-        } finally {
-            if (generation === setupGeneration.current) {
-                setupRequestInFlight.current = false;
-                if (mountedRef.current) setSetupPending(false);
-            }
-        }
-    }, []);
-
-    const applySetupState = useCallback((nextSetup: FirebaseSetupState): void => {
-        if (!mountedRef.current) return;
-        // A pushed event or local transition is newer than any setup-status read already in flight.
-        setupGeneration.current += 1;
-        setupRequestInFlight.current = false;
-        setSetup(nextSetup);
-        setSetupReadState('ready');
-        setSetupPending(false);
-    }, []);
+    });
+    const statusRead = useStatusRead(getFcmStatus, { timeoutMs: FCM_READ_VISIBLE_TIMEOUT_MS });
+    const setupRead = useStatusRead<FirebaseSetupState>(getFirebaseSetupStatus, {
+        timeoutMs: FCM_READ_VISIBLE_TIMEOUT_MS
+    });
+    const { invalidate: invalidateStatus, refresh: refreshStatus } = statusRead;
+    const { accept: acceptSetup } = setupRead;
+    const { busyNow: credentialChangeBusyNow } = credentialChange;
+    // A change, or a setup that completed, is newer than a status read already sent: read again.
+    const rereadStatus = (): void => {
+        invalidateStatus();
+        refreshStatus();
+    };
 
     useEffect(() => {
-        mountedRef.current = true;
         const handler = (raw: unknown): void => {
-            if (!mountedRef.current) return;
             const s = parseFirebaseSetupState(raw);
             if (!s) return;
-            applySetupState(s);
-            if (s.status === 'completed') void refreshStatus(true);
+            // A pushed state is newer than any setup-status read already in flight.
+            acceptSetup(s);
+            if (s.status === 'completed') {
+                invalidateStatus();
+                refreshStatus();
+            }
         };
         onEvent(AdminDashboardEvents.firebaseSetupStatus.name, handler);
-        void refreshStatus();
-        void refreshSetupStatus();
         return () => {
-            mountedRef.current = false;
             offEvent(AdminDashboardEvents.firebaseSetupStatus.name, handler);
-            statusGeneration.current += 1;
-            setupGeneration.current += 1;
-            statusRequestInFlight.current = false;
-            setupRequestInFlight.current = false;
             oauthEditorFocusRequestRef.current = null;
         };
-    }, [applySetupState, refreshSetupStatus, refreshStatus]);
+    }, [acceptSetup, invalidateStatus, refreshStatus]);
 
+    // Each failed read moves focus to the alert that says so.
+    const readFailed = statusRead.failed || setupRead.failed;
     useEffect(() => {
-        if (loadErrorVersion === 0) return;
+        if (!readFailed) return;
         const frame = window.requestAnimationFrame(() => loadAlertRef.current?.focus());
         return () => window.cancelAnimationFrame(frame);
-    }, [loadErrorVersion]);
+    }, [readFailed]);
 
-    const readsPending = statusPending || setupPending;
-    const readsReady = statusReadState === 'ready' && setupReadState === 'ready';
-    const hasConfirmedState = status !== null && setup !== null;
-    const hasReadError = statusReadState === 'error' || setupReadState === 'error';
+    const status = statusRead.value;
+    const changing = credentialChange.running?.args[0].kind ?? null;
+    const readSetup = setupRead.value;
+    // While automatic setup is being started, it shows as opening Google sign-in unless the server
+    // already reports the setup's own progress (also in a copy of the field shown again meanwhile).
+    const setup = changing === 'setup' && readSetup?.status !== 'awaiting-consent' && readSetup?.status !== 'provisioning'
+        ? OPENING_GOOGLE_SIGN_IN
+        : readSetup;
+    const loading = changing === 'upload';
+    const clearing = changing === 'clear';
+    const savingClient = changing === 'oauth-client';
+    // A read that was not quiet failed, until one succeeds (retries are quiet, so the alert stays meanwhile).
+    const statusReadFailed = statusRead.alert;
+    const setupReadFailed = setupRead.alert;
+    const readsPending = statusRead.pending || setupRead.pending;
+    const readsReady = status !== null && readSetup !== null && !statusReadFailed && !setupReadFailed;
+    const hasConfirmedState = status !== null && readSetup !== null;
+    const hasReadError = statusReadFailed || setupReadFailed;
     const busy = setup?.status === 'awaiting-consent' || setup?.status === 'provisioning';
-    const credentialMutationBusy = savingClient || loading || clearing;
+    const credentialMutationBusy = credentialChange.busy;
     const mutationsBlocked = !readsReady || readsPending || busy || credentialMutationBusy;
 
     useEffect(() => {
@@ -206,14 +273,9 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
             return;
         }
         restoreUploadFocusGenerationRef.current = null;
+        // A read or change that starts before this frame renders the field blocked, which cancels it.
         const frame = window.requestAnimationFrame(() => {
-            if (focusOwnershipGenerationRef.current !== restoreGeneration) return;
-            if (
-                uploadInFlight.current ||
-                credentialMutationInFlight.current ||
-                statusRequestInFlight.current ||
-                setupRequestInFlight.current
-            ) return;
+            if (focusOwnershipGenerationRef.current !== restoreGeneration || credentialChangeBusyNow()) return;
             const activeElement = document.activeElement;
             if (
                 !activeElement ||
@@ -225,7 +287,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
             }
         });
         return () => window.cancelAnimationFrame(frame);
-    }, [loading, mutationsBlocked]);
+    }, [credentialChangeBusyNow, loading, mutationsBlocked]);
 
     useEffect(() => {
         const request = oauthEditorFocusRequestRef.current;
@@ -248,101 +310,39 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     }, [editingClient]);
 
     const retryFailedReads = (): void => {
-        if (statusRequestInFlight.current || setupRequestInFlight.current) return;
-        const retryStatus = statusReadState === 'error';
-        const retrySetup = setupReadState === 'error';
-        if (!retryStatus && !retrySetup) return;
+        if (readsPending) return;
+        if (!statusReadFailed && !setupReadFailed) return;
         focusOwnershipGenerationRef.current += 1;
         restoreUploadFocusGenerationRef.current = null;
         configurationRegionRef.current?.focus({ preventScroll: true });
-        if (retryStatus) void refreshStatus();
-        if (retrySetup) void refreshSetupStatus();
+        if (statusReadFailed) statusRead.refresh({ quiet: true });
+        if (setupReadFailed) setupRead.refresh({ quiet: true });
     };
 
-    const reportUploadError = (description: string, showToast = true): void => {
-        if (!mountedRef.current) return;
-        restoreUploadFocusGenerationRef.current = activeUploadFocusGenerationRef.current;
-        setUploadError(description);
-        if (showToast) showErrorToast({ id: 'fcm', description });
-    };
-
-    const ingest = async (file: File | undefined | null): Promise<void> => {
-        if (
-            !mountedRef.current ||
-            !file ||
-            uploadInFlight.current ||
-            credentialMutationInFlight.current ||
-            mutationsBlocked
-        )
-            return;
-        uploadInFlight.current = true;
-        credentialMutationInFlight.current = true;
-        const uploadFocusGeneration = ++focusOwnershipGenerationRef.current;
-        activeUploadFocusGenerationRef.current = uploadFocusGeneration;
+    // A change takes the focus to the region; a later one, or a retry, takes it from an earlier change.
+    const claimFocusForChange = (): number => {
+        const generation = ++focusOwnershipGenerationRef.current;
         restoreUploadFocusGenerationRef.current = null;
         configurationRegionRef.current?.focus({ preventScroll: true });
+        return generation;
+    };
+
+    // start() refuses while a change runs, also one started earlier in this same event.
+    const ingest = (file: File | undefined | null): void => {
+        if (!file || mutationsBlocked || !credentialChange.start({ kind: 'upload', file })) return;
+        activeUploadFocusGenerationRef.current = claimFocusForChange();
         setUploadError('');
-        setLoading(true);
-
-        try {
-            if (file.size > FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES) {
-                reportUploadError('That file is not a valid Firebase service account (need project_id, client_email, private_key).');
-                return;
-            }
-
-            let text: string;
-            try {
-                text = await readFile(file);
-            } catch {
-                reportUploadError('That file could not be read. Choose a readable JSON file and try again.');
-                return;
-            }
-            if (!mountedRef.current) return;
-
-            const serviceAccount = parseFcmServiceAccountFile(text);
-            if (!serviceAccount) {
-                reportUploadError('That file is not a valid Firebase service account (need project_id, client_email, private_key).');
-                return;
-            }
-
-            try {
-                const ok = await saveFcmServiceAccount(serviceAccount);
-                if (!mountedRef.current) return;
-                if (ok) {
-                    setUploadError('');
-                    void refreshStatus(true);
-                } else {
-                    // The save action already presents the server's safe error toast.
-                    reportUploadError('The service account could not be saved. Review the error and try again.', false);
-                }
-            } catch {
-                reportUploadError('The service account could not be saved. Try again.');
-            }
-        } finally {
-            uploadInFlight.current = false;
-            credentialMutationInFlight.current = false;
-            if (activeUploadFocusGenerationRef.current === uploadFocusGeneration) {
-                activeUploadFocusGenerationRef.current = null;
-            }
-            if (mountedRef.current) setLoading(false);
-        }
     };
 
     const onDrop = (e: React.DragEvent): void => {
         e.preventDefault();
         dragCounter.current = 0;
         setDragging(false);
-        void ingest(e.dataTransfer.files?.[0]);
+        ingest(e.dataTransfer.files?.[0]);
     };
 
     const openClientEditor = (): void => {
-        if (
-            editingClient ||
-            credentialMutationInFlight.current ||
-            statusRequestInFlight.current ||
-            setupRequestInFlight.current ||
-            mutationsBlocked
-        ) return;
+        if (editingClient || credentialChange.busyNow() || mutationsBlocked) return;
         const generation = ++focusOwnershipGenerationRef.current;
         restoreUploadFocusGenerationRef.current = null;
         oauthEditorFocusRequestRef.current = { generation, target: 'client-id' };
@@ -352,115 +352,30 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     };
 
     const closeClientEditor = (): void => {
-        if (
-            !editingClient ||
-            credentialMutationInFlight.current ||
-            statusRequestInFlight.current ||
-            setupRequestInFlight.current ||
-            mutationsBlocked
-        ) return;
+        if (!editingClient || credentialChange.busyNow() || mutationsBlocked) return;
         const generation = ++focusOwnershipGenerationRef.current;
         restoreUploadFocusGenerationRef.current = null;
         oauthEditorFocusRequestRef.current = { generation, target: 'change-client' };
         setEditingClient(false);
     };
 
-    const saveClient = async (): Promise<void> => {
-        if (!mountedRef.current || !clientId.trim() || credentialMutationInFlight.current || mutationsBlocked) return;
-        credentialMutationInFlight.current = true;
-        focusOwnershipGenerationRef.current += 1;
-        restoreUploadFocusGenerationRef.current = null;
-        configurationRegionRef.current?.focus({ preventScroll: true });
-        setSavingClient(true);
-        try {
-            await setFcmOAuthClient(clientId.trim(), clientSecret.trim() || undefined);
-            if (!mountedRef.current) return;
-            setEditingClient(false);
-            void refreshStatus(true);
-        } catch {
-            if (mountedRef.current) {
-                showErrorToast({ id: 'fcm', description: 'The OAuth client could not be saved. Try again.' });
-            }
-        } finally {
-            credentialMutationInFlight.current = false;
-            if (mountedRef.current) setSavingClient(false);
-        }
+    const saveClient = (): void => {
+        if (!clientId.trim() || mutationsBlocked) return;
+        const change = { kind: 'oauth-client', clientId: clientId.trim(), clientSecret: clientSecret.trim() || undefined } as const;
+        if (!credentialChange.start(change)) return;
+        claimFocusForChange();
     };
 
-    const startAuto = async (): Promise<void> => {
-        if (credentialMutationInFlight.current || mutationsBlocked) return;
-        credentialMutationInFlight.current = true;
-        focusOwnershipGenerationRef.current += 1;
-        restoreUploadFocusGenerationRef.current = null;
-        configurationRegionRef.current?.focus({ preventScroll: true });
-        try {
-            applySetupState({ status: 'awaiting-consent', step: 'Opening Google sign-in in your browser…' });
-            let res: Awaited<ReturnType<typeof startFirebaseSetup>>;
-            try {
-                res = await startFirebaseSetup();
-            } catch {
-                showErrorToast({ id: 'fcm', description: AUTOMATIC_SETUP_START_FAILED_MESSAGE });
-                applySetupState({ status: 'idle' });
-                return;
-            }
-            if (!res.success || !res.url) {
-                // A failure-shaped success envelope can still carry exception prose from the
-                // compatibility dispatcher. Keep that untrusted detail out of the renderer.
-                showErrorToast({ id: 'fcm', description: AUTOMATIC_SETUP_START_FAILED_MESSAGE });
-                applySetupState({ status: 'idle' });
-                return;
-            }
-
-            // Firebase setup is already running once startFirebaseSetup returns its consent URL.
-            // Electron main only acknowledges that the operating system accepted the URL handoff;
-            // it does not confirm browser navigation or Google/FCM completion. Accept only its exact
-            // reviewed result. A rejected/malformed bridge response may use window.open solely as a
-            // post-start presentation fallback; it must never stand in for starting setup.
-            let shellOpenAccepted = false;
-            try {
-                const openResult = await openExternalUrl(res.url);
-                shellOpenAccepted = openResult.success;
-            } catch {
-                // Fall through to the post-start browser fallback below.
-            }
-            if (shellOpenAccepted) return;
-
-            let fallbackOpened = false;
-            try {
-                fallbackOpened = window.open(res.url, '_blank') !== null;
-            } catch {
-                // Some browser policies throw instead of returning null when a popup is blocked.
-            }
-            if (!fallbackOpened) {
-                showErrorToast({ id: 'fcm', description: AUTOMATIC_SETUP_START_FAILED_MESSAGE });
-                applySetupState({ status: 'idle' });
-            }
-        } finally {
-            credentialMutationInFlight.current = false;
-        }
+    const startAuto = (): void => {
+        if (mutationsBlocked || !credentialChange.start({ kind: 'setup' })) return;
+        claimFocusForChange();
+        // Newer than any setup-status read already in flight; the server's own progress replaces it.
+        setupRead.accept(OPENING_GOOGLE_SIGN_IN);
     };
 
-    const onClear = async (): Promise<void> => {
-        if (!mountedRef.current || clearInFlight.current || credentialMutationInFlight.current || mutationsBlocked)
-            return;
-        clearInFlight.current = true;
-        credentialMutationInFlight.current = true;
-        focusOwnershipGenerationRef.current += 1;
-        restoreUploadFocusGenerationRef.current = null;
-        configurationRegionRef.current?.focus({ preventScroll: true });
-        setClearing(true);
-        try {
-            const ok = await clearFcmConfiguration();
-            if (mountedRef.current && ok) void refreshStatus(true);
-        } catch {
-            if (mountedRef.current) {
-                showErrorToast({ id: 'fcm', description: 'Failed to clear Firebase configuration. Try again.' });
-            }
-        } finally {
-            clearInFlight.current = false;
-            credentialMutationInFlight.current = false;
-            if (mountedRef.current) setClearing(false);
-        }
+    const onClear = (): void => {
+        if (mutationsBlocked || !credentialChange.start({ kind: 'clear' })) return;
+        claimFocusForChange();
     };
 
     const configured = status?.configured ?? false;
@@ -495,8 +410,8 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                     title='Firebase status unavailable'
                 >
                     <Stack gap='xs'>
-                        {statusReadState === 'error' ? <Text>{FCM_STATUS_LOAD_FAILED_MESSAGE}</Text> : null}
-                        {setupReadState === 'error' ? <Text>{FIREBASE_SETUP_STATUS_LOAD_FAILED_MESSAGE}</Text> : null}
+                        {statusReadFailed ? <Text>{FCM_STATUS_LOAD_FAILED_MESSAGE}</Text> : null}
+                        {setupReadFailed ? <Text>{FIREBASE_SETUP_STATUS_LOAD_FAILED_MESSAGE}</Text> : null}
                         <Box>
                             <Button
                                 type='button'
@@ -670,7 +585,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                             }}
                             onFocus={() => setFileInputFocused(true)}
                             onBlur={() => setFileInputFocused(false)}
-                            onChange={e => { void ingest(e.target.files?.[0]); e.target.value = ''; }}
+                            onChange={e => { ingest(e.target.files?.[0]); e.target.value = ''; }}
                         />
                     </Box>
                     {uploadError ? (

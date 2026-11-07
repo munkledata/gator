@@ -1,4 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
+import { StrictMode } from "react";
 import { act, fireEvent, renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
 
 function deferred<T>() {
@@ -349,18 +350,36 @@ describe("FcmServiceAccountField", () => {
         expect(openSpy).not.toHaveBeenCalled();
     });
 
-    test("after setup starts, a rejected shell-open call uses window.open only as a presentation fallback", async () => {
+    test("after setup starts, a rejected shell-open call opens no fallback and can be retried", async () => {
+        const rawFailure = "FCM_BROWSER_OPEN_CANARY /Users/private/oauth.json";
         getFcmStatus.mockResolvedValue({ configured: false, oauthClientConfigured: true });
-        openExternalUrl.mockRejectedValueOnce(new Error("no bridge"));
-        const openSpy = vi.spyOn(window, "open").mockReturnValue({} as Window);
+        openExternalUrl.mockRejectedValueOnce(new Error(rawFailure));
+        const openSpy = vi.spyOn(window, "open");
         renderWithProviders(<FcmServiceAccountField />);
 
         const startBtn = await screen.findByRole("button", { name: /Set up automatically with Google/i });
         await userEvent.click(startBtn);
 
-        await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x"));
-        await waitFor(() => expect(openSpy).toHaveBeenCalledWith("https://accounts.google.com/x", "_blank"));
-        expect(showErrorToast).not.toHaveBeenCalled();
+        await waitFor(() => expect(showErrorToast).toHaveBeenCalledWith({
+            id: "fcm",
+            description: "Automatic Firebase setup could not be started. Try again."
+        }));
+        expect(showErrorToast).toHaveBeenCalledTimes(1);
+        expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x");
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(document.body).not.toHaveTextContent(rawFailure);
+        expect(screen.getByRole("region", { name: "Set up automatically" })).toHaveAttribute(
+            "aria-busy",
+            "false"
+        );
+        expect(startBtn).toBeEnabled();
+
+        await userEvent.click(startBtn);
+
+        await waitFor(() => expect(startFirebaseSetup).toHaveBeenCalledTimes(2));
+        expect(openExternalUrl).toHaveBeenCalledTimes(2);
+        expect(showErrorToast).toHaveBeenCalledTimes(1);
+        expect(openSpy).not.toHaveBeenCalled();
         expect(screen.getByRole("region", { name: "Set up automatically" })).toHaveAttribute(
             "aria-busy",
             "true"
@@ -372,65 +391,27 @@ describe("FcmServiceAccountField", () => {
             caseName: "a resolved failure",
             result: { success: false, message: "FCM_SHELL_RESULT_CANARY rejected /Users/private/oauth.json" }
         }
-    ])("$caseName is not shell-open success and uses the post-start fallback", async ({ result }) => {
+    ])("$caseName from the shell opens no fallback and says setup could not be started", async ({ result }) => {
         getFcmStatus.mockResolvedValue({ configured: false, oauthClientConfigured: true });
         openExternalUrl.mockResolvedValueOnce(result);
-        const openSpy = vi.spyOn(window, "open").mockReturnValue({} as Window);
+        const openSpy = vi.spyOn(window, "open");
         renderWithProviders(<FcmServiceAccountField />);
 
         await userEvent.click(await screen.findByRole("button", { name: /Set up automatically with Google/i }));
 
-        await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x"));
-        expect(openSpy).toHaveBeenCalledWith("https://accounts.google.com/x", "_blank");
-        expect(showErrorToast).not.toHaveBeenCalled();
+        await waitFor(() => expect(showErrorToast).toHaveBeenCalledWith({
+            id: "fcm",
+            description: "Automatic Firebase setup could not be started. Try again."
+        }));
+        expect(showErrorToast).toHaveBeenCalledTimes(1);
+        expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x");
+        expect(openSpy).not.toHaveBeenCalled();
         expect(document.body).not.toHaveTextContent("FCM_SHELL_RESULT_CANARY");
         expect(screen.getByRole("region", { name: "Set up automatically" })).toHaveAttribute(
             "aria-busy",
-            "true"
+            "false"
         );
     });
-
-    test.each(["returns null", "throws"])(
-        "a window.open fallback that %s uses fixed guidance and restores a retryable idle state",
-        async fallbackFailure => {
-            const rawFailure = `FCM_BROWSER_OPEN_CANARY ${fallbackFailure} /Users/private/oauth.json`;
-            getFcmStatus.mockResolvedValue({ configured: false, oauthClientConfigured: true });
-            openExternalUrl.mockRejectedValueOnce(new Error(rawFailure));
-            const openSpy = vi.spyOn(window, "open");
-            if (fallbackFailure === "returns null") {
-                openSpy.mockReturnValue(null);
-            } else {
-                openSpy.mockImplementation(() => { throw new Error(rawFailure); });
-            }
-            renderWithProviders(<FcmServiceAccountField />);
-
-            const startBtn = await screen.findByRole("button", { name: /Set up automatically with Google/i });
-            await userEvent.click(startBtn);
-
-            await waitFor(() => expect(showErrorToast).toHaveBeenCalledWith({
-                id: "fcm",
-                description: "Automatic Firebase setup could not be started. Try again."
-            }));
-            expect(showErrorToast).toHaveBeenCalledTimes(1);
-            expect(openSpy).toHaveBeenCalledWith("https://accounts.google.com/x", "_blank");
-            expect(document.body).not.toHaveTextContent(rawFailure);
-            expect(screen.getByRole("region", { name: "Set up automatically" })).toHaveAttribute(
-                "aria-busy",
-                "false"
-            );
-            expect(startBtn).toBeEnabled();
-
-            await userEvent.click(startBtn);
-
-            await waitFor(() => expect(startFirebaseSetup).toHaveBeenCalledTimes(2));
-            expect(openExternalUrl).toHaveBeenCalledTimes(2);
-            expect(showErrorToast).toHaveBeenCalledTimes(1);
-            expect(screen.getByRole("region", { name: "Set up automatically" })).toHaveAttribute(
-                "aria-busy",
-                "true"
-            );
-        }
-    );
 
     test("automatic setup synchronously single-flights Start and blocks same-turn Clear and upload", async () => {
         const startResult = deferred<{ success: true; url: string }>();
@@ -595,6 +576,94 @@ describe("FcmServiceAccountField", () => {
         });
 
         expect(getFcmStatus).toHaveBeenCalledTimes(statusReadsBeforeUnmount);
+        expect(showErrorToast).not.toHaveBeenCalled();
+
+        // Shown again, the field reads the status once: the clear's re-read and the mount read are one.
+        renderWithProviders(<FcmServiceAccountField />);
+        expect(await screen.findByText("configured-project")).toBeInTheDocument();
+        expect(getFcmStatus).toHaveBeenCalledTimes(statusReadsBeforeUnmount + 1);
+        expect(screen.getByRole("button", { name: "Clear" })).toBeEnabled();
+        expect(showErrorToast).not.toHaveBeenCalled();
+    });
+
+    test("an upload still running stays busy after leaving the page and coming back", async () => {
+        const uploadResult = deferred<boolean>();
+        getFcmStatus.mockResolvedValue({
+            configured: true,
+            oauthClientConfigured: true,
+            projectId: "existing-project",
+            clientEmail: "svc@existing-project.iam"
+        });
+        saveFcmServiceAccount.mockReturnValueOnce(uploadResult.promise);
+        const first = renderWithProviders(<FcmServiceAccountField />);
+        await userEvent.upload(
+            await screen.findByLabelText("Firebase service account JSON"),
+            new File(["{}"], "sa.json", { type: "application/json" })
+        );
+        await waitFor(() => expect(saveFcmServiceAccount).toHaveBeenCalledTimes(1));
+        first.unmount();
+
+        renderWithProviders(
+            <StrictMode>
+                <FcmServiceAccountField />
+            </StrictMode>
+        );
+        expect(await screen.findByText("Saving…")).toBeInTheDocument();
+        const fileInput = screen.getByLabelText("Firebase service account JSON");
+        const clearButton = screen.getByRole("button", { name: "Clear" });
+        expect(fileInput).toBeDisabled();
+        expect(clearButton).toBeDisabled();
+        expect(screen.getByRole("button", { name: /Set up automatically with Google/i })).toBeDisabled();
+        expect(screen.getByRole("region", { name: "Manual Firebase service account upload" })).toHaveAttribute(
+            "aria-busy",
+            "true"
+        );
+        const statusReads = getFcmStatus.mock.calls.length;
+
+        uploadResult.resolve(true);
+
+        await waitFor(() => expect(fileInput).toBeEnabled());
+        expect(screen.queryByText("Saving…")).not.toBeInTheDocument();
+        expect(clearButton).toBeEnabled();
+        expect(getFcmStatus).toHaveBeenCalledTimes(statusReads + 1);
+        expect(saveFcmServiceAccount).toHaveBeenCalledTimes(1);
+        expect(readFile).toHaveBeenCalledTimes(1);
+    });
+
+    test("automatic setup still being started stays busy after leaving the page and coming back", async () => {
+        const startResult = deferred<{ success: true; url: string }>();
+        getFcmStatus.mockResolvedValue({ configured: false, oauthClientConfigured: true });
+        startFirebaseSetup.mockReturnValueOnce(startResult.promise);
+        const first = renderWithProviders(<FcmServiceAccountField />);
+        await userEvent.click(await screen.findByRole("button", { name: /Set up automatically with Google/i }));
+        expect(startFirebaseSetup).toHaveBeenCalledTimes(1);
+        first.unmount();
+
+        renderWithProviders(
+            <StrictMode>
+                <FcmServiceAccountField />
+            </StrictMode>
+        );
+        // The server still reports idle; the field shows the setup it is starting.
+        const setupButton = await screen.findByRole("button", { name: /Setting up/ });
+        expect(setupButton).toBeDisabled();
+        expect(screen.getByRole("status")).toHaveTextContent("Opening Google sign-in in your browser…");
+        expect(screen.getByRole("button", { name: "Change OAuth client" })).toBeDisabled();
+        fireEvent.click(setupButton);
+        expect(startFirebaseSetup).toHaveBeenCalledTimes(1);
+
+        // The server reports the setup it started, then its consent page goes to the browser.
+        const handlers = onEvent.mock.calls.filter(([event]) => event === "firebase-setup-status");
+        const [, handler] = handlers[handlers.length - 1];
+        act(() => {
+            handler({ status: "awaiting-consent" });
+        });
+        startResult.resolve({ success: true, url: "https://accounts.google.com/x" });
+
+        await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x"));
+        await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Working…"));
+        expect(screen.getByRole("button", { name: /Setting up/ })).toBeDisabled();
+        expect(startFirebaseSetup).toHaveBeenCalledTimes(1);
         expect(showErrorToast).not.toHaveBeenCalled();
     });
 
