@@ -1,6 +1,6 @@
 {
   "name": "@bluebubbles/admin-contract",
-  "version": "2.0.52",
+  "version": "2.0.53",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
