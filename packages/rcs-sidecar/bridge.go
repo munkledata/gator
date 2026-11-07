@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -45,6 +46,26 @@ const (
 const eventBufferPerSub = 4096
 
 const authTokenPersistenceError = "auth token refreshed, but the session could not be saved securely"
+
+// maxLastErrorBytes caps lastError. bbd refuses a /pair/status answer whose lastError is longer than
+// 1,024 characters and then shows the bridge as unreachable, and some lastError values carry a
+// Google error whole, so every value is cut to this many bytes (never more characters than bytes).
+const maxLastErrorBytes = 1024
+
+// truncateLastError cuts message to at most maxLastErrorBytes without splitting a UTF-8 character.
+func truncateLastError(message string) string {
+	if len(message) <= maxLastErrorBytes {
+		return message
+	}
+	cut := maxLastErrorBytes
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut]
+}
+
+// errLibgmEventPanicked stands in for a recovered panic value that is not an error.
+var errLibgmEventPanicked = errors.New("libgm event handler panicked")
 
 // reviewedOperation and reviewedEventKind are allowlists for values written to
 // the log sink. The original strings still drive behavior and API errors; only
@@ -355,7 +376,7 @@ type Bridge struct {
 	sess      *libgm.AuthData
 	state     PairState
 	emoji     string
-	lastError string
+	lastError string // what GET /pair/status reports; set it only through setLastErrorLocked
 
 	phoneID           string
 	providerEpoch     string
@@ -612,13 +633,32 @@ const maxMediaDownloadBytes int64 = 128 << 20
 // b.log, but dependency internals must never reach the production sink.
 func (b *Bridge) newClient(sess *libgm.AuthData, generation uint64) *libgm.Client {
 	cli := libgm.NewClient(sess, nil, zerolog.Nop(), libgmHTTPSettings())
-	cli.SetEventHandler(func(evt any) {
-		b.handleEvent(generation, evt)
-	})
+	cli.SetEventHandler(b.eventHandler(generation))
 	if b.pingInterval > 0 {
 		cli.SetPingInterval(b.pingInterval)
 	}
 	return cli
+}
+
+// eventHandler is the libgm callback for a client of the given generation. libgm calls it on its
+// own goroutines, where a panic would end the whole sidecar, so a panic is recovered and logged with
+// a closed error class only: the panic value can hold message text, phone numbers or cookies. bbd
+// copies this sentence into its log.
+func (b *Bridge) eventHandler(generation uint64) func(any) {
+	return func(evt any) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err, ok := recovered.(error)
+				if !ok {
+					err = errLibgmEventPanicked
+				}
+				withSafeError(b.log.Error(), err).
+					Str("operation", "libgm_event").
+					Msg("Recovered panic in handler")
+			}
+		}()
+		b.handleEvent(generation, evt)
+	}
 }
 
 // rpcDeadline is the hard timeout for one libgm RPC — rpcTimeout, unless a test
@@ -699,7 +739,7 @@ func (b *Bridge) Start() error {
 		// that may be recoverable (e.g. a transient permissions problem).
 		b.mu.Lock()
 		b.state = StateFailed
-		b.lastError = "failed to load session: " + err.Error() + " — re-pair on the server dashboard"
+		b.setLastErrorLocked("failed to load session: " + err.Error() + " — re-pair on the server dashboard")
 		b.mu.Unlock()
 		withSafeError(b.log.Error(), err).
 			Str("operation", "session_load").
@@ -721,7 +761,7 @@ func (b *Bridge) Start() error {
 	b.cli = cli
 	b.state = StatePaired
 	b.emoji = ""
-	b.lastError = ""
+	b.setLastErrorLocked("")
 	b.phoneID = phoneIDFromSession(sess)
 	b.providerEpoch = providerEpochFromSession(sess)
 	b.self.reset(b.providerEpoch)
@@ -741,8 +781,8 @@ func (b *Bridge) Start() error {
 		// repair this in place without a phone-side re-pair.
 		b.mu.Lock()
 		b.state = StateFailed
-		b.lastError = "failed to connect with saved session: " + err.Error() +
-			" — refresh the Google cookies (automatic) or re-pair on the server dashboard"
+		b.setLastErrorLocked("failed to connect with saved session: " + err.Error() +
+			" — refresh the Google cookies (automatic) or re-pair on the server dashboard")
 		b.mu.Unlock()
 		withSafeError(b.log.Error(), err).
 			Str("operation", "session_connect").
@@ -940,7 +980,7 @@ func (b *Bridge) StartPairingContext(ctx context.Context, cookies map[string]str
 	b.cli = cli
 	b.state = StatePairing
 	b.emoji = ""
-	b.lastError = ""
+	b.setLastErrorLocked("")
 	b.phoneID = ""
 	b.providerEpoch = ""
 	b.self.reset("")
@@ -1062,7 +1102,7 @@ func (b *Bridge) runPairing(
 	if err != nil {
 		explained := explainPairErr(err)
 		b.state = StateFailed
-		b.lastError = explained.Error()
+		b.setLastErrorLocked(explained.Error())
 		b.mu.Unlock()
 		withSafeError(b.log.Error(), err).Str("operation", "pair").Msg("Gaia pairing failed")
 		return
@@ -1076,7 +1116,7 @@ func (b *Bridge) runPairing(
 		b.mu.Lock()
 		b.state = StateFailed
 		b.emoji = ""
-		b.lastError = "pairing succeeded, but the session could not be saved securely — check session storage permissions"
+		b.setLastErrorLocked("pairing succeeded, but the session could not be saved securely — check session storage permissions")
 		b.mu.Unlock()
 		withSafeError(b.log.Error(), err).
 			Str("operation", "session_save_after_pair").
@@ -1087,7 +1127,7 @@ func (b *Bridge) runPairing(
 	b.mu.Lock()
 	b.state = StatePaired
 	b.emoji = ""
-	b.lastError = ""
+	b.setLastErrorLocked("")
 	b.phoneID = phoneIDFromSession(sess)
 	b.providerEpoch = providerEpochFromSession(sess)
 	b.self.adopt(b.providerEpoch)
@@ -1143,7 +1183,7 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.phoneID = ""
 	b.providerEpoch = ""
 	b.self.reset("")
-	b.lastError = ""
+	b.setLastErrorLocked("")
 	b.browserActive = false
 	b.phoneResponding = false
 	b.lastPhoneResponse = time.Time{}
@@ -1240,7 +1280,7 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 		b.lastCookies = cloneCookies(merged)
 		if err := b.saveSession(); err != nil {
 			b.mu.Lock()
-			b.lastError = "refreshed cookies are active, but the session could not be saved securely"
+			b.setLastErrorLocked("refreshed cookies are active, but the session could not be saved securely")
 			b.mu.Unlock()
 			return false, fmt.Errorf("persist refreshed cookies: %w", err)
 		}
@@ -1254,7 +1294,7 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	sess.SetCookies(mergeCookies(b.lastCookies, cookies))
 	if err := cli.Reconnect(context.Background()); err != nil {
 		b.mu.Lock()
-		b.lastError = "cookie reauth reconnect failed: " + err.Error()
+		b.setLastErrorLocked("cookie reauth reconnect failed: " + err.Error())
 		b.mu.Unlock()
 		return false, fmt.Errorf("reconnect after cookie refresh failed: %w", err)
 	}
@@ -1267,7 +1307,7 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	// Persist the updated AuthData (now carrying the fresh cookies) atomically.
 	if err := b.saveSession(); err != nil {
 		b.mu.Lock()
-		b.lastError = "cookie reauth connected, but the session could not be saved securely"
+		b.setLastErrorLocked("cookie reauth connected, but the session could not be saved securely")
 		b.mu.Unlock()
 		return false, fmt.Errorf("persist reauthenticated session: %w", err)
 	}
@@ -1278,7 +1318,7 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	if b.state == StateFailed {
 		b.state = StatePaired
 	}
-	b.lastError = ""
+	b.setLastErrorLocked("")
 	b.mu.Unlock()
 
 	connected := b.awaitConnected(reauthSettleTimeout)
@@ -1540,7 +1580,7 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 			b.markCookiesExpired("automatic token refresh was rejected — the Google cookies have expired")
 		} else {
 			b.mu.Lock()
-			b.lastError = "token refresh reconnect failed: " + err.Error()
+			b.setLastErrorLocked("token refresh reconnect failed: " + err.Error())
 			b.mu.Unlock()
 		}
 		return false, fmt.Errorf("reconnect for token refresh failed: %w", err)
@@ -1548,7 +1588,7 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 	b.lastReauth = time.Now()
 	if err := b.saveSession(); err != nil {
 		b.mu.Lock()
-		b.lastError = "RCS auth refreshed, but the session could not be saved securely"
+		b.setLastErrorLocked("RCS auth refreshed, but the session could not be saved securely")
 		b.mu.Unlock()
 		return false, fmt.Errorf("persist refreshed RCS auth: %w", err)
 	}
@@ -1559,7 +1599,7 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 	if b.state == StateFailed {
 		b.state = StatePaired
 	}
-	b.lastError = ""
+	b.setLastErrorLocked("")
 	b.mu.Unlock()
 
 	connected := b.awaitConnected(reauthSettleTimeout)
@@ -1575,7 +1615,7 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 func (b *Bridge) markCookiesExpired(reason string) {
 	b.mu.Lock()
 	b.state = StateFailed
-	b.lastError = reason + " — re-authenticate on the server dashboard"
+	b.setLastErrorLocked(reason + " — re-authenticate on the server dashboard")
 	providerEpoch := b.providerEpoch
 	b.mu.Unlock()
 	b.log.Error().Msg("RCS cookies expired — dashboard re-auth required")
@@ -1682,6 +1722,12 @@ func (b *Bridge) PairStatus() PairStatus {
 		Emoji:     b.emoji,
 		LastError: b.lastError,
 	}
+}
+
+// setLastErrorLocked records the error GET /pair/status reports, cut to maxLastErrorBytes. The
+// caller holds b.mu.
+func (b *Bridge) setLastErrorLocked(message string) {
+	b.lastError = truncateLastError(message)
 }
 
 func (b *Bridge) isPairedLocked() bool {
@@ -2460,7 +2506,7 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 			if err != nil {
 				b.mu.Lock()
 				if b.sessionGeneration == generation {
-					b.lastError = authTokenPersistenceError
+					b.setLastErrorLocked(authTokenPersistenceError)
 				}
 				b.mu.Unlock()
 				withSafeError(b.log.Error(), err).
@@ -2471,7 +2517,7 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 			if saved {
 				b.mu.Lock()
 				if b.sessionGeneration == generation && b.lastError == authTokenPersistenceError {
-					b.lastError = ""
+					b.setLastErrorLocked("")
 				}
 				b.mu.Unlock()
 				b.log.Debug().Msg("Auth token refreshed — session saved")
@@ -2479,7 +2525,7 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 		}()
 	case *events.GaiaLoggedOut:
 		b.state = StateFailed
-		b.lastError = "gaia logged out — cookies/session expired, re-pair or refresh cookies"
+		b.setLastErrorLocked("gaia logged out — cookies/session expired, re-pair or refresh cookies")
 		b.broadcast("alert", map[string]any{
 			"alertType":     "GAIA_LOGGED_OUT",
 			"providerEpoch": b.providerEpoch,

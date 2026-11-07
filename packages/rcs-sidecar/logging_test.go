@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -339,6 +340,39 @@ func TestEventLoggingOmitsErrorsRuntimeTypesAndUnreviewedKinds(t *testing.T) {
 			t.Fatalf("log did not retain reviewed event label: %s", sink.String())
 		}
 	})
+}
+
+// TestLibgmEventPanicIsRecoveredAndLogsOnlyItsClass: libgm calls the event handler on its own
+// goroutine, where a panic would end the sidecar. The handler recovers, logs only a closed error
+// class (the panic value can hold message text), lets go of the bridge lock and handles the next
+// event normally.
+func TestLibgmEventPanicIsRecoveredAndLogsOnlyItsClass(t *testing.T) {
+	log, sink := captureLogger()
+	b := NewBridge(log, "")
+	handler := b.eventHandler(0)
+
+	// Reading the fields of a nil message panics inside handleEvent while it holds b.mu.
+	handler((*libgm.WrappedMessage)(nil))
+
+	next := make(chan struct{})
+	go func() {
+		defer close(next)
+		handler(&events.PhoneNotResponding{})
+	}()
+	select {
+	case <-next:
+	case <-time.After(time.Second):
+		t.Fatal("the bridge lock was still held after the recovered panic")
+	}
+	if b.Status().PhoneResponding {
+		t.Fatal("the event after the panic was not handled")
+	}
+	entry := decodeFirstLogEntry(t, sink)
+	if entry["level"] != "error" || entry[zerolog.MessageFieldName] != "Recovered panic in handler" ||
+		entry["operation"] != "libgm_event" || entry["error_class"] != "other" {
+		t.Fatalf("log entry = %v, want the recovered-panic error with operation libgm_event and class other", entry)
+	}
+	assertSinkOmits(t, sink, "nil pointer", "invalid memory address", "runtime error")
 }
 
 func TestSlowSubscriberLogOmitsSubscriberID(t *testing.T) {

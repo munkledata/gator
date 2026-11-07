@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -1551,6 +1552,55 @@ func TestPagingRPCsAreTimeoutBounded(t *testing.T) {
 // unrecognised value: silently serving the inbox for a typo'd folder would look exactly
 // like "that folder is empty" — the same class of silent false-negative this phase exists
 // to eliminate.
+// TestLastErrorIsCutTo1024Bytes: bbd refuses a /pair/status answer whose lastError is longer than
+// 1,024 characters and then shows the bridge as unreachable, so a long Google error must arrive
+// cut, and cut on a character boundary.
+func TestLastErrorIsCutTo1024Bytes(t *testing.T) {
+	exact := strings.Repeat("a", maxLastErrorBytes)
+	if got := truncateLastError(exact); got != exact {
+		t.Fatalf("a %d-byte error was cut to %d bytes", len(exact), len(got))
+	}
+	if got := truncateLastError(exact + "b"); got != exact {
+		t.Fatalf("a %d-byte error became %d bytes, want %d", len(exact)+1, len(got), maxLastErrorBytes)
+	}
+	// "€" is three bytes and 1,024 is not a multiple of three, so the cut steps back to 1,023.
+	if got := truncateLastError(strings.Repeat("€", maxLastErrorBytes)); len(got) != 1023 || !utf8.ValidString(got) {
+		t.Fatalf("multi-byte cut = %d bytes (valid UTF-8: %v), want 1023 valid bytes", len(got), utf8.ValidString(got))
+	}
+
+	longGoogleError := errors.New(strings.Repeat("google said no. ", 400)) // 6,400 bytes
+	for _, setter := range []struct {
+		name string
+		set  func(t *testing.T, b *Bridge)
+	}{
+		{"session load failure", func(t *testing.T, b *Bridge) {
+			b.loadSessionFn = func() (*libgm.AuthData, error) { return nil, longGoogleError }
+			if err := b.Start(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"pairing failure", func(t *testing.T, b *Bridge) {
+			finished := make(chan struct{})
+			b.pairFn = func(context.Context, *libgm.Client, func(string)) error { return longGoogleError }
+			b.pairingFinishedFn = func() { close(finished) }
+			if err := b.StartPairing(map[string]string{"SID": "not-logged"}); err != nil {
+				t.Fatal(err)
+			}
+			<-finished
+		}},
+		{"expired cookies", func(t *testing.T, b *Bridge) { b.markCookiesExpired(longGoogleError.Error()) }},
+	} {
+		t.Run(setter.name, func(t *testing.T) {
+			b := NewBridge(zerolog.Nop(), filepath.Join(privateBridgeTestDir(t), "rcs-session.json"))
+			setter.set(t, b)
+			got := b.PairStatus().LastError
+			if got == "" || len(got) > maxLastErrorBytes || !utf8.ValidString(got) {
+				t.Fatalf("lastError is %d bytes (valid UTF-8: %v), want 1 to %d", len(got), utf8.ValidString(got), maxLastErrorBytes)
+			}
+		})
+	}
+}
+
 func TestParseFolder(t *testing.T) {
 	cases := []struct {
 		in   string
