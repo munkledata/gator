@@ -112,7 +112,10 @@ test("the pure policy exposes exactly the reviewed closed bridge inventories", (
     for (const channel of expectedShellChannels.filter(value => value.endsWith("-preferences"))) {
         assert.equal(shellContract.ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES.includes(channel), true, channel);
     }
-    assert.deepEqual([...policy.PRIVILEGED_ROUTE_PATTERNS], expectedRoutes);
+    // One shared route list (admin-contract/src/shell.ts), pinned here; the policy uses it, not a copy.
+    assert.deepEqual([...shellContract.ADMIN_BRIDGE_ROUTE_PATTERNS], expectedRoutes);
+    assert.equal(Object.isFrozen(shellContract.ADMIN_BRIDGE_ROUTE_PATTERNS), true);
+    assert.equal(policy.PRIVILEGED_ROUTE_PATTERNS, shellContract.ADMIN_BRIDGE_ROUTE_PATTERNS);
     assert.equal(new Set(policy.SHELL_CHANNELS).size, expectedShellChannels.length);
     assert.equal("PRIVILEGED_ADMIN_COMMANDS" in policy, false);
     assert.equal("isPrivilegedAdminCommand" in policy, false);
@@ -930,7 +933,12 @@ test("AST/source guards keep preload closed and server/UI inventories synchroniz
     assert.doesNotMatch(uiSource, /PRIVILEGED_ADMIN_COMMAND|adminCommand|\/api\/v1\/admin\/command/);
     assert.doesNotMatch(preloadSource, /bridge:admin-command|adminCommand|PrivilegedAdminCommand/);
     assert.doesNotMatch(mainSource, /bridge:admin-command|isPrivilegedAdminCommand|PrivilegedAdminCommand/);
-    assert.deepEqual(stringArrayInitializer(uiSource, "apiClient.ts", "PRIVILEGED_ROUTE_PATTERNS"), expectedRoutes);
+    // The dashboard routes through the same shared list and keeps no route literal of its own.
+    assert.match(
+        variableInitializerText(uiSource, "apiClient.ts", "STATIC_PRIVILEGED_ROUTES"),
+        /^new Set\(\s*ADMIN_BRIDGE_ROUTE_PATTERNS\.filter\(/
+    );
+    assert.doesNotMatch(uiSource, /["'`](?:GET|POST|PUT|DELETE) \/api\//);
 
     const preloadRoot = ts.createSourceFile(
         "preload.ts",

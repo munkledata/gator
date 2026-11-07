@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ADMIN_BRIDGE_ROUTE_PATTERNS } from "@bluebubbles/admin-contract";
 import {
     ApiError,
-    PRIVILEGED_ROUTE_PATTERNS,
-    PRIVILEGED_ROUTE_SUFFIXES,
     SHELL_CHANNEL_VALUES,
     apiClient,
     isAdminRouteBridgeAvailable,
@@ -106,32 +105,20 @@ afterEach(() => {
 });
 
 describe("closed privilege inventories", () => {
-    it("contains the reviewed 14 shell and 39 privileged route entries", () => {
+    it("contains the reviewed 14 shell channels and the shared 39-entry privileged route list", () => {
         expect(SHELL_CHANNEL_VALUES).toHaveLength(14);
         expect(new Set(SHELL_CHANNEL_VALUES).size).toBe(14);
-        expect(PRIVILEGED_ROUTE_PATTERNS).toHaveLength(39);
-        expect(new Set(PRIVILEGED_ROUTE_PATTERNS).size).toBe(39);
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/tls/letsencrypt/issue");
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/findmy/keys/import");
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/devices/remove");
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/auto-start/reconcile");
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/keep-awake/reconcile");
-        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/network/zrok/start");
-
-        const lookupPatterns = Object.entries(PRIVILEGED_ROUTE_SUFFIXES).flatMap(([method, [admin, other]]) => [
-            ...admin
-                .split(" ")
-                .filter(Boolean)
-                .map(path => `${method} /api/v1/admin/${path}`),
-            ...other
-                .split(" ")
-                .filter(Boolean)
-                .map(path => `${method} /api/v1/${path}`)
-        ]);
-        lookupPatterns.push("PUT /api/v1/webhook/:id", "DELETE /api/v1/webhook/:id");
-        expect(new Set(lookupPatterns)).toEqual(new Set(PRIVILEGED_ROUTE_PATTERNS));
-        expect(Object.isFrozen(PRIVILEGED_ROUTE_SUFFIXES)).toBe(true);
-        expect(Object.values(PRIVILEGED_ROUTE_SUFFIXES).every(Object.isFrozen)).toBe(true);
+        // The one list Electron main also enforces (admin-contract/src/shell.ts); every entry is
+        // sent through the bridge by the "routes reviewed local-admin endpoint" cases below.
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toHaveLength(39);
+        expect(new Set(ADMIN_BRIDGE_ROUTE_PATTERNS).size).toBe(39);
+        expect(Object.isFrozen(ADMIN_BRIDGE_ROUTE_PATTERNS)).toBe(true);
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/tls/letsencrypt/issue");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/findmy/keys/import");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/devices/remove");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/auto-start/reconcile");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/keep-awake/reconcile");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/network/zrok/start");
     });
 
     it("reports admin bridge availability without treating a plain browser as capable", () => {
@@ -334,7 +321,7 @@ describe("REST transport", () => {
     it.each([
         ["GET", "/api/v1/admin/"],
         ["PUT", "/api/v1/"]
-    ] as const)("does not bridge an empty compact-lookup bucket: %s %s", async (method, routePath) => {
+    ] as const)("does not bridge a bare API or admin root: %s %s", async (method, routePath) => {
         const bridge = installBridge();
         const fetchMock = vi
             .fn()
@@ -403,7 +390,7 @@ describe("REST transport", () => {
     });
 
     it.each(
-        PRIVILEGED_ROUTE_PATTERNS.filter(
+        ADMIN_BRIDGE_ROUTE_PATTERNS.filter(
             pattern =>
                 pattern !== "GET /api/v1/openapi.json" &&
                 pattern !== "POST /api/v1/admin/system/auto-start/reconcile" &&

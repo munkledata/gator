@@ -39,7 +39,7 @@ test("the CSP is tight: no inline/eval scripts, no framing, no foreign connects"
     assert.equal(directives.get("script-src"), "'self'");
     assert.doesNotMatch(csp, /unsafe-eval/);
     assert.doesNotMatch(directives.get("script-src")!, /unsafe-inline/);
-    // Styles may be inline (Emotion/Mantine inject <style>), but only from our origin.
+    // Styles may be inline (Mantine injects <style> elements at runtime), but only from our origin.
     assert.equal(directives.get("style-src"), "'self' 'unsafe-inline'");
     assert.equal(directives.get("connect-src"), "'self'");
     assert.equal(directives.get("object-src"), "'none'");

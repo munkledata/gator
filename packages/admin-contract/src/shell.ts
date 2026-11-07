@@ -27,6 +27,57 @@ export interface BridgeHttpResponse {
     body: unknown;
 }
 
+/**
+ * The daemon routes the dashboard reaches only through Electron main's privileged bridge, which
+ * asks for a native confirmation where one applies and adds the per-boot local-admin token. Electron
+ * main refuses every other route on that bridge (packages/server/src/rendererBridgePolicy.ts), and
+ * the dashboard sends exactly these through it instead of ordinary fetch
+ * (packages/ui/src/lib/apiClient.ts). `:id` is one bounded webhook ID path segment.
+ * packages/bbd/test/adminBridgeRoutes.test.ts checks the list against a real daemon: every entry
+ * is local-admin-only, and every adminOnly operation is here except one named operator call.
+ */
+export const ADMIN_BRIDGE_ROUTE_PATTERNS = Object.freeze([
+    "GET /api/v1/cache/attachments",
+    "POST /api/v1/cache/attachments/clear",
+    "POST /api/v1/contact/permission/request",
+    "POST /api/v1/devices/test-notification",
+    "POST /api/v1/admin/config",
+    "POST /api/v1/admin/devices/purge",
+    "POST /api/v1/admin/devices/remove",
+    "GET /api/v1/admin/device-credentials",
+    "GET /api/v1/admin/health",
+    "POST /api/v1/admin/device-credentials/issue",
+    "POST /api/v1/admin/device-credentials/revoke",
+    "POST /api/v1/admin/notifications/webpush/keys",
+    "PUT /api/v1/admin/notifications/webpush/subject",
+    "POST /api/v1/admin/notifications/webpush/disable",
+    "POST /api/v1/admin/notifications/fcm/service-account",
+    "DELETE /api/v1/admin/notifications/fcm/service-account",
+    "PUT /api/v1/admin/notifications/fcm/oauth-client",
+    "POST /api/v1/admin/notifications/fcm/setup",
+    "POST /api/v1/admin/network/cloudflare-ddns/sync",
+    "POST /api/v1/admin/network/lan/activate",
+    "POST /api/v1/admin/network/zrok/start",
+    "POST /api/v1/admin/tls/letsencrypt/issue",
+    "POST /api/v1/admin/system/auto-start/reconcile",
+    "POST /api/v1/admin/system/keep-awake/reconcile",
+    "POST /api/v1/admin/findmy/keys/import",
+    "DELETE /api/v1/diagnostics/logs",
+    "GET /api/v1/message-backup/status",
+    "POST /api/v1/message-backup/run",
+    "POST /api/v1/message-backup/test-connection",
+    "GET /api/v1/rcs/status",
+    "GET /api/v1/rcs/pair/status",
+    "POST /api/v1/rcs/pair/start",
+    "POST /api/v1/rcs/reauth-cookies",
+    "POST /api/v1/rcs/unpair",
+    "GET /api/v1/webhook",
+    "POST /api/v1/webhook",
+    "PUT /api/v1/webhook/:id",
+    "DELETE /api/v1/webhook/:id",
+    "GET /api/v1/openapi.json"
+] as const);
+
 /** Exact log payload shared by the daemon, Electron host, preload, and dashboard. */
 export interface RendererLogEntry {
     message: string;

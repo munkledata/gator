@@ -8,6 +8,7 @@
  */
 
 import {
+    ADMIN_BRIDGE_ROUTE_PATTERNS,
     ADMIN_SHELL_CHANNEL_VALUES,
     type AdminShellChannel
 } from "@bluebubbles/admin-contract/shell";
@@ -46,47 +47,8 @@ export function isExactEmptyBridgeRecord(value: unknown): value is Record<string
     }
 }
 
-export const PRIVILEGED_ROUTE_PATTERNS = [
-    "GET /api/v1/cache/attachments",
-    "POST /api/v1/cache/attachments/clear",
-    "POST /api/v1/contact/permission/request",
-    "POST /api/v1/devices/test-notification",
-    "POST /api/v1/admin/config",
-    "POST /api/v1/admin/devices/purge",
-    "POST /api/v1/admin/devices/remove",
-    "GET /api/v1/admin/device-credentials",
-    "GET /api/v1/admin/health",
-    "POST /api/v1/admin/device-credentials/issue",
-    "POST /api/v1/admin/device-credentials/revoke",
-    "POST /api/v1/admin/notifications/webpush/keys",
-    "PUT /api/v1/admin/notifications/webpush/subject",
-    "POST /api/v1/admin/notifications/webpush/disable",
-    "POST /api/v1/admin/notifications/fcm/service-account",
-    "DELETE /api/v1/admin/notifications/fcm/service-account",
-    "PUT /api/v1/admin/notifications/fcm/oauth-client",
-    "POST /api/v1/admin/notifications/fcm/setup",
-    "POST /api/v1/admin/network/cloudflare-ddns/sync",
-    "POST /api/v1/admin/network/lan/activate",
-    "POST /api/v1/admin/network/zrok/start",
-    "POST /api/v1/admin/tls/letsencrypt/issue",
-    "POST /api/v1/admin/system/auto-start/reconcile",
-    "POST /api/v1/admin/system/keep-awake/reconcile",
-    "POST /api/v1/admin/findmy/keys/import",
-    "DELETE /api/v1/diagnostics/logs",
-    "GET /api/v1/message-backup/status",
-    "POST /api/v1/message-backup/run",
-    "POST /api/v1/message-backup/test-connection",
-    "GET /api/v1/rcs/status",
-    "GET /api/v1/rcs/pair/status",
-    "POST /api/v1/rcs/pair/start",
-    "POST /api/v1/rcs/reauth-cookies",
-    "POST /api/v1/rcs/unpair",
-    "GET /api/v1/webhook",
-    "POST /api/v1/webhook",
-    "PUT /api/v1/webhook/:id",
-    "DELETE /api/v1/webhook/:id",
-    "GET /api/v1/openapi.json"
-] as const;
+/** The shared list in admin-contract/shell.ts; the dashboard routes the same list to this bridge. */
+export const PRIVILEGED_ROUTE_PATTERNS = ADMIN_BRIDGE_ROUTE_PATTERNS;
 
 const STATIC_PRIVILEGED_ROUTES = new Set<string>(
     PRIVILEGED_ROUTE_PATTERNS.filter(pattern => !pattern.endsWith("/:id"))

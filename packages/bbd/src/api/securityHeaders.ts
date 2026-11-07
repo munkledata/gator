@@ -6,9 +6,9 @@ import type { FastifyReply } from "fastify";
  * so a Content-Security-Policy is the replacement integrity control (audit S9).
  *
  * The policy is tight: scripts only from our own origin (no inline/eval), styles allow
- * inline because Emotion/Mantine inject `<style>` at runtime, connections only to the
- * same origin (covers the Socket.IO websocket in Chromium/Electron), and the page may
- * not be framed.
+ * inline because Mantine injects `<style>` elements at runtime (CSS variables and responsive
+ * style props), connections only to the same origin (covers the Socket.IO websocket in
+ * Chromium/Electron), and the page may not be framed.
  */
 const CSP = [
     "default-src 'self'",

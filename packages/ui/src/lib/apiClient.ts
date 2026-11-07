@@ -8,6 +8,7 @@
  */
 import type { Socket } from 'socket.io-client';
 import {
+    ADMIN_BRIDGE_ROUTE_PATTERNS,
     ADMIN_SHELL_CHANNEL_VALUES,
     ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES,
     AdminDashboardEvents,
@@ -169,74 +170,10 @@ const parsePickedFolderResponse = (value: unknown): string | null => {
     throw new Error(INVALID_PICK_FOLDER_RESPONSE_MESSAGE);
 };
 
-export const PRIVILEGED_ROUTE_PATTERNS = [
-    'GET /api/v1/cache/attachments',
-    'POST /api/v1/cache/attachments/clear',
-    'POST /api/v1/contact/permission/request',
-    'POST /api/v1/devices/test-notification',
-    'POST /api/v1/admin/config',
-    'POST /api/v1/admin/devices/purge',
-    'POST /api/v1/admin/devices/remove',
-    'GET /api/v1/admin/device-credentials',
-    'GET /api/v1/admin/health',
-    'POST /api/v1/admin/device-credentials/issue',
-    'POST /api/v1/admin/device-credentials/revoke',
-    'POST /api/v1/admin/notifications/webpush/keys',
-    'PUT /api/v1/admin/notifications/webpush/subject',
-    'POST /api/v1/admin/notifications/webpush/disable',
-    'POST /api/v1/admin/notifications/fcm/service-account',
-    'DELETE /api/v1/admin/notifications/fcm/service-account',
-    'PUT /api/v1/admin/notifications/fcm/oauth-client',
-    'POST /api/v1/admin/notifications/fcm/setup',
-    'POST /api/v1/admin/network/cloudflare-ddns/sync',
-    'POST /api/v1/admin/network/lan/activate',
-    'POST /api/v1/admin/network/zrok/start',
-    'POST /api/v1/admin/tls/letsencrypt/issue',
-    'POST /api/v1/admin/system/auto-start/reconcile',
-    'POST /api/v1/admin/system/keep-awake/reconcile',
-    'POST /api/v1/admin/findmy/keys/import',
-    'DELETE /api/v1/diagnostics/logs',
-    'GET /api/v1/message-backup/status',
-    'POST /api/v1/message-backup/run',
-    'POST /api/v1/message-backup/test-connection',
-    'GET /api/v1/rcs/status',
-    'GET /api/v1/rcs/pair/status',
-    'POST /api/v1/rcs/pair/start',
-    'POST /api/v1/rcs/reauth-cookies',
-    'POST /api/v1/rcs/unpair',
-    'GET /api/v1/webhook',
-    'POST /api/v1/webhook',
-    'PUT /api/v1/webhook/:id',
-    'DELETE /api/v1/webhook/:id',
-    'GET /api/v1/openapi.json'
-] as const;
-
-/**
- * Production lookup for the literal reviewed inventory above. Paths are grouped by method and by
- * whether the shared `/api/v1/admin/` prefix is present. The transport test sends every literal
- * inventory entry through this lookup, and an exact-set test rejects either omissions or additions.
- */
-const frozenRouteSuffixes = (admin: string, other: string): readonly [admin: string, other: string] =>
-    Object.freeze([admin, other]);
-
-export const PRIVILEGED_ROUTE_SUFFIXES = Object.freeze({
-    GET: frozenRouteSuffixes(
-        'device-credentials health',
-        'cache/attachments message-backup/status rcs/status rcs/pair/status webhook openapi.json'
-    ),
-    POST: frozenRouteSuffixes(
-        'config devices/purge devices/remove notifications/webpush/keys notifications/webpush/disable ' +
-            'device-credentials/issue device-credentials/revoke ' +
-            'notifications/fcm/service-account notifications/fcm/setup network/cloudflare-ddns/sync ' +
-            'network/lan/activate network/zrok/start tls/letsencrypt/issue ' +
-            'system/auto-start/reconcile system/keep-awake/reconcile findmy/keys/import',
-        'cache/attachments/clear contact/permission/request message-backup/run ' +
-            'message-backup/test-connection devices/test-notification rcs/pair/start ' +
-            'rcs/reauth-cookies rcs/unpair webhook'
-    ),
-    PUT: frozenRouteSuffixes('notifications/webpush/subject notifications/fcm/oauth-client', ''),
-    DELETE: frozenRouteSuffixes('notifications/fcm/service-account', 'diagnostics/logs')
-} satisfies Record<ApiMethod, readonly [admin: string, other: string]>);
+/** Exact `METHOD /path` lookup for the static entries of the shared privileged-route list. */
+const STATIC_PRIVILEGED_ROUTES: ReadonlySet<string> = new Set(
+    ADMIN_BRIDGE_ROUTE_PATTERNS.filter(pattern => !pattern.endsWith('/:id'))
+);
 
 interface BbShell {
     shell<Channel extends ShellChannel>(
@@ -263,15 +200,11 @@ export const isAdminRouteBridgeAvailable = (): boolean =>
     typeof window !== 'undefined' && typeof window.bbShell?.adminRoute === 'function';
 
 function isPrivilegedRoute(method: ApiMethod, url: URL): boolean {
-    const apiRoot = '/api/v1/';
-    if (!url.pathname.startsWith(apiRoot)) return false;
-    let path = url.pathname.slice(apiRoot.length);
-    const isAdmin = path.startsWith('admin/');
-    if (isAdmin) path = path.slice('admin/'.length);
-    const routes = PRIVILEGED_ROUTE_SUFFIXES[method][isAdmin ? 0 : 1];
-    if (path && routes && ` ${routes} `.includes(` ${path} `)) return true;
-    if (isAdmin || (method !== 'PUT' && method !== 'DELETE') || !path.startsWith('webhook/')) return false;
-    const encodedId = path.slice('webhook/'.length);
+    if (STATIC_PRIVILEGED_ROUTES.has(`${method} ${url.pathname}`)) return true;
+    // The list's only dynamic entries are `PUT|DELETE /api/v1/webhook/:id`: one bounded ID segment.
+    const webhookPrefix = '/api/v1/webhook/';
+    if ((method !== 'PUT' && method !== 'DELETE') || !url.pathname.startsWith(webhookPrefix)) return false;
+    const encodedId = url.pathname.slice(webhookPrefix.length);
     if (!encodedId || encodedId.includes('/')) return false;
     try {
         const id = decodeURIComponent(encodedId);
