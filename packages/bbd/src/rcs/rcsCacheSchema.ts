@@ -110,11 +110,12 @@ export function enableWalMode(sqlite: Database.Database): void {
  * RcsCacheStore calls this inside one IMMEDIATE transaction, so two processes starting together
  * take turns, and if any step throws, none of its changes are kept. The steps, in order:
  *
- * 1. CREATE TABLE IF NOT EXISTS for every table (and the short tmp id table's own index).
+ * 1. CREATE TABLE IF NOT EXISTS for every table (and the tmp id table's own index).
  * 2. ensureExactRcsIndexes creates each missing index and rebuilds one whose definition is wrong.
  * 3. Older files get the cached_at_ms columns (existing rows are stamped with the time
- *    retentionNow returns), the two outbound-correlation columns and the four send-link columns
- *    of rcs_outbound_tmp_ids.
+ *    retentionNow returns) and the two outbound-correlation columns, and a file an older Gator
+ *    (2.0.38 or later) wrote loses the four send-link columns of rcs_outbound_tmp_ids
+ *    (dropSendLinkColumns).
  * 4. seedForwardState keeps the two rows older builds read ('generation', replaced when missing or
  *    unusable, and 'seq', added when missing) and seeds the watermarks once, behind the 'seeded'
  *    marker.
@@ -184,34 +185,23 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
              -- again. ensureExactRcsIndexes checks only its own index list, and an older Gator
              -- ignores an extra table.
              CREATE TABLE IF NOT EXISTS rcs_expired_messages (msg_id TEXT PRIMARY KEY);
-             -- Short Google-shaped tmp ids this server sent for its own messages, each with the
-             -- pairing and conversation it was sent in and the attempt envelope it stands for, so an
-             -- echoed short id restores the exact attempt. A lookup outside its pairing and
+             -- The UUID tmp ids this server sent for its own messages (Gator 2.0.31 to 2.0.50 sent
+             -- Google's short tmp_ shape instead), each with the pairing and conversation it was sent
+             -- in and the attempt envelope it stands for, so Google's copy of the message, which
+             -- carries our UUID back, restores the exact attempt. A lookup outside its pairing and
              -- conversation finds nothing, which also covers rows an older build left after an
              -- unpair: an older Gator ignores this table and its index and never deletes or prunes
              -- these rows in place, though its successful unpair or re-pair file swap drops the whole
              -- table, which this build then recreates empty. Gator 2.0.31 and later create this index
-             -- at startup and write the first five columns, so keep them for rollback.
-             -- Google does not echo the short tmp id, so each row also records what its send carried,
-             -- for linking Google's copy of the message to the send (RcsCacheStore.mintOutboundTmpId):
-             -- content_key, a SHA-256 fingerprint of the tidied text (never the text itself);
-             -- media_kind, '' for a text or the file's broad kind; link_state ('pending' until a file
-             -- is handed to gator-rcs, 'open' from the hand-off, 'linked' once a copy took it, 'closed'
-             -- when the send failed); and handed_at_ms, the server time of the hand-off. A file with a
-             -- caption has a second row, tmp_id '<its tmp id>:caption', for the caption's own copy;
-             -- it is 'open-caption' while open, a state older builds never look for. Older builds
-             -- insert by column name and never write these four, so their rows have no state and never
-             -- link by content. addSendLinkColumns adds them to a file that lacks them.
+             -- at startup and write these five columns, so keep them for rollback. From 2.0.38 until
+             -- Google's echo replaced it, Gator also linked Google's copy to the send by its words, in
+             -- four more columns (see dropSendLinkColumns).
              CREATE TABLE IF NOT EXISTS rcs_outbound_tmp_ids (
                  tmp_id         TEXT PRIMARY KEY,
                  provider_epoch TEXT    NOT NULL,
                  conv_id        TEXT    NOT NULL,
                  correlation    TEXT    NOT NULL,
-                 created_at_ms  INTEGER NOT NULL,
-                 content_key    TEXT,
-                 media_kind     TEXT,
-                 link_state     TEXT,
-                 handed_at_ms   INTEGER
+                 created_at_ms  INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);
              -- Which part of a message (Google's ActionMessageID) each stored media id belonged to,
@@ -236,7 +226,7 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
     ensureRetentionColumn(sqlite, "rcs_conversations", migratedAt);
     ensureRetentionColumn(sqlite, "rcs_messages", migratedAt);
     ensureOutboundCorrelationColumns(sqlite);
-    addSendLinkColumns(sqlite);
+    dropSendLinkColumns(sqlite);
     seedForwardState(sqlite);
     resetLegacyUnfinishedWalks(sqlite);
 }
@@ -417,17 +407,36 @@ function ensureOutboundCorrelationColumns(sqlite: Database.Database): void {
     }
 }
 
-/** The four columns rcs_outbound_tmp_ids keeps for linking a send to its copy (see its CREATE TABLE). */
-function addSendLinkColumns(sqlite: Database.Database): void {
+/**
+ * The four columns Gator kept in rcs_outbound_tmp_ids from 2.0.38 until Google's echo replaced
+ * them, for linking Google's copy of a send to the send by its words: a fingerprint of the text,
+ * the file's broad kind, a state and the time of the hand-off to gator-rcs.
+ */
+const RETIRED_SEND_LINK_COLUMNS = ["content_key", "media_kind", "link_state", "handed_at_ms"] as const;
+
+/**
+ * Since Gator 2.0.51, Google's copy of a send carries our UUID tmp id back, so nothing reads the
+ * send-link columns any more. A file an older Gator (2.0.38 or later) wrote loses them and its
+ * caption records (rows '<tmp id>:caption', which were never sent); every other row keeps its five
+ * columns. A rollback to one of those builds is safe: each adds the columns back when it opens the
+ * file, and the next start of this build drops them again. Each step runs in a savepoint of its
+ * own, so a column SQLite will not drop (only on a damaged or tampered file) stays, never read,
+ * instead of stopping startup. A failure that ends the whole transaction is rethrown.
+ */
+function dropSendLinkColumns(sqlite: Database.Database): void {
     const columns = sqlite.pragma("table_info(rcs_outbound_tmp_ids)") as { name: string }[];
-    const names = new Set(columns.map(column => column.name));
-    for (const [name, type] of [
-        ["content_key", "TEXT"],
-        ["media_kind", "TEXT"],
-        ["link_state", "TEXT"],
-        ["handed_at_ms", "INTEGER"]
-    ] as const) {
-        if (!names.has(name)) sqlite.exec(`ALTER TABLE rcs_outbound_tmp_ids ADD COLUMN ${name} ${type}`);
+    const present = RETIRED_SEND_LINK_COLUMNS.filter(name => columns.some(column => column.name === name));
+    if (present.length === 0) return;
+    const steps = [
+        "DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id LIKE '%:caption'",
+        ...present.map(name => `ALTER TABLE rcs_outbound_tmp_ids DROP COLUMN ${name}`)
+    ];
+    for (const step of steps) {
+        try {
+            sqlite.transaction(() => sqlite.exec(step))();
+        } catch (error) {
+            if (!sqlite.inTransaction) throw error;
+        }
     }
 }
 
