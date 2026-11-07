@@ -573,7 +573,7 @@ export class RcsSidecarService implements Service {
      * Fresh Google cookies that arrived while the child was down, waiting to be applied the
      * moment it answers `/status` again. MEMORY ONLY — these are live Google account
      * credentials and must never touch disk here (the child owns the durable session file);
-     * the refresh LaunchAgent re-delivers them every 5 min anyway, so losing them on a
+     * the scheduled refresh re-delivers them every 5 min anyway, so losing them on a
      * daemon restart costs at most one scheduled read.
      */
     #pendingCookies: string | null = null;
@@ -634,7 +634,7 @@ export class RcsSidecarService implements Service {
     /**
      * Hold fresh Google cookies until the child is alive enough to accept them.
      *
-     * The cookie-refresh LaunchAgent fires every 5 minutes regardless of the sidecar's
+     * The scheduled cookie refresh fires every 5 minutes regardless of the sidecar's
      * state, and live application is gated on the child being up — so during the
      * 2026-07-23 outage 388 perfectly good cookie sets were rejected with a 500 and thrown
      * away. Staging turns each of those into a repair that lands the moment the child
@@ -1219,8 +1219,8 @@ export class RcsSidecarService implements Service {
      *  2. SLOW LADDER — once the burst budget is spent, back off to 5min → 10 → 20 → 40 →
      *     60min and stay there. We NEVER stop. A deterministic startup failure (an expired
      *     credential, a port collision) is exactly the case the old lifetime cap abandoned
-     *     forever, and it is also the case that a periodic external repair — the cookie
-     *     LaunchAgent, a dashboard re-pair, the network coming back — can fix at any moment.
+     *     forever, and it is also the case that a periodic repair — the scheduled cookie
+     *     refresh, a dashboard re-pair, the network coming back — can fix at any moment.
      *     Retrying hourly costs nothing and turns a four-day outage into a one-hour one.
      */
     #scheduleRestart(): void {
@@ -1508,7 +1508,7 @@ export class RcsSidecarService implements Service {
     }
 }
 
-/** Default staged-cookie apply: the same loopback route the LaunchAgent's POST reaches. */
+/** Default staged-cookie apply: the same loopback route a live Firefox refresh posts to. */
 const defaultCookieApply = async (
     url: string,
     secret: string,

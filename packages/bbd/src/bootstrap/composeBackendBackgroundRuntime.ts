@@ -116,7 +116,6 @@ export function composeBackendBackgroundRuntime(
         notifyBridgeDown: options.notifications.pushBridgeAlert,
         reconcileEnabled: options.reconcileEnabled,
         discoveryMinutes: options.discoveryMinutes,
-        refreshSocketPath: path.join(options.userDataDirectory, "rcs-refresh.sock"),
         privateTemporaryDirectory: options.privateTemporaryDirectory,
         logger: options.logger
     });

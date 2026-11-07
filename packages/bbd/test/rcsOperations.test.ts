@@ -891,6 +891,39 @@ test("concurrent local and HTTP refresh requests coalesce into one credential re
     assert.equal(t.calls.filter(call => call.url.endsWith("/reauth-cookies")).length, 1);
 });
 
+test("the phone's reauth-now is accepted once a minute; the daemon's own trigger is not limited", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 10, 6, 12) });
+    let cookieReads = 0;
+    const runtime = setup({
+        readCookies: () => {
+            cookieReads += 1;
+            return completeFirefoxJar();
+        },
+        responders: { "/reauth-cookies": { body: { ok: true, connected: true } } }
+    });
+    const reauthNow = () =>
+        executeOperation(runtime.by("rcs-reauth-now"), { input: {}, credential: "pw" }, runtime.ctx, auth);
+
+    assert.equal((await reauthNow()).status, 200);
+    assert.equal(cookieReads, 1);
+
+    t.mock.timers.tick(59_999);
+    const refused = await reauthNow();
+    assert.equal(refused.status, 503);
+    assert.equal(refused.error?.type, "rcs_unavailable");
+    assert.equal(refused.error?.message, RCS_UNAVAILABLE_MESSAGE);
+    assert.equal(cookieReads, 1, "a refused call does not read Firefox");
+
+    assert.deepEqual(await runtime.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    assert.equal(cookieReads, 2, "the scheduled refresh is not held back by the phone's limit");
+
+    t.mock.timers.tick(1);
+    assert.equal((await reauthNow()).status, 200, "a minute after the accepted call the phone may ask again");
+    assert.equal(cookieReads, 3);
+    assert.equal((await reauthNow()).status, 503, "the accepted call starts a new minute");
+    assert.equal(runtime.calls.filter(call => call.url.endsWith("/reauth-cookies")).length, 3);
+});
+
 test("the local refresh trigger shares the FIFO and waits behind explicit unpair", async () => {
     let releaseDatabase!: () => void;
     const databaseHold = new Promise<void>(resolve => {

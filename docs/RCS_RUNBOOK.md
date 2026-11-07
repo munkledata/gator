@@ -100,40 +100,64 @@ sessions fail without changing the pairing policy.
 Gator reads only the cookies of normal Firefox tabs, not container tabs or private windows, so
 the server's messages.google.com tab must be a normal tab.
 
-### Automated refresh (optional production-host job)
+### Automated refresh
 
-The versioned LaunchAgent (`com.gator.rcs-refresh`, every 5 minutes) runs a
-credential-blind helper. It sends one fixed request to Gator's owner-only
-`rcs-refresh.sock`; the daemon checks pairing policy, reads Firefox itself, and applies or
-stages the cookies. The helper receives only a fixed result and a `stale` boolean. It never
-reads a process list, admin token, cookie database, HTTP response, or caller argument, and
-there is no fallback to those legacy transports.
+Gator copies Firefox's Google cookies to the sidecar by itself: one minute after it starts, then
+every 5 minutes. Each run is the same action as `POST /api/v1/rcs/reauth-now`: it checks the pairing
+policy, reads Firefox, and applies the cookies, or stages them while the sidecar restarts. A run that
+falls due while RCS is off, or while the previous run is still going, is skipped. A run whose
+identity cookies are unchanged does not contact Google, so the 5-minute cadence adds no Google
+traffic.
 
-It ran every 15 minutes until 2026-10-14. Firefox renews Google's short-lived sign-in cookies
-about every 10 minutes, so Gator's copy sometimes went stale first: from Oct 8 to Oct 14 about
-one run in eight was followed, 10 to 15 minutes later, by a few minutes of 401 errors
-(`RCS cookies expired`, `Fatal listen error`) that the next run cleared. A run whose identity
-cookies are unchanged does not contact Google, so the shorter interval adds no Google traffic.
-If such errors come back, compare their times with the runs in
-`~/Library/Logs/gator-rcs-refresh.log` before changing anything else.
+Each run writes one info line, `rcs scheduled refresh; result=applied` (the other results are
+`staged`, `unpaired`, `missing-cookies` and `unavailable`). bbd.log keeps info lines only with
+`persistLogs`, so a run whose result turns from working (`applied` or `staged`) to failing, or back,
+also writes one warning: `rcs scheduled refresh failing; result=missing-cookies`, and later
+`rcs scheduled refresh recovered; result=applied`. A healthy refresh writes no warning; the first
+run after a start warns only when it fails.
+
+When a run finds Firefox's cookies stale (Firefox stopped renewing them, usually because its Google
+tab is stuck), Gator presses Command-R through System Events, at most once every 30 minutes, and
+warns `rcs scheduled refresh found stale Firefox cookies; nudge=applied` (`nudge=unavailable` when
+macOS did not allow it). macOS gives that keystroke to whichever app is in front, which on the
+production Mac is normally Firefox.
+
+The phone's `reauth-now` request is limited to one accepted call a minute. A call inside that
+minute gets the usual retryable 503 ("The RCS bridge is temporarily unavailable. Try again in a
+moment.").
+
+The refresh ran every 15 minutes until 2026-10-14. Firefox renews Google's short-lived sign-in
+cookies about every 10 minutes, so Gator's copy sometimes went stale first: from Oct 8 to Oct 14
+about one run in eight was followed, 10 to 15 minutes later, by a few minutes of 401 errors
+(`RCS cookies expired`, `Fatal listen error`) that the next run cleared. If such errors come back,
+turn on `persistLogs` and compare their times with the `rcs scheduled refresh` lines before
+changing anything else.
+
+**Retired: the refresh LaunchAgent.** Before this timer, a LaunchAgent (`com.gator.rcs-refresh`)
+ran `~/bin/gator-rcs-refresh.py` every 5 minutes, and that helper asked the daemon for the refresh
+over a socket. Gator no longer opens the socket, so the old job can only write
+`refresh result=unavailable` to `~/Library/Logs/gator-rcs-refresh.log`. After the first deploy that
+has the timer, remove it once on the production Mac (that log then stops growing; keep it as a
+record or delete it):
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.rcs-refresh
+rm ~/Library/LaunchAgents/com.gator.rcs-refresh.plist ~/bin/gator-rcs-refresh.py
+```
 
 On the production Mac, a second job looks after that Firefox window itself: it opens Firefox when
 it has closed and restarts it about once an hour, so that waiting Firefox and Messages updates
 install, and its settings file keeps Mozilla's update and promo pages from opening in front of
 Messages. See [PROD_OPS section 6](PROD_OPS.md#6-firefox-restart-job).
 
-The script, plist, migration order, permission checks, and hermetic tests live under
-[`packages/rcs-sidecar/ops/`](../packages/rcs-sidecar/ops/). They are not installed by an
-application build: deploy/reload and live-host verification remain explicit operator work.
-
 ## Failure modes
 
 | Symptom                                                                   | Cause                                                                                                     | Fix                                                                                                                                 |
 | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `paired:true, connected:false`, auth-expired alert                        | Google cookies expired (most common)                                                                      | Cookie re-auth (above)                                                                                                              |
-| Refresh log says `result=unavailable`                                     | Gator is stopped, the new socket is unavailable, or the helper/daemon versions were migrated out of order | Start/restart the upgraded app, verify `~/Library/Application Support/gator-server` is owner-only, then run the helper once by hand |
-| Refresh log says `result=unpaired`, `disabled`, or `missing-cookies`      | The daemon intentionally refused a credential read or Firefox is not fully signed in                      | Enable/pair RCS as appropriate; keep a normal Firefox profile signed in to messages.google.com                                      |
-| bbd.log warns `Firefox's Google sign-in changed since the last refresh`   | Firefox's Google sign-in changed: you signed in again, or another Google account is now signed in         | Nothing if you just signed in again yourself. Otherwise open messages.google.com in the server's normal Firefox window, sign the other account out, and sign in to the Google account RCS is paired with; the next refresh (every 5 minutes with the scheduled job) applies it. Re-pairing alone won't hold, because every refresh reads that window, so re-pair only if RCS still fails after that |
+| bbd.log warns `rcs scheduled refresh failing; result=unavailable`         | The sidecar was not running or did not take the cookies                                                   | Nothing if a `recovered` line follows within a few runs; otherwise check the sidecar rows below and the dashboard's RCS page       |
+| bbd.log warns `rcs scheduled refresh failing; result=unpaired` or `missing-cookies` | The daemon intentionally refused a credential read, or Firefox is not fully signed in             | Pair RCS if it was unpaired; keep a normal Firefox profile signed in to messages.google.com                                         |
+| bbd.log warns `Firefox's Google sign-in changed since the last refresh`   | Firefox's Google sign-in changed: you signed in again, or another Google account is now signed in         | Nothing if you just signed in again yourself. Otherwise open messages.google.com in the server's normal Firefox window, sign the other account out, and sign in to the Google account RCS is paired with; the next refresh (Gator runs one every 5 minutes) applies it. Re-pairing alone won't hold, because every refresh reads that window, so re-pair only if RCS still fails after that |
 | `connected:false` right after pairing, HTTP 401 on start                  | Cookies were stale/Chrome-DBSC-bound at capture                                                           | Re-capture in Firefox private, don't log out                                                                                        |
 | `ErrNoDevicesFound` during pairing                                        | Phone not in "Google Account pairing" mode                                                                | Switch the phone's Device pairing mode, retry                                                                                       |
 | `ErrHadMultipleDevices`                                                   | Multiple phones on the Google account                                                                     | Known libgm edge case; ensure the intended phone is the primary paired device                                                       |
@@ -214,7 +238,7 @@ were, so that the helper binary stayed byte-identical:
   on its own stdout (`GATOR_RCS_LISTENING_PORT=<port>`) that it holds its port, and each child
   gets a new bearer.
 - **`packages/bbd/src/rcs/`** — `RcsSidecarService` (spawn/health/restart supervision),
-  `RcsRefreshIpcService` (owner-only, single-capability scheduled-refresh socket),
+  `composeRcsControlRuntime` (wiring, and the 5-minute Firefox cookie refresh),
   `RcsListener` (single `/events` consumer → `rcs.db` cache + fanout to socket/webhook/FCM),
   `RcsSender` (outbound routing), `rcsMapping`/`rcsReactions` (RCS ↔ v1/iMessage shapes),
   `RcsCacheStore`.

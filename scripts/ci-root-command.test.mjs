@@ -209,8 +209,7 @@ test("root test/check commands cover every reviewed non-browser workspace gate i
         "npm run -w @bluebubbles/server test",
         "npm run -w @bluebubbles/ui test",
         "(cd packages/rcs-sidecar && go test ./...)",
-        "(cd packages/rcs-sidecar/spike && go test ./...)",
-        "python3 packages/rcs-sidecar/ops/test_gator_rcs_refresh.py"
+        "(cd packages/rcs-sidecar/spike && go test ./...)"
     ]);
 
     assertFailurePropagatingChain("check", [

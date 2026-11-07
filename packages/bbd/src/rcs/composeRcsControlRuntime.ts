@@ -1,16 +1,16 @@
 import type { Operation } from "../api/Operation";
 import type { ConfigEvents } from "../config/ConfigService";
 import type { EventBus } from "../core/bus";
-import { createRcsControlPlane, type RcsSidecarHandle } from "../api/operations/rcsOperations";
+import { createRcsControlPlane, type RcsRefreshOutcome, type RcsSidecarHandle } from "../api/operations/rcsOperations";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { Service } from "../core/lifecycle";
+import { OsascriptRunner } from "../messaging/OsascriptRunner";
 import { reportSkippedClearTables, type RcsCacheStore } from "./RcsCacheStore";
 import { RcsListener, type RcsEventSource, type RcsFanoutSinks, type RcsListenerDeps } from "./RcsListener";
 import type { RcsMediaCache } from "./RcsMediaCache";
 import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import { RcsReconciler, type RcsReconcilerSource } from "./RcsReconciler";
-import { RcsRefreshIpcService } from "./RcsRefreshIpcService";
 import type { RcsSender } from "./RcsSender";
 import type { RcsSidecarStatus } from "./RcsSidecarService";
 import { readFirefoxGoogleCookies, sweepOrphanedFirefoxCookieSnapshots } from "./firefoxCookies";
@@ -32,7 +32,6 @@ export interface RcsControlRuntimeOptions {
     notifyBridgeDown: NonNullable<RcsListenerDeps["notifyBridgeDown"]>;
     reconcileEnabled: () => boolean;
     discoveryMinutes: () => number;
-    refreshSocketPath: string;
     privateTemporaryDirectory: string;
     logger: Logger;
 }
@@ -41,10 +40,120 @@ export interface RcsControlRuntime {
     operations: Operation[];
     services: {
         identityBootstrap: Service;
-        refreshIpc: Service;
         listener: Service;
         reconciler: Service;
         controlPlane: Service;
+        scheduledRefresh: Service;
+    };
+}
+
+/** The first scheduled Firefox cookie refresh runs this long after the daemon starts. */
+export const SCHEDULED_REFRESH_FIRST_DELAY_MS = 60_000;
+/**
+ * Then one every this long. Firefox renews Google's short-lived sign-in cookies about every 10
+ * minutes, so a 15-minute cadence let Gator's copy go stale first (RCS runbook, "Automated refresh").
+ */
+export const SCHEDULED_REFRESH_INTERVAL_MS = 5 * 60_000;
+/** After a refresh that found stale Firefox cookies, Firefox is nudged at most this often. */
+export const FIREFOX_NUDGE_COOLDOWN_MS = 30 * 60_000;
+/** Command-R to Firefox: the reload the retired refresh helper sent when Firefox's cookies looked stale. */
+const FIREFOX_NUDGE_SCRIPT =
+    'tell application "System Events" to tell process "Firefox" to keystroke "r" using command down';
+
+/**
+ * Send Command-R once, as the retired helper did, through the daemon's one osascript runner (pinned
+ * path, minimal environment, 30-second timeout). macOS gives the keystroke to whichever app is in
+ * front, so it reloads Firefox's tab only while Firefox is the front app, as it normally is on the
+ * production Mac. True when osascript finished without an error. Never rejects: the nudge is best
+ * effort.
+ */
+export async function nudgeFirefox(): Promise<boolean> {
+    try {
+        await new OsascriptRunner().run(FIREFOX_NUDGE_SCRIPT, []);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export interface ScheduledFirefoxRefreshDeps {
+    /** The control plane's Firefox refresh. Shares its queue with pairing, unpairing and the phone's request. */
+    refresh(): Promise<RcsRefreshOutcome>;
+    /** Live `rcsEnabled`. While RCS is off a due run is skipped and writes nothing. */
+    enabled(): boolean;
+    /** Ask Firefox to reload its tab ({@link nudgeFirefox}); true when that worked. */
+    nudgeFirefox(): Promise<boolean>;
+    logger: Logger;
+}
+
+/**
+ * Copy Firefox's Google cookies to the RCS sidecar a minute after start and every 5 minutes after.
+ * This replaces the com.gator.rcs-refresh LaunchAgent, which asked the daemon over a socket to do
+ * exactly this. Each run writes one info line with its result word. bbd.log keeps info lines only
+ * with `persistLogs`, which production leaves off, so a run that changes the result from working to
+ * failing, or back, also writes one warning. A run that is due while the previous one is still going
+ * is skipped.
+ */
+export function createScheduledFirefoxRefresh(deps: ScheduledFirefoxRefreshDeps): Service {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let running: Promise<void> | null = null;
+    // Nothing is known to be wrong at start, so a first run that fails warns and one that works stays quiet.
+    let lastWorked = true;
+    let lastNudgeAt: number | null = null;
+    // A clock that moved backwards counts as "not recently", so it cannot hold the nudge back for long.
+    const nudgedRecently = (now: number): boolean =>
+        lastNudgeAt !== null && now >= lastNudgeAt && now - lastNudgeAt < FIREFOX_NUDGE_COOLDOWN_MS;
+
+    const runOnce = async (): Promise<void> => {
+        // Inside the guarded run, so a throwing config read cannot escape the timer callback.
+        if (!deps.enabled()) return;
+        let outcome: RcsRefreshOutcome;
+        try {
+            outcome = await deps.refresh();
+        } catch {
+            outcome = { result: "unavailable", stale: false };
+        }
+        const worked = outcome.result === "applied" || outcome.result === "staged";
+        deps.logger.info(`rcs scheduled refresh; result=${outcome.result}`);
+        if (worked !== lastWorked) {
+            deps.logger.warn(`rcs scheduled refresh ${worked ? "recovered" : "failing"}; result=${outcome.result}`);
+            lastWorked = worked;
+        }
+        // Stale means Firefox stopped renewing the cookies, usually because its Google tab is stuck.
+        const now = Date.now();
+        if (outcome.stale && !nudgedRecently(now)) {
+            lastNudgeAt = now;
+            const nudged = await deps.nudgeFirefox();
+            deps.logger.warn(
+                `rcs scheduled refresh found stale Firefox cookies; nudge=${nudged ? "applied" : "unavailable"}`
+            );
+        }
+    };
+
+    const tick = (): void => {
+        timer = setTimeout(tick, SCHEDULED_REFRESH_INTERVAL_MS);
+        timer.unref?.();
+        if (running) return;
+        running = runOnce()
+            .catch(() => undefined)
+            .finally(() => {
+                running = null;
+            });
+    };
+
+    return {
+        name: "rcs-scheduled-refresh",
+        start() {
+            if (timer) return;
+            timer = setTimeout(tick, SCHEDULED_REFRESH_FIRST_DELAY_MS);
+            timer.unref?.();
+        },
+        async stop() {
+            if (timer) clearTimeout(timer);
+            timer = null;
+            // A run that already began finishes inside the control plane's own deadline.
+            await running;
+        }
     };
 }
 
@@ -287,10 +396,10 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         }
     });
 
-    const refreshIpc = new RcsRefreshIpcService({
-        socketPath: options.refreshSocketPath,
+    const scheduledRefresh = createScheduledFirefoxRefresh({
         refresh: controlPlane.triggerFirefoxRefresh,
         enabled: options.enabled,
+        nudgeFirefox,
         logger: options.logger
     });
 
@@ -304,6 +413,6 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
 
     return {
         operations: controlPlane.operations,
-        services: { identityBootstrap, refreshIpc, listener, reconciler, controlPlane: controlPlane.service }
+        services: { identityBootstrap, listener, reconciler, controlPlane: controlPlane.service, scheduledRefresh }
     };
 }

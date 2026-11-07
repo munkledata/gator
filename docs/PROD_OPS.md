@@ -1134,7 +1134,7 @@ open /Applications/Gator.app
 
 **Why it exists:** Gator's RCS works only while the Firefox window on this Mac shows Google Messages:
 Firefox renews Google's sign-in cookies there, and Gator copies them every 5 minutes (see the
-[RCS runbook](RCS_RUNBOOK.md#automated-refresh-optional-production-host-job)). Firefox ran for days
+[RCS runbook](RCS_RUNBOOK.md#automated-refresh)). Firefox ran for days
 without a restart, so updates for Firefox and for Messages sat waiting, and after a Firefox update a
 Mozilla page could open in front of Messages. This job restarts Firefox about once an hour, and
 opens it again if it ever closes.
@@ -1221,14 +1221,17 @@ About 2 minutes later, check:
 ```bash
 launchctl print gui/$(id -u)/com.gator.firefox-restart | grep -E 'state|run interval|runs|last exit code'
 tail -n 5 ~/Library/Logs/gator-firefox-restart.log
-tail -n 2 ~/Library/Logs/gator-rcs-refresh.log
+grep -F 'rcs scheduled refresh' ~/Library/Logs/Gator/bbd.log | tail -n 2
 ```
 
 Want `run interval = 300 seconds`, `last exit code = 0`, the log line
 `… gator-firefox-restart: restarted; reason=restart-now; front=messages`, only Messages on the
-screen, and within 5 minutes a cookie refresh line `refresh result=applied stale=false`. macOS may
-show a "Background Items Added" notice (the item may be called `bash`): that is this job; leave it
-allowed in **System Settings → General → Login Items & Extensions**.
+screen, and no `rcs scheduled refresh failing` line from the last 5 minutes. Gator copies Firefox's
+cookies every 5 minutes; bbd.log keeps the line of each run (`rcs scheduled refresh;
+result=applied`) only when `persistLogs` is on, and otherwise only a warning when the result turns
+from working to failing or back. macOS may show a "Background Items Added" notice (the item may be
+called `bash`): that is this job; leave it allowed in **System Settings → General → Login Items &
+Extensions**.
 
 **Check it.**
 
@@ -1309,6 +1312,21 @@ folder. The settings it made stay in Firefox until you reset them on its `about:
 are harmless too. Do not put `prefs.js.gator-bak-2026-11-01` back for this: it would also undo every
 other settings change since 2026-11-01 and bring back the old update marker and the queued promo
 page.
+
+**Retired: the cookie-refresh job.** A second LaunchAgent, `com.gator.rcs-refresh`
+(`~/bin/gator-rcs-refresh.py`, log `~/Library/Logs/gator-rcs-refresh.log`), used to ask Gator for
+the 5-minute cookie refresh over a socket. Gator now runs that refresh itself (RCS runbook,
+[Automated refresh](RCS_RUNBOOK.md#automated-refresh)) and no longer opens the socket, so the old
+job can only log `refresh result=unavailable`. After the first deploy that has the in-Gator refresh,
+remove it once:
+
+```bash
+launchctl bootout gui/$(id -u)/com.gator.rcs-refresh
+rm ~/Library/LaunchAgents/com.gator.rcs-refresh.plist ~/bin/gator-rcs-refresh.py
+```
+
+Its log then stops growing; keep it as a record or delete it. This Firefox restart job is separate
+and stays.
 
 ---
 

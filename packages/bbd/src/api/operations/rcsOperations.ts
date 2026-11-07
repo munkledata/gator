@@ -32,7 +32,15 @@ import type { Service } from "../../core/lifecycle";
 import { formatSafeErrorMetadata } from "../../core/safeError";
 import { readBoundedResponseText } from "../../networking/outboundRequest";
 import { buildCookieHeader, IDENTITY_COOKIES, type CookieJar } from "../../rcs/firefoxCookies";
-import type { RcsRefreshActionResult, RcsRefreshOutcome } from "../../rcs/rcsRefreshProtocol";
+
+/** The fixed result words of the server-owned Firefox refresh. Logs and callers see only these. */
+export type RcsRefreshActionResult = "applied" | "staged" | "disabled" | "unpaired" | "missing-cookies" | "unavailable";
+
+/** What one Firefox refresh did, and whether Firefox's cookies looked stale. */
+export interface RcsRefreshOutcome {
+    result: RcsRefreshActionResult;
+    stale: boolean;
+}
 
 const SidecarStateSchema = z.enum(RCS_SIDECAR_STATES);
 const SidecarErrorSchema = z.string().min(1).max(1_024);
@@ -176,7 +184,7 @@ export class RcsUnavailableError extends Error {
     /**
      * 503, not 500. `executeOperation` honors a numeric `status` on a thrown Error, and the
      * distinction is the difference between "the server is broken" and "this subsystem is
-     * temporarily down, retry" — the refresh LaunchAgent and the app both need to tell those
+     * temporarily down, retry" — the scheduled refresh and the app both need to tell those
      * apart, and for four days the only signal either got was an opaque 500.
      */
     readonly status = 503;
@@ -243,7 +251,7 @@ function ensureUp(deps: RcsOperationDeps): void {
  * `rpcTimeout`, which only wraps libgm RPCs. So nothing on the Go side bounds it; this does.
  *
  * Why it matters more than the paging guards shipped alongside it: these calls back the phone's
- * "Reconnect" button, the dashboard pairing flow, and the 5-minute cookie-refresh LaunchAgent —
+ * "Reconnect" button, the dashboard pairing flow, and the 5-minute scheduled cookie refresh —
  * i.e. every route by which a wedged bridge gets REPAIRED. A repair path that can hang forever
  * inside the failure domain it repairs is exactly the shape of the 2026-07-23 outage, one layer
  * up. Generous, because cutting a real reconnect short would be its own kind of failure.
@@ -259,6 +267,12 @@ const SIDECAR_CONTROL_TIMEOUT_MS = 60_000;
 const SIDECAR_STATUS_TIMEOUT_MS = 10_000;
 const STARTUP_RECOVERY_DELAY_MS = 15_000;
 const STARTUP_RECOVERY_MAX_PROBES = 3;
+/**
+ * The phone may start a Firefox refresh (`rcs-reauth-now`) at most this often. Each one copies
+ * Firefox's cookie database and can make the sidecar reconnect to Google. The daemon's own
+ * 5-minute timer and the startup recovery are not counted.
+ */
+const REAUTH_NOW_MIN_INTERVAL_MS = 60_000;
 /** Small control/status documents only; never buffer an unbounded sidecar response in Electron. */
 const SIDECAR_RESPONSE_MAX_BYTES = 64 * 1024;
 
@@ -354,7 +368,7 @@ function sidecarOperationName(path: string): string {
  *
  * A timeout surfaces as {@link RcsUnavailableError} (503, "retry later") rather than a 500: a
  * sidecar that stopped answering is a temporarily-down subsystem, not a broken server, and the
- * refresh LaunchAgent and the app both branch on exactly that distinction.
+ * scheduled refresh and the app both branch on exactly that distinction.
  */
 async function sidecarFetch(
     deps: RcsOperationDeps,
@@ -614,9 +628,9 @@ function rememberAcceptedSignIn(deps: RcsOperationDeps, memory: FirefoxSignInMem
 }
 
 /**
- * Perform the server-owned Firefox refresh. This is deliberately transport-free: both the
- * password-authenticated phone operation and the owner-only local Unix socket call this exact
- * action, so the scheduled helper never needs an administrator token or caller-supplied cookies.
+ * Perform the server-owned Firefox refresh. This is deliberately transport-free: the
+ * password-authenticated phone operation and the daemon's own 5-minute timer call this exact
+ * action, and neither caller ever handles a cookie.
  * The caller must hold the shared RCS control FIFO while this runs. `signIn` is the control
  * plane's memory of the last sign-in the sidecar accepted (see {@link FirefoxSignInMemory}).
  */
@@ -628,7 +642,7 @@ async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInM
         );
     }
     // Check the explicit-unpair boundary BEFORE reading the Firefox credential store. A timer or
-    // stale LaunchAgent request must not even read account cookies after the user disconnected.
+    // phone request must not even read account cookies after the user disconnected.
     if (!deps.rcs.acceptsRecoveryCookies()) {
         throw new RcsUnavailableError(
             "The RCS bridge was explicitly unpaired. Run pairing first before refreshing cookies.",
@@ -656,8 +670,8 @@ async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInM
 
     const header = buildCookieHeader(jar.cookies);
     // Staleness is reported, NOT fatal: a wedged tab's cookies are often still valid, and refusing
-    // to try would turn a maybe into a definite failure. The external helper uses only this boolean
-    // to preserve its rate-limited Firefox nudge; it never receives the cookie values.
+    // to try would turn a maybe into a definite failure. The scheduled refresh uses only this
+    // boolean, to decide on its rate-limited Firefox nudge.
     const staleNote = jar.stale
         ? " (Firefox's cookies look stale — its Google tab may be stuck; reload it if this keeps happening)"
         : "";
@@ -725,7 +739,7 @@ async function refreshFromFirefox(deps: RcsOperationDeps, signIn: FirefoxSignInM
 
 export interface RcsControlPlane {
     operations: Operation[];
-    /** Fixed-result local trigger used by the owner-only RCS refresh socket. Never throws. */
+    /** Fixed-result trigger used by the daemon's scheduled refresh. Never throws. */
     triggerFirefoxRefresh(): Promise<RcsRefreshOutcome>;
     /** Run automatic local maintenance only when no pair, unpair, or reauth work owns the gate. */
     tryRunMaintenance(work: () => Promise<void>): Promise<boolean>;
@@ -884,6 +898,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     const pairStartContract = AdminDashboardOperations.startRcsPairing;
     const unpairContract = AdminDashboardOperations.unpairRcs;
     const reauthCookiesContract = AdminDashboardOperations.reauthRcsCookies;
+    let lastReauthNowAcceptedAt: number | null = null;
     let refreshInFlight: {
         readonly generation: RcsControlGeneration;
         readonly operation: Promise<ReauthNowResult>;
@@ -1249,9 +1264,9 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                             "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first."
                         );
                     }
-                    // STAGE, don't discard. Cookies can arrive while the child is down. The refresh
+                    // STAGE, don't discard. Cookies can arrive while the child is down. The old refresh
                     // LaunchAgent once posted its cookies here every 15 minutes, whatever the child's
-                    // state (it now runs every 5 minutes through the refresh socket instead), and
+                    // state (the daemon now refreshes from Firefox itself every 5 minutes), and
                     // rejecting them threw away the exact credential that would have repaired the
                     // bridge (388 times over four days). Hold them and apply them the moment the
                     // child answers /status again.
@@ -1352,7 +1367,18 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                     }
                 }
             ],
-            handler: async () => await refreshForHttp()
+            handler: async () => {
+                // One accepted call a minute. A refused call gets the usual retryable 503: the frozen
+                // v1 status list has no 429 (error-report ingestion answers its limit the same way).
+                // A clock that moved backwards accepts the call rather than refusing it for long.
+                const now = Date.now();
+                const sinceLast = lastReauthNowAcceptedAt === null ? null : now - lastReauthNowAcceptedAt;
+                if (sinceLast !== null && sinceLast >= 0 && sinceLast < REAUTH_NOW_MIN_INTERVAL_MS) {
+                    throw unavailable();
+                }
+                lastReauthNowAcceptedAt = now;
+                return await refreshForHttp();
+            }
         }),
         defineContractOperation({
             ...unpairContract,

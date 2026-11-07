@@ -16,9 +16,9 @@ import { ensureOwnerOnlyDirectory, ownerOnlyFileStats } from "../core/ownerOnlyF
  *  2. That `ps` token scrape failed often: 644 of 1,891 recorded runs (34%) died with "no Gator
  *     local-auth token", i.e. a third of all refresh attempts never even reached the server.
  *
- * Doing the read in-process fixes both. The scheduled helper and the phone can only request the
- * fixed "refresh now" action; bbd reads the cookies on the Mac that already has them and hands
- * them straight to the loopback sidecar. Cookie values never cross either caller boundary.
+ * Doing the read in-process fixes both. bbd's own 5-minute timer and the phone can only request
+ * the fixed "refresh now" action; bbd reads the cookies on the Mac that already has them and hands
+ * them straight to the loopback sidecar. Cookie values never cross a caller boundary.
  *
  * SECURITY: the values here are live Google account credentials. Nothing in this module ever
  * logs a value, and callers must keep them out of logs too. Only cookie NAMES are ever surfaced.

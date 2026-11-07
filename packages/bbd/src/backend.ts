@@ -769,13 +769,13 @@ async function composeAndStartBackend(
                 // reverse shutdown therefore finishes any such resume before stopping the sender.
                 rcsSender,
                 // Pairing, unpairing, status, and Firefox refresh admission starts only after every
-                // borrowed RCS dependency. Reverse stop closes its refresh-IPC producer first, then
+                // borrowed RCS dependency. Reverse stop ends the scheduled refresh first, then
                 // closes and exactly drains control work before sender or read-side teardown.
                 rcsControlRuntime.services.controlPlane,
-                // This owner-only producer calls the control plane, so it opens only after that
-                // dependency. Reverse shutdown closes IPC admission and drains accepted socket work
-                // while the control plane is still open, then proceeds to the control owner itself.
-                rcsControlRuntime.services.refreshIpc
+                // The 5-minute Firefox cookie refresh calls the control plane, so its timer starts
+                // only after that dependency. Reverse shutdown clears the timer and waits for a run
+                // already under way while the control plane is still open.
+                rcsControlRuntime.services.scheduledRefresh
             ],
             hostPlatform: host,
             logger,
