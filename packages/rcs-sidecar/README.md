@@ -26,8 +26,8 @@ talks only over HTTP (arm's-length IPC). Never import this package into the TS c
 | `BBD_RCS_PARENT_LIFETIME` | no    | `stdin-eof` makes stdin a supervisor-owned lifetime pipe. Keep its write end open while supervising; EOF or a read error triggers bounded shutdown. Absent/other values preserve standalone behavior. |
 
 Binds **loopback only** (127.0.0.1) by listen address, not just a check. Graceful
-shutdown on SIGINT/SIGTERM: stop accepting → disconnect libgm → flush session →
-close `/events` subscribers.
+shutdown on SIGINT/SIGTERM: stop accepting → wait up to 30 s for requests already
+accepted → disconnect libgm → flush session → close `/events` subscribers.
 
 The bbd supervisor opts into `BBD_RCS_PARENT_LIFETIME=stdin-eof` with a dedicated
 stdin pipe. It sends no commands or secrets on this pipe. If the supervisor dies,
@@ -73,9 +73,9 @@ or provider work.
 
 | Method + path                                       | Purpose                                                                                                                                                                                                                                                                                                        |
 | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /pair/start`                                  | body `{"cookies":"<raw header OR copy-as-cURL>"}` → starts Gaia pairing in the background; emoji surfaces on `/pair/status`. Returns 202. **503** if a Google call the phone never answered is still running after 30 s: nothing changes, and bbd restarts the sidecar and retries once.                       |
+| `POST /pair/start`                                  | body `{"cookies":"<raw header OR copy-as-cURL>"}` → starts Gaia pairing in the background; emoji surfaces on `/pair/status`. Returns 202. **503** if a request accepted earlier (for example a stalled media transfer) is still running after 30 s: nothing changes, and bbd restarts the sidecar and retries once. |
 | `GET /pair/status`                                  | `{"state":"idle\|awaiting_cookies\|pairing\|awaiting_emoji\|paired\|failed","emoji":"...","lastError":"..."}`                                                                                                                                                                                                  |
-| `POST /unpair`                                      | disconnect, delete session file, reset to unpaired. **503** under the same stuck-call condition as `/pair/start` (nothing is deleted).                                                                                                                                                                         |
+| `POST /unpair`                                      | disconnect, delete session file, reset to unpaired. **503** under the same stuck-request condition as `/pair/start` (nothing is deleted).                                                                                                                                                                      |
 | `POST /reauth-cookies`                              | body `{"cookies":"<raw header OR copy-as-cURL>"}` → refresh an **already-paired** session's Google cookies WITHOUT re-pairing (no emoji). `{"ok":true,"connected":bool}`. **409** if unpaired (use `/pair/start`), **400** on empty/blank cookies, **502** if the reconnect fails. See "Cookie re-auth" below. |
 | `GET /status`                                       | `{"paired","connected","state","phoneID","providerEpoch","lastPhoneResponse","phoneResponding","browserActive"}` — bbd health-polls this. `connected` is gated on the session being fully settled with durable pairing identity, not just libgm's raw long-poll state — see "Status consistency" below.        |
 | `GET /conversations?count=25`                       | array of normalized conversations                                                                                                                                                                                                                                                                              |

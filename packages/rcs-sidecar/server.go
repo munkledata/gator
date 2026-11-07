@@ -145,7 +145,7 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.bridge.StartPairingContext(r.Context(), cookies); err != nil {
 		if errors.Is(err, errMutationAdmissionClosed) {
-			// 503, as /unpair answers: usually an earlier Google call is still stuck, and bbd reacts
+			// 503, as /unpair answers: usually an earlier request is still stuck, and bbd reacts
 			// to this 503 by restarting the sidecar and trying once more.
 			writeBridgeErr(w, err)
 			return

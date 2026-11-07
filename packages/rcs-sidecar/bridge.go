@@ -128,9 +128,9 @@ const (
 )
 
 // mutationGate closes admission before destructive unpair and keeps one active
-// count per admitted mutation. A mutationLease may retain child references for
-// libgm RPC goroutines that survive the handler's logical timeout; the active
-// count reaches zero only after both the caller and every retained child finish.
+// count per admitted mutation, from admission until its handler returns. A libgm call
+// that callRPC runs in the background ends at its own context deadline (libgm v0.2609
+// and later), so a finished handler leaves nothing running that the count must wait for.
 type mutationGate struct {
 	mu      sync.Mutex
 	phase   mutationGatePhase
@@ -139,11 +139,10 @@ type mutationGate struct {
 	drained chan struct{}
 }
 
+// mutationLease is one admitted mutation. release ends it; calling it again does nothing.
 type mutationLease struct {
-	gate     *mutationGate
-	mu       sync.Mutex
-	refs     int
-	finished bool
+	gate *mutationGate
+	once sync.Once
 }
 
 func newMutationGate() *mutationGate {
@@ -157,7 +156,7 @@ func (g *mutationGate) acquire() (*mutationLease, error) {
 		return nil, errMutationAdmissionClosed
 	}
 	g.active++
-	return &mutationLease{gate: g, refs: 1}, nil
+	return &mutationLease{gate: g}, nil
 }
 
 func (g *mutationGate) finish() {
@@ -174,10 +173,10 @@ func (g *mutationGate) finish() {
 	}
 }
 
-// closeAndCommit atomically closes admission, waits for exact physical drain,
-// and establishes the point after which session deletion may proceed. A caller
+// closeAndCommit atomically closes admission, waits for every admitted mutation to
+// finish, and establishes the point after which session deletion may proceed. A caller
 // cancellation before that commit reopens admission and leaves the session intact,
-// and so does a drain still unfinished after drainTimeout (a stuck libgm call).
+// and so does a drain still unfinished after drainTimeout (a stalled media transfer).
 // It returns the commit epoch and, when it gave up waiting, how many mutations were still running.
 func (g *mutationGate) closeAndCommit(ctx context.Context, drainTimeout time.Duration) (uint64, int, error) {
 	if ctx == nil {
@@ -236,76 +235,45 @@ func (g *mutationGate) reopen(epoch uint64) {
 	}
 }
 
-// closeForShutdown permanently supersedes any pre-commit close, then exactly drains parent leases
-// plus retained libgm child references. Every concurrent shutdown caller joins the same physical
-// drain; a committed Unpair has already drained and remains serialized by sessionMu.
-func (g *mutationGate) closeForShutdown() error {
+// closeForShutdown closes admission for good, then waits at most drainTimeout for the mutations
+// already admitted to finish. An Unpair or re-pair still draining at that moment shares the same
+// wait and then gives up; a committed one has already drained and stays serialized by sessionMu.
+// It returns how many mutations were still running when it stopped waiting, so shutdown goes on
+// instead of hanging behind a stuck request.
+func (g *mutationGate) closeForShutdown(drainTimeout time.Duration) int {
 	g.mu.Lock()
-	var drained chan struct{}
 	switch g.phase {
-	case mutationGateStopped:
-		drained = g.drained
-	case mutationGateCommitted:
-		g.phase = mutationGateStopped
-		g.drained = nil
 	case mutationGateOpen:
-		g.phase = mutationGateStopped
+		g.drained = nil
 		if g.active > 0 {
 			g.drained = make(chan struct{})
-			drained = g.drained
-		} else {
-			g.drained = nil
 		}
-	case mutationGateClosing:
-		g.phase = mutationGateStopped
-		drained = g.drained
-	default:
-		g.mu.Unlock()
-		return errMutationAdmissionClosed
+	case mutationGateCommitted:
+		g.drained = nil
 	}
+	// A closing Unpair or re-pair keeps its drain channel, which shutdown now shares.
+	g.phase = mutationGateStopped
+	drained := g.drained
 	g.mu.Unlock()
 
 	if drained != nil {
-		<-drained
+		timer := time.NewTimer(drainTimeout)
+		select {
+		case <-drained:
+		case <-timer.C:
+		}
+		timer.Stop()
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.phase == mutationGateStopped && g.drained == drained {
+	if g.drained == drained {
 		g.drained = nil
 	}
-	return nil
-}
-
-func (l *mutationLease) retain() func() {
-	l.mu.Lock()
-	if l.finished {
-		l.mu.Unlock()
-		panic("cannot retain a finished RCS mutation lease")
-	}
-	l.refs++
-	l.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(l.release)
-	}
+	return g.active
 }
 
 func (l *mutationLease) release() {
-	l.mu.Lock()
-	if l.refs <= 0 {
-		l.mu.Unlock()
-		panic("RCS mutation lease reference count underflow")
-	}
-	l.refs--
-	finished := l.refs == 0
-	if finished {
-		l.finished = true
-	}
-	l.mu.Unlock()
-	if finished {
-		l.gate.finish()
-	}
+	l.once.Do(l.gate.finish)
 }
 
 // reauthDebounce is the minimum gap between automatic token-refresh reconnects
@@ -343,12 +311,11 @@ const maxPostRefreshAttempts = 3
 // 25s leaves the daemon's 35s budget room to receive the answer.
 const reauthLadderBudget = 25 * time.Second
 
-// rpcTimeout bounds one blocking libgm RPC (GetConversation/SendMessage/…).
-// libgm's sendMessageWithParams waits 5s for the phone's reply then blocks on the
-// response channel with NO hard timeout (session_handler.go), so a dead long-poll
-// would hang the HTTP handler — and the whole app→server→sidecar send chain —
-// forever. This cap converts that hang into a clean error. A send timeout is
-// intentionally NOT automatically retried because the request may have reached Google.
+// rpcTimeout bounds one blocking libgm RPC (GetConversation/SendMessage/…). Each call gets a
+// context with this deadline (rpcContext), and libgm abandons the call when it expires; older
+// libgm releases waited on the phone's reply with no limit at all, which is what callRPC's own
+// timer was for. A send timeout is intentionally NOT automatically retried because the request
+// may have reached Google.
 const rpcTimeout = 30 * time.Second
 
 // errRPCTimeout is returned when a libgm RPC does not complete within rpcTimeout.
@@ -358,12 +325,13 @@ const rpcTimeout = 30 * time.Second
 var errRPCTimeout = errors.New("timed out waiting for Google Messages — the phone or bridge connection may be down")
 
 // mutationDrainTimeout bounds how long Unpair and re-pairing wait for already-admitted mutations to
-// finish, including libgm calls that outlived rpcTimeout. libgm can wait forever for a phone that
-// never answers, and nothing can interrupt that wait, so without this limit one stuck call kept the
-// mutation gate closed (every send, reaction, read receipt and media download answered 503) until
-// the sidecar restarted. Giving up reopens the gate, leaves the session untouched, and answers 503;
-// bbd then restarts the sidecar (which ends the stuck call) and tries once more. 30s keeps the
-// answer well inside bbd's 60s control-request timeout.
+// finish, and how long shutdown waits for them. libgm's phone requests end at their own deadline,
+// but some of its calls have no overall timeout (the media upload and download take no context at
+// all), so a stalled one can keep a mutation running with nothing able to interrupt it. Without
+// this limit one such request kept the mutation gate closed (every send, reaction, read receipt and
+// media download answered 503) until the sidecar restarted. Giving up reopens the gate, leaves the
+// session untouched, and answers 503; bbd then restarts the sidecar (which ends the stuck request)
+// and tries once more. 30s keeps the answer well inside bbd's 60s control-request timeout.
 const mutationDrainTimeout = 30 * time.Second
 
 // Bridge wraps a single libgm.Client, owns the AuthData session file, tracks the
@@ -662,8 +630,8 @@ func (b *Bridge) rpcDeadline() time.Duration {
 	return rpcTimeout
 }
 
-// mutationDrainDeadline is how long Unpair and re-pairing wait for admitted mutations to drain —
-// mutationDrainTimeout, unless a test shortened it via mutationDrainTimeoutOverride.
+// mutationDrainDeadline is how long Unpair, re-pairing and shutdown wait for admitted mutations to
+// drain — mutationDrainTimeout, unless a test shortened it via mutationDrainTimeoutOverride.
 func (b *Bridge) mutationDrainDeadline() time.Duration {
 	if b.mutationDrainTimeoutOverride > 0 {
 		return b.mutationDrainTimeoutOverride
@@ -672,8 +640,8 @@ func (b *Bridge) mutationDrainDeadline() time.Duration {
 }
 
 // warnIfDrainGaveUp logs that Unpair or re-pairing stopped waiting for admitted mutations and how
-// many were still running, so an operator can tell a Google call the phone never answered (one
-// call, ended by bbd restarting the sidecar) from slow media transfers.
+// many were still running, so an operator can tell one stuck request (ended by bbd restarting the
+// sidecar) from several slow media transfers.
 func (b *Bridge) warnIfDrainGaveUp(operation string, stillRunning int) {
 	if stillRunning == 0 {
 		return
@@ -1136,12 +1104,11 @@ func (b *Bridge) Unpair() error {
 	return b.UnpairContext(context.Background())
 }
 
-// UnpairContext first closes mutation admission and exactly drains work already
-// accepted by the sidecar, including libgm RPC goroutines that outlived their
-// logical timeout. The gate is acquired before sessionMu: an admitted mutation
-// may itself need sessionMu for token refresh, so the opposite order deadlocks.
-// If that drain is still unfinished after mutationDrainTimeout (a phone that never
-// answered), Unpair fails without deleting anything and admission reopens.
+// UnpairContext first closes mutation admission and waits for every request the
+// sidecar already accepted to finish. The gate is acquired before sessionMu: an admitted
+// mutation may itself need sessionMu for token refresh, so the opposite order deadlocks.
+// If that drain is still unfinished after mutationDrainTimeout (a stalled media
+// transfer), Unpair fails without deleting anything and admission reopens.
 func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.lifecycleMu.RLock()
 	defer b.lifecycleMu.RUnlock()
@@ -1404,32 +1371,18 @@ func isAuthError(err error) bool {
 	return false
 }
 
-// callRPC runs one value-returning libgm call under a hard timeout. libgm's RPCs
-// take no context and can block forever on their response channel (see rpcTimeout),
-// so on timeout we abandon the still-running call in a leaked goroutine and return
-// errRPCTimeout; the buffered result channel lets that goroutine finish and exit
-// cleanly whenever libgm eventually returns, with nothing left waiting on it.
+// callRPC runs one value-returning libgm call under a hard timeout and turns running
+// out of time into errRPCTimeout. The call's own context has the same deadline, so libgm
+// returns at about the same moment; the timer is the backstop for a call that ignores its
+// context. The buffered result channel lets a late goroutine finish and exit cleanly, with
+// nothing left waiting on it.
 func callRPC[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
-	return callRPCForMutation(timeout, nil, fn)
-}
-
-// callRPCForMutation preserves callRPC's finite logical result while retaining
-// the owning mutation lease until libgm's otherwise-unjoinable goroutine really
-// returns. Unpair therefore cannot mistake a 30-second timeout for physical end.
-func callRPCForMutation[T any](timeout time.Duration, lease *mutationLease, fn func() (T, error)) (T, error) {
 	type result struct {
 		val T
 		err error
 	}
 	ch := make(chan result, 1)
-	var release func()
-	if lease != nil {
-		release = lease.retain()
-	}
 	go func() {
-		if release != nil {
-			defer release()
-		}
 		v, e := fn()
 		ch <- result{v, e}
 	}()
@@ -1445,11 +1398,6 @@ func callRPCForMutation[T any](timeout time.Duration, lease *mutationLease, fn f
 // callRPCVoid is callRPC for a libgm call that returns only an error (MarkRead).
 func callRPCVoid(timeout time.Duration, fn func() error) error {
 	_, err := callRPC(timeout, func() (struct{}, error) { return struct{}{}, fn() })
-	return err
-}
-
-func callRPCVoidForMutation(timeout time.Duration, lease *mutationLease, fn func() error) error {
-	_, err := callRPCForMutation(timeout, lease, func() (struct{}, error) { return struct{}{}, fn() })
 	return err
 }
 
@@ -1653,13 +1601,12 @@ func (b *Bridge) Shutdown() {
 	b.lifecycleMu.Unlock()
 	b.fullSize.close()
 
-	// A handler may have returned its finite logical timeout while its retained libgm child still
-	// runs. Drain that physical ownership before taking sessionMu, disconnecting, or persisting.
-	if err := b.mutations.closeForShutdown(); err != nil {
-		withSafeError(b.log.Error(), err).
-			Str("operation", "mutation_drain_at_shutdown").
-			Msg("Refusing graceful bridge teardown without mutation-drain ownership")
-		return
+	// Let sends and other changes already admitted finish before the client is disconnected and the
+	// session saved, but for at most the drain timeout: a stuck request must not stop the shutdown.
+	if stillRunning := b.mutations.closeForShutdown(b.mutationDrainDeadline()); stillRunning > 0 {
+		b.log.Warn().
+			Int("active_mutations", boundedLogCount(stillRunning)).
+			Msg("Stopped waiting for in-flight Google calls; shutting down anyway")
 	}
 	b.sessionMu.Lock()
 	skipSessionSave := b.sessionSaveBlockedByPairing
@@ -2002,7 +1949,7 @@ func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
 	var res *SendResult
 	err = b.withReauthRetry("send", func() error {
 		var e error
-		res, e = b.sendWithInfo(lease, convID, tmpID, func() []*gmproto.MessageInfo {
+		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
 			return []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MessageContent{
 					MessageContent: &gmproto.MessageContent{Content: text},
@@ -2046,7 +1993,7 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 		if e != nil {
 			return fmt.Errorf("failed to upload media: %w", classifyUploadError(e))
 		}
-		res, e = b.sendWithInfo(lease, convID, tmpID, func() []*gmproto.MessageInfo {
+		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
 			info := []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MediaContent{MediaContent: media},
 			}}
@@ -2069,7 +2016,6 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 // long-poll can't hang the request forever. tmpID is expected non-empty (minted by
 // the caller) so it stays stable across a retry; the guard is defensive.
 func (b *Bridge) sendWithInfo(
-	lease *mutationLease,
 	convID,
 	tmpID string,
 	buildInfo func() []*gmproto.MessageInfo,
@@ -2078,7 +2024,7 @@ func (b *Bridge) sendWithInfo(
 	if err != nil {
 		return nil, err
 	}
-	conv, err := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
+	conv, err := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
 		ctx, cancel := rpcContext(rpcTimeout)
 		defer cancel()
 		return cli.GetConversation(ctx, convID)
@@ -2101,7 +2047,7 @@ func (b *Bridge) sendWithInfo(
 		SIMPayload: conv.GetSimCard().GetSIMData().GetSIMPayload(),
 		TmpID:      tmpID,
 	}
-	resp, err := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.SendMessageResponse, error) {
+	resp, err := callRPC(rpcTimeout, func() (*gmproto.SendMessageResponse, error) {
 		ctx, cancel := rpcContext(rpcTimeout)
 		defer cancel()
 		return cli.SendMessage(ctx, req)
@@ -2137,7 +2083,7 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 		if !b.providerIdentityIsCurrent(identity) {
 			return errSessionIdentityChanged
 		}
-		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.GetOrCreateConversationResponse, error) {
+		resp, e := callRPC(rpcTimeout, func() (*gmproto.GetOrCreateConversationResponse, error) {
 			ctx, cancel := rpcContext(rpcTimeout)
 			defer cancel()
 			return cli.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
@@ -2263,7 +2209,7 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 		}
 		mID := messageID
 		if mID == "" {
-			conv, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
+			conv, e := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
 				ctx, cancel := rpcContext(rpcTimeout)
 				defer cancel()
 				return cli.GetConversation(ctx, convID)
@@ -2276,7 +2222,7 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 				return errors.New("conversation has no latest message to mark read")
 			}
 		}
-		return callRPCVoidForMutation(rpcTimeout, lease, func() error {
+		return callRPCVoid(rpcTimeout, func() error {
 			ctx, cancel := rpcContext(rpcTimeout)
 			defer cancel()
 			return cli.MarkRead(ctx, convID, mID)
@@ -2308,7 +2254,7 @@ func (b *Bridge) SetTyping(convID string, typing bool) error {
 		if e != nil {
 			return e
 		}
-		conv, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
+		conv, e := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
 			ctx, cancel := rpcContext(rpcTimeout)
 			defer cancel()
 			return cli.GetConversation(ctx, convID)
@@ -2375,7 +2321,7 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 		}
 		// The connector attaches the SIM for add/switch but not for remove.
 		if act != gmproto.SendReactionRequest_REMOVE {
-			conv, ce := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
+			conv, ce := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
 				ctx, cancel := rpcContext(rpcTimeout)
 				defer cancel()
 				return cli.GetConversation(ctx, convID)
@@ -2385,7 +2331,7 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 			}
 			req.SIMPayload = conv.GetSimCard().GetSIMData().GetSIMPayload()
 		}
-		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.SendReactionResponse, error) {
+		resp, e := callRPC(rpcTimeout, func() (*gmproto.SendReactionResponse, error) {
 			ctx, cancel := rpcContext(rpcTimeout)
 			defer cancel()
 			return cli.SendReaction(ctx, req)

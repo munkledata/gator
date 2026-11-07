@@ -210,28 +210,28 @@ func TestCanceledRePairDrainPreservesCurrentProviderEpoch(t *testing.T) {
 	}
 }
 
-// TestRePairGivesUpOnALibgmCallThatNeverReturns: re-pairing waits for the same drain as Unpair, so
-// a libgm call the phone never answers must not block it forever or keep mutations paused either.
-func TestRePairGivesUpOnALibgmCallThatNeverReturns(t *testing.T) {
+// TestRePairGivesUpOnAStuckRequest: re-pairing waits for the same drain as Unpair, so a stuck
+// request must not block it forever or keep mutations paused either.
+func TestRePairGivesUpOnAStuckRequest(t *testing.T) {
 	b := NewBridge(zerolog.Nop(), "")
 	b.mu.Lock()
 	b.providerEpoch = testProviderEpochCurrent
 	b.mu.Unlock()
 	b.mutationDrainTimeoutOverride = 50 * time.Millisecond
 	b.pairFn = func(context.Context, *libgm.Client, func(string)) error {
-		return errors.New("pairing must not start while a libgm call is stuck")
+		return errors.New("pairing must not start while a request is stuck")
 	}
-	startStuckLibgmCall(t, b)
+	startStuckRequest(t, b)
 
 	pairDone := make(chan error, 1)
 	go func() { pairDone <- b.StartPairing(map[string]string{"SID": "not-logged"}) }()
 	select {
 	case err := <-pairDone:
 		if !errors.Is(err, errMutationAdmissionClosed) {
-			t.Fatalf("re-pair with a stuck libgm call = %v, want a mutation-admission error", err)
+			t.Fatalf("re-pair with a stuck request = %v, want a mutation-admission error", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("re-pair was still waiting for the stuck libgm call after 2s")
+		t.Fatal("re-pair was still waiting for the stuck request after 2s")
 	}
 	if got := b.Status().ProviderEpoch; got != testProviderEpochCurrent {
 		t.Fatalf("failed re-pair changed provider epoch to %q", got)
