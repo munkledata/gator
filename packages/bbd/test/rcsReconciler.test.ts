@@ -2728,16 +2728,19 @@ test("a swept frame with an outgoing status but no IsMe is stored as ours", asyn
     }
 });
 
-test("a swept copy of an app send links to it and is recovered with it; an older identical message is not linked", async () => {
+test("a swept copy of an app send links to it by the tmp id it carries back and is recovered with it; one without it is not linked", async () => {
     const storeNow = 1_000_000_000;
-    const own = (id: string, timestampMs: number) =>
+    // The UUID the send carried; fixed so the swept page can carry it back.
+    const echoedTmpId = "65656565-0000-4000-8000-000000000749";
+    const own = (id: string, timestampMs: number, tmpID?: string) =>
         message(id, "39", {
             senderIsMe: true,
             sender: "me",
             text: "Same words",
             timestampMs,
             status: "delivered",
-            statusRaw: "OUTGOING_DELIVERED"
+            statusRaw: "OUTGOING_DELIVERED",
+            ...(tmpID === undefined ? {} : { tmpID })
         });
     const h = harness({
         routes: {
@@ -2745,26 +2748,30 @@ test("a swept copy of an app send links to it and is recovered with it; an older
             "folder=inbox": [conv("39", "749")],
             "folder=archive": [],
             "/conversations/39/messages": {
-                messages: [own("748", storeNow - 10 * 60_000), own("749", storeNow + 1_000)]
+                // 748 has the same words but no tmp id: typed on the phone, say.
+                messages: [own("748", storeNow - 10 * 60_000), own("749", storeNow + 1_000, echoedTmpId)]
             }
         },
         storeOptions: { now: () => storeNow }
     });
     try {
-        h.store.mintOutboundTmpId({
-            providerEpoch: PROVIDER_EPOCH,
-            conversationId: "39",
-            correlation: createRcsAttemptCorrelation("temp-swept-copy", "65656565-6565-4656-8656-656565656565", 2)
-                .wireTmpId,
-            content: { text: "Same words" }
-        });
+        const minted = h.store.mintOutboundTmpId(
+            {
+                providerEpoch: PROVIDER_EPOCH,
+                conversationId: "39",
+                correlation: createRcsAttemptCorrelation("temp-swept-copy", "65656565-6565-4656-8656-656565656565", 2)
+                    .wireTmpId
+            },
+            () => echoedTmpId
+        );
+        assert.equal(minted, echoedTmpId);
         await h.rec.tick();
         assert.deepEqual(h.store.getOutboundAttempt("749", "p1"), {
             tempGuid: "temp-swept-copy",
             attemptGuid: "65656565-6565-4656-8656-656565656565",
             clientAttemptGeneration: 2
         });
-        assert.equal(h.store.getOutboundAttempt("748", "p1"), undefined, "sent ten minutes before the send");
+        assert.equal(h.store.getOutboundAttempt("748", "p1"), undefined, "no tmp id, no link, whatever its words");
         assert.deepEqual(
             h.recovered.map(row => row.id).sort(),
             ["748", "749"],

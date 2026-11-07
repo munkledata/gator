@@ -436,8 +436,7 @@ test("RcsSender admits only semantically valid sidecar success bodies", async ()
         cache: {
             upsertConversation: conversation => cached.push(conversation),
             mintOutboundTmpId: () => undefined,
-            openOutboundSendRecord: () => undefined,
-            closeOutboundSendRecord: () => false
+            outboundCopyStored: () => false
         }
     });
     const result = await executeOperation(
@@ -763,7 +762,7 @@ test("send-message on an RCS guid sends one attempt envelope and keeps the app t
     }
 });
 
-test("send-message on an RCS guid sends the cache's short tmp id when it mints one", async () => {
+test("send-message on an RCS guid sends the cache's UUID tmp id when it mints one", async () => {
     const { calls, fetchImpl } = makeFetch(call => ({
         json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], messageID: "", type: "RCS" }
     }));
@@ -776,10 +775,9 @@ test("send-message on an RCS guid sends the cache's short tmp id when it mints o
             upsertConversation: () => undefined,
             mintOutboundTmpId: input => {
                 minted.push(input);
-                return "tmp_000000000041";
+                return "00000000-0000-4000-8000-000000000041";
             },
-            openOutboundSendRecord: () => undefined,
-            closeOutboundSendRecord: () => false
+            outboundCopyStored: () => false
         }
     });
     try {
@@ -793,10 +791,9 @@ test("send-message on an RCS guid sends the cache's short tmp id when it mints o
             auth
         );
         assert.equal(sent.status, 200);
-        assert.equal(calls[0]!.body?.["tmpID"], "tmp_000000000041");
+        assert.equal(calls[0]!.body?.["tmpID"], "00000000-0000-4000-8000-000000000041");
         assert.equal(minted[0]?.conversationId, "conv1");
         assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-op-short");
-        assert.deepEqual(minted[0]?.content, { text: "short" }, "the words it sends are recorded for linking");
         assert.equal((sent.data as SendResult).guid, "temp-op-short", "the app still gets its own temp guid back");
     } finally {
         idempotency.close();
@@ -1161,8 +1158,7 @@ test("attempt-aware RCS new-chat refuses absent and volatile retry ledgers befor
                 cache: {
                     upsertConversation: conversation => cached.push(conversation),
                     mintOutboundTmpId: () => undefined,
-                    openOutboundSendRecord: () => undefined,
-                    closeOutboundSendRecord: () => false
+                    outboundCopyStored: () => false
                 },
                 ...(idempotency ? { idempotency } : {})
             });
@@ -1222,8 +1218,7 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
     const cache: RcsChatCache = {
         upsertConversation: c => cached.push(c),
         mintOutboundTmpId: () => undefined,
-        openOutboundSendRecord: () => undefined,
-        closeOutboundSendRecord: () => false
+        outboundCopyStored: () => false
     };
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-direct-"));
     const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
@@ -1270,7 +1265,7 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
     }
 });
 
-test("new-chat's first message carries the cache's short tmp id", async () => {
+test("new-chat's first message carries the cache's UUID tmp id", async () => {
     const conv: RcsSidecarConversation = {
         conversationID: "conv-new-short",
         providerEpoch: PROVIDER_EPOCH,
@@ -1292,10 +1287,9 @@ test("new-chat's first message carries the cache's short tmp id", async () => {
         upsertConversation: () => undefined,
         mintOutboundTmpId: input => {
             minted.push(input);
-            return "tmp_000000000051";
+            return "00000000-0000-4000-8000-000000000051";
         },
-        openOutboundSendRecord: () => undefined,
-        closeOutboundSendRecord: () => false
+        outboundCopyStored: () => false
     };
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-short-"));
     const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
@@ -1318,10 +1312,9 @@ test("new-chat's first message carries the cache's short tmp id", async () => {
             auth
         );
         assert.equal(r.status, 200);
-        assert.equal(calls.find(c => c.url.endsWith("/send"))?.body?.["tmpID"], "tmp_000000000051");
+        assert.equal(calls.find(c => c.url.endsWith("/send"))?.body?.["tmpID"], "00000000-0000-4000-8000-000000000051");
         assert.equal(minted[0]?.conversationId, "conv-new-short", "minted for the conversation it sends to");
         assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "new-chat-short");
-        assert.deepEqual(minted[0]?.content, { text: "hello" }, "the first text is recorded for linking");
     } finally {
         idempotency.close();
         await fs.rm(directory, { recursive: true, force: true });
@@ -1337,8 +1330,7 @@ test("new-chat rejects missing or stale provider epochs before any effect", asyn
         cache: {
             upsertConversation: conversation => cached.push(conversation),
             mintOutboundTmpId: () => undefined,
-            openOutboundSendRecord: () => undefined,
-            closeOutboundSendRecord: () => false
+            outboundCopyStored: () => false
         },
         idempotency
     });

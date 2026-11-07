@@ -467,9 +467,8 @@ interface BuildOpts {
     password?: string;
     rcs?: { fetchImpl: typeof fetch; mediaPreparationTimeoutMs?: number };
     onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
-    mintRcsShortTmpId?: AttachmentUploadDeps["mintRcsShortTmpId"];
-    openRcsSendRecord?: AttachmentUploadDeps["openRcsSendRecord"];
-    closeRcsSendRecord?: AttachmentUploadDeps["closeRcsSendRecord"];
+    mintRcsTmpId?: AttachmentUploadDeps["mintRcsTmpId"];
+    rcsCopyStored?: AttachmentUploadDeps["rcsCopyStored"];
     idempotency?: IdempotencyCache<SendResult>;
     rcsActive?: () => boolean;
     rcsReady?: () => boolean;
@@ -547,9 +546,8 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         rcsReady: opts.rcsReady,
         rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
-        mintRcsShortTmpId: opts.mintRcsShortTmpId,
-        openRcsSendRecord: opts.openRcsSendRecord,
-        closeRcsSendRecord: opts.closeRcsSendRecord,
+        mintRcsTmpId: opts.mintRcsTmpId,
+        rcsCopyStored: opts.rcsCopyStored,
         idempotency: opts.idempotency ?? (narrowIMessageFixture ? new IdempotencyCache<SendResult>() : undefined),
         auth,
         logger: opts.routeLogger ?? logger,
@@ -3929,9 +3927,8 @@ test("backend shutdown turns away an RCS upload waiting in the production compos
     const app = Fastify();
     app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
     attachmentWrites.mountRoutes(app, {
-        mintRcsShortTmpId: () => undefined,
-        openRcsSendRecord: () => undefined,
-        closeRcsSendRecord: () => false,
+        mintRcsTmpId: () => undefined,
+        rcsCopyStored: () => false,
         // Never used: every request here is an RCS upload.
         sender: {} as unknown as MessageSender,
         rcsSender: new RcsSender({
@@ -5096,7 +5093,7 @@ test("auth: missing credentials do not consume the two presented failures before
     }
 });
 
-test("an RCS upload reaches the sidecar with the cache's short tmp id", async () => {
+test("an RCS upload reaches the sidecar with the cache's UUID tmp id", async () => {
     const stagingDir = tmpDir();
     const tmpIds: string[] = [];
     const minted: Array<{ conversationId: string; correlation: string }> = [];
@@ -5112,9 +5109,9 @@ test("an RCS upload reaches the sidecar with the cache's short tmp id", async ()
         rcs: { fetchImpl },
         stagingDir,
         idempotency: new IdempotencyCache<SendResult>(),
-        mintRcsShortTmpId: input => {
+        mintRcsTmpId: input => {
             minted.push(input);
-            return "tmp_000000000031";
+            return "00000000-0000-4000-8000-000000000031";
         }
     });
     try {
@@ -5129,7 +5126,7 @@ test("an RCS upload reaches the sidecar with the cache's short tmp id", async ()
         });
         assert.equal(response.statusCode, 200);
         await waitUntil("the sidecar request", () => tmpIds.length === 1);
-        assert.deepEqual(tmpIds, ["tmp_000000000031"]);
+        assert.deepEqual(tmpIds, ["00000000-0000-4000-8000-000000000031"]);
         assert.equal(minted[0]?.conversationId, "conv-1");
         assert.ok(minted[0]?.correlation.startsWith("gator-rcs-attempt-v2:"), "the envelope it stands for");
     } finally {
@@ -5138,10 +5135,10 @@ test("an RCS upload reaches the sidecar with the cache's short tmp id", async ()
     }
 });
 
-test("an RCS upload records its caption and type, opens its record at the hand-off, and closes it when the send fails", async () => {
+test("an RCS upload mints its tmp id before its hand-off, and looks for its copy when the send fails", async () => {
     const stagingDir = tmpDir();
     const events: string[] = [];
-    const minted: Array<Parameters<NonNullable<AttachmentUploadDeps["mintRcsShortTmpId"]>>[0]> = [];
+    const minted: Array<Parameters<NonNullable<AttachmentUploadDeps["mintRcsTmpId"]>>[0]> = [];
     let status = 200;
     let next = 0;
     const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -5156,16 +5153,15 @@ test("an RCS upload records its caption and type, opens its record at the hand-o
         rcs: { fetchImpl },
         stagingDir,
         idempotency: new IdempotencyCache<SendResult>(),
-        mintRcsShortTmpId: input => {
+        mintRcsTmpId: input => {
             minted.push(input);
             next += 1;
-            const tmpId = `tmp_00000000003${next}`;
+            const tmpId = `00000000-0000-4000-8000-00000000003${next}`;
             events.push(`mint ${tmpId}`);
             return tmpId;
         },
-        openRcsSendRecord: tmpId => events.push(`open ${tmpId}`),
-        closeRcsSendRecord: tmpId => {
-            events.push(`close ${tmpId}`);
+        rcsCopyStored: tmpId => {
+            events.push(`copy? ${tmpId}`);
             return false;
         }
     });
@@ -5179,21 +5175,18 @@ test("an RCS upload records its caption and type, opens its record at the hand-o
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
+    const first = "00000000-0000-4000-8000-000000000031";
+    const second = "00000000-0000-4000-8000-000000000032";
     try {
         assert.equal((await upload("tmp-record-sent")).statusCode, 200);
-        await waitUntil("the sidecar request", () => events.length === 3);
-        assert.deepEqual(events, ["mint tmp_000000000031", "open tmp_000000000031", "sidecar tmp_000000000031"]);
-        assert.deepEqual(minted[0]?.content, { text: "see this", mimeType: "image/jpeg" });
+        await waitUntil("the sidecar request", () => events.length === 2);
+        assert.deepEqual(events, [`mint ${first}`, `sidecar ${first}`]);
+        assert.equal(minted[0]?.conversationId, "conv-1");
 
         status = 500;
         await upload("tmp-record-failed");
-        await waitUntil("the failed send's close", () => events.length === 7);
-        assert.deepEqual(events.slice(3), [
-            "mint tmp_000000000032",
-            "open tmp_000000000032",
-            "sidecar tmp_000000000032",
-            "close tmp_000000000032"
-        ]);
+        await waitUntil("the failed send's look for its copy", () => events.length === 5);
+        assert.deepEqual(events.slice(2), [`mint ${second}`, `sidecar ${second}`, `copy? ${second}`]);
     } finally {
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });

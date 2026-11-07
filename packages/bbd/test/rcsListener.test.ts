@@ -1,7 +1,3 @@
-// These tests pin the short tmp id shape (`tmp_` and 12 digits), which stays supported; the UUID
-// shape that new sends mint by default since 2.0.51 has its own test ("echoed our tmp id" below).
-process.env.BBD_RCS_SHORT_TMP_ID = "1";
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -2388,7 +2384,7 @@ test("RcsListener recovered outbound frames preserve exact ownership and route t
     }
 });
 
-test("RcsListener recovered outbound frames that carry a short tmp id fan out its exact attempt", async () => {
+test("RcsListener recovered outbound frames that carry our tmp id fan out its exact attempt", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-recovered-short-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
@@ -2404,11 +2400,11 @@ test("RcsListener recovered outbound frames that carry a short tmp id fan out it
     cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
     const tmpId = cache.mintOutboundTmpId(
         { providerEpoch: PROVIDER_EPOCH, conversationId: "conv-recovered", correlation: correlation.wireTmpId },
-        () => "tmp_000000000081"
+        () => "00000000-0000-4000-8000-000000000081"
     );
-    assert.equal(tmpId, "tmp_000000000081");
+    assert.equal(tmpId, "00000000-0000-4000-8000-000000000081");
     // No phone id came with the swept frame, so the store keeps no attempt and the fan-out has to
-    // look the short id up itself.
+    // look the tmp id up itself.
     const sent = JSON.parse(
         msgLine({
             messageID: "out-recovered-short",
@@ -4230,7 +4226,7 @@ test("RcsListener bounds shutdown with one aggregate timeout for unfinished owne
     }
 });
 
-test("RcsListener: a short tmp id echo gives the app the exact attempt, also on a failed send", async () => {
+test("RcsListener: an echoed tmp id gives the app the exact attempt, also on a failed send", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-short-echo-"));
     const sentAttempt = "55555555-5555-4555-8555-555555555555";
     const failedAttempt = "66666666-6666-4666-8666-666666666666";
@@ -4241,7 +4237,7 @@ test("RcsListener: a short tmp id echo gives the app the exact attempt, also on 
             messageID: "out-short",
             senderIsMe: true,
             sender: "me",
-            tmpID: "tmp_000000000091",
+            tmpID: "00000000-0000-4000-8000-000000000091",
             phoneID: "test-phone",
             status: "sent",
             statusRaw: "OUTGOING_COMPLETE"
@@ -4250,7 +4246,7 @@ test("RcsListener: a short tmp id echo gives the app the exact attempt, also on 
             messageID: "out-short-failed",
             senderIsMe: true,
             sender: "me",
-            tmpID: "tmp_000000000092",
+            tmpID: "00000000-0000-4000-8000-000000000092",
             phoneID: "test-phone",
             status: "failed",
             statusRaw: "OUTGOING_FAILED_GENERIC"
@@ -4263,8 +4259,8 @@ test("RcsListener: a short tmp id echo gives the app the exact attempt, also on 
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation },
                 () => tmpId
             );
-        assert.equal(mint(sentEnvelope, "tmp_000000000091"), "tmp_000000000091");
-        assert.equal(mint(failedEnvelope, "tmp_000000000092"), "tmp_000000000092");
+        assert.equal(mint(sentEnvelope, "00000000-0000-4000-8000-000000000091"), "00000000-0000-4000-8000-000000000091");
+        assert.equal(mint(failedEnvelope, "00000000-0000-4000-8000-000000000092"), "00000000-0000-4000-8000-000000000092");
     });
     try {
         await waitFor(() => h.sendErrors.length === 1 && h.emitted.some(entry => entry.event === "new-message"));
@@ -4299,7 +4295,7 @@ test("RcsListener: our own frames log nothing about their tmp id", async () => {
     const h = runFixture(
         [
             outbound("out-none"),
-            outbound("out-ours", "tmp_000000000077"),
+            outbound("out-ours", "00000000-0000-4000-8000-000000000077"),
             outbound("out-theirs", "tmp_000000000078"),
             outbound("out-envelope", envelope),
             outbound("out-other", "legacy-temp-shape")
@@ -4310,7 +4306,7 @@ test("RcsListener: our own frames log nothing about their tmp id", async () => {
             cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
             cache.mintOutboundTmpId(
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
-                () => "tmp_000000000077"
+                () => "00000000-0000-4000-8000-000000000077"
             );
         }
     );
@@ -4327,7 +4323,7 @@ test("RcsListener: our own frames log nothing about their tmp id", async () => {
             "the same fixed line whatever the tmp id"
         );
         const retained = capture.entries.map(entry => entry.message).join("\n");
-        for (const id of ["tmp_000000000077", "tmp_000000000078", envelope, "legacy-temp-shape"]) {
+        for (const id of ["00000000-0000-4000-8000-000000000077", "tmp_000000000078", envelope, "legacy-temp-shape"]) {
             assert.equal(retained.includes(id), false, "the tmp id itself never reaches the log");
         }
     } finally {
@@ -4336,7 +4332,7 @@ test("RcsListener: our own frames log nothing about their tmp id", async () => {
     }
 });
 
-test("RcsListener: a failed frame keeps its exact attempt from a short tmp id even when the cache write fails", async () => {
+test("RcsListener: a failed frame keeps its exact attempt from our tmp id even when the cache write fails", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-short-write-failure-"));
     const failedAttempt = "12121212-1212-4212-8212-121212121212";
     const envelope = createRcsAttemptCorrelation("temp-write-failure", failedAttempt, 3).wireTmpId;
@@ -4346,7 +4342,7 @@ test("RcsListener: a failed frame keeps its exact attempt from a short tmp id ev
                 messageID: "out-write-failure",
                 senderIsMe: true,
                 sender: "me",
-                tmpID: "tmp_000000000093",
+                tmpID: "00000000-0000-4000-8000-000000000093",
                 phoneID: "test-phone",
                 status: "failed",
                 statusRaw: "OUTGOING_FAILED_GENERIC"
@@ -4358,7 +4354,7 @@ test("RcsListener: a failed frame keeps its exact attempt from a short tmp id ev
             cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
             cache.mintOutboundTmpId(
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
-                () => "tmp_000000000093"
+                () => "00000000-0000-4000-8000-000000000093"
             );
             cache.upsertMessage = () => {
                 throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
@@ -4390,11 +4386,11 @@ test("RcsListener: learning a send's exact attempt later is fanned out to the ap
             status: "sent",
             statusRaw: "OUTGOING_COMPLETE"
         });
-    const h = runFixture([frame("temp-late"), frame("tmp_000000000094")], dir, silent, cache => {
+    const h = runFixture([frame("temp-late"), frame("00000000-0000-4000-8000-000000000094")], dir, silent, cache => {
         cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
         cache.mintOutboundTmpId(
             { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
-            () => "tmp_000000000094"
+            () => "00000000-0000-4000-8000-000000000094"
         );
     });
     try {
@@ -4446,57 +4442,64 @@ test("RcsListener: a picture Google gives a new media id keeps its name in the a
     }
 });
 
-test("RcsListener: a failed send with a short tmp id this server never minted is reported on the message itself", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-foreign-short-failed-"));
-    // For example a send made on the phone itself, which carries Google's own tmp_ id.
+test("RcsListener: a failed send with a tmp id this server never minted is reported on the message itself", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-foreign-tmp-id-failed-"));
+    // For example sends made in another Google Messages web session (Google's own tmp_ shape) or by
+    // another client that mints UUIDs, as this server does.
+    const failedFrame = (messageID: string, tmpID: string) =>
+        msgLine({
+            messageID,
+            senderIsMe: true,
+            sender: "me",
+            tmpID,
+            phoneID: "test-phone",
+            status: "failed",
+            statusRaw: "OUTGOING_FAILED_GENERIC"
+        });
     const h = runFixture(
         [
-            msgLine({
-                messageID: "out-phone-made",
-                senderIsMe: true,
-                sender: "me",
-                tmpID: "tmp_000000000099",
-                phoneID: "test-phone",
-                status: "failed",
-                statusRaw: "OUTGOING_FAILED_GENERIC"
-            })
+            failedFrame("out-foreign-short", "tmp_000000000099"),
+            failedFrame("out-foreign-uuid", "99999999-0000-4000-8000-000000000099")
         ],
         dir,
         silent,
         cache => cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH)
     );
     try {
-        await waitFor(() => h.sendErrors.length >= 1);
-        assert.deepEqual(h.sendErrors, [
-            {
-                guid: rcsMessageGuid("out-phone-made", PROVIDER_EPOCH),
+        await waitFor(() => h.sendErrors.length >= 2);
+        assert.deepEqual(
+            h.sendErrors,
+            ["out-foreign-short", "out-foreign-uuid"].map(messageID => ({
+                guid: rcsMessageGuid(messageID, PROVIDER_EPOCH),
                 chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
                 error: 1
-            }
-        ]);
-        assert.equal(
-            h.cache.getOutboundAttempt("out-phone-made", "test-phone"),
-            undefined,
-            "no attempt is kept for it"
+            }))
         );
+        for (const messageID of ["out-foreign-short", "out-foreign-uuid"]) {
+            assert.equal(
+                h.cache.getOutboundAttempt(messageID, "test-phone"),
+                undefined,
+                `no attempt is kept for ${messageID}`
+            );
+        }
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
-test("RcsListener: a frame with our short tmpID and an outgoing status but no IsMe is ours, linked to its attempt, and the app gets it as ours", async () => {
+test("RcsListener: a frame with our tmpID and an outgoing status but no IsMe is ours, linked to its attempt, and the app gets it as ours", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-first-echo-"));
     const attempt = "47474747-4747-4474-8474-474747474747";
     const envelope = createRcsAttemptCorrelation("temp-first-echo", attempt, 3).wireTmpId;
     const h = runFixture(
         [
-            // Our short tmpID and an outgoing status, but no IsMe.
+            // Our tmpID and an outgoing status, but no IsMe.
             msgLine({
                 messageID: "out-first-echo",
                 senderIsMe: false,
                 sender: "+15551230000",
-                tmpID: "tmp_000000000047",
+                tmpID: "00000000-0000-4000-8000-000000000047",
                 phoneID: "test-phone",
                 status: "sending",
                 statusRaw: "OUTGOING_SENDING"
@@ -4517,7 +4520,7 @@ test("RcsListener: a frame with our short tmpID and an outgoing status but no Is
             cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
             cache.mintOutboundTmpId(
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: envelope },
-                () => "tmp_000000000047"
+                () => "00000000-0000-4000-8000-000000000047"
             );
         }
     );
@@ -4581,31 +4584,39 @@ test("RcsListener: a later frame without IsMe never shows the app our own messag
     }
 });
 
-// ---- Google's copy of a send from the app, which carries no tmpID ----
+// ---- Google's copy of a send from the app, which carries its tmp id back ----
 
-/** Record one app text in `conversationId`, as the messaging gateway does right before its hand-off. */
-function recordAppSend(
+/**
+ * Mint one app send's tmp id in `conversationId`, as the messaging gateway does right before its
+ * hand-off, fixed to `tmpId` so a test frame can carry it back.
+ */
+function mintAppSend(
     cache: RcsCacheStore,
     conversationId: string,
-    text: string,
+    tmpId: string,
     tempGuid: string,
     attemptGuid: string,
     generation: number
 ): void {
-    const tmpId = cache.mintOutboundTmpId({
-        providerEpoch: PROVIDER_EPOCH,
-        conversationId,
-        correlation: createRcsAttemptCorrelation(tempGuid, attemptGuid, generation).wireTmpId,
-        content: { text }
-    });
-    assert.ok(tmpId?.startsWith("tmp_"));
+    const minted = cache.mintOutboundTmpId(
+        {
+            providerEpoch: PROVIDER_EPOCH,
+            conversationId,
+            correlation: createRcsAttemptCorrelation(tempGuid, attemptGuid, generation).wireTmpId
+        },
+        () => tmpId
+    );
+    assert.equal(minted, tmpId);
 }
 
-test("RcsListener: Google's copy of an app send, without a tmpID, reaches the app with the send's ids and a push", async () => {
+test("RcsListener: Google's copy of an app send, carrying its tmp id back, reaches the app with the send's ids and a push", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-link-"));
     const sentAttempt = "61616161-6161-4616-8616-616161616161";
     const failedAttempt = "62626262-6262-4626-8626-626262626262";
+    const sentTmpId = "61616161-0000-4000-8000-000000000001";
+    const failedTmpId = "62626262-0000-4000-8000-000000000002";
     const now = Date.now();
+    const capture = makeRcsLogCapture();
     const ownFrame = (over: Record<string, unknown>) =>
         msgLine({
             senderIsMe: true,
@@ -4618,23 +4629,24 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
         });
     const h = runFixture(
         [
-            ownFrame({ messageID: "out-copy", text: "On my way" }),
+            ownFrame({ messageID: "out-copy", text: "On my way", tmpID: sentTmpId }),
             // The first frame stored for this send is already its failure.
             ownFrame({
                 messageID: "out-copy-failed",
                 text: "Call me",
+                tmpID: failedTmpId,
                 status: "failed",
                 statusRaw: "OUTGOING_FAILED_GENERIC"
             }),
-            // Typed on the phone itself, so the server recorded no such send.
-            ownFrame({ messageID: "out-phone-made", text: "Typed on the phone" })
+            // Typed on the phone itself, with the same words as a send of ours: no tmp id of ours.
+            ownFrame({ messageID: "out-phone-made", text: "On my way" })
         ],
         dir,
-        silent,
+        capture.logger,
         cache => {
             cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-            recordAppSend(cache, "conv1", "On my way", "temp-copy", sentAttempt, 4);
-            recordAppSend(cache, "conv1", "Call me", "temp-copy-failed", failedAttempt, 2);
+            mintAppSend(cache, "conv1", sentTmpId, "temp-copy", sentAttempt, 4);
+            mintAppSend(cache, "conv1", failedTmpId, "temp-copy-failed", failedAttempt, 2);
         }
     );
     try {
@@ -4654,7 +4666,7 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
         assert.equal(
             Object.hasOwn(phoneMade ?? {}, "tempGuid"),
             false,
-            "a message no recorded send fits stays its own"
+            "a message without our tmp id stays its own, whatever its words"
         );
         assert.deepEqual(h.notifyCalls, ["new-message", "new-message"], "both new messages are pushed");
         assert.deepEqual(h.sendErrors, [
@@ -4666,76 +4678,25 @@ test("RcsListener: Google's copy of an app send, without a tmpID, reaches the ap
                 clientAttemptGeneration: 2
             }
         ]);
-    } finally {
-        await h.stop();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("RcsListener: the first frame that carries a tmp id we minted is reported once, with its shape", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-echo-"));
-    const attempt = "63636363-6363-4636-8636-636363636363";
-    // The UUID shape new sends mint since 2.0.51; fixed here so the frame can name it.
-    const echoedId = "7f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
-    const now = Date.now();
-    const capture = makeRcsLogCapture();
-    const h = runFixture(
-        [
-            msgLine({
-                messageID: "out-echo",
-                text: "Echoed",
-                tmpID: echoedId,
-                senderIsMe: true,
-                sender: "me",
-                phoneID: "test-phone",
-                status: "sent",
-                statusRaw: "OUTGOING_COMPLETE",
-                timestampMs: now
-            })
-        ],
-        dir,
-        capture.logger,
-        cache => {
-            cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-            const minted = cache.mintOutboundTmpId(
-                {
-                    providerEpoch: PROVIDER_EPOCH,
-                    conversationId: "conv1",
-                    correlation: createRcsAttemptCorrelation("temp-echo", attempt, 1).wireTmpId,
-                    content: { text: "Echoed" }
-                },
-                () => echoedId
-            );
-            assert.equal(minted, echoedId);
+        // Sends link by id alone: no send-linking or first-echo line, and no ids or words in the log.
+        const retained = capture.entries.map(entry => entry.message).join("\n");
+        for (const absent of ["send linking", "Google echoed", sentTmpId, failedTmpId, "temp-copy", "On my way"]) {
+            assert.equal(retained.includes(absent), false, absent);
         }
-    );
-    try {
-        await waitFor(() => h.emitted.filter(entry => entry.event === "new-message").length === 1);
-        const copy = h.emitted.find(entry => entry.event === "new-message")?.data as Record<string, unknown>;
-        assert.equal(copy["tempGuid"], "temp-echo", "the echoed id restored the send's exact attempt");
-        assert.equal(copy["attemptGuid"], attempt);
-        const echoLines = capture.entries.filter(entry => entry.message.startsWith("rcs: Google echoed"));
-        assert.deepEqual(
-            echoLines.map(entry => entry.message),
-            ["rcs: Google echoed our tmp id for the first time since start; shape=uuid; sends with that shape link by id"]
-        );
-        assert.ok(
-            !echoLines[0]?.message.includes(echoedId),
-            "the line names the shape, never the id"
-        );
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
-test("RcsListener: a swept copy of an app send fans out with the send's ids", async () => {
+test("RcsListener: a swept copy of an app send, carrying its tmp id back, fans out with the send's ids", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-swept-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
     const attemptGuid = "63636363-6363-4636-8636-636363636363";
+    const tmpId = "63636363-0000-4000-8000-000000000003";
     cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-    recordAppSend(cache, "conv-swept", "Seen it?", "temp-swept-copy", attemptGuid, 3);
+    mintAppSend(cache, "conv-swept", tmpId, "temp-swept-copy", attemptGuid, 3);
     // A sweep stamps the verified phone on every message it stores.
     const swept = JSON.parse(
         msgLine({
@@ -4744,6 +4705,7 @@ test("RcsListener: a swept copy of an app send fans out with the send's ids", as
             sender: "me",
             senderIsMe: true,
             text: "Seen it?",
+            tmpID: tmpId,
             timestampMs: Date.now(),
             status: "delivered",
             statusRaw: "OUTGOING_DELIVERED",
@@ -4776,7 +4738,7 @@ test("RcsListener: a swept copy of an app send fans out with the send's ids", as
     }
 });
 
-test("RcsListener: a copy in a history page links to its send, and an older identical message does not", async () => {
+test("RcsListener: a copy in a history page links to its send by its tmp id, and an identical message without it does not", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-copy-backfill-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const conversation = {
@@ -4790,8 +4752,9 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
         lastMessageTimestampMs: 1,
         unread: false
     };
+    const tmpId = "64646464-0000-4000-8000-000000000004";
     const now = Date.now();
-    const own = (messageID: string, timestampMs: number) =>
+    const own = (messageID: string, timestampMs: number, tmpID?: string) =>
         JSON.parse(
             msgLine({
                 messageID,
@@ -4801,10 +4764,11 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
                 text: "Same words again",
                 timestampMs,
                 status: "read",
-                statusRaw: "OUTGOING_DISPLAYED"
+                statusRaw: "OUTGOING_DISPLAYED",
+                ...(tmpID === undefined ? {} : { tmpID })
             })
         );
-    const page = [own("history-older", now - 60 * 60_000), own("history-copy", now)];
+    const page = [own("history-older", now - 60 * 60_000), own("history-copy", now, tmpId)];
     let eventCalls = 0;
     const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
         if (String(url).includes("/events")) {
@@ -4832,10 +4796,10 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
     });
     try {
         cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-        recordAppSend(
+        mintAppSend(
             cache,
             "history-copy-conv",
-            "Same words again",
+            tmpId,
             "temp-history-copy",
             "64646464-6464-4646-8646-646464646464",
             1
@@ -4846,307 +4810,8 @@ test("RcsListener: a copy in a history page links to its send, and an older iden
         assert.equal(
             cache.getOutboundAttempt("history-older", "test-phone"),
             undefined,
-            "sent an hour before the send"
+            "the same words, but no tmp id of ours"
         );
-    } finally {
-        await listener.stop();
-        cache.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("RcsListener: sends that could not be recorded for linking are counted in at most one line an hour, counts only", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unrecorded-"));
-    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
-    const capture = makeRcsLogCapture();
-    const MINUTE_MS = 60_000;
-    let clock = 0;
-    let push!: (line: string) => void;
-    // One stream fed a line at a time, which ends like any other when the listener stops.
-    const fedStream = (signal?: AbortSignal): ReadableStream<Uint8Array> =>
-        new ReadableStream<Uint8Array>({
-            start(controller) {
-                push = line => controller.enqueue(encoder.encode(line + "\n"));
-                signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
-            }
-        });
-    let eventCalls = 0;
-    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
-        eventCalls += 1;
-        const body = eventCalls === 1 ? fedStream(opts?.signal) : pendingStream(opts?.signal);
-        return { ok: true, body } as unknown as Response;
-    }) as unknown as typeof fetch;
-    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-    // A send whose short tmp id cannot be kept, so it is not recorded either.
-    const unrecordedSend = () =>
-        cache.mintOutboundTmpId(
-            {
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "conv1",
-                correlation: createRcsAttemptCorrelation("temp-unrecorded", "66666666-6666-4666-8666-666666666667", 1)
-                    .wireTmpId,
-                content: { text: "PRIVATE_RCS_MESSAGE_TEXT" }
-            },
-            () => "not-a-tmp-id"
-        );
-    const listener = new RcsListener({
-        ...VERIFIED_PHONE_EPOCH,
-        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
-        enabled: () => true,
-        cache,
-        fanout: { emit: () => {}, webhook: () => {} },
-        logger: capture.logger,
-        fetchImpl,
-        reconnectDelayMs: 5,
-        now: () => clock
-    });
-    // One stream line at `minutes` past the start; returns the warnings written so far.
-    let lineNumber = 0;
-    const lineAt = async (minutes: number): Promise<string[]> => {
-        clock = minutes * MINUTE_MS;
-        lineNumber += 1;
-        const messageID = `in-${lineNumber}`;
-        push(msgLine({ messageID, phoneID: "test-phone" }));
-        await waitFor(() => cache.getMessage(messageID) !== undefined);
-        return capture.entries.filter(entry => entry.message.startsWith("rcs: ")).map(entry => entry.message);
-    };
-    try {
-        listener.start();
-        unrecordedSend();
-        unrecordedSend();
-        assert.deepEqual(await lineAt(30), [], "not before the hour is up");
-        const first =
-            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2 echoed=0; unrecorded sends may show twice in the app";
-        assert.deepEqual(await lineAt(60), [first]);
-
-        unrecordedSend();
-        // A record that cannot be opened counts too.
-        const raw = new Database(path.join(dir, "rcs.db"));
-        try {
-            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
-        } finally {
-            raw.close();
-        }
-        cache.openOutboundSendRecord("tmp_000000000001");
-        assert.deepEqual(await lineAt(90), [first], "at most one an hour");
-        const second =
-            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=2 echoed=0; unrecorded sends may show twice in the app";
-        assert.deepEqual(await lineAt(121), [first, second]);
-        assert.deepEqual(await lineAt(190), [first, second], "an hour with none says nothing");
-
-        // A clock set back starts the hour again and keeps what was counted.
-        unrecordedSend();
-        assert.deepEqual(await lineAt(100), [first, second]);
-        assert.deepEqual(await lineAt(159), [first, second]);
-        assert.deepEqual(await lineAt(160), [
-            first,
-            second,
-            "rcs: send linking in the last hour: linked=0 unmatched=0 unrecorded=1 echoed=0; unrecorded sends may show twice in the app"
-        ]);
-
-        const warnings = capture.entries.filter(entry => entry.message.startsWith("rcs: "));
-        for (const entry of warnings) {
-            assert.equal(entry.level, "warn", "written where production keeps it");
-            assert.deepEqual(entry.args, []);
-        }
-        const logged = warnings.map(entry => entry.message).join("\n");
-        for (const secret of [...RCS_PRIVATE_LOG_CANARIES, "temp-unrecorded", "test-phone", "conv1", "tmp_"]) {
-            assert.equal(logged.includes(secret), false, `the line never carries ${secret}`);
-        }
-    } finally {
-        await listener.stop();
-        cache.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("RcsListener: a log write that fails on the send-linking line never costs the stream line it was checked on", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unrecorded-log-"));
-    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
-    const capture = makeRcsLogCapture();
-    // A log sink that fails on the send-linking line, as a closed log stream would.
-    const logger: Logger = {
-        ...capture.logger,
-        warn: (message, ...args) => {
-            if (message.startsWith("rcs: ")) throw new Error("log sink closed");
-            capture.logger.warn(message, ...args);
-        }
-    };
-    let clock = 0;
-    let push!: (line: string) => void;
-    const fedStream = (signal?: AbortSignal): ReadableStream<Uint8Array> =>
-        new ReadableStream<Uint8Array>({
-            start(controller) {
-                push = line => controller.enqueue(encoder.encode(line + "\n"));
-                signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
-            }
-        });
-    let eventCalls = 0;
-    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
-        eventCalls += 1;
-        const body = eventCalls === 1 ? fedStream(opts?.signal) : pendingStream(opts?.signal);
-        return { ok: true, body } as unknown as Response;
-    }) as unknown as typeof fetch;
-    const emitted: string[] = [];
-    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-    const listener = new RcsListener({
-        ...VERIFIED_PHONE_EPOCH,
-        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
-        enabled: () => true,
-        cache,
-        fanout: { emit: event => emitted.push(event), webhook: () => {} },
-        logger,
-        fetchImpl,
-        reconnectDelayMs: 5,
-        now: () => clock
-    });
-    try {
-        listener.start();
-        // A send whose short tmp id cannot be kept, so it is not recorded either.
-        cache.mintOutboundTmpId(
-            {
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "conv1",
-                correlation: createRcsAttemptCorrelation("temp-unrecorded", "66666666-6666-4666-8666-666666666668", 1)
-                    .wireTmpId,
-                content: { text: "PRIVATE_RCS_MESSAGE_TEXT" }
-            },
-            () => "not-a-tmp-id"
-        );
-        assert.equal(cache.unrecordedSends, 1);
-        // The first line after the hour is checked for the send-linking line, whose log write then fails.
-        clock = 61 * 60_000;
-        push(msgLine({ messageID: "in-after-hour", phoneID: "test-phone" }));
-        await waitFor(() => emitted.includes("new-message"));
-        assert.equal(cache.getMessage("in-after-hour")?.text, "hello", "the line was stored");
-        assert.deepEqual(emitted, ["new-message"], "and fanned out");
-        assert.equal(
-            capture.entries.some(entry => entry.message.startsWith("rcs-listener: stream frame failed")),
-            false,
-            "the line itself never failed"
-        );
-    } finally {
-        await listener.stop();
-        cache.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("RcsListener: the hourly send-linking line counts our own messages that linked or found no send, each once", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-send-linking-"));
-    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
-    const capture = makeRcsLogCapture();
-    const MINUTE_MS = 60_000;
-    let clock = 0;
-    let push!: (line: string) => void;
-    // One stream fed a line at a time, which ends like any other when the listener stops.
-    const fedStream = (signal?: AbortSignal): ReadableStream<Uint8Array> =>
-        new ReadableStream<Uint8Array>({
-            start(controller) {
-                push = line => controller.enqueue(encoder.encode(line + "\n"));
-                signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
-            }
-        });
-    let eventCalls = 0;
-    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
-        eventCalls += 1;
-        const body = eventCalls === 1 ? fedStream(opts?.signal) : pendingStream(opts?.signal);
-        return { ok: true, body } as unknown as Response;
-    }) as unknown as typeof fetch;
-    cache.clearForProviderEpoch("test-phone", PROVIDER_EPOCH);
-    const listener = new RcsListener({
-        ...VERIFIED_PHONE_EPOCH,
-        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
-        enabled: () => true,
-        cache,
-        fanout: { emit: () => {}, webhook: () => {} },
-        logger: capture.logger,
-        fetchImpl,
-        reconnectDelayMs: 5,
-        now: () => clock
-    });
-    // The cache links by its own clock, the real one, so our messages are dated now.
-    const sentAt = Date.now();
-    const own = (messageID: string, text: string, over: Record<string, unknown> = {}): string =>
-        msgLine({
-            messageID,
-            senderIsMe: true,
-            sender: "me",
-            text,
-            phoneID: "test-phone",
-            status: "sent",
-            statusRaw: "OUTGOING_COMPLETE",
-            timestampMs: sentAt,
-            ...over
-        });
-    const delivered = { status: "delivered", statusRaw: "OUTGOING_DELIVERED" };
-    // Feed `lines` at `minutes` past the start; returns the send-linking lines written so far. Each
-    // batch ends with someone else's message, whose arrival shows the whole batch was handled.
-    let batch = 0;
-    const feedAt = async (minutes: number, ...lines: string[]): Promise<string[]> => {
-        clock = minutes * MINUTE_MS;
-        batch += 1;
-        const marker = `in-${batch}`;
-        for (const line of [...lines, msgLine({ messageID: marker, phoneID: "test-phone" })]) push(line);
-        await waitFor(() => cache.getMessage(marker) !== undefined);
-        return capture.entries.filter(entry => entry.message.startsWith("rcs: ")).map(entry => entry.message);
-    };
-    try {
-        listener.start();
-        recordAppSend(cache, "conv1", "On my way", "temp-linked", "67676767-6767-4676-8676-676767676767", 1);
-        // A picture captioned "Look" and a text with the same words, both handed over.
-        const picture = cache.mintOutboundTmpId({
-            providerEpoch: PROVIDER_EPOCH,
-            conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-look-picture", "68686868-6868-4686-8686-686868686868", 1)
-                .wireTmpId,
-            content: { text: "Look", mimeType: "image/jpeg" }
-        });
-        assert.ok(picture);
-        cache.openOutboundSendRecord(picture);
-        recordAppSend(cache, "conv1", "Look", "temp-look-text", "69696969-6969-4696-8696-696969696969", 1);
-
-        const firstBatch = [
-            own("out-linked", "On my way"),
-            own("out-linked", "On my way", delivered),
-            // Typed on the phone: no send fits.
-            own("out-phone", "Typed on the phone"),
-            // Google returns the captioned picture as two messages: the caption and the picture
-            // without words. The text's copy and the caption's look the same, and both fit the
-            // text's record and the caption record, so neither takes one. The picture links.
-            own("out-caption", "Look"),
-            own("out-text", "Look"),
-            own("out-picture", ""),
-            // From history, an hour before any send, so it is never looked for.
-            own("out-history", "Typed on the phone", { timestampMs: sentAt - 60 * MINUTE_MS })
-        ];
-        assert.deepEqual(await feedAt(10, ...firstBatch), [], "not before the hour is up");
-        assert.equal(cache.getOutboundAttempt("out-linked", "test-phone")?.tempGuid, "temp-linked");
-        assert.equal(cache.getOutboundAttempt("out-caption", "test-phone"), undefined);
-        assert.equal(cache.getOutboundAttempt("out-text", "test-phone"), undefined);
-        assert.equal(cache.getOutboundAttempt("out-picture", "test-phone")?.tempGuid, "temp-look-picture");
-        const firstHour = "rcs: send linking in the last hour: linked=2 unmatched=3 unrecorded=0 echoed=0";
-        assert.deepEqual(await feedAt(60), [firstHour]);
-        // A later frame of a stored message never counts again.
-        assert.deepEqual(await feedAt(90, own("out-phone", "Typed on the phone", delivered)), [firstHour]);
-        assert.deepEqual(await feedAt(121), [firstHour], "an hour with nothing to count says nothing");
-        assert.deepEqual(await feedAt(130, own("out-phone-2", "Typed on the phone again")), [firstHour]);
-        assert.deepEqual(await feedAt(150), [firstHour], "at most one line an hour");
-        assert.deepEqual(await feedAt(181), [
-            firstHour,
-            "rcs: send linking in the last hour: linked=0 unmatched=1 unrecorded=0 echoed=0"
-        ]);
-
-        const written = capture.entries.filter(entry => entry.message.startsWith("rcs: "));
-        for (const entry of written) {
-            assert.equal(entry.level, "warn", "written where production keeps it");
-            assert.deepEqual(entry.args, []);
-        }
-        const logged = written.map(entry => entry.message).join("\n");
-        const secrets = ["On my way", "Look", "Typed on the phone", "temp-", "out-", "test-phone", "conv1", "tmp_"];
-        for (const secret of secrets) {
-            assert.equal(logged.includes(secret), false, `the line never carries ${secret}`);
-        }
     } finally {
         await listener.stop();
         cache.close();

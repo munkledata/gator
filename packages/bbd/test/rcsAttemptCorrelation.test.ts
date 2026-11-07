@@ -1,14 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import {
     createRcsAttemptCorrelation,
     exactRcsAttemptCorrelation,
+    isRcsOwnTmpId,
     isRcsShortTmpId,
-    mintRcsShortTmpId,
+    mintRcsOwnTmpId,
     parseRcsAttemptCorrelation,
-    rcsContentKey,
-    rcsMediaKind,
     RCS_CLIENT_ATTEMPT_GENERATION_MAX
 } from "../src/rcs/rcsAttemptCorrelation";
 
@@ -89,19 +87,27 @@ test("RCS attempt creation mints only absent ids and rejects supplied identities
     assert.throws(() => createRcsAttemptCorrelation("temp", ATTEMPT_A, 1.5), /must be an integer/);
 });
 
-test("short tmp ids have Google's own shape and are minted at random", () => {
-    const minted = new Set(Array.from({ length: 200 }, () => mintRcsShortTmpId()));
+test("own tmp ids are random UUIDs; Google's short shape and attempt envelopes are never one of them", () => {
+    const minted = new Set(Array.from({ length: 200 }, () => mintRcsOwnTmpId()));
+    assert.equal(minted.size, 200, "ids do not repeat");
     for (const tmpId of minted) {
-        assert.match(tmpId, /^tmp_[0-9]{12}$/);
-        assert.equal(isRcsShortTmpId(tmpId), true);
+        assert.match(tmpId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        assert.equal(isRcsOwnTmpId(tmpId), true);
+        assert.equal(isRcsShortTmpId(tmpId), false, "a UUID is not the short shape");
     }
-    assert.ok(minted.size > 190, "ids do not repeat in practice");
+    const uuid = [...minted][0]!;
+    assert.ok(isRcsOwnTmpId(uuid.toUpperCase()), "Google may return the UUID in capitals");
+    const envelope = createRcsAttemptCorrelation("temp", ATTEMPT_A, 1).wireTmpId;
+    for (const other of ["tmp_123456789012", envelope, "gator-rcs-attempt-v2:abc:1:x", "tmp_123", "", 42, undefined, null]) {
+        assert.equal(isRcsOwnTmpId(other), false, `${String(other)} is not a shape Gator mints`);
+    }
+    assert.equal(isRcsShortTmpId("tmp_123456789012"), true);
     for (const other of ["tmp_123", "tmp_1234567890123", "TMP_123456789012", "tmp-123456789012", "", 7, null]) {
         assert.equal(isRcsShortTmpId(other), false, String(other));
     }
 });
 
-test("a short tmp id is never read as a legacy temp id; the cache resolves it", () => {
+test("Google's short tmp id is never read as a legacy temp id: it names a send made elsewhere", () => {
     assert.equal(parseRcsAttemptCorrelation("tmp_123456789012"), undefined);
     // Ordinary legacy values and the long envelopes still parse as before.
     assert.deepEqual(parseRcsAttemptCorrelation("temp-legacy"), { tempGuid: "temp-legacy" });
@@ -111,68 +117,4 @@ test("a short tmp id is never read as a legacy temp id; the cache resolves it", 
         attemptGuid: ATTEMPT_A,
         clientAttemptGeneration: 2
     });
-});
-
-
-test("a send's words are fingerprinted after tidying, so the same words written differently match", () => {
-    const key = rcsContentKey("See you at the cafe at noon");
-    assert.equal(key, createHash("sha256").update("See you at the cafe at noon", "utf8").digest("hex"));
-    for (const same of [
-        "  See you at the cafe at noon  ",
-        "See you at the cafe at noon\n",
-        "See you\r\nat the cafe\tat  noon",
-        "See you\nat the cafe\nat noon"
-    ]) {
-        assert.equal(rcsContentKey(same), key, JSON.stringify(same));
-    }
-    // One composed accent and the same accent written as a letter plus a combining mark.
-    assert.equal(rcsContentKey("caf\u00e9"), rcsContentKey("cafe\u0301"));
-    for (const different of ["See you at the cafe at one", "see you at the cafe at noon", "Seeyou at the cafe at noon"]) {
-        assert.notEqual(rcsContentKey(different), key, different);
-    }
-    assert.equal(rcsContentKey(" \r\n "), rcsContentKey(""), "white space alone is no text");
-    assert.match(key, /^[0-9a-f]{64}$/, "a fingerprint only, never the words");
-});
-
-test("a file's kind is only its broad type, whatever the exact type", () => {
-    for (const [mimeType, kind] of [
-        ["image/jpeg", "image"],
-        ["IMAGE/HEIC", "image"],
-        ["image/gif", "image"],
-        ["video/mp4", "video"],
-        ["video/quicktime", "video"],
-        ["audio/mp4", "audio"],
-        ["application/pdf", "other"],
-        ["text/vcard", "other"],
-        ["application/octet-stream", "other"],
-        ["", "other"]
-    ] as const) {
-        assert.equal(rcsMediaKind(mimeType), kind, mimeType);
-    }
-});
-
-test("own tmp ids: the UUID shape is the default, the short shape stays on request, envelopes are neither", async () => {
-    const { defaultRcsTmpIdShape, isRcsOwnTmpId, isRcsShortTmpId, mintRcsOwnTmpId, rcsTmpIdShape } = await import(
-        "../src/rcs/rcsAttemptCorrelation"
-    );
-    assert.equal(defaultRcsTmpIdShape({}), "uuid", "nothing set: the shape the native app uses");
-    assert.equal(defaultRcsTmpIdShape({ BBD_RCS_SHORT_TMP_ID: "1" }), "short", "the escape hatch");
-    assert.equal(defaultRcsTmpIdShape({ BBD_RCS_SHORT_TMP_ID: "yes" }), "uuid", "only the exact value 1 switches");
-
-    const uuid = mintRcsOwnTmpId("uuid");
-    assert.match(uuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    assert.equal(rcsTmpIdShape(uuid), "uuid");
-    assert.ok(isRcsOwnTmpId(uuid));
-    assert.ok(!isRcsShortTmpId(uuid), "a UUID is not the short shape");
-
-    const short = mintRcsOwnTmpId("short");
-    assert.match(short, /^tmp_[0-9]{12}$/);
-    assert.equal(rcsTmpIdShape(short), "short");
-    assert.ok(isRcsOwnTmpId(short) && isRcsShortTmpId(short));
-
-    for (const other of ["gator-attempt-v2:abc:1:x", "tmp_123", "", 42, undefined, null, "TMP_000000000001"]) {
-        assert.equal(rcsTmpIdShape(other), undefined, `${String(other)} is not a shape Gator mints`);
-        assert.ok(!isRcsOwnTmpId(other));
-    }
-    assert.ok(isRcsOwnTmpId(uuid.toUpperCase()), "Google may return the UUID in capitals");
 });

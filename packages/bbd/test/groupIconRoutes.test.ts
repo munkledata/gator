@@ -1506,9 +1506,8 @@ test("the composed stager, attachment route and group-photo route share one uplo
     const app = Fastify();
     app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
     attachmentWrites.mountRoutes(app, {
-        mintRcsShortTmpId: () => undefined,
-        openRcsSendRecord: () => undefined,
-        closeRcsSendRecord: () => false,
+        mintRcsTmpId: () => undefined,
+        rcsCopyStored: () => false,
         // Never used: the attachment route answers before reading the body while the only slot is taken.
         sender: {} as unknown as MessageSender,
         rcsSender: null,

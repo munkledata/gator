@@ -1,7 +1,3 @@
-// These tests pin the short tmp id shape (`tmp_` and 12 digits), which stays supported; the UUID
-// shape that new sends mint by default since 2.0.51 has its own tests ("uuid tmp id" below).
-process.env.BBD_RCS_SHORT_TMP_ID = "1";
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -10,14 +6,8 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { mintRcsOwnTmpId, rcsTmpIdShape } from "../src/rcs/rcsAttemptCorrelation";
 import { RcsCacheStore, reportSkippedClearTables, type RcsSweepResult } from "../src/rcs/RcsCacheStore";
-import {
-    createRcsAttemptCorrelation,
-    isRcsShortTmpId,
-    rcsContentKey,
-    type RcsSendContent
-} from "../src/rcs/rcsAttemptCorrelation";
+import { createRcsAttemptCorrelation, isRcsOwnTmpId, mintRcsOwnTmpId } from "../src/rcs/rcsAttemptCorrelation";
 import {
     rcsAttachmentsTable,
     rcsConversationsTable,
@@ -27,7 +17,6 @@ import {
     rcsSyncStateTable
 } from "../src/rcs/rcsTables";
 import type { RcsSidecarAttachment, RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
-import { mapRcsMessageToMessageV1 } from "../src/rcs/rcsMapping";
 
 interface NativeDatabasePrototype {
     prepare: Database.Database["prepare"];
@@ -3567,20 +3556,16 @@ test("replaceReactions refuses a message id that isRcsSourceId refuses and delet
     });
 });
 
-// ---- short tmp ids (Google's own `tmp_` shape) minted for this server's sends ----
+// ---- the UUID tmp ids minted for this server's sends ----
 
-const SHORT_ATTEMPT = "33333333-3333-4333-8333-333333333333";
-/** rcs_outbound_tmp_ids as [name, type, pk]: Gator 2.0.31's five columns, then the four send-link ones. */
-const SHORT_TMP_ID_COLUMNS = [
+const SEND_ATTEMPT = "33333333-3333-4333-8333-333333333333";
+/** rcs_outbound_tmp_ids as [name, type, pk]: the five columns Gator 2.0.31 and later write. */
+const TMP_ID_COLUMNS = [
     ["tmp_id", "TEXT", 1],
     ["provider_epoch", "TEXT", 0],
     ["conv_id", "TEXT", 0],
     ["correlation", "TEXT", 0],
-    ["created_at_ms", "INTEGER", 0],
-    ["content_key", "TEXT", 0],
-    ["media_kind", "TEXT", 0],
-    ["link_state", "TEXT", 0],
-    ["handed_at_ms", "INTEGER", 0]
+    ["created_at_ms", "INTEGER", 0]
 ];
 
 function withBoundStore(
@@ -3600,73 +3585,50 @@ function withBoundStore(
     }
 }
 
-test("a short tmp id echo restores the exact attempt it was minted for", () => {
+test("a tmp id echo restores the exact attempt it was minted for", () => {
     withBoundStore(store => {
-        const created = createRcsAttemptCorrelation("temp-short", SHORT_ATTEMPT, 3);
+        const created = createRcsAttemptCorrelation("temp-echo", SEND_ATTEMPT, 3);
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId), "the wire id has Google's own shape");
+        assert.ok(isRcsOwnTmpId(tmpId), "the wire id has the native app's UUID shape");
 
         store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
 
-        const exact = { tempGuid: "temp-short", attemptGuid: SHORT_ATTEMPT, clientAttemptGeneration: 3 };
+        const exact = { tempGuid: "temp-echo", attemptGuid: SEND_ATTEMPT, clientAttemptGeneration: 3 };
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), exact);
         assert.deepEqual(store.getMessage("m1")?.outboundAttempt, exact);
+        // Later frames of the message keep the link, with the tmp id or without it.
+        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A", status: "delivered", statusRaw: "OUTGOING_DELIVERED" }));
+        store.upsertMessage(msg({ phoneID: "phone-A", status: "read", statusRaw: "OUTGOING_DISPLAYED" }));
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), exact);
     });
 });
 
-test("a uuid tmp id echo restores the exact attempt it was minted for, and is counted as echoed", () => {
+test("a UUID tmp id this server never minted links nothing", () => {
     withBoundStore(store => {
-        const created = createRcsAttemptCorrelation("temp-uuid", SHORT_ATTEMPT, 3);
-        const tmpId = store.mintOutboundTmpId(
-            { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId },
-            () => mintRcsOwnTmpId("uuid")
-        );
-        assert.equal(rcsTmpIdShape(tmpId), "uuid", "the wire id has the native app's shape");
-        assert.equal(store.echoedTmpIds, 0);
-
-        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
-
-        const exact = { tempGuid: "temp-uuid", attemptGuid: SHORT_ATTEMPT, clientAttemptGeneration: 3 };
-        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), exact);
-        assert.deepEqual(store.getMessage("m1")?.outboundAttempt, exact);
-        assert.equal(store.echoedTmpIds, 1, "Google's copy carried the id we minted");
-        assert.equal(store.lastEchoedTmpIdShape, "uuid");
-        assert.equal(store.linkedCopies, 1, "an echo counts as a linked copy too");
-
-        // A second frame of the same message is not another echo.
-        store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
-        assert.equal(store.echoedTmpIds, 1);
-    });
-});
-
-test("a uuid tmp id this server never minted links nothing and counts no echo", () => {
-    withBoundStore(store => {
-        store.upsertMessage(msg({ tmpID: mintRcsOwnTmpId("uuid"), phoneID: "phone-A" }));
+        store.upsertMessage(msg({ tmpID: mintRcsOwnTmpId(), phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
-        assert.equal(store.echoedTmpIds, 0);
-        assert.equal(store.lastEchoedTmpIdShape, undefined);
     });
 });
 
-test("a short tmp id resolves only in the conversation and pairing it was minted for", () => {
+test("a tmp id resolves only in the conversation and pairing it was minted for", () => {
     withBoundStore((store, dbPath) => {
-        const created = createRcsAttemptCorrelation("temp-scoped", SHORT_ATTEMPT, 1);
+        const created = createRcsAttemptCorrelation("temp-scoped", SEND_ATTEMPT, 1);
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         store.upsertMessage(msg({ messageID: "m-other-conv", conversationID: "conv2", tmpID: tmpId, phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m-other-conv", "phone-A"), undefined);
         store.upsertMessage(msg({ messageID: "m-same-conv", tmpID: tmpId, phoneID: "phone-A" }));
         assert.equal(
             store.getOutboundAttempt("m-same-conv", "phone-A")?.attemptGuid,
-            SHORT_ATTEMPT,
+            SEND_ATTEMPT,
             "it does resolve in its own conversation"
         );
 
@@ -3675,19 +3637,19 @@ test("a short tmp id resolves only in the conversation and pairing it was minted
         try {
             raw.prepare(
                 `INSERT INTO rcs_outbound_tmp_ids (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
-                 VALUES ('tmp_000000000042', ?, 'conv1', ?, 1)`
+                 VALUES ('00000000-0000-4000-8000-000000000042', ?, 'conv1', ?, 1)`
             ).run(REPLACEMENT_PROVIDER_EPOCH, created.wireTmpId);
         } finally {
             raw.close();
         }
-        store.upsertMessage(msg({ messageID: "m-stale", tmpID: "tmp_000000000042", phoneID: "phone-A" }));
+        store.upsertMessage(msg({ messageID: "m-stale", tmpID: "00000000-0000-4000-8000-000000000042", phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m-stale", "phone-A"), undefined);
     });
 });
 
-test("short tmp ids are minted only for the pairing the cache is bound to, and never reused", () => {
+test("tmp ids are minted only for the pairing the cache is bound to, and never reused", () => {
     withStore(store => {
-        const created = createRcsAttemptCorrelation("temp-unbound", SHORT_ATTEMPT, 1);
+        const created = createRcsAttemptCorrelation("temp-unbound", SEND_ATTEMPT, 1);
         assert.equal(
             store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId }),
             undefined,
@@ -3695,7 +3657,7 @@ test("short tmp ids are minted only for the pairing the cache is bound to, and n
         );
     });
     withBoundStore(store => {
-        const created = createRcsAttemptCorrelation("temp-bound", SHORT_ATTEMPT, 1);
+        const created = createRcsAttemptCorrelation("temp-bound", SEND_ATTEMPT, 1);
         assert.equal(
             store.mintOutboundTmpId({
                 providerEpoch: REPLACEMENT_PROVIDER_EPOCH,
@@ -3710,7 +3672,7 @@ test("short tmp ids are minted only for the pairing the cache is bound to, and n
             undefined,
             "only a real attempt envelope is kept"
         );
-        const ids = ["tmp_000000000001", "tmp_000000000001", "tmp_000000000002"];
+        const ids = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
         const first = store.mintOutboundTmpId(
             { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId },
             () => ids.shift()!
@@ -3719,17 +3681,17 @@ test("short tmp ids are minted only for the pairing the cache is bound to, and n
             { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation: created.wireTmpId },
             () => ids.shift()!
         );
-        assert.equal(first, "tmp_000000000001");
-        assert.equal(second, "tmp_000000000002", "a taken id is never handed out twice");
+        assert.equal(first, "00000000-0000-4000-8000-000000000001");
+        assert.equal(second, "00000000-0000-4000-8000-000000000002", "a taken id is never handed out twice");
     });
 });
 
-test("retention forgets old short tmp ids and keeps their number bounded", () => {
+test("retention forgets old tmp ids and keeps their number bounded", () => {
     const mintAt = (store: RcsCacheStore) => () =>
         store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-retained", SHORT_ATTEMPT, 1).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-retained", SEND_ATTEMPT, 1).wireTmpId
         });
     const keptIds = (dbPath: string): Set<unknown> => {
         const raw = new Database(dbPath, { readonly: true });
@@ -3783,7 +3745,7 @@ test("retention forgets old short tmp ids and keeps their number bounded", () =>
     );
 });
 
-test("unpair and a new pairing forget every short tmp id", () => {
+test("unpair and a new pairing forget every tmp id", () => {
     withBoundStore((store, dbPath) => {
         const rowsOnDisk = (): unknown => {
             const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -3793,13 +3755,13 @@ test("unpair and a new pairing forget every short tmp id", () => {
                 raw.close();
             }
         };
-        const created = createRcsAttemptCorrelation("temp-forgotten", SHORT_ATTEMPT, 1);
+        const created = createRcsAttemptCorrelation("temp-forgotten", SEND_ATTEMPT, 1);
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         assert.equal(rowsOnDisk(), 1);
         // Each clear ends in a file swap that alone empties the file, so these counts cannot check the
         // DELETE; the failed-swap test below pins it.
@@ -3813,7 +3775,7 @@ test("unpair and a new pairing forget every short tmp id", () => {
             conversationId: "conv1",
             correlation: created.wireTmpId
         });
-        assert.ok(isRcsShortTmpId(again));
+        assert.ok(isRcsOwnTmpId(again));
         assert.equal(rowsOnDisk(), 1);
         store.clearForUnpair();
         // No pairing is bound now, so a lookup would find nothing anyway: count the rows (see above).
@@ -3823,7 +3785,7 @@ test("unpair and a new pairing forget every short tmp id", () => {
     });
 });
 
-test("an unpair whose database swap fails still forgets every short tmp id", { concurrency: false }, () => {
+test("an unpair whose database swap fails still forgets every tmp id", { concurrency: false }, () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-tmpid-swap-failure-"));
     const dbPath = path.join(dir, "rcs.db");
     const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
@@ -3837,9 +3799,9 @@ test("an unpair whose database swap fails still forgets every short tmp id", { c
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-swap", SHORT_ATTEMPT, 1).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-swap", SEND_ATTEMPT, 1).wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         Object.defineProperty(fs, "renameSync", {
             ...originalRenameDescriptor,
             value: ((...args: Parameters<typeof fs.renameSync>) => {
@@ -3858,7 +3820,7 @@ test("an unpair whose database swap fails still forgets every short tmp id", { c
             assert.equal(
                 raw.prepare("SELECT COUNT(*) FROM rcs_outbound_tmp_ids").pluck().get(),
                 0,
-                "the emptied file that stays in use keeps no short tmp id"
+                "the emptied file that stays in use keeps no tmp id"
             );
         } finally {
             raw.close();
@@ -3874,7 +3836,7 @@ test("a later exact correlation upgrades only the same send's bare temp id, and 
     withStore(store => {
         store.upsertMessage(msg({ tmpID: "temp-exact", phoneID: "phone-A" }));
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), { tempGuid: "temp-exact" });
-        const exact = createRcsAttemptCorrelation("temp-exact", SHORT_ATTEMPT, 4);
+        const exact = createRcsAttemptCorrelation("temp-exact", SEND_ATTEMPT, 4);
         assert.deepEqual(
             store.upsertMessage(msg({ tmpID: exact.wireTmpId, phoneID: "phone-A" })),
             { isNew: false, changed: true },
@@ -3882,7 +3844,7 @@ test("a later exact correlation upgrades only the same send's bare temp id, and 
         );
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), {
             tempGuid: "temp-exact",
-            attemptGuid: SHORT_ATTEMPT,
+            attemptGuid: SEND_ATTEMPT,
             clientAttemptGeneration: 4
         });
         const other = createRcsAttemptCorrelation("temp-exact", "44444444-4444-4444-8444-444444444444", 5);
@@ -3890,23 +3852,23 @@ test("a later exact correlation upgrades only the same send's bare temp id, and 
             isNew: false,
             changed: false
         });
-        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, SHORT_ATTEMPT, "never another exact one");
+        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, SEND_ATTEMPT, "never another exact one");
 
         store.upsertMessage(msg({ messageID: "m2", tmpID: "temp-first", phoneID: "phone-A" }));
-        const unrelated = createRcsAttemptCorrelation("temp-second", SHORT_ATTEMPT, 1);
+        const unrelated = createRcsAttemptCorrelation("temp-second", SEND_ATTEMPT, 1);
         store.upsertMessage(msg({ messageID: "m2", tmpID: unrelated.wireTmpId, phoneID: "phone-A" }));
         assert.deepEqual(store.getOutboundAttempt("m2", "phone-A"), { tempGuid: "temp-first" }, "never a different send");
 
         const v1Attempt = "99999999-9999-4999-8999-999999999999";
         const v1 = createRcsAttemptCorrelation("temp-v1", v1Attempt);
         store.upsertMessage(msg({ messageID: "m3", tmpID: v1.wireTmpId, phoneID: "phone-A" }));
-        const v2 = createRcsAttemptCorrelation("temp-v1", SHORT_ATTEMPT, 1);
+        const v2 = createRcsAttemptCorrelation("temp-v1", SEND_ATTEMPT, 1);
         store.upsertMessage(msg({ messageID: "m3", tmpID: v2.wireTmpId, phoneID: "phone-A" }));
         assert.equal(store.getOutboundAttempt("m3", "phone-A")?.attemptGuid, v1Attempt, "an envelope with an attempt stays");
     });
 });
 
-test("a short tmp id that cannot be looked up never stops a frame from being stored", () => {
+test("a tmp id that cannot be looked up never stops a frame from being stored", () => {
     withBoundStore((store, dbPath) => {
         const raw = new Database(dbPath);
         try {
@@ -3914,44 +3876,44 @@ test("a short tmp id that cannot be looked up never stops a frame from being sto
         } finally {
             raw.close();
         }
-        assert.doesNotThrow(() => store.upsertMessage(msg({ tmpID: "tmp_000000000055", phoneID: "phone-A" })));
+        assert.doesNotThrow(() => store.upsertMessage(msg({ tmpID: "00000000-0000-4000-8000-000000000055", phoneID: "phone-A" })));
         assert.equal(store.getMessage("m1")?.text, "hi");
         assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
-        assert.equal(store.resolveOutboundTmpId("tmp_000000000055", "conv1"), undefined);
+        assert.equal(store.resolveOutboundTmpId("00000000-0000-4000-8000-000000000055", "conv1"), undefined);
     });
 });
 
-test("a short tmp id resolves only for a frame from the pairing it was minted in", () => {
+test("a tmp id resolves only for a frame from the pairing it was minted in", () => {
     withBoundStore(store => {
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-frame-epoch", SHORT_ATTEMPT, 1).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-frame-epoch", SEND_ATTEMPT, 1).wireTmpId
         });
         store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A", providerEpoch: REPLACEMENT_PROVIDER_EPOCH }));
         assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
         store.upsertMessage(msg({ messageID: "m2", tmpID: tmpId, phoneID: "phone-A", providerEpoch: PROVIDER_EPOCH }));
-        assert.equal(store.getOutboundAttempt("m2", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
+        assert.equal(store.getOutboundAttempt("m2", "phone-A")?.attemptGuid, SEND_ATTEMPT);
     });
 });
 
-test("a short tmp id echo in a sweep page restores the exact attempt too", () => {
+test("a tmp id echo in a sweep page restores the exact attempt too", () => {
     withBoundStore(store => {
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-sweep", SHORT_ATTEMPT, 2).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-sweep", SEND_ATTEMPT, 2).wireTmpId
         });
         store.upsertMessageFromSweep(msg({ messageID: "500", tmpID: tmpId, phoneID: "phone-A" }));
         assert.deepEqual(store.getOutboundAttempt("500", "phone-A"), {
             tempGuid: "temp-sweep",
-            attemptGuid: SHORT_ATTEMPT,
+            attemptGuid: SEND_ATTEMPT,
             clientAttemptGeneration: 2
         });
     });
 });
 
-test("rcs.db gets the short tmp id table and its index, in a new file and in an upgraded older one", () => {
+test("rcs.db gets the tmp id table and its index, in a new file and in an upgraded older one", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-tmpid-schema-"));
     const newPath = path.join(dir, "new.db");
     const upgradedPath = path.join(dir, "upgraded.db");
@@ -3974,7 +3936,7 @@ test("rcs.db gets the short tmp id table and its index, in a new file and in an 
                     (raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string; type: string; pk: number }>).map(
                         column => [column.name, column.type, column.pk]
                     ),
-                    SHORT_TMP_ID_COLUMNS,
+                    TMP_ID_COLUMNS,
                     path.basename(dbPath)
                 );
                 assert.equal(
@@ -4530,7 +4492,7 @@ test("a parts retention failure that ends the whole transaction fails the pass, 
     );
 });
 
-// ---- short tmp ids: failures and rollbacks ----
+// ---- tmp ids: failures and rollbacks ----
 
 for (const [table, damage] of [
     ["rcs_outbound_tmp_ids", "missing"],
@@ -4561,7 +4523,7 @@ for (const [table, damage] of [
     });
 }
 
-test("a short tmp id retention step that fails part way undoes its own earlier statements", () => {
+test("a tmp id retention step that fails part way undoes its own earlier statements", () => {
     let now = 1_000;
     withBoundStore(
         (store, dbPath) => {
@@ -4591,7 +4553,7 @@ test("a short tmp id retention step that fails part way undoes its own earlier s
     );
 });
 
-test("a short tmp id retention failure that ends the whole transaction fails the pass, and nothing of it is kept", () => {
+test("a tmp id retention failure that ends the whole transaction fails the pass, and nothing of it is kept", () => {
     let now = 1_000;
     withBoundStore(
         (store, dbPath) => {
@@ -4608,9 +4570,9 @@ test("a short tmp id retention failure that ends the whole transaction fails the
             const tmpId = store.mintOutboundTmpId({
                 providerEpoch: PROVIDER_EPOCH,
                 conversationId: "conv1",
-                correlation: createRcsAttemptCorrelation("temp-ends-retention", SHORT_ATTEMPT, 1).wireTmpId
+                correlation: createRcsAttemptCorrelation("temp-ends-retention", SEND_ATTEMPT, 1).wireTmpId
             });
-            assert.ok(isRcsShortTmpId(tmpId));
+            assert.ok(isRcsOwnTmpId(tmpId));
             const raw = new Database(dbPath);
             try {
                 raw.exec(`CREATE TRIGGER end_retention BEFORE DELETE ON rcs_outbound_tmp_ids
@@ -4620,7 +4582,7 @@ test("a short tmp id retention failure that ends the whole transaction fails the
             }
             now = 2_000;
             assert.equal(store.runRetention().failed, true);
-            // The aged, empty conversation is pruned after the short tmp ids: had the failure been
+            // The aged, empty conversation is pruned after the tmp ids: had the failure been
             // swallowed, that later step would have run outside any transaction and been kept.
             assert.equal(store.getConversation("c-old")?.conversationID, "c-old");
         },
@@ -4628,14 +4590,14 @@ test("a short tmp id retention failure that ends the whole transaction fails the
     );
 });
 
-test("a short tmp id lookup whose failure ends the upsert's transaction surfaces it, and nothing is stored", () => {
+test("a tmp id lookup whose failure ends the upsert's transaction surfaces it, and nothing is stored", () => {
     withBoundStore(store => {
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-lookup-failure", SHORT_ATTEMPT, 1).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-lookup-failure", SEND_ATTEMPT, 1).wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         const nativePrototype = nativeDatabasePrototype();
         const originalPrepare = nativePrototype.prepare;
         const failLookup = (endTransaction: boolean) =>
@@ -4668,17 +4630,17 @@ test("a short tmp id lookup whose failure ends the upsert's transaction surfaces
     });
 });
 
-test("a short tmp id an older build saved as the attempt is looked up on the next frame of that send", () => {
+test("a tmp id an older build saved as the attempt is looked up on the next frame of that send", () => {
     withBoundStore((store, dbPath) => {
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-rolled-back", SHORT_ATTEMPT, 1).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-rolled-back", SEND_ATTEMPT, 1).wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         store.upsertMessage(msg({ phoneID: "phone-A" }));
         store.upsertMessage(msg({ messageID: "m-foreign", phoneID: "phone-A" }));
-        // During a rollback an older Gator reads an echoed short id as a plain temp id and saves it.
+        // During a rollback, Gator 2.0.50 or older reads an echoed UUID tmp id as a plain temp id and saves it.
         const raw = new Database(dbPath);
         try {
             const save = raw.prepare(
@@ -4690,11 +4652,11 @@ test("a short tmp id an older build saved as the attempt is looked up on the nex
         } finally {
             raw.close();
         }
-        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined, "the saved short id alone names no attempt");
+        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, undefined, "the saved tmp id alone names no attempt");
 
         // Rolled forward: a later frame of the same send, with no tmpID and nothing else new.
         assert.equal(store.upsertMessage(msg({ phoneID: "phone-A" })).changed, true, "the app hears about the attempt");
-        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
+        assert.equal(store.getOutboundAttempt("m1", "phone-A")?.attemptGuid, SEND_ATTEMPT);
         assert.equal(store.upsertMessage(msg({ phoneID: "phone-A" })).changed, false, "only once");
 
         assert.equal(store.upsertMessage(msg({ messageID: "m-foreign", phoneID: "phone-A" })).changed, false);
@@ -4732,26 +4694,28 @@ test("a full picture that arrives after its message is a change the app hears ab
     });
 });
 
-test("sends that could not keep a short tmp id are counted in the cache's health", () => {
+test("sends that could not keep a UUID tmp id are counted in the cache's health", () => {
     withBoundStore((store, dbPath) => {
-        const correlation = createRcsAttemptCorrelation("temp-health", SHORT_ATTEMPT, 1).wireTmpId;
+        const correlation = createRcsAttemptCorrelation("temp-health", SEND_ATTEMPT, 1).wireTmpId;
         const mint = (fixed?: string) =>
             store.mintOutboundTmpId(
                 { providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation },
                 fixed === undefined ? undefined : () => fixed
             );
+        const kept = "00000000-0000-4000-8000-000000000011";
         assert.equal(store.health().detail, "RCS cache database is open");
         // Not counted: a send of a pairing the cache is not bound to, and a send that keeps its id.
         assert.equal(
             store.mintOutboundTmpId({ providerEpoch: REPLACEMENT_PROVIDER_EPOCH, conversationId: "conv1", correlation }),
             undefined
         );
-        assert.equal(mint("tmp_000000000011"), "tmp_000000000011");
+        assert.equal(mint(kept), kept);
         assert.equal(store.health().detail, "RCS cache database is open");
-        // Counted: a mint that only repeats a taken id, one that gives a malformed id, and a table
-        // that cannot be written.
-        assert.equal(mint("tmp_000000000011"), undefined);
+        // Counted: a mint that only repeats a taken id, one that gives a malformed id or Google's short
+        // shape, and a table that cannot be written.
+        assert.equal(mint(kept), undefined);
         assert.equal(mint("not-a-tmp-id"), undefined);
+        assert.equal(mint("tmp_000000000011"), undefined);
         const raw = new Database(dbPath);
         try {
             raw.exec("DROP TABLE rcs_outbound_tmp_ids");
@@ -4763,7 +4727,7 @@ test("sends that could not keep a short tmp id are counted in the cache's health
         assert.equal(health.ok, true);
         assert.equal(
             health.detail,
-            "RCS cache database is open; 3 RCS sends used the long tmp id because no short one could be kept"
+            "RCS cache database is open; 4 RCS sends used the long tmp id because no UUID could be kept"
         );
     });
 });
@@ -4829,9 +4793,9 @@ test("a failure that ends the clear's whole transaction surfaces, and nothing is
         const tmpId = store.mintOutboundTmpId({
             providerEpoch: PROVIDER_EPOCH,
             conversationId: "conv1",
-            correlation: createRcsAttemptCorrelation("temp-clear-ends", SHORT_ATTEMPT, 1).wireTmpId
+            correlation: createRcsAttemptCorrelation("temp-clear-ends", SEND_ATTEMPT, 1).wireTmpId
         });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         const raw = new Database(dbPath);
         try {
             raw.exec(`CREATE TRIGGER end_clear BEFORE DELETE ON rcs_outbound_tmp_ids
@@ -4931,7 +4895,7 @@ test("a live frame never turns a message of ours into an incoming one, and an in
     });
 });
 
-test("a later frame without IsMe still has its short tmp id looked up and its phone kept, for a message of ours", () => {
+test("a later frame without IsMe still has its tmp id looked up and its phone kept, for a message of ours", () => {
     withBoundStore(store => {
         store.upsertMessage(
             msg({
@@ -4943,9 +4907,9 @@ test("a later frame without IsMe still has its short tmp id looked up and its ph
                 statusRaw: "OUTGOING_COMPLETE"
             })
         );
-        const correlation = createRcsAttemptCorrelation("temp-guarded", SHORT_ATTEMPT, 1).wireTmpId;
+        const correlation = createRcsAttemptCorrelation("temp-guarded", SEND_ATTEMPT, 1).wireTmpId;
         const tmpId = store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation });
-        assert.ok(isRcsShortTmpId(tmpId));
+        assert.ok(isRcsOwnTmpId(tmpId));
         const result = store.upsertMessage(
             msg({
                 messageID: "own2",
@@ -4958,1083 +4922,213 @@ test("a later frame without IsMe still has its short tmp id looked up and its ph
             })
         );
         assert.equal(result.changed, true, "learning the attempt is a change the app hears about");
-        assert.equal(store.getOutboundAttempt("own2", "phone-A")?.attemptGuid, SHORT_ATTEMPT);
+        assert.equal(store.getOutboundAttempt("own2", "phone-A")?.attemptGuid, SEND_ATTEMPT);
         assert.equal(store.getMessage("own2")?.senderIsMe, true);
     });
 });
 
-// ---- send records: what each send carried, for linking Google's copy of the message ----
+// ---- the send-link columns older builds kept ----
 
-/** The send-link columns of one rcs_outbound_tmp_ids row, read straight from the file. */
-function sendRecordRow(dbPath: string, tmpId: string | undefined): Record<string, unknown> | undefined {
+/** rcs_outbound_tmp_ids's columns on disk, as [name, type, pk]. */
+function tmpIdColumnsOnDisk(dbPath: string): unknown {
     const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
     try {
-        return raw
-            .prepare(
-                `SELECT content_key AS contentKey, media_kind AS mediaKind, link_state AS linkState,
-                        handed_at_ms AS handedAtMs
-                 FROM rcs_outbound_tmp_ids WHERE tmp_id = ?`
-            )
-            .get(tmpId) as Record<string, unknown> | undefined;
+        return (raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string; type: string; pk: number }>).map(
+            column => [column.name, column.type, column.pk]
+        );
     } finally {
         raw.close();
     }
 }
 
-/** Mint a short tmp id in conv1 of the bound pairing, recording `content` when given. */
-function mintSend(store: RcsCacheStore, content?: RcsSendContent, tempGuid = "temp-record"): string {
-    const tmpId = store.mintOutboundTmpId({
-        providerEpoch: PROVIDER_EPOCH,
-        conversationId: "conv1",
-        correlation: createRcsAttemptCorrelation(tempGuid, SHORT_ATTEMPT, 1).wireTmpId,
-        ...(content === undefined ? {} : { content })
-    });
-    assert.ok(isRcsShortTmpId(tmpId));
-    return tmpId;
+/** The five kept columns of every rcs_outbound_tmp_ids row, in tmp id order. */
+function tmpIdRows(dbPath: string): Array<Record<string, unknown>> {
+    const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+        return raw
+            .prepare(
+                "SELECT tmp_id, provider_epoch, conv_id, correlation, created_at_ms FROM rcs_outbound_tmp_ids ORDER BY tmp_id"
+            )
+            .all() as Array<Record<string, unknown>>;
+    } finally {
+        raw.close();
+    }
 }
 
-test("an rcs.db an older Gator wrote gets the send-link columns once, keeps its rows, and stays usable by that Gator", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-send-link-schema-"));
-    const dbPath = path.join(dir, "rcs.db");
-    const correlation = createRcsAttemptCorrelation("temp-older-build", SHORT_ATTEMPT, 1).wireTmpId;
-    const columnsOnDisk = (): unknown => {
-        const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
-        try {
-            return (
-                raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string; type: string; pk: number }>
-            ).map(column => [column.name, column.type, column.pk]);
-        } finally {
-            raw.close();
-        }
-    };
-    try {
-        // The table as Gator 2.0.31 to 2.0.37 create it, holding a row one of them wrote.
-        const legacy = new Database(dbPath);
-        legacy.exec(
-            `CREATE TABLE rcs_outbound_tmp_ids (
-                 tmp_id         TEXT PRIMARY KEY,
-                 provider_epoch TEXT    NOT NULL,
-                 conv_id        TEXT    NOT NULL,
-                 correlation    TEXT    NOT NULL,
-                 created_at_ms  INTEGER NOT NULL
-             );
-             CREATE INDEX idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);`
-        );
-        legacy
-            .prepare(
-                `INSERT INTO rcs_outbound_tmp_ids (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
-                 VALUES ('tmp_000000000036', ?, 'conv1', ?, 36)`
-            )
-            .run(PROVIDER_EPOCH, correlation);
-        legacy.close();
+/** One rcs_outbound_tmp_ids row with all nine columns, as a build that linked by words wrote it. */
+type SendLinkRow = [string, string, string, string, number, string | null, string | null, string | null, number | null];
 
-        new RcsCacheStore(dbPath).close();
-        assert.deepEqual(columnsOnDisk(), SHORT_TMP_ID_COLUMNS);
-        const store = new RcsCacheStore(dbPath);
-        try {
-            assert.deepEqual(columnsOnDisk(), SHORT_TMP_ID_COLUMNS, "reopening adds nothing");
-            assert.deepEqual(
-                sendRecordRow(dbPath, "tmp_000000000036"),
-                { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null },
-                "the older build's row has no state"
-            );
-            // Opening and closing never give it one.
-            store.openOutboundSendRecord("tmp_000000000036");
-            store.closeOutboundSendRecord("tmp_000000000036");
-            assert.equal(sendRecordRow(dbPath, "tmp_000000000036")?.linkState, null);
-            assert.equal(store.unrecordedSends, 0);
-        } finally {
-            store.close();
+/**
+ * What Gator 2.0.38 and later did with rcs.db until Google's echo replaced linking by words, and so
+ * what such a build does after a rollback: add each missing send-link column when it opens the file
+ * (its addSendLinkColumns), then write its rows with all nine columns.
+ */
+function writeLikeSendLinkBuild(dbPath: string, rows: readonly SendLinkRow[]): void {
+    const raw = new Database(dbPath, { fileMustExist: true });
+    try {
+        const names = new Set(
+            (raw.pragma("table_info(rcs_outbound_tmp_ids)") as Array<{ name: string }>).map(column => column.name)
+        );
+        for (const [name, type] of [
+            ["content_key", "TEXT"],
+            ["media_kind", "TEXT"],
+            ["link_state", "TEXT"],
+            ["handed_at_ms", "INTEGER"]
+        ] as const) {
+            if (!names.has(name)) raw.exec(`ALTER TABLE rcs_outbound_tmp_ids ADD COLUMN ${name} ${type}`);
         }
-        const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
-        try {
+        const insert = raw.prepare(
+            `INSERT OR IGNORE INTO rcs_outbound_tmp_ids
+                 (tmp_id, provider_epoch, conv_id, correlation, created_at_ms,
+                  content_key, media_kind, link_state, handed_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const row of rows) insert.run(...row);
+    } finally {
+        raw.close();
+    }
+}
+
+test("an rcs.db an older Gator wrote loses its send-link columns and caption records, and keeps every other row", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-send-link-drop-"));
+    const textTmpId = "00000000-0000-4000-8000-000000000101";
+    const fileTmpId = "00000000-0000-4000-8000-000000000102";
+    const rollbackTmpId = "00000000-0000-4000-8000-000000000103";
+    const textCorrelation = createRcsAttemptCorrelation("temp-text", SEND_ATTEMPT, 1).wireTmpId;
+    const fileCorrelation = createRcsAttemptCorrelation("temp-file", SEND_ATTEMPT, 2).wireTmpId;
+    const kept = (tmpId: string, correlation: string, createdAt: number) => ({
+        tmp_id: tmpId,
+        provider_epoch: PROVIDER_EPOCH,
+        conv_id: "conv1",
+        correlation,
+        created_at_ms: createdAt
+    });
+    try {
+        // The same table with two histories: created with all nine columns by Gator 2.0.38 or
+        // later, or created with five by Gator 2.0.31 to 2.0.37 and widened by a later build.
+        for (const history of ["created", "widened"] as const) {
+            const dbPath = path.join(dir, `${history}.db`);
+            const first = new RcsCacheStore(dbPath);
+            try {
+                first.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+                first.upsertMessage(msg({ phoneID: "phone-A" }));
+            } finally {
+                first.close();
+            }
+            const raw = new Database(dbPath);
+            try {
+                if (history === "created") {
+                    raw.exec(
+                        `DROP TABLE rcs_outbound_tmp_ids;
+                         CREATE TABLE rcs_outbound_tmp_ids (
+                             tmp_id TEXT PRIMARY KEY, provider_epoch TEXT NOT NULL, conv_id TEXT NOT NULL,
+                             correlation TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                             content_key TEXT, media_kind TEXT, link_state TEXT, handed_at_ms INTEGER
+                         );
+                         CREATE INDEX idx_rcs_outbound_tmp_ids_created ON rcs_outbound_tmp_ids (created_at_ms);`
+                    );
+                }
+                // A row Gator 2.0.31 to 2.0.37 wrote, with the five columns only.
+                raw.prepare(
+                    `INSERT INTO rcs_outbound_tmp_ids (tmp_id, provider_epoch, conv_id, correlation, created_at_ms)
+                     VALUES ('tmp_000000000036', ?, 'conv1', ?, 36)`
+                ).run(PROVIDER_EPOCH, textCorrelation);
+            } finally {
+                raw.close();
+            }
+            // A text whose copy took its record, and a captioned picture still open, with its caption record.
+            writeLikeSendLinkBuild(dbPath, [
+                [textTmpId, PROVIDER_EPOCH, "conv1", textCorrelation, 101, "a".repeat(64), "", "linked", 101],
+                [fileTmpId, PROVIDER_EPOCH, "conv1", fileCorrelation, 102, "b".repeat(64), "image", "open", 102],
+                [`${fileTmpId}:caption`, PROVIDER_EPOCH, "conv1", fileCorrelation, 102, "c".repeat(64), "image", "open-caption", 102]
+            ]);
+            assert.equal((tmpIdColumnsOnDisk(dbPath) as unknown[]).length, 9, `${history}: the file before the upgrade`);
+            const expectedRows = [
+                kept(textTmpId, textCorrelation, 101),
+                kept(fileTmpId, fileCorrelation, 102),
+                kept("tmp_000000000036", textCorrelation, 36)
+            ];
+
+            const store = new RcsCacheStore(dbPath);
+            try {
+                assert.deepEqual(tmpIdColumnsOnDisk(dbPath), TMP_ID_COLUMNS, `${history}: the four columns are gone`);
+                assert.deepEqual(tmpIdRows(dbPath), expectedRows, `${history}: every row but the caption record stays`);
+                assert.equal(store.getMessage("m1")?.text, "hi", `${history}: other tables keep their rows`);
+                // The copy of the picture, sent just before the upgrade, still links by its echoed id.
+                store.upsertMessage(msg({ messageID: "m-file", tmpID: fileTmpId, phoneID: "phone-A" }));
+                assert.deepEqual(store.getOutboundAttempt("m-file", "phone-A"), {
+                    tempGuid: "temp-file",
+                    attemptGuid: SEND_ATTEMPT,
+                    clientAttemptGeneration: 2
+                });
+            } finally {
+                store.close();
+            }
+            new RcsCacheStore(dbPath).close();
+            assert.deepEqual(tmpIdColumnsOnDisk(dbPath), TMP_ID_COLUMNS, `${history}: reopening changes nothing`);
+            assert.deepEqual(tmpIdRows(dbPath), expectedRows);
+            assertOlderBuildsCanOpen(dbPath);
+            assertRollbackTargetsCanUseTheirTables(dbPath);
+
+            // A rollback to a build that links by words adds the columns back and writes its rows;
+            // the next start of this build drops them again and keeps the rollback's send.
+            writeLikeSendLinkBuild(dbPath, [
+                [rollbackTmpId, PROVIDER_EPOCH, "conv1", fileCorrelation, 103, "d".repeat(64), "", "open", 103],
+                [`${rollbackTmpId}:caption`, PROVIDER_EPOCH, "conv1", fileCorrelation, 103, "e".repeat(64), "image", "open-caption", 103]
+            ]);
+            assert.equal((tmpIdColumnsOnDisk(dbPath) as unknown[]).length, 9, `${history}: the rollback added them back`);
+            new RcsCacheStore(dbPath).close();
+            assert.deepEqual(tmpIdColumnsOnDisk(dbPath), TMP_ID_COLUMNS, `${history}: dropped again after the rollback`);
             assert.deepEqual(
-                raw
-                    .prepare("SELECT tmp_id, provider_epoch, conv_id, correlation, created_at_ms FROM rcs_outbound_tmp_ids")
-                    .all(),
-                [
-                    {
-                        tmp_id: "tmp_000000000036",
-                        provider_epoch: PROVIDER_EPOCH,
-                        conv_id: "conv1",
-                        correlation,
-                        created_at_ms: 36
-                    }
-                ]
+                tmpIdRows(dbPath).map(row => row.tmp_id),
+                [textTmpId, fileTmpId, rollbackTmpId, "tmp_000000000036"],
+                `${history}: the rollback's send stays, its caption record goes`
             );
-        } finally {
-            raw.close();
         }
-        assertOlderBuildsCanOpen(dbPath);
-        // An older Gator inserts by column name, so it still writes its rows after a rollback.
-        assertRollbackTargetsCanUseTheirTables(dbPath);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
-test("a send's record keeps a fingerprint of its words, never the words; a text opens when minted, a file at its hand-off", () => {
-    let now = 50_000;
-    withBoundStore(
-        (store, dbPath) => {
-            const text = mintSend(store, { text: "  Lunch at noon?\r\n" });
-            const picture = mintSend(store, { text: "PRIVATE photo note", mimeType: "image/heic" });
-            const bare = mintSend(store);
-            assert.deepEqual(sendRecordRow(dbPath, text), {
-                contentKey: rcsContentKey("Lunch at noon?"),
-                mediaKind: "",
-                linkState: "open",
-                handedAtMs: 50_000
-            });
-            assert.deepEqual(
-                sendRecordRow(dbPath, picture),
-                { contentKey: rcsContentKey(""), mediaKind: "image", linkState: "pending", handedAtMs: null },
-                "a file's own copy carries no words"
-            );
-            assert.deepEqual(
-                sendRecordRow(dbPath, `${picture}:caption`),
-                { contentKey: rcsContentKey("PRIVATE photo note"), mediaKind: "image", linkState: "pending", handedAtMs: null },
-                "its caption has a record of its own"
-            );
-            assert.equal(sendRecordRow(dbPath, `${text}:caption`), undefined, "a text has no caption record");
-            assert.deepEqual(
-                sendRecordRow(dbPath, bare),
-                { contentKey: null, mediaKind: null, linkState: null, handedAtMs: null },
-                "without content, a row as Gator 2.0.36 wrote it"
-            );
-            const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
-            try {
-                const stored = JSON.stringify(raw.prepare("SELECT * FROM rcs_outbound_tmp_ids").all());
-                for (const words of ["Lunch", "noon", "PRIVATE", "photo note"]) {
-                    assert.equal(stored.includes(words), false, `the table never holds "${words}"`);
-                }
-            } finally {
-                raw.close();
-            }
-
-            now = 51_000;
-            store.openOutboundSendRecord(picture);
-            assert.deepEqual(sendRecordRow(dbPath, picture), {
-                contentKey: rcsContentKey(""),
-                mediaKind: "image",
-                linkState: "open",
-                handedAtMs: 51_000
-            });
-            assert.deepEqual(
-                sendRecordRow(dbPath, `${picture}:caption`),
-                {
-                    contentKey: rcsContentKey("PRIVATE photo note"),
-                    mediaKind: "image",
-                    linkState: "open-caption",
-                    handedAtMs: 51_000
-                },
-                "the caption record opens with it, in a state older builds never look for"
-            );
-            now = 52_000;
-            store.openOutboundSendRecord(picture);
-            store.openOutboundSendRecord(text);
-            store.openOutboundSendRecord(bare);
-            assert.equal(sendRecordRow(dbPath, picture)?.handedAtMs, 51_000, "a record opens once");
-            assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.handedAtMs, 51_000);
-            assert.equal(sendRecordRow(dbPath, text)?.handedAtMs, 50_000, "a text is never opened again");
-            assert.equal(sendRecordRow(dbPath, bare)?.linkState, null);
-        },
-        { now: () => now }
-    );
-});
-
-test("closing a failed send's record is final, and never changes a record a copy took", () => {
-    withBoundStore((store, dbPath) => {
-        const text = mintSend(store, { text: "a" });
-        const refused = mintSend(store, { text: "", mimeType: "video/mp4" });
-        const handedOver = mintSend(store, { text: "", mimeType: "image/png" });
-        const taken = mintSend(store, { text: "b" });
-        store.openOutboundSendRecord(handedOver);
-        const handedAt = sendRecordRow(dbPath, handedOver)?.handedAtMs;
-        // A copy took this one (the message write does that; see the linking tests below).
-        const raw = new Database(dbPath);
-        try {
-            raw.prepare("UPDATE rcs_outbound_tmp_ids SET link_state = 'linked' WHERE tmp_id = ?").run(taken);
-        } finally {
-            raw.close();
-        }
-
-        assert.deepEqual(
-            [text, refused, handedOver, taken].map(tmpId => store.closeOutboundSendRecord(tmpId)),
-            [false, false, false, true],
-            "only closing the record a copy took says a copy took it"
-        );
-        assert.equal(store.closeOutboundSendRecord(taken), true, "and it says so every time");
-        assert.equal(store.closeOutboundSendRecord("tmp_000000000999"), false, "an unknown record");
-        assert.equal(sendRecordRow(dbPath, text)?.linkState, "closed");
-        assert.equal(sendRecordRow(dbPath, refused)?.linkState, "closed", "a file that failed before its hand-off");
-        assert.equal(sendRecordRow(dbPath, handedOver)?.linkState, "closed");
-        assert.equal(sendRecordRow(dbPath, handedOver)?.handedAtMs, handedAt);
-        assert.equal(sendRecordRow(dbPath, taken)?.linkState, "linked", "a record a copy took stays linked");
-
-        store.openOutboundSendRecord(refused);
-        assert.equal(sendRecordRow(dbPath, refused)?.linkState, "closed", "a closed record never opens");
-        assert.equal(store.unrecordedSends, 0);
-    });
-});
-
-test("a send whose record cannot be kept, opened or closed is counted as unrecorded, and never fails", () => {
-    withBoundStore((store, dbPath) => {
-        assert.equal(store.unrecordedSends, 0);
-        const picture = mintSend(store, { text: "", mimeType: "image/png" });
-        // A send whose short tmp id could not be kept is not recorded either.
-        assert.equal(
-            store.mintOutboundTmpId(
-                {
-                    providerEpoch: PROVIDER_EPOCH,
-                    conversationId: "conv1",
-                    correlation: createRcsAttemptCorrelation("temp-unkept", SHORT_ATTEMPT, 1).wireTmpId,
-                    content: { text: "hi" }
-                },
-                () => "not-a-tmp-id"
-            ),
-            undefined
-        );
-        assert.equal(store.unrecordedSends, 1);
-        const raw = new Database(dbPath);
-        try {
-            raw.exec("DROP TABLE rcs_outbound_tmp_ids");
-        } finally {
-            raw.close();
-        }
-        assert.doesNotThrow(() => store.openOutboundSendRecord(picture));
-        assert.equal(store.closeOutboundSendRecord(picture), false, "a close that fails never says a copy took it");
-        assert.equal(store.unrecordedSends, 3);
-        // Ids that are not short tmp ids are never looked at, so never counted.
-        store.openOutboundSendRecord("not-a-tmp-id");
-        store.closeOutboundSendRecord("");
-        assert.equal(store.unrecordedSends, 3);
-        assert.equal(
-            store.health().detail,
-            "RCS cache database is open; 1 RCS send used the long tmp id because no short one could be kept",
-            "the health detail still counts only the sends that used the long tmp id"
-        );
-    });
-});
-
-// ---- linking Google's copy of a message to the recorded send it came from ----
-
-/** The server time the sends below are handed to gator-rcs; frames carry phone times near it. */
-const HANDED_AT = Date.UTC(2026, 9, 28, 18, 0, 0);
-const MINUTE_MS = 60_000;
-
-/** Google's copy of one of our sends as gator-rcs reports it: ours, no tmpID, the paired phone and pairing. */
-const copyOf = (over: Partial<RcsSidecarMessage> = {}): RcsSidecarMessage =>
-    msg({
-        messageID: "m-copy",
-        sender: "me",
-        text: "Lunch at noon?",
-        timestampMs: HANDED_AT + 2_000,
-        status: "sent",
-        statusRaw: "OUTGOING_COMPLETE",
-        phoneID: "phone-A",
-        providerEpoch: PROVIDER_EPOCH,
-        ...over
-    });
-
-/** The app temp id of the send a stored message is linked to, if any. */
-const linkedSend = (store: RcsCacheStore, messageID = "m-copy"): string | undefined =>
-    store.getOutboundAttempt(messageID, "phone-A")?.tempGuid;
-
-/** Record one send, like the gateway does, in conv1 unless another conversation is named. */
-function recordSend(store: RcsCacheStore, content: RcsSendContent, tempGuid: string, conversationId = "conv1"): string {
-    const tmpId = store.mintOutboundTmpId({
-        providerEpoch: PROVIDER_EPOCH,
-        conversationId,
-        correlation: createRcsAttemptCorrelation(tempGuid, SHORT_ATTEMPT, 1).wireTmpId,
-        content
-    });
-    assert.ok(isRcsShortTmpId(tmpId));
-    return tmpId;
-}
-
-/** An open text record for "Lunch at noon?" in conv1 of `providerEpoch`, written straight to the file. */
-function insertOpenRecord(dbPath: string, providerEpoch: string): void {
-    const raw = new Database(dbPath);
+test("a send-link column SQLite will not drop stays, unused, and the cache still opens and links by id", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-send-link-stuck-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const tmpId = "00000000-0000-4000-8000-000000000104";
+    const correlation = createRcsAttemptCorrelation("temp-stuck", SEND_ATTEMPT, 1).wireTmpId;
     try {
-        raw.prepare(
-            `INSERT INTO rcs_outbound_tmp_ids (tmp_id, provider_epoch, conv_id, correlation, created_at_ms,
-                 content_key, media_kind, link_state, handed_at_ms)
-             VALUES ('tmp_000000000077', ?, 'conv1', ?, ?, ?, '', 'open', ?)`
-        ).run(
-            providerEpoch,
-            createRcsAttemptCorrelation("temp-other", SHORT_ATTEMPT, 1).wireTmpId,
-            HANDED_AT,
-            rcsContentKey("Lunch at noon?"),
-            HANDED_AT
-        );
-    } finally {
-        raw.close();
-    }
-}
-
-/** A bound store whose clock reads `clock.now`, which starts at HANDED_AT. */
-function withLinkingStore(fn: (store: RcsCacheStore, clock: { now: number }, dbPath: string) => void): void {
-    const clock = { now: HANDED_AT };
-    withBoundStore((store, dbPath) => fn(store, clock, dbPath), { now: () => clock.now });
-}
-
-/** How many of our own messages the store counted as linked to their send, and as finding none. */
-const linkCounts = (store: RcsCacheStore): { linked: number; unmatched: number } => ({
-    linked: store.linkedCopies,
-    unmatched: store.unmatchedCopies
-});
-
-/**
- * Rewrite a captioned file's records the way Gator 2.0.38 wrote them: the file's record keyed on its
- * caption, and no caption record. Such a record can still be open just after an upgrade, so the
- * rule for a copy without a file that fits both a text's record and a file's is tested with it.
- */
-function keyOnCaptionAsGator2038(dbPath: string, tmpId: string, caption: string): void {
-    const raw = new Database(dbPath);
-    try {
-        raw.prepare("UPDATE rcs_outbound_tmp_ids SET content_key = ? WHERE tmp_id = ?").run(rcsContentKey(caption), tmpId);
-        raw.prepare("DELETE FROM rcs_outbound_tmp_ids WHERE tmp_id = ?").run(`${tmpId}:caption`);
-    } finally {
-        raw.close();
-    }
-}
-
-test("Google's copy of a recorded text links to its send, so the app gets the send's three ids", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const tmpId = recordSend(store, { text: "Lunch at noon?" }, "temp-lunch");
-        assert.deepEqual(store.upsertMessage(copyOf()), { isNew: true, changed: false });
-        const exact = { tempGuid: "temp-lunch", attemptGuid: SHORT_ATTEMPT, clientAttemptGeneration: 1 };
-        assert.deepEqual(store.getOutboundAttempt("m-copy", "phone-A"), exact);
-        const stored = store.getMessage("m-copy");
-        assert.deepEqual(stored?.outboundAttempt, exact);
-        const mapped = mapRcsMessageToMessageV1(stored!, PROVIDER_EPOCH);
-        assert.equal(mapped.isFromMe, true);
-        assert.equal(mapped.tempGuid, "temp-lunch");
-        assert.equal(mapped.attemptGuid, SHORT_ATTEMPT);
-        assert.equal(mapped.clientAttemptGeneration, 1);
-        assert.equal(sendRecordRow(dbPath, tmpId)?.linkState, "linked");
-        // Later frames of the message keep the link.
-        store.upsertMessage(copyOf({ status: "delivered", statusRaw: "OUTGOING_DELIVERED" }));
-        assert.equal(linkedSend(store), "temp-lunch");
-    });
-});
-
-test("a frame carrying our own short tmpID still links through its exact lookup, and takes no record by content", () => {
-    withLinkingStore((store, clock) => {
-        recordSend(store, { text: "Lunch at noon?" }, "temp-first");
-        clock.now = HANDED_AT + 1_000;
-        const echoed = recordSend(store, { text: "Lunch at noon?" }, "temp-echoed");
-        store.upsertMessage(copyOf({ messageID: "m-echo", tmpID: echoed }));
-        assert.equal(linkedSend(store, "m-echo"), "temp-echoed", "the send its tmpID names");
-        store.upsertMessage(copyOf({ messageID: "m-copy" }));
-        assert.equal(linkedSend(store), "temp-first", "the earlier send was left for its own copy");
-    });
-});
-
-test("a send whose copy carried our own short tmpID is taken, so a look-alike without one never takes it too", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const echoed = recordSend(store, { text: "Lunch at noon?" }, "temp-echoed");
-        store.upsertMessage(copyOf({ messageID: "m-echo", tmpID: echoed }));
-        assert.equal(linkedSend(store, "m-echo"), "temp-echoed");
-        assert.equal(sendRecordRow(dbPath, echoed)?.linkState, "linked");
-        // The same words typed on the phone, in the same chat.
-        store.upsertMessage(copyOf({ messageID: "m-look-alike" }));
-        assert.equal(linkedSend(store, "m-look-alike"), undefined);
-
-        // A record that cannot be marked leaves the copy linked through its tmpID.
-        const unmarked = recordSend(store, { text: "On my way" }, "temp-unmarked");
+        const first = new RcsCacheStore(dbPath);
+        try {
+            first.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
+        } finally {
+            first.close();
+        }
+        writeLikeSendLinkBuild(dbPath, [
+            [tmpId, PROVIDER_EPOCH, "conv1", correlation, 104, "f".repeat(64), "image", "open", 104],
+            [`${tmpId}:caption`, PROVIDER_EPOCH, "conv1", correlation, 104, "a".repeat(64), "image", "open-caption", 104]
+        ]);
+        // An index on one of them, which only a damaged or tampered file has, makes SQLite refuse to drop it.
         const raw = new Database(dbPath);
         try {
-            raw.exec(`CREATE TRIGGER reject_taking_a_record BEFORE UPDATE OF link_state ON rcs_outbound_tmp_ids
-                      WHEN NEW.link_state = 'linked' BEGIN SELECT RAISE(ABORT, 'forced record update failure'); END`);
+            raw.exec("CREATE INDEX tampered_content_key ON rcs_outbound_tmp_ids (content_key)");
         } finally {
             raw.close();
         }
-        assert.doesNotThrow(() => store.upsertMessage(copyOf({ messageID: "m-unmarked", text: "On my way", tmpID: unmarked })));
-        assert.equal(linkedSend(store, "m-unmarked"), "temp-unmarked");
-        assert.equal(sendRecordRow(dbPath, unmarked)?.linkState, "open");
-    });
-});
-
-test("a copy whose words differ only in spaces, line breaks or accent encoding links; other words do not", () => {
-    withLinkingStore(store => {
-        recordSend(store, { text: "Running late " }, "temp-spaces");
-        recordSend(store, { text: "Line one\r\nLine two" }, "temp-lines");
-        recordSend(store, { text: "café tomorrow" }, "temp-accent");
-        store.upsertMessage(copyOf({ messageID: "m-other", text: "Running later" }));
-        store.upsertMessage(copyOf({ messageID: "m-spaces", text: "Running late" }));
-        store.upsertMessage(copyOf({ messageID: "m-lines", text: "Line one\nLine two" }));
-        store.upsertMessage(copyOf({ messageID: "m-accent", text: "café tomorrow" }));
-        assert.equal(linkedSend(store, "m-other"), undefined, "other words never link");
-        assert.equal(linkedSend(store, "m-spaces"), "temp-spaces");
-        assert.equal(linkedSend(store, "m-lines"), "temp-lines");
-        assert.equal(linkedSend(store, "m-accent"), "temp-accent");
-    });
-});
-
-// Each case breaks one rule for the frame. The record must stay open, so a genuine copy that
-// arrives next still takes it.
-for (const { name, frame, drop, storedFirst } of [
-    {
-        name: "someone else's message with a send's status",
-        frame: { senderIsMe: false, sender: "+15555550100", statusRaw: "STATUS_UNKNOWN" }
-    },
-    { name: "a message bbd already stored", storedFirst: true },
-    { name: "a frame with a short tmpID this server never minted", frame: { tmpID: "tmp_000000000999" } },
-    { name: "a frame with a tmpID of another shape", frame: { tmpID: "sent-from-another-web-session" } },
-    { name: "a tombstone of our own message", frame: { status: "received", statusRaw: "MESSAGE_DELETED" } },
-    { name: "a frame without the phone's id", drop: "phoneID" as const },
-    { name: "a frame from another phone", frame: { phoneID: "phone-B" } },
-    { name: "a frame from another pairing", frame: { providerEpoch: REPLACEMENT_PROVIDER_EPOCH } },
-    { name: "a frame without a pairing", drop: "providerEpoch" as const },
-    { name: "a frame with two files", frame: { attachments: [pic("A"), pic("B")] } },
-    { name: "a frame dated 0", frame: { timestampMs: 0 } }
-] as Array<{
-    name: string;
-    frame?: Partial<RcsSidecarMessage>;
-    drop?: "phoneID" | "providerEpoch";
-    storedFirst?: boolean;
-}>) {
-    test(`a send's record is never taken by ${name}`, () => {
-        withLinkingStore(store => {
-            // The same message seen before its send was recorded, as a phone-made message would be.
-            if (storedFirst) store.upsertMessage(copyOf());
-            const withFile = frame?.attachments !== undefined;
-            const tmpId = recordSend(store, { text: "Lunch at noon?", ...(withFile ? { mimeType: "image/jpeg" } : {}) }, "temp-rule");
-            store.openOutboundSendRecord(tmpId);
-            const refused = copyOf(frame);
-            if (drop) delete refused[drop];
-            store.upsertMessage(refused);
-            assert.equal(store.getMessage("m-copy")?.outboundAttempt, undefined, "the app gets no send's ids");
-            store.upsertMessage(copyOf({ messageID: "m-genuine", ...(withFile ? { attachments: [pic("C")] } : {}) }));
-            assert.equal(linkedSend(store, "m-genuine"), "temp-rule", "the record stayed open for its copy");
-        });
-    });
-}
-
-// Each case leaves only a record that may not take the copy. The copy then links to a fitting
-// record recorded next, so it was a genuine copy.
-for (const { name, record, frame } of [
-    { name: "a record with other words", record: store => recordSend(store, { text: "Lunch at one?" }, "temp-other") },
-    {
-        name: "a record of another chat",
-        record: store => recordSend(store, { text: "Lunch at noon?" }, "temp-other", "conv2")
-    },
-    {
-        name: "a record of another pairing",
-        record: (_store, _clock, dbPath) => insertOpenRecord(dbPath, REPLACEMENT_PROVIDER_EPOCH)
-    },
-    {
-        name: "a closed record (its send failed)",
-        record: store => store.closeOutboundSendRecord(recordSend(store, { text: "Lunch at noon?" }, "temp-other"))
-    },
-    {
-        name: "a pending record (a file not yet handed over)",
-        record: store => recordSend(store, { text: "Lunch at noon?", mimeType: "image/jpeg" }, "temp-other")
-    },
-    {
-        name: "a record an older Gator wrote (no state)",
-        record: store =>
-            store.mintOutboundTmpId({
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "conv1",
-                correlation: createRcsAttemptCorrelation("temp-other", SHORT_ATTEMPT, 1).wireTmpId
-            })
-    },
-    {
-        name: "a text's record, for a copy with a file",
-        record: store => recordSend(store, { text: "Lunch at noon?" }, "temp-other"),
-        frame: { attachments: [pic("A")] }
-    },
-    {
-        name: "a picture's record, for a copy with a video",
-        record: store => {
-            store.openOutboundSendRecord(
-                recordSend(store, { text: "Lunch at noon?", mimeType: "image/jpeg" }, "temp-other")
+        const store = new RcsCacheStore(dbPath);
+        try {
+            assert.deepEqual(tmpIdColumnsOnDisk(dbPath), [...TMP_ID_COLUMNS, ["content_key", "TEXT", 0]]);
+            assert.deepEqual(
+                tmpIdRows(dbPath).map(row => row.tmp_id),
+                [tmpId],
+                "the caption record is gone all the same"
             );
-        },
-        frame: { attachments: [pic("A", { mimeType: "video/mp4", fileName: "A.mp4" })] }
-    }
-] as Array<{
-    name: string;
-    record: (store: RcsCacheStore, clock: { now: number }, dbPath: string) => void;
-    frame?: Partial<RcsSidecarMessage>;
-}>) {
-    test(`a copy never takes ${name}`, () => {
-        withLinkingStore((store, clock, dbPath) => {
-            record(store, clock, dbPath);
-            store.upsertMessage(copyOf(frame));
-            assert.equal(linkedSend(store), undefined);
-            const kind = frame?.attachments?.[0]?.mimeType;
-            const fitting = recordSend(store, { text: "Lunch at noon?", ...(kind ? { mimeType: kind } : {}) }, "temp-fit");
-            store.openOutboundSendRecord(fitting);
-            store.upsertMessage(copyOf({ ...frame, messageID: "m-genuine" }));
-            assert.equal(linkedSend(store, "m-genuine"), "temp-fit", "a fitting record does take it");
-        });
-    });
-}
-
-test("a frame of another pairing never links, even to a record an older Gator left from that pairing", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        insertOpenRecord(dbPath, REPLACEMENT_PROVIDER_EPOCH);
-        store.upsertMessage(copyOf({ providerEpoch: REPLACEMENT_PROVIDER_EPOCH }));
-        assert.equal(store.getMessage("m-copy")?.outboundAttempt, undefined);
-        assert.equal(sendRecordRow(dbPath, "tmp_000000000077")?.linkState, "open");
-    });
-});
-
-test("a copy dated 0 never links, even against a server clock near 1970", () => {
-    const clock = { now: 60_000 };
-    withBoundStore(
-        store => {
-            recordSend(store, { text: "Lunch at noon?" }, "temp-zero");
-            store.upsertMessage(copyOf({ timestampMs: 0 }));
-            assert.equal(linkedSend(store), undefined);
-            store.upsertMessage(copyOf({ messageID: "m-dated", timestampMs: 61_000 }));
-            assert.equal(linkedSend(store, "m-dated"), "temp-zero");
-        },
-        { now: () => clock.now }
-    );
-});
-
-test("a copy links up to 30 minutes after its send's hand-off, dated up to 5 minutes before it, and no further", () => {
-    for (const [arrivesAt, linked] of [
-        [HANDED_AT + 30 * MINUTE_MS + 1, undefined],
-        [HANDED_AT + 30 * MINUTE_MS, "temp-late"]
-    ] as const) {
-        withLinkingStore((store, clock) => {
-            recordSend(store, { text: "Lunch at noon?" }, "temp-late");
-            clock.now = arrivesAt;
-            store.upsertMessage(copyOf({ timestampMs: HANDED_AT + 29 * MINUTE_MS }));
-            assert.equal(linkedSend(store), linked, `${arrivesAt - HANDED_AT} ms after the hand-off`);
-        });
-    }
-    withLinkingStore(store => {
-        recordSend(store, { text: "Lunch at noon?" }, "temp-early");
-        // An identical message sent before this send, read from history, never takes it.
-        store.upsertMessage(copyOf({ messageID: "m-too-early", timestampMs: HANDED_AT - 5 * MINUTE_MS - 1 }));
-        assert.equal(linkedSend(store, "m-too-early"), undefined);
-        store.upsertMessage(copyOf({ messageID: "m-early", timestampMs: HANDED_AT - 5 * MINUTE_MS }));
-        assert.equal(linkedSend(store, "m-early"), "temp-early", "a phone clock 5 minutes behind still links");
-    });
-});
-
-test("a picture's record takes a copy whose file has not arrived, or one of the same kind whatever its size", () => {
-    withLinkingStore(store => {
-        const first = recordSend(store, { text: "", mimeType: "image/heic" }, "temp-pic-1");
-        const second = recordSend(store, { text: "", mimeType: "image/jpeg" }, "temp-pic-2");
-        store.openOutboundSendRecord(first);
-        store.openOutboundSendRecord(second);
-        // A large picture's first copy lists no file; Google re-encodes the other (another type, another size).
-        store.upsertMessage(copyOf({ messageID: "m-pic-1", text: "" }));
-        store.upsertMessage(
-            copyOf({ messageID: "m-pic-2", text: "", attachments: [pic("full", { mimeType: "image/png", sizeBytes: 2_075_000 })] })
-        );
-        assert.equal(linkedSend(store, "m-pic-1"), "temp-pic-1");
-        assert.equal(linkedSend(store, "m-pic-2"), "temp-pic-2");
-        // The full picture arriving later keeps the link.
-        store.upsertMessage(copyOf({ messageID: "m-pic-1", text: "", attachments: [pic("later")] }));
-        assert.equal(linkedSend(store, "m-pic-1"), "temp-pic-1");
-    });
-});
-
-test("copies take sends in the order they were handed over, each send once", () => {
-    withLinkingStore((store, clock) => {
-        recordSend(store, { text: "On my way" }, "temp-first");
-        clock.now = HANDED_AT + 1_000;
-        recordSend(store, { text: "On my way" }, "temp-second");
-        store.upsertMessage(copyOf({ messageID: "m-1", text: "On my way" }));
-        store.upsertMessage(copyOf({ messageID: "m-2", text: "On my way" }));
-        store.upsertMessage(copyOf({ messageID: "m-3", text: "On my way" }));
-        assert.equal(linkedSend(store, "m-1"), "temp-first");
-        assert.equal(linkedSend(store, "m-2"), "temp-second");
-        assert.equal(linkedSend(store, "m-3"), undefined, "a third copy finds no send left");
-    });
-    withLinkingStore((store, clock) => {
-        // Two pictures with other captions: the one minted first is handed over second. Their own
-        // copies carry no words and list no file yet, so either could take either record.
-        const mintedFirst = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-minted-first");
-        const mintedSecond = recordSend(store, { text: "See", mimeType: "image/png" }, "temp-minted-second");
-        clock.now = HANDED_AT + 1_000;
-        store.openOutboundSendRecord(mintedSecond);
-        clock.now = HANDED_AT + 2_000;
-        store.openOutboundSendRecord(mintedFirst);
-        store.upsertMessage(copyOf({ messageID: "m-1", text: "", timestampMs: HANDED_AT + 3_000 }));
-        store.upsertMessage(copyOf({ messageID: "m-2", text: "", timestampMs: HANDED_AT + 4_000 }));
-        assert.equal(linkedSend(store, "m-1"), "temp-minted-second", "handed over first, so its copy came first");
-        assert.equal(linkedSend(store, "m-2"), "temp-minted-first");
-    });
-});
-
-// This build keys a file's record on no words (its caption has a record of its own; see the
-// captioned file tests below), so the next tests give the picture a record as Gator 2.0.38 wrote it.
-test("a copy without a file takes neither a text's nor a picture's record when both have its words", () => {
-    for (const { pictureCopy, pictureTakes } of [
-        // A small picture's copy lists its file, so it can only be the picture's.
-        { pictureCopy: { attachments: [pic("A")] }, pictureTakes: "temp-picture" },
-        // A large picture's first copy lists no file yet, so it could be either send's.
-        { pictureCopy: {}, pictureTakes: undefined }
-    ]) {
-        withLinkingStore((store, clock, dbPath) => {
-            // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
-            const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
-            keyOnCaptionAsGator2038(dbPath, picture, "On my way");
-            clock.now = HANDED_AT + 5_000;
-            store.openOutboundSendRecord(picture);
-            clock.now = HANDED_AT + 10_000;
-            const text = recordSend(store, { text: "On my way" }, "temp-text");
-            // The text's copy arrives first, before the picture has finished uploading.
-            store.upsertMessage(copyOf({ messageID: "m-text", text: "On my way", timestampMs: HANDED_AT + 11_000 }));
-            assert.equal(linkedSend(store, "m-text"), undefined, "it shows twice, never in the picture's bubble");
-            store.upsertMessage(
-                copyOf({ messageID: "m-picture", text: "On my way", timestampMs: HANDED_AT + 20_000, ...pictureCopy })
-            );
-            assert.equal(linkedSend(store, "m-picture"), pictureTakes);
-            assert.equal(sendRecordRow(dbPath, text)?.linkState, "open", "nothing took the text's record");
-        });
-    }
-});
-
-test("a copy without a file takes neither record when the text was handed over before the picture", () => {
-    withLinkingStore((store, clock, dbPath) => {
-        // A text "On my way" is handed over at 5 s, a picture captioned with the same words at 10 s.
-        clock.now = HANDED_AT + 5_000;
-        const text = recordSend(store, { text: "On my way" }, "temp-text");
-        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
-        keyOnCaptionAsGator2038(dbPath, picture, "On my way");
-        clock.now = HANDED_AT + 10_000;
-        store.openOutboundSendRecord(picture);
-        // The oldest fitting record is the text's, but the copy could be the picture's first copy too.
-        store.upsertMessage(copyOf({ messageID: "m-either", text: "On my way", timestampMs: HANDED_AT + 11_000 }));
-        assert.equal(linkedSend(store, "m-either"), undefined);
-        assert.equal(sendRecordRow(dbPath, text)?.linkState, "open");
-        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "open");
-    });
-});
-
-// The refusal looks only at the records the claim itself may take, so a picture with the same words
-// in another chat, or handed over too long ago, does not stop a text's copy from linking.
-test("a picture's record in another chat does not stop a copy without a file from taking a text's record", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture", "conv2");
-        keyOnCaptionAsGator2038(dbPath, picture, "On my way");
-        store.openOutboundSendRecord(picture);
-        recordSend(store, { text: "On my way" }, "temp-text");
-        store.upsertMessage(copyOf({ text: "On my way" }));
-        assert.equal(linkedSend(store), "temp-text");
-    });
-});
-
-test("a picture's record handed over more than 30 minutes ago does not stop a copy without a file from taking a text's record", () => {
-    withLinkingStore((store, clock, dbPath) => {
-        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
-        keyOnCaptionAsGator2038(dbPath, picture, "On my way");
-        store.openOutboundSendRecord(picture);
-        clock.now = HANDED_AT + 31 * MINUTE_MS;
-        recordSend(store, { text: "On my way" }, "temp-text");
-        store.upsertMessage(copyOf({ text: "On my way", timestampMs: HANDED_AT + 31 * MINUTE_MS + 1_000 }));
-        assert.equal(linkedSend(store), "temp-text");
-    });
-});
-
-// Each chat holds an open text, an open captioned picture and an open picture without a caption,
-// each with other words, and the copy has the words of exactly one of them.
-for (const { name, words, takes } of [
-    { name: "a text's record", words: "On my way", takes: "temp-text" },
-    { name: "a picture's record", words: "Look at this", takes: "temp-captioned" },
-    // No text has the empty words, so a picture without a caption never meets a text's record.
-    { name: "a caption-less picture's record", words: "", takes: "temp-captionless" }
-]) {
-    test(`a copy without a file still links when only ${name} has its words`, () => {
-        withLinkingStore((store, _clock, dbPath) => {
-            recordSend(store, { text: "On my way" }, "temp-text");
-            const captioned = recordSend(store, { text: "Look at this", mimeType: "image/jpeg" }, "temp-captioned");
-            keyOnCaptionAsGator2038(dbPath, captioned, "Look at this");
-            store.openOutboundSendRecord(captioned);
-            store.openOutboundSendRecord(recordSend(store, { text: "", mimeType: "image/png" }, "temp-captionless"));
-            store.upsertMessage(copyOf({ text: words }));
-            assert.equal(linkedSend(store), takes);
-        });
-    });
-}
-
-// ---- a captioned file: Google returns its caption and its file as two messages ----
-
-// Device check of Gator 2.0.38 (2026-10-29): a picture sent with a caption shows in Google Messages
-// as the caption alone, then the picture. A large picture's own copy lists its file only later.
-for (const { order, fileCopy } of [
-    { order: "caption first", fileCopy: {} },
-    { order: "picture first", fileCopy: {} },
-    { order: "caption first", fileCopy: { attachments: [pic("small")] } },
-    { order: "picture first", fileCopy: { attachments: [pic("small")] } }
-] as Array<{ order: string; fileCopy: Partial<RcsSidecarMessage> }>) {
-    const size = fileCopy.attachments ? "a small picture" : "a large picture";
-    test(`${size}'s own copy links to its captioned send, and its caption stays a message of its own (${order})`, () => {
-        withLinkingStore((store, _clock, dbPath) => {
-            const picture = recordSend(store, { text: "Big photo", mimeType: "image/jpeg" }, "temp-captioned");
-            store.openOutboundSendRecord(picture);
-            const caption = copyOf({ messageID: "m-caption", text: "Big photo", timestampMs: HANDED_AT + 2_000 });
-            const file = copyOf({ messageID: "m-file", text: "", timestampMs: HANDED_AT + 3_000, ...fileCopy });
-            for (const frame of order === "caption first" ? [caption, file] : [file, caption]) store.upsertMessage(frame);
-            assert.equal(linkedSend(store, "m-file"), "temp-captioned", "the picture takes the app's bubble");
-            assert.equal(linkedSend(store, "m-caption"), undefined, "the caption shows as the message Google made");
-            store.upsertMessage({ ...file, attachments: [pic("full")] });
-            assert.equal(linkedSend(store, "m-file"), "temp-captioned", "its full picture keeps the link");
-            assert.equal(sendRecordRow(dbPath, picture)?.linkState, "linked");
-            assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "linked");
-            assert.deepEqual(linkCounts(store), { linked: 2, unmatched: 0 }, "both copies were expected");
-        });
-    });
-}
-
-// A caption's copy and a text's copy with the same words look the same, and Google may return
-// either first (a large picture's records open before its upload, so a text sent during the upload
-// can reach Google first). So neither takes a record, and neither goes into the other's bubble.
-for (const order of ["caption first", "text first"]) {
-    test(`a copy without a file takes neither a text's record nor a caption record with the same words (${order})`, () => {
-        withLinkingStore((store, clock, dbPath) => {
-            // A picture captioned "On my way" is handed over at 5 s, a text with the same words at 10 s.
-            clock.now = HANDED_AT + 5_000;
-            const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
-            store.openOutboundSendRecord(picture);
-            clock.now = HANDED_AT + 10_000;
-            const text = recordSend(store, { text: "On my way" }, "temp-text");
-            const caption = copyOf({ messageID: "m-caption", text: "On my way", timestampMs: HANDED_AT + 6_000 });
-            const textCopy = copyOf({ messageID: "m-text", text: "On my way", timestampMs: HANDED_AT + 11_000 });
-            for (const frame of order === "caption first" ? [caption, textCopy] : [textCopy, caption]) {
-                store.upsertMessage(frame);
-            }
-            assert.equal(linkedSend(store, "m-caption"), undefined, "the caption never goes into the text's bubble");
-            assert.equal(linkedSend(store, "m-text"), undefined);
-            assert.equal(sendRecordRow(dbPath, text)?.linkState, "open");
-            assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "open-caption");
-            assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 2 });
-            // So a text send that then fails is still reported failed.
-            assert.equal(store.closeOutboundSendRecord(text), false);
-            // The picture's own copy still links.
-            store.upsertMessage(copyOf({ messageID: "m-file", text: "", timestampMs: HANDED_AT + 12_000 }));
-            assert.equal(linkedSend(store, "m-file"), "temp-picture");
-        });
-    });
-}
-
-test("a picture returned as one message with its caption links even while a text with the same words is open", () => {
-    withLinkingStore((store, clock) => {
-        clock.now = HANDED_AT + 5_000;
-        const picture = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
-        store.openOutboundSendRecord(picture);
-        clock.now = HANDED_AT + 10_000;
-        recordSend(store, { text: "On my way" }, "temp-text");
-        store.upsertMessage(
-            copyOf({ messageID: "m-both", text: "On my way", timestampMs: HANDED_AT + 12_000, attachments: [pic("A")] })
-        );
-        assert.equal(linkedSend(store, "m-both"), "temp-picture", "a frame with a file never fits a text's record");
-    });
-});
-
-test("a captioned picture returned as one message takes nothing when its file's record was already taken", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const picture = recordSend(store, { text: "hi", mimeType: "image/jpeg" }, "temp-picture");
-        store.openOutboundSendRecord(picture);
-        // Another picture without words (sent from Google Messages on the phone) takes the file's record.
-        store.upsertMessage(copyOf({ messageID: "m-other", text: "", attachments: [pic("O")] }));
-        assert.equal(linkedSend(store, "m-other"), "temp-picture");
-        // The send's own copy, as one message with both, must not link to the same send a second time.
-        store.upsertMessage(copyOf({ messageID: "m-both", text: "hi", timestampMs: HANDED_AT + 3_000, attachments: [pic("A")] }));
-        assert.equal(linkedSend(store, "m-both"), undefined, "no two messages link to one send");
-        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "open-caption", "nothing half taken");
-        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 1 });
-    });
-});
-
-test("a copy that carries a captioned file's tmpID takes its caption record too", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-echoed");
-        store.openOutboundSendRecord(picture);
-        store.upsertMessage(copyOf({ messageID: "m-echo", text: "", tmpID: picture, attachments: [pic("A")] }));
-        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "linked");
-        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "linked", "taken by tmpID or by content alike");
-    });
-});
-
-test("at the cap a captioned file's own record is kept over its caption record", () => {
-    withBoundStore(
-        (store, dbPath) => {
-            const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-capped");
-            store.runRetention();
-            assert.notEqual(sendRecordRow(dbPath, picture), undefined, "an echoed tmpID needs the file's record");
-            assert.equal(sendRecordRow(dbPath, `${picture}:caption`), undefined);
-        },
-        { now: () => HANDED_AT, retentionMs: 60 * MINUTE_MS, maxMessages: 1 }
-    );
-});
-
-test("a captioned picture returned as one message with both takes its caption record and its file's, and links", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-both");
-        store.openOutboundSendRecord(picture);
-        const video = { attachments: [pic("V", { mimeType: "video/mp4", fileName: "V.mp4" })] };
-        store.upsertMessage(copyOf({ messageID: "m-video", text: "Look", ...video }));
-        assert.equal(linkedSend(store, "m-video"), undefined, "a file of another kind takes nothing");
-        store.upsertMessage(copyOf({ messageID: "m-both", text: "Look", attachments: [pic("A")] }));
-        assert.equal(linkedSend(store, "m-both"), "temp-both");
-        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "linked");
-        assert.equal(sendRecordRow(dbPath, `${picture}:caption`)?.linkState, "linked");
-        store.upsertMessage(copyOf({ messageID: "m-no-words", text: "" }));
-        assert.equal(linkedSend(store, "m-no-words"), undefined, "nothing is left for a copy without words");
-    });
-});
-
-test("a captioned file's records open together at its hand-off and close together when its send fails", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const failed = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-failed");
-        store.upsertMessage(copyOf({ messageID: "m-early", text: "Look" }));
-        assert.equal(sendRecordRow(dbPath, `${failed}:caption`)?.linkState, "pending", "nothing takes it before the hand-off");
-        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 1 });
-        store.openOutboundSendRecord(failed);
-        assert.equal(store.closeOutboundSendRecord(failed), false);
-        assert.equal(sendRecordRow(dbPath, failed)?.linkState, "closed");
-        assert.equal(sendRecordRow(dbPath, `${failed}:caption`)?.linkState, "closed");
-        store.upsertMessage(copyOf({ messageID: "m-late", text: "Look" }));
-        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 2 }, "a failed send's late caption takes nothing");
-    });
-});
-
-test("a captioned file whose caption came back is never closed: Google got it, and its picture can still link", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const picture = recordSend(store, { text: "Look", mimeType: "image/jpeg" }, "temp-got-it");
-        store.openOutboundSendRecord(picture);
-        store.upsertMessage(copyOf({ messageID: "m-caption", text: "Look" }));
-        // The send then ends with an unknown result, such as a 504.
-        assert.equal(store.closeOutboundSendRecord(picture), true, "so the app is not told it failed");
-        assert.equal(sendRecordRow(dbPath, picture)?.linkState, "open");
-        store.upsertMessage(copyOf({ messageID: "m-file", text: "" }));
-        assert.equal(linkedSend(store, "m-file"), "temp-got-it");
-    });
-});
-
-test("a file whose caption is white space only gets no caption record", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const picture = recordSend(store, { text: " \n ", mimeType: "image/png" }, "temp-blank");
-        assert.equal(sendRecordRow(dbPath, picture)?.contentKey, rcsContentKey(""));
-        assert.equal(sendRecordRow(dbPath, `${picture}:caption`), undefined);
-    });
-});
-
-test("a failed send's late copy takes the record of the app's retry with the same words, if stored after the retry was handed over", () => {
-    withLinkingStore((store, clock) => {
-        const attempt = (attemptGuid: string, generation: number): string => {
-            const tmpId = store.mintOutboundTmpId({
-                providerEpoch: PROVIDER_EPOCH,
-                conversationId: "conv1",
-                correlation: createRcsAttemptCorrelation("temp-app", attemptGuid, generation).wireTmpId,
-                content: { text: "Running late" }
-            });
-            assert.ok(isRcsShortTmpId(tmpId));
-            return tmpId;
-        };
-        // Attempt 1 fails with an unknown result (a 504), although Google got it.
-        store.closeOutboundSendRecord(attempt("44444444-4444-4444-8444-444444444441", 1));
-        // A minute later the app retries, and attempt 2 is handed over.
-        clock.now = HANDED_AT + MINUTE_MS;
-        attempt("44444444-4444-4444-8444-444444444442", 2);
-        // Attempt 1's copy, dated just after its own hand-off, is stored only now (a replay or a sweep).
-        store.upsertMessage(copyOf({ messageID: "m-first", text: "Running late", timestampMs: HANDED_AT + 1_000 }));
-        store.upsertMessage(
-            copyOf({ messageID: "m-retry", text: "Running late", timestampMs: HANDED_AT + MINUTE_MS + 1_000 })
-        );
-        // Nothing ties a copy to one attempt, so the late copy takes the retry's open record, and the
-        // retry's own copy stays a message of its own ("What it cannot tell apart" in RCS_RUNBOOK.md).
-        assert.equal(store.getOutboundAttempt("m-first", "phone-A")?.clientAttemptGeneration, 2);
-        assert.equal(store.getOutboundAttempt("m-retry", "phone-A"), undefined);
-    });
-});
-
-test("a record a copy took is never closed or taken again", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const tmpId = recordSend(store, { text: "Lunch at noon?" }, "temp-once");
-        store.upsertMessage(copyOf());
-        store.closeOutboundSendRecord(tmpId);
-        assert.equal(sendRecordRow(dbPath, tmpId)?.linkState, "linked");
-        assert.equal(linkedSend(store), "temp-once");
-        store.upsertMessage(copyOf({ messageID: "m-again" }));
-        assert.equal(linkedSend(store, "m-again"), undefined);
-    });
-});
-
-test("a copy in a sweep page links like a live one, and an old identical message from history never does", () => {
-    withLinkingStore(store => {
-        recordSend(store, { text: "Lunch at noon?" }, "temp-swept");
-        store.upsertMessageFromSweep(copyOf({ messageID: "500", timestampMs: HANDED_AT - 6 * MINUTE_MS, isOld: true }));
-        assert.equal(linkedSend(store, "500"), undefined, "sent before this send, so not its copy");
-        store.upsertMessageFromSweep(copyOf({ messageID: "501" }));
-        assert.equal(linkedSend(store, "501"), "temp-swept");
-    });
-});
-
-test("a failure after the claim rolls the claim back with the message, and a claim that fails stores the message unlinked", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const tmpId = recordSend(store, { text: "", mimeType: "image/jpeg" }, "temp-rollback");
-        store.openOutboundSendRecord(tmpId);
-        const raw = new Database(dbPath);
-        try {
-            raw.exec(`CREATE TRIGGER reject_copy_attachment BEFORE INSERT ON rcs_attachments
-                      BEGIN SELECT RAISE(ABORT, 'forced attachment insert failure'); END`);
+            store.upsertMessage(msg({ tmpID: tmpId, phoneID: "phone-A" }));
+            assert.equal(store.getOutboundAttempt("m1", "phone-A")?.tempGuid, "temp-stuck");
+            const next = store.mintOutboundTmpId({ providerEpoch: PROVIDER_EPOCH, conversationId: "conv1", correlation });
+            assert.ok(isRcsOwnTmpId(next), "new sends still mint and keep their tmp id");
         } finally {
-            raw.close();
+            store.close();
         }
-        assert.throws(
-            () => store.upsertMessage(copyOf({ text: "", attachments: [pic("A")] })),
-            /forced attachment insert failure/
-        );
-        assert.equal(store.getMessage("m-copy"), undefined);
-        assert.equal(sendRecordRow(dbPath, tmpId)?.linkState, "open", "the claim went with the message");
-
-        const nativePrototype = nativeDatabasePrototype();
-        const originalPrepare = nativePrototype.prepare;
-        const failClaim = (endTransaction: boolean) =>
-            function (this: Database.Database, source: string) {
-                if (source.includes("media_kind AS mediaKind, link_state AS linkState")) {
-                    // Like a disk or memory error after which SQLite has rolled the transaction back.
-                    if (endTransaction && this.inTransaction) this.exec("ROLLBACK");
-                    throw new Error("injected claim failure");
-                }
-                return originalPrepare.call(this, source);
-            } as typeof originalPrepare;
-        nativePrototype.prepare = failClaim(false);
-        try {
-            assert.doesNotThrow(() => store.upsertMessage(copyOf({ messageID: "m-soft", text: "" })));
-        } finally {
-            nativePrototype.prepare = originalPrepare;
-        }
-        assert.equal(store.getMessage("m-soft")?.senderIsMe, true, "stored, as before linking existed");
-        assert.equal(linkedSend(store, "m-soft"), undefined);
-        assert.equal(sendRecordRow(dbPath, tmpId)?.linkState, "open");
-        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 1 }, "stored unlinked, so it may show twice");
-
-        nativePrototype.prepare = failClaim(true);
-        try {
-            assert.throws(() => store.upsertMessage(copyOf({ messageID: "m-ended", text: "" })), /injected claim failure/);
-        } finally {
-            nativePrototype.prepare = originalPrepare;
-        }
-        assert.equal(store.getMessage("m-ended"), undefined, "a failure that ended the write keeps nothing");
-        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 1 }, "and counts nothing");
-    });
-});
-
-test("a message whose write failed is counted once, when it is stored", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        const tmpId = recordSend(store, { text: "", mimeType: "image/jpeg" }, "temp-again");
-        store.openOutboundSendRecord(tmpId);
-        const setTrigger = (sql: string): void => {
-            const raw = new Database(dbPath);
-            try {
-                raw.exec(sql);
-            } finally {
-                raw.close();
-            }
-        };
-        setTrigger(`CREATE TRIGGER reject_copy_attachment BEFORE INSERT ON rcs_attachments
-                    BEGIN SELECT RAISE(ABORT, 'forced attachment insert failure'); END`);
-        const copy = copyOf({ text: "", attachments: [pic("A")] });
-        assert.throws(() => store.upsertMessage(copy), /forced attachment insert failure/);
-        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 0 }, "a write that failed counts nothing");
-        setTrigger("DROP TRIGGER reject_copy_attachment");
-        // The same message comes again (a replay or a sweep), then its later frames.
-        store.upsertMessage(copy);
-        store.upsertMessage({ ...copy, status: "delivered", statusRaw: "OUTGOING_DELIVERED" });
-        assert.equal(linkedSend(store), "temp-again");
-        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 0 });
-    });
-});
-
-test("each of our own messages that could link counts once, when first stored, as linked or unmatched", () => {
-    withLinkingStore((store, _clock, dbPath) => {
-        assert.deepEqual(linkCounts(store), { linked: 0, unmatched: 0 });
-        recordSend(store, { text: "Lunch at noon?" }, "temp-lunch");
-        store.upsertMessage(copyOf());
-        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 0 }, "Google's copy of a send");
-        // Later frames of a stored message never count again, live or swept.
-        store.upsertMessage(copyOf({ status: "delivered", statusRaw: "OUTGOING_DELIVERED" }));
-        store.upsertMessageFromSweep(copyOf({ status: "read", statusRaw: "OUTGOING_DISPLAYED" }));
-        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 0 });
-
-        // A message typed on the paired phone passes every check and finds no send.
-        store.upsertMessage(copyOf({ messageID: "m-phone", text: "Typed on the phone" }));
-        // One that fits both a text's record and a picture's takes neither.
-        const unclear = recordSend(store, { text: "On my way", mimeType: "image/jpeg" }, "temp-picture");
-        keyOnCaptionAsGator2038(dbPath, unclear, "On my way");
-        store.openOutboundSendRecord(unclear);
-        recordSend(store, { text: "On my way" }, "temp-text");
-        store.upsertMessage(copyOf({ messageID: "m-unclear", text: "On my way" }));
-        // A message from history up to 35 minutes old could still fit an open record, so it is looked for.
-        store.upsertMessage(
-            copyOf({ messageID: "m-recent", text: "Typed on the phone", timestampMs: HANDED_AT - 34 * MINUTE_MS })
-        );
-        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 3 });
-        store.upsertMessage(
-            copyOf({
-                messageID: "m-phone",
-                text: "Typed on the phone",
-                status: "delivered",
-                statusRaw: "OUTGOING_DELIVERED"
-            })
-        );
-        assert.deepEqual(linkCounts(store), { linked: 1, unmatched: 3 }, "a later frame never counts again");
-
-        // A frame that carries our own short tmpID links through it, which counts as linked too.
-        const echoed = recordSend(store, { text: "Echoed" }, "temp-echoed");
-        store.upsertMessage(copyOf({ messageID: "m-echo", text: "Echoed", tmpID: echoed }));
-        assert.deepEqual(linkCounts(store), { linked: 2, unmatched: 3 });
-
-        // Each of these fails one check, so it could never link and counts as neither.
-        for (const [messageID, frame] of [
-            ["m-theirs", { senderIsMe: false, sender: "+15555550100", statusRaw: "STATUS_UNKNOWN" }],
-            ["m-other-tmp-id", { tmpID: "sent-from-another-web-session" }],
-            ["m-unknown-short-tmp-id", { tmpID: "tmp_000000000999" }],
-            ["m-tombstone", { status: "received", statusRaw: "MESSAGE_DELETED" }],
-            ["m-other-phone", { phoneID: "phone-B" }],
-            ["m-other-pairing", { providerEpoch: REPLACEMENT_PROVIDER_EPOCH }],
-            ["m-two-files", { attachments: [pic("A"), pic("B")] }],
-            ["m-dated-0", { timestampMs: 0 }],
-            ["m-history", { timestampMs: HANDED_AT - 36 * MINUTE_MS }]
-        ] as Array<[string, Partial<RcsSidecarMessage>]>) {
-            store.upsertMessage(copyOf({ ...frame, messageID, text: "Typed on the phone" }));
-            assert.ok(store.getMessage(messageID), `${messageID} was stored`);
-        }
-        assert.deepEqual(linkCounts(store), { linked: 2, unmatched: 3 });
-    });
-});
-
-test("retention and unpair forget send records whatever their state", () => {
-    const clock = { now: HANDED_AT };
-    withBoundStore(
-        (store, dbPath) => {
-            const rows = (): unknown => {
-                const raw = new Database(dbPath, { readonly: true, fileMustExist: true });
-                try {
-                    return raw.prepare("SELECT COUNT(*) FROM rcs_outbound_tmp_ids").pluck().get();
-                } finally {
-                    raw.close();
-                }
-            };
-            recordSend(store, { text: "Lunch at noon?" }, "temp-linked");
-            store.upsertMessage(copyOf());
-            recordSend(store, { text: "still open" }, "temp-open");
-            recordSend(store, { text: "", mimeType: "image/png" }, "temp-pending");
-            store.closeOutboundSendRecord(recordSend(store, { text: "failed" }, "temp-closed"));
-            assert.equal(rows(), 4);
-            clock.now = HANDED_AT + 2 * 60 * MINUTE_MS;
-            store.runRetention();
-            assert.equal(rows(), 0, "older than the retention window");
-
-            clock.now = HANDED_AT;
-            recordSend(store, { text: "Lunch at noon?" }, "temp-unpair");
-            store.clearForUnpair();
-            assert.equal(rows(), 0, "an unpair forgets them");
-        },
-        { now: () => clock.now, retentionMs: 60 * MINUTE_MS }
-    );
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });

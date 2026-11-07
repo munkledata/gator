@@ -7,7 +7,7 @@ import { createConsoleLogger } from "../src/core/logger";
 import { createMessagingGateway } from "../src/messaging/MessagingGateway";
 import { RcsSender, RcsSendError, type RcsSidecarSource } from "../src/rcs/RcsSender";
 import { rcsChatGuid } from "../src/rcs/rcsMapping";
-import { parseRcsAttemptCorrelation, type RcsSendContent } from "../src/rcs/rcsAttemptCorrelation";
+import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
@@ -458,7 +458,7 @@ function recordingFetch(tmpIds: string[]): typeof fetch {
     }) as typeof fetch;
 }
 
-function shortIdGateway(tmpIds: string[], mint: (input: { conversationId: string; correlation: string }) => string | undefined) {
+function tmpIdGateway(tmpIds: string[], mint: (input: { conversationId: string; correlation: string }) => string | undefined) {
     const sender = new RcsSender({
         source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
         logger,
@@ -474,7 +474,7 @@ function shortIdGateway(tmpIds: string[], mint: (input: { conversationId: string
         rcsReady: () => true,
         rcsProviderEpoch: () => PROVIDER_EPOCH,
         mediaDispatchGate: { acquire: () => () => undefined },
-        mintRcsShortTmpId: input => {
+        mintRcsTmpId: input => {
             minted.push(input);
             return mint(input);
         }
@@ -482,10 +482,13 @@ function shortIdGateway(tmpIds: string[], mint: (input: { conversationId: string
     return { gateway, minted };
 }
 
-test("an RCS text send carries the cache's short tmp id, or its envelope when none is minted", async () => {
+/** The UUID tmp id a test's cache stub mints as its `n`th one. */
+const uuidTmpId = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+test("an RCS text send carries the cache's UUID tmp id, or its envelope when none is minted", async () => {
     const tmpIds: string[] = [];
-    let mint: () => string | undefined = () => "tmp_000000000007";
-    const { gateway, minted } = shortIdGateway(tmpIds, () => mint());
+    let mint: () => string | undefined = () => uuidTmpId(7);
+    const { gateway, minted } = tmpIdGateway(tmpIds, () => mint());
     const send = async (tempGuid: string): Promise<void> => {
         const admission = gateway.admitTextSend({
             chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
@@ -497,11 +500,11 @@ test("an RCS text send carries the cache's short tmp id, or its envelope when no
         if (admission.kind === "ready") await admission.dispatch();
     };
 
-    await send("temp-short");
-    assert.equal(tmpIds[0], "tmp_000000000007");
+    await send("temp-uuid");
+    assert.equal(tmpIds[0], uuidTmpId(7));
     assert.equal(minted[0]?.providerEpoch, PROVIDER_EPOCH);
     assert.equal(minted[0]?.conversationId, "conversation-a");
-    assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-short");
+    assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-uuid");
 
     mint = () => undefined;
     await send("temp-envelope");
@@ -514,10 +517,11 @@ test("an RCS text send carries the cache's short tmp id, or its envelope when no
     assert.equal(parseRcsAttemptCorrelation(tmpIds[2])?.tempGuid, "temp-throws", "a failing cache never blocks a send");
 });
 
-test("an RCS send keeps its envelope when the cache answers with anything but a short tmp id", async () => {
-    for (const answer of ["", "not-a-tmp-id", "tmp_123"]) {
+test("an RCS send keeps its envelope when the cache answers with anything but a UUID tmp id", async () => {
+    // Google's short shape included: Gator mints only UUIDs now.
+    for (const answer of ["", "not-a-tmp-id", "tmp_123", "tmp_000000000007"]) {
         const tmpIds: string[] = [];
-        const { gateway } = shortIdGateway(tmpIds, () => answer);
+        const { gateway } = tmpIdGateway(tmpIds, () => answer);
         const admission = gateway.admitTextSend({
             chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
             text: "hi",
@@ -530,9 +534,9 @@ test("an RCS send keeps its envelope when the cache answers with anything but a 
     }
 });
 
-test("an RCS picture send carries the cache's short tmp id", async () => {
+test("an RCS picture send carries the cache's UUID tmp id", async () => {
     const tmpIds: string[] = [];
-    const { gateway, minted } = shortIdGateway(tmpIds, () => "tmp_000000000008");
+    const { gateway, minted } = tmpIdGateway(tmpIds, () => uuidTmpId(8));
     const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
     assert.equal(admission.kind === "ready" ? admission.transport : "", "rcs");
     if (admission.kind !== "ready" || admission.transport !== "rcs") return;
@@ -547,23 +551,23 @@ test("an RCS picture send carries the cache's short tmp id", async () => {
     });
     await attempt.outcome;
     await attempt.preparation;
-    assert.deepEqual(tmpIds, ["tmp_000000000008"]);
+    assert.deepEqual(tmpIds, [uuidTmpId(8)]);
     assert.equal(parseRcsAttemptCorrelation(minted[0]?.correlation)?.tempGuid, "temp-picture");
 });
 
-
-// ---- send records: what each send carries, for linking Google's copy of the message ----
+// ---- when each send path mints its tmp id, and when a failed file send looks for its copy ----
 
 /**
- * A gateway whose cache logs each mint, open and close in one list with the sidecar requests, so a
- * test can see which comes first. `reply` answers each request (by path) with an HTTP status.
+ * A gateway whose cache logs each mint and each look for a stored copy in one list with the sidecar
+ * requests, so a test can see which comes first. `reply` answers each request (by path) with an
+ * HTTP status.
  */
 function recordingGateway(
     reply: (path: string) => number = () => 200,
     extra: Partial<Parameters<typeof createMessagingGateway>[0]> = {}
 ) {
     const events: string[] = [];
-    const minted: Array<{ conversationId: string; content: RcsSendContent }> = [];
+    const minted: Array<{ conversationId: string }> = [];
     let next = 0;
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
         const path = new URL(String(url)).pathname;
@@ -602,16 +606,15 @@ function recordingGateway(
         rcsReady: () => true,
         rcsProviderEpoch: () => PROVIDER_EPOCH,
         mediaDispatchGate: { acquire: () => () => undefined },
-        mintRcsShortTmpId: input => {
+        mintRcsTmpId: input => {
             next += 1;
-            const tmpId = `tmp_${String(next).padStart(12, "0")}`;
-            minted.push({ conversationId: input.conversationId, content: input.content });
+            const tmpId = uuidTmpId(next);
+            minted.push({ conversationId: input.conversationId });
             events.push(`mint ${tmpId}`);
             return tmpId;
         },
-        openRcsSendRecord: tmpId => events.push(`open ${tmpId}`),
-        closeRcsSendRecord: tmpId => {
-            events.push(`close ${tmpId}`);
+        rcsCopyStored: tmpId => {
+            events.push(`copy? ${tmpId}`);
             return false;
         },
         ...extra
@@ -619,10 +622,11 @@ function recordingGateway(
     return { gateway, events, minted };
 }
 
-const T1 = "tmp_000000000001";
-const T2 = "tmp_000000000002";
+const T1 = uuidTmpId(1);
+const T2 = uuidTmpId(2);
+const T3 = uuidTmpId(3);
 
-test("an RCS text send records its words, open from the mint just before its hand-off, and a failed send closes it", async () => {
+test("an RCS text send mints its tmp id just before its hand-off", async () => {
     let status = 200;
     const { gateway, events, minted } = recordingGateway(() => status);
     const send = async (): Promise<void> => {
@@ -637,15 +641,15 @@ test("an RCS text send records its words, open from the mint just before its han
     };
 
     await send();
-    assert.deepEqual(events, [`mint ${T1}`, `/send ${T1}`], "a text's record opens when it is minted");
-    assert.deepEqual(minted[0], { conversationId: "conversation-a", content: { text: "Lunch at noon?" } });
+    assert.deepEqual(events, [`mint ${T1}`, `/send ${T1}`]);
+    assert.deepEqual(minted[0], { conversationId: "conversation-a" });
 
     status = 500;
     await assert.rejects(send());
-    assert.deepEqual(events.slice(2), [`mint ${T2}`, `/send ${T2}`, `close ${T2}`]);
+    assert.deepEqual(events.slice(2), [`mint ${T2}`, `/send ${T2}`], "a text's failure is the app's own answer");
 });
 
-test("the first text of a new RCS chat records its words, and a failed send closes its record", async () => {
+test("the first text of a new RCS chat mints its tmp id in the new conversation", async () => {
     let sendStatus = 200;
     let lookupStatus = 200;
     const { gateway, events, minted } = recordingGateway(path => (path === "/send" ? sendStatus : lookupStatus));
@@ -664,18 +668,18 @@ test("the first text of a new RCS chat records its words, and a failed send clos
 
     await create();
     assert.deepEqual(events, ["/conversations", `mint ${T1}`, `/send ${T1}`]);
-    assert.deepEqual(minted[0], { conversationId: "conv-new", content: { text: "hello there" } });
+    assert.deepEqual(minted[0], { conversationId: "conv-new" });
 
     sendStatus = 500;
     await assert.rejects(create());
-    assert.deepEqual(events.slice(3), ["/conversations", `mint ${T2}`, `/send ${T2}`, `close ${T2}`]);
+    assert.deepEqual(events.slice(3), ["/conversations", `mint ${T2}`, `/send ${T2}`]);
 
     lookupStatus = 500;
     await assert.rejects(create());
-    assert.deepEqual(events.slice(7), ["/conversations"], "no conversation, no send, nothing recorded");
+    assert.deepEqual(events.slice(6), ["/conversations"], "no conversation, no send, nothing minted");
 });
 
-test("a JSON RCS file send records its caption and kind, opens only at its hand-off, and a failed send closes it", async () => {
+test("a JSON RCS file send mints its tmp id before its hand-off, and a failed send looks for its copy", async () => {
     let status = 200;
     let busy = false;
     const { gateway, events, minted } = recordingGateway(() => status, {
@@ -696,28 +700,20 @@ test("a JSON RCS file send records its caption and kind, opens only at its hand-
     };
 
     await send();
-    assert.deepEqual(events, [`mint ${T1}`, `open ${T1}`, `/send-media ${T1}`]);
-    assert.deepEqual(minted[0], {
-        conversationId: "conversation-a",
-        content: { text: "caption", mimeType: "image/jpeg" }
-    });
+    assert.deepEqual(events, [`mint ${T1}`, `/send-media ${T1}`]);
+    assert.deepEqual(minted[0], { conversationId: "conversation-a" });
 
     busy = true;
     await assert.rejects(send(), /rcs_dispatch_busy/);
-    assert.deepEqual(events.slice(3), [`mint ${T2}`, `close ${T2}`], "refused as busy, so it never opened");
+    assert.deepEqual(events.slice(2), [`mint ${T2}`, `copy? ${T2}`], "refused as busy, so it never reached gator-rcs");
 
     busy = false;
     status = 500;
     await assert.rejects(send());
-    assert.deepEqual(events.slice(5), [
-        "mint tmp_000000000003",
-        "open tmp_000000000003",
-        "/send-media tmp_000000000003",
-        "close tmp_000000000003"
-    ]);
+    assert.deepEqual(events.slice(4), [`mint ${T3}`, `/send-media ${T3}`, `copy? ${T3}`]);
 });
 
-test("a streamed RCS upload records its text and declared type, and opens only once its file has been read", async () => {
+test("a streamed RCS upload mints its tmp id before its file is read", async () => {
     const { gateway, events, minted } = recordingGateway();
     let releaseFile!: (data: string) => void;
     const fileRead = new Promise<string>(resolve => {
@@ -734,12 +730,12 @@ test("a streamed RCS upload records its text and declared type, and opens only o
         loadDataBase64: () => fileRead
     });
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.deepEqual(events, [`mint ${T1}`], "minted before the file is read, but not open yet");
+    assert.deepEqual(events, [`mint ${T1}`], "minted before the file is read");
     releaseFile("QQ==");
     await attempt.outcome;
     await attempt.preparation;
-    assert.deepEqual(events, [`mint ${T1}`, `open ${T1}`, `/send-media ${T1}`]);
-    assert.deepEqual(minted[0], { conversationId: "conversation-a", content: { text: "", mimeType: "video/quicktime" } });
+    assert.deepEqual(events, [`mint ${T1}`, `/send-media ${T1}`]);
+    assert.deepEqual(minted[0], { conversationId: "conversation-a" });
 });
 
 /** An idempotency owner that lets a file send answer the app at its hand-off and finish in the background. */
@@ -754,7 +750,7 @@ const backgroundOwner = () => ({
     })
 });
 
-test("a file sent in the background closes its record when the hand-off fails, before the app hears of it", async () => {
+test("a file sent in the background whose send fails looks for its copy before the app hears of the failure", async () => {
     const reported: string[] = [];
     const { gateway, events } = recordingGateway(() => 500, {
         onRcsSendError: tempGuid => {
@@ -782,13 +778,13 @@ test("a file sent in the background closes its record when the hand-off fails, b
     for (let turn = 0; turn < 50 && reported.length === 0; turn++) {
         await new Promise<void>(resolve => setImmediate(resolve));
     }
-    assert.deepEqual(events, [`mint ${T1}`, `open ${T1}`, `/send-media ${T1}`, `close ${T1}`, "send-error temp-background"]);
+    assert.deepEqual(events, [`mint ${T1}`, `/send-media ${T1}`, `copy? ${T1}`, "send-error temp-background"]);
 });
 
-// ---- the records in the RCS cache, as Google's copies arrive ----
+// ---- the tmp ids in the RCS cache, as Google's copies arrive ----
 
 /** Google's copy of one of our sends in conversation-a, as the listener stores it. */
-const copyFrame = (messageID: string, text: string): RcsSidecarMessage => ({
+const copyFrame = (messageID: string, text: string, tmpID?: string): RcsSidecarMessage => ({
     messageID,
     conversationID: "conversation-a",
     providerEpoch: PROVIDER_EPOCH,
@@ -801,19 +797,21 @@ const copyFrame = (messageID: string, text: string): RcsSidecarMessage => ({
     status: "sent",
     statusRaw: "OUTGOING_COMPLETE",
     isOld: false,
-    attachments: []
+    attachments: [],
+    ...(tmpID === undefined ? {} : { tmpID })
 });
 
 /**
- * A gateway that records its sends in a real RCS cache bound to phone-A, as production wires it.
- * `reply` answers each sidecar request (by path) with an HTTP status, and may store a copy first.
+ * A gateway whose tmp ids are minted in a real RCS cache bound to phone-A, as production wires it.
+ * `reply` answers each sidecar request (by path) with an HTTP status, and may store a copy first;
+ * it gets the tmpID the request carries.
  */
 function withCachedGateway(
-    reply: (path: string, store: RcsCacheStore) => number | Promise<number>,
+    reply: (path: string, store: RcsCacheStore, tmpID: string) => number | Promise<number>,
     fn: (gateway: ReturnType<typeof createMessagingGateway>, store: RcsCacheStore) => Promise<void>,
     extra: Partial<Parameters<typeof createMessagingGateway>[0]> = {}
 ): Promise<void> {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-gateway-records-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-gateway-tmp-ids-"));
     const store = new RcsCacheStore(path.join(dir, "rcs.db"));
     store.clearForProviderEpoch("phone-A", PROVIDER_EPOCH);
     const sender = new RcsSender({
@@ -821,7 +819,7 @@ function withCachedGateway(
         logger,
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
             const body = JSON.parse(String(init?.body)) as { tmpID: string };
-            const status = await reply(new URL(String(url)).pathname, store);
+            const status = await reply(new URL(String(url)).pathname, store, body.tmpID);
             return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }), { status });
         }) as typeof fetch
     });
@@ -834,9 +832,8 @@ function withCachedGateway(
         rcsReady: () => true,
         rcsProviderEpoch: () => PROVIDER_EPOCH,
         mediaDispatchGate: { acquire: () => () => undefined },
-        mintRcsShortTmpId: input => store.mintOutboundTmpId(input),
-        openRcsSendRecord: tmpId => store.openOutboundSendRecord(tmpId),
-        closeRcsSendRecord: tmpId => store.closeOutboundSendRecord(tmpId),
+        mintRcsTmpId: input => store.mintOutboundTmpId(input),
+        rcsCopyStored: tmpId => store.outboundCopyStored(tmpId),
         ...extra
     });
     return fn(gateway, store).finally(() => {
@@ -860,12 +857,12 @@ async function sendText(
     if (admission.kind === "ready") await admission.dispatch();
 }
 
-test("Google's copy that arrives before the send call returns finds its send already recorded and open", async () => {
+test("Google's copy that arrives before the send call returns already finds its send's tmp id", async () => {
     let linkedDuringSend: number | undefined;
     await withCachedGateway(
-        (_path, store) => {
-            // The copy reaches bbd while gator-rcs is still answering the send.
-            store.upsertMessage(copyFrame("m-early", "Already here"));
+        (_path, store, tmpID) => {
+            // The copy, carrying the tmp id back, reaches bbd while gator-rcs is still answering.
+            store.upsertMessage(copyFrame("m-early", "Already here", tmpID));
             linkedDuringSend = store.getOutboundAttempt("m-early", "phone-A")?.clientAttemptGeneration;
             return 200;
         },
@@ -876,76 +873,51 @@ test("Google's copy that arrives before the send call returns finds its send alr
     );
 });
 
-test("a send that failed never takes a later copy, so the app's retry gets the copy", async () => {
+test("each attempt's copy links to that attempt, and a copy without our tmp id to none, whatever its words", async () => {
     let status = 500;
+    const sent: string[] = [];
     await withCachedGateway(
-        () => status,
+        (_path, _store, tmpID) => {
+            sent.push(tmpID);
+            return status;
+        },
         async (gateway, store) => {
             await assert.rejects(sendText(gateway, "Running late", 1));
             status = 200;
             await sendText(gateway, "Running late", 2);
-            store.upsertMessage(copyFrame("m-retry", "Running late"));
-            assert.deepEqual(
-                {
-                    tempGuid: store.getOutboundAttempt("m-retry", "phone-A")?.tempGuid,
-                    generation: store.getOutboundAttempt("m-retry", "phone-A")?.clientAttemptGeneration
-                },
-                { tempGuid: "temp-app", generation: 2 },
-                "the attempt the app is waiting for, not the one it saw fail"
-            );
+            const [failedTmpId, retryTmpId] = sent;
+            store.upsertMessage(copyFrame("m-retry", "Running late", retryTmpId));
+            // Google got the failed attempt after all (a 500 does not prove it never left).
+            store.upsertMessage(copyFrame("m-late", "Running late", failedTmpId));
+            // The same words typed in Google Messages on the phone: no tmp id of ours.
+            store.upsertMessage(copyFrame("m-phone", "Running late"));
+            const generation = (messageID: string) => store.getOutboundAttempt(messageID, "phone-A")?.clientAttemptGeneration;
+            assert.equal(generation("m-retry"), 2, "the attempt the app is waiting for");
+            assert.equal(generation("m-late"), 1, "the attempt it was sent as, never the retry");
+            assert.equal(store.getOutboundAttempt("m-phone", "phone-A"), undefined);
         }
     );
 });
 
-test("a copy never takes a file that has not been handed to gator-rcs yet", async () => {
-    await withCachedGateway(
-        () => 200,
-        async (gateway, store) => {
-            const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
-            if (admission.kind !== "ready" || admission.transport !== "rcs") throw new Error("expected an RCS admission");
-            let releaseFile!: (data: string) => void;
-            const attempt = admission.dispatch({
-                name: "photo.jpg",
-                mimeType: "image/jpeg",
-                encodedBytes: 4,
-                text: "Look",
-                tempGuid: "temp-photo",
-                clientAttemptGeneration: 1,
-                loadDataBase64: () =>
-                    new Promise<string>(resolve => {
-                        releaseFile = resolve;
-                    })
-            });
-            await new Promise<void>(resolve => setImmediate(resolve));
-            // A picture's own copy carries no words, its caption coming as a message of its own. One
-            // with no file yet before the hand-off is an earlier picture's, or one sent from the phone.
-            store.upsertMessage(copyFrame("m-before", ""));
-            assert.equal(store.getOutboundAttempt("m-before", "phone-A"), undefined);
-            releaseFile("QQ==");
-            await attempt.outcome;
-            store.upsertMessage(copyFrame("m-after", ""));
-            assert.equal(store.getOutboundAttempt("m-after", "phone-A")?.tempGuid, "temp-photo");
-        }
-    );
-});
-
-test("a file whose copy took its record before its background send failed is reported failed only if it never left", async () => {
-    for (const { failure, reported, copy } of [
-        // A 504, a timeout or a lost answer: Google's copy shows the file got there, and the app
-        // already shows it as sent. The picture's own copy carries no words; its caption's copy,
-        // a message of its own, shows the same.
-        { failure: "unknown", reported: [], copy: "picture" },
-        { failure: "unknown", reported: [], copy: "caption" },
-        // A refused connection proves the file never left, so the copy was another message.
-        { failure: "refused", reported: ["temp-photo"], copy: "picture" },
-        { failure: "refused", reported: ["temp-photo"], copy: "caption" }
+test("a file whose copy is stored before its background send failed is reported failed only if it never left", async () => {
+    for (const { failure, carriesTmpId, text, reported } of [
+        // A 504, a timeout or a lost answer: Google's copy, carrying the send's tmp id back, shows the
+        // file got there, and the app already shows it as sent. Its words do not matter: a picture's
+        // own copy has none, and its caption's copy has the caption.
+        { failure: "unknown", carriesTmpId: true, text: "", reported: [] },
+        { failure: "unknown", carriesTmpId: true, text: "see this", reported: [] },
+        // A copy without our tmp id is some other message of ours, so the failure is reported.
+        { failure: "unknown", carriesTmpId: false, text: "", reported: ["temp-photo"] },
+        // A refused connection proves the file never left.
+        { failure: "refused", carriesTmpId: true, text: "", reported: ["temp-photo"] }
     ]) {
         const errors: string[] = [];
         const diagnosed: boolean[] = [];
+        const label = `${failure}, ${carriesTmpId ? "with" : "without"} the tmp id, ${JSON.stringify(text)}`;
         await withCachedGateway(
-            (_path, store) => {
+            (_path, store, tmpID) => {
                 // Google's copy (its file not listed yet) is stored while gator-rcs is still answering.
-                store.upsertMessage(copyFrame("m-photo", copy === "picture" ? "" : "see this"));
+                store.upsertMessage(copyFrame("m-photo", text, carriesTmpId ? tmpID : undefined));
                 if (failure === "refused") {
                     throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
                 }
@@ -974,10 +946,10 @@ test("a file whose copy took its record before its background send failed is rep
                 assert.deepEqual(diagnosed, [failure === "refused"], "the send failed in the background");
                 assert.equal(
                     store.getOutboundAttempt("m-photo", "phone-A")?.tempGuid,
-                    copy === "picture" ? "temp-photo" : undefined,
-                    "only the picture's copy takes the app's bubble"
+                    carriesTmpId ? "temp-photo" : undefined,
+                    `only a copy carrying the tmp id takes the app's bubble (${label})`
                 );
-                assert.deepEqual(errors, reported, `${failure}, ${copy}`);
+                assert.deepEqual(errors, reported, label);
             },
             { onRcsSendError: tempGuid => errors.push(tempGuid) }
         );
