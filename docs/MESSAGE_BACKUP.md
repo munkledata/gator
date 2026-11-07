@@ -86,7 +86,8 @@ every config read path; the dashboard never echoes it back.
   database, usually because Full Disk Access is missing. See
   [Troubleshooting](#troubleshooting).
 - Live progress streams over the `message-backup-status` socket event (throttled
-  during the attachment phase); history keeps the last 50 runs.
+  during the attachment phase), which only the dashboard's own socket receives;
+  history keeps the last 50 runs.
 
 ## API (adminOnly — trusted local dashboard only)
 

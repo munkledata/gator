@@ -10,11 +10,16 @@ import {
 export type AuthenticatedSocketListener = "primary" | "tls" | "tunnel";
 
 export interface AuthenticatedSocketHub {
-    /** Compatibility/dashboard broadcast. Scoped device sockets deliberately do not join it. */
-    readonly emitToAuthed: (event: string, data: unknown) => void;
-    /** Dashboard-only broadcast: only the dashboard's own renderer-session socket receives it. */
+    /**
+     * Dashboard-only broadcast: only the dashboard's own renderer-session socket receives it. Config
+     * snapshots, alerts, Firebase setup progress and Message Backup status use it.
+     */
     readonly emitToDashboard: (event: string, data: unknown) => void;
-    /** Broadcast to compatibility sockets plus devices carrying at least one named scope. */
+    /**
+     * The phone broadcast: shared-password (compatibility) sockets plus devices carrying at least
+     * one of the named scopes. Each production event names the scope it needs; dashboard-only
+     * events use emitToDashboard instead.
+     */
     readonly emitToDeviceScopes: (scopes: readonly DeviceCredentialScope[], event: string, data: unknown) => void;
     /** Publish a listener's exact Socket.IO owner without transferring its close lifecycle. */
     attach(listener: AuthenticatedSocketListener, server: SocketServer): void;
@@ -37,12 +42,6 @@ export function composeAuthenticatedSocketHub(): AuthenticatedSocketHub {
         primary: null,
         tls: null,
         tunnel: null
-    };
-
-    const emitToAuthed = (event: string, data: unknown): void => {
-        sockets.primary?.to(AUTHED_ROOM).emit(event, data);
-        sockets.tls?.to(AUTHED_ROOM).emit(event, data);
-        sockets.tunnel?.to(AUTHED_ROOM).emit(event, data);
     };
 
     // Sent on every listener. Only the primary listener admits the renderer session today, so the
@@ -105,7 +104,6 @@ export function composeAuthenticatedSocketHub(): AuthenticatedSocketHub {
     };
 
     return {
-        emitToAuthed,
         emitToDashboard,
         emitToDeviceScopes,
         disconnectDeviceCredential,

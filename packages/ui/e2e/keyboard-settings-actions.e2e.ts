@@ -987,6 +987,16 @@ test("Keep Awake actions and unavailable Auto Start controls expose truthful hos
 });
 
 test("Message Backup Browse and an unconfigured run have safe keyboard outcomes", async ({ page }) => {
+    // The field also polls the status, so its text alone cannot prove the live event arrived. The
+    // daemon sends that event only to the dashboard's own socket, so watch that socket's frames.
+    const backupStatusEvents: string[] = [];
+    page.on("websocket", socket => {
+        socket.on("framereceived", frame => {
+            if (typeof frame.payload === "string" && frame.payload.startsWith('42["message-backup-status"')) {
+                backupStatusEvents.push(frame.payload);
+            }
+        });
+    });
     const initialStatus = page.waitForResponse(
         response => response.request().method() === "GET" && requestPath(response) === "/api/v1/message-backup/status"
     );
@@ -1024,6 +1034,11 @@ test("Message Backup Browse and an unconfigured run have safe keyboard outcomes"
         "Last backup failed. Check the destination settings and that Gator has Full Disk Access, then try again.",
         { timeout: 15_000 }
     );
+    await expect
+        .poll(() => backupStatusEvents.some(payload => payload.includes('"state":"failed"')), {
+            message: "the run's live failed status reached the dashboard's socket"
+        })
+        .toBe(true);
 });
 
 test("Reset Tutorial affirmative uses only the temporary setup state", async ({ page }) => {

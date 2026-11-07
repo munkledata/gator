@@ -143,7 +143,6 @@ export const AdminDashboardEvents = Object.freeze({
     newLog: dashboardEvent("new-log"),
     configSnapshot: dashboardEvent("config-snapshot"),
     newAlert: dashboardEvent("new-alert"),
-    refreshAlerts: dashboardEvent("refresh-alerts"),
     scheduledMessageUpdate: Object.freeze({
         name: "scheduled-message-update",
         payload: null

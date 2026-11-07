@@ -11,7 +11,8 @@ export type HelperEventRelay = (
 
 export interface HelperEventRelayCompositionOptions {
     imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
-    emitToAuthed: (event: string, data: unknown) => void;
+    /** Phone sockets allowed to see typing (production: compatibility plus messages:read devices). */
+    emitToPhones: (event: string, data: unknown) => void;
     webhook: Pick<WebhookSubscriber, "onEvent">;
     logger: Logger;
 }
@@ -30,7 +31,7 @@ export function composeHelperEventRelay(
             options.logger.warn("backend: helper event dropped; classification=invalid-envelope");
             return;
         }
-        options.emitToAuthed(event, valid);
+        options.emitToPhones(event, valid);
         return options.webhook
             .onEvent(event, valid)
             .catch(error =>

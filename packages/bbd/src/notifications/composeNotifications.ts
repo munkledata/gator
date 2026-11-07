@@ -87,8 +87,8 @@ export interface NotificationsCompositionOptions {
     configService: ConfigService;
     initialConfig: NotificationsConfig;
     redirectUri: string;
-    /** Dashboard-only events such as the live OAuth setup state. */
-    emitToAuthed: (event: string, data: unknown) => void;
+    /** Live Firebase setup progress, a dashboard-only event; production sends it only to the dashboard's socket. */
+    emitToDashboard: (event: string, data: unknown) => void;
     /** Credential-free config snapshots; production sends them only to the dashboard's socket. */
     emitConfig: (event: string, data: unknown) => void;
     logger: Logger;
@@ -561,7 +561,7 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             }
             await saveProvisionedServiceAccount(parsed);
         },
-        emit: state => options.emitToAuthed(AdminDashboardEvents.firebaseSetupStatus.name, state),
+        emit: state => options.emitToDashboard(AdminDashboardEvents.firebaseSetupStatus.name, state),
         logger: options.logger
     });
     const fcmFirebaseMutations = createFcmFirebaseMutationCoordinator({

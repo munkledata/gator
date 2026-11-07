@@ -13,7 +13,8 @@ export interface RcsOutboundCompositionOptions {
     enabled: () => boolean;
     /** Process-local proof that cached identifiers belong to the currently paired phone. */
     identityReady: () => boolean;
-    emitToAuthed: (event: string, data: unknown) => void;
+    /** Phone sockets allowed to see send failures (production: compatibility plus messages:write devices). */
+    emitToPhones: (event: string, data: unknown) => void;
     webhook: Pick<WebhookSubscriber, "onEvent">;
     /** Deliver the same error DTO to registered devices that were not socket-connected. */
     notify?: (event: "message-send-error", dto: unknown) => void | Promise<void>;
@@ -87,7 +88,7 @@ export function composeRcsOutbound(
             };
             // Preserve the established fanout boundary: the socket gets this exact object first;
             // a synchronous socket failure prevents webhook delivery rather than changing order.
-            options.emitToAuthed("message-send-error", dto);
+            options.emitToPhones("message-send-error", dto);
             void options.webhook
                 .onEvent("message-send-error", dto)
                 .catch(error => {

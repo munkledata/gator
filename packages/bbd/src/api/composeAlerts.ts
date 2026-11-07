@@ -18,7 +18,7 @@ export const PUSH_CREDENTIALS_ACCEPTED_ALERT: AlertText = {
 };
 
 export interface AlertsCompositionOptions {
-    /** Dashboard broadcast; scoped phone sockets never receive it. */
+    /** Dashboard-only broadcast; production sends it only to the dashboard's own socket. */
     emitToDashboard?: (event: string, data: unknown) => void;
     logger?: Logger;
     now?: () => number;

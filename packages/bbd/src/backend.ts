@@ -422,7 +422,6 @@ async function composeAndStartBackend(
         // Creating the socket hub only builds an object; listeners attach their Socket.IO servers to it
         // later. It comes before message state because the onCommitted callback below emits through it.
         const authenticatedSockets = composeAuthenticatedSocketHub();
-        const emitToAuthed = authenticatedSockets.emitToAuthed;
         const emitToDeviceScopes = authenticatedSockets.emitToDeviceScopes;
         const messageState = composeMessageState({
             connection: applicationDatabaseConnection,
@@ -517,7 +516,7 @@ async function composeAndStartBackend(
             isExistingOneToOneIMessageChat: guid => isExactIMessageChat(chatReader.getChatByGuid(guid), guid, "direct"),
             supportsNarrowPdf: privateApi.supportsIMessagePdfAttachmentUpload,
             supportsNarrowCaption: privateApi.supportsIMessageAttachmentCaptionUpload,
-            emitToAuthed,
+            emitToDashboard: authenticatedSockets.emitToDashboard,
             emitToDeviceScopes,
             scheduledMessageNow: options.scheduledMessageNow,
             schedulerIntervalMs: options.schedulerIntervalMs,
@@ -570,7 +569,7 @@ async function composeAndStartBackend(
             zrokBinPath: options.zrokBinPath ?? (deploymentMode === "headless" ? "zrok2" : ""),
             configStore,
             configService,
-            emitToAuthed: (event, data) => emitToDeviceScopes(["server:read"], event, data),
+            emitToPhones: (event, data) => emitToDeviceScopes(["server:read"], event, data),
             emitConfig: authenticatedSockets.emitToDashboard,
             pushNewServer: notifications.pushNewServer,
             getLanIpv4: options.getLanIpv4,
@@ -627,7 +626,7 @@ async function composeAndStartBackend(
             rcsPhoneEpochGate,
             rcsCache,
             rcsMedia,
-            emitToAuthed: (event, data) => emitToDeviceScopes(["messages:read"], event, data),
+            emitToPhones: (event, data) => emitToDeviceScopes(["messages:read"], event, data),
             webhook: webhooks.subscriber,
             notifications,
             helperEvents,

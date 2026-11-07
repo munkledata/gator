@@ -311,7 +311,7 @@ interface RcsOwnedTaskEvents {
 
 /** The serialize-once → three-sinks fanout, reusing the backend's real sink handles. */
 export interface RcsFanoutSinks {
-    /** Push to authenticated socket clients (backend's `emitToAuthed`). Also carries `rcs-alert`. */
+    /** Push to phone socket clients (the backend's `emitToPhones`). Also carries `rcs-alert`. */
     emit: (event: string, data: unknown) => void;
     /** Hand a serialized message DTO to the webhook subscriber. */
     webhook: (type: RcsMessageFanoutType, dto: unknown) => void | Promise<void>;
@@ -319,7 +319,7 @@ export interface RcsFanoutSinks {
     notify?: (type: RcsMessageFanoutType, dto: unknown) => void | Promise<void>;
     /**
      * Relay a NON-message live event (typing indicators) to socket + webhook clients — the exact
-     * iMessage helper-event path (`forwardHelperEvent`: emitToAuthed + webhookSubscriber.onEvent).
+     * iMessage helper-event path (`forwardHelperEvent`: emitToPhones + webhookSubscriber.onEvent).
      * Optional: when absent, {@link emit} (socket only) is used as the fallback.
      */
     relayEvent?: (event: string, data: Record<string, unknown>) => void | Promise<void>;

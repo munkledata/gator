@@ -472,8 +472,10 @@ const applyAlerts = (
 };
 
 /**
- * Refresh from the live event without letting an older startup read later replace its data or
- * status. The event itself carries no snapshot, so authority advances only after the GET validates.
+ * Re-read the alert list without letting an older startup read later replace its data or status;
+ * authority advances only after the GET validates. Its only caller was the refresh-alerts event,
+ * which the daemon never sent and which is gone; the reconnect re-read planned for round 8 step 10
+ * is meant to reuse it.
  */
 export const refreshAlertsFromEvent =
     (): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> => async (dispatch, getState) => {

@@ -977,7 +977,6 @@ test("dashboard event registry retains its exact frozen browser-safe wire descri
         newLog: { name: "new-log" },
         configSnapshot: { name: "config-snapshot" },
         newAlert: { name: "new-alert" },
-        refreshAlerts: { name: "refresh-alerts" },
         scheduledMessageUpdate: {
             name: "scheduled-message-update",
             payload: null
@@ -993,7 +992,6 @@ test("dashboard event registry retains its exact frozen browser-safe wire descri
         "new-log",
         "config-snapshot",
         "new-alert",
-        "refresh-alerts",
         "scheduled-message-update",
         "message-backup-status",
         "firebase-setup-status"

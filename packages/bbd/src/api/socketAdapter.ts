@@ -71,10 +71,11 @@ function createSocketOperationOwner(): SocketOperationOwner & {
 }
 
 /**
- * Shared-password and local renderer sockets join this compatibility room. Device sockets instead
- * join one private room per granted scope, so a message credential cannot receive dashboard-only
- * or server-configuration events. Sensitive diagnostics are never broadcast over Socket.IO; the
- * packaged dashboard receives live logs through its narrow Electron preload bridge.
+ * Shared-password sockets and the dashboard's own socket join this compatibility room, which
+ * receives the phone events. Device sockets instead join one private room per granted scope.
+ * Dashboard-only events go to {@link DASHBOARD_ROOM}, so neither the shared password nor a device
+ * credential receives them. Sensitive diagnostics are never broadcast over Socket.IO; the packaged
+ * dashboard receives live logs through its narrow Electron preload bridge.
  */
 export const AUTHED_ROOM = "authed";
 
@@ -82,7 +83,9 @@ export const AUTHED_ROOM = "authed";
  * Only the dashboard's own socket joins this room: the renderer session that Electron injects on
  * the primary listener's loopback connection, never the shared password or a device. Config events
  * go here because they carry file paths, the SMB address and user name, hostnames and the ACME
- * email, which only the dashboard may read.
+ * email, which only the dashboard may read. So do alerts (one names the owner's iMessage
+ * addresses), Firebase setup progress (it names the Google Cloud project) and Message Backup status
+ * (when backups run and how much they copy).
  */
 export const DASHBOARD_ROOM = "dashboard";
 

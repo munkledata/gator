@@ -118,7 +118,6 @@ export function composeBackendOperationRuntime(
     options: BackendOperationRuntimeOptions
 ): BackendOperationRuntimeComposition {
     const authenticatedSockets = options.authenticatedSockets;
-    const emitToAuthed = authenticatedSockets.emitToAuthed;
     const emitToDeviceScopes = authenticatedSockets.emitToDeviceScopes;
     options.configBus.on("config-changed", changes => {
         if (options.revokeSharedPasswordSocketsOnPasswordChange && changes.some(change => change.key === "password")) {
@@ -133,14 +132,14 @@ export function composeBackendOperationRuntime(
 
     // The intentionally process-local dashboard alerts come before Notifications, which reports
     // refused push credentials to them.
-    const alerts = composeAlerts({ emitToDashboard: emitToAuthed, logger: options.logger });
+    const alerts = composeAlerts({ emitToDashboard: authenticatedSockets.emitToDashboard, logger: options.logger });
 
     const notifications = composeNotifications({
         configStore: options.configStore,
         configService: options.configService,
         initialConfig: options.notificationsConfig,
         redirectUri: `http://127.0.0.1:${options.port}/oauth/callback`,
-        emitToAuthed,
+        emitToDashboard: authenticatedSockets.emitToDashboard,
         emitConfig: authenticatedSockets.emitToDashboard,
         logger: options.logger,
         firebaseSetupFetch: options.firebaseSetupFetch,
@@ -184,7 +183,7 @@ export function composeBackendOperationRuntime(
     const rcsOutbound = composeRcsOutbound({
         enabled: rcsEnabled,
         identityReady: () => rcsPhoneEpochGate.isReady(),
-        emitToAuthed: (event, data) => emitToDeviceScopes(["messages:write"], event, data),
+        emitToPhones: (event, data) => emitToDeviceScopes(["messages:write"], event, data),
         webhook: webhooks.subscriber,
         notify: notifications.pushMessage,
         logger: options.logger

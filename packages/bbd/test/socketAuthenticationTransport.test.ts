@@ -334,7 +334,7 @@ for (const listener of ["primary", "tls", "tunnel"] as const) {
                 // Each connection keeps its order: a dashboard event sent to the password socket
                 // would arrive before this ordinary broadcast does.
                 const ordinary = new Promise<unknown>(resolve => passwordSocket.once("ordinary-probe", resolve));
-                runtime.sockets.emitToAuthed("ordinary-probe", { marker: "ordinary" });
+                runtime.sockets.emitToDeviceScopes([], "ordinary-probe", { marker: "ordinary" });
                 assert.deepEqual(await ordinary, { marker: "ordinary" }, "the ordinary room still works");
                 assert.deepEqual(passwordSocketEvents, [], "a shared-password socket receives no dashboard-only event");
                 if (rendererEvent) {

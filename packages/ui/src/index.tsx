@@ -20,7 +20,6 @@ import { add as addAlert } from './app/slices/NotificationsSlice';
 import { getRandomInt } from './app/utils/GenericUtils';
 import {
     acceptLiveVersionedConfigSnapshot,
-    refreshAlertsFromEvent,
     resourceDiagnosticReported
 } from './app/bootstrap';
 
@@ -73,10 +72,6 @@ onEvent(AdminDashboardEvents.newAlert.name, (alert: unknown) => {
         timestamp: typeof alert.created === 'number' ? new Date(alert.created) : new Date(),
         read: alert.isRead === true
     }));
-});
-
-onEvent(AdminDashboardEvents.refreshAlerts.name, () => {
-    void store.dispatch(refreshAlertsFromEvent());
 });
 
 const domNode = document.getElementById('root')!;

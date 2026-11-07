@@ -24,7 +24,7 @@ export interface BackendRemoteAccessOptions {
     zrokBinPath: string;
     configStore: ZrokCompositionOptions["configStore"];
     configService: ZrokCompositionOptions["configService"];
-    emitToAuthed: ZrokCompositionOptions["emitToAuthed"];
+    emitToPhones: ZrokCompositionOptions["emitToPhones"];
     emitConfig: ZrokCompositionOptions["emitConfig"];
     pushNewServer: ZrokCompositionOptions["pushNewServer"];
     getLanIpv4: ZrokCompositionOptions["getLanIpv4"];
@@ -60,7 +60,7 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
         configStore: options.configStore,
         configService: options.configService,
         getBackendTarget: tunnelApi.backendTarget,
-        emitToAuthed: options.emitToAuthed,
+        emitToPhones: options.emitToPhones,
         emitConfig: options.emitConfig,
         pushNewServer: options.pushNewServer,
         getLanIpv4: options.getLanIpv4,
@@ -70,7 +70,7 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
     const adminOperations = composeAdminOperations({
         configService: options.configService,
         emit: options.emitConfig,
-        publishServerAddressRotation: url => options.emitToAuthed("new-server", url),
+        publishServerAddressRotation: url => options.emitToPhones("new-server", url),
         webPushMutations: options.webPushMutations,
         fcmFirebaseMutations: options.fcmFirebaseMutations,
         cloudflareDdns: options.cloudflareDdns,

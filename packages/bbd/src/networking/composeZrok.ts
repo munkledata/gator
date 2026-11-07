@@ -17,7 +17,7 @@ export interface ZrokCompositionOptions {
     /** Live dedicated-listener target; null fails closed until that listener owns a port. */
     getBackendTarget: () => string | null;
     /** Server-address rotation reaches compatibility plus server:read device sockets. */
-    emitToAuthed: (event: string, data: unknown) => void;
+    emitToPhones: (event: string, data: unknown) => void;
     /** Sanitized config snapshots; production sends them only to the dashboard's socket. */
     emitConfig: (event: string, data: unknown) => void;
     pushNewServer: (url: string) => Promise<void>;
@@ -48,7 +48,7 @@ export function composeZrok(options: ZrokCompositionOptions): ZrokComposition {
             if (signal.aborted) return;
             await options.configService.update({ serverAddress: url });
             if (signal.aborted) return;
-            options.emitToAuthed("new-server", url);
+            options.emitToPhones("new-server", url);
             await options
                 .pushNewServer(url)
                 .catch(error =>

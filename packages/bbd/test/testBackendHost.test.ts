@@ -2194,6 +2194,110 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
             "config snapshots reach only the dashboard's socket, never the shared password or a device"
         );
 
+        // The other dashboard-only events take the same path. Firebase setup progress names the
+        // Google Cloud project and Message Backup status says when backups run and how much they copy.
+        const undeliveredDashboardEvents: string[] = [];
+        const dashboardEventWatchers = [
+            AdminDashboardEvents.firebaseSetupStatus.name,
+            AdminDashboardEvents.messageBackupStatus.name
+        ].flatMap(event => [
+            {
+                socket: deviceSocket!,
+                event,
+                listener: (): void => {
+                    undeliveredDashboardEvents.push(`device: ${event}`);
+                }
+            },
+            {
+                socket: compatibilitySocket!,
+                event,
+                listener: (): void => {
+                    undeliveredDashboardEvents.push(`shared password: ${event}`);
+                }
+            }
+        ]);
+        for (const { socket, event, listener } of dashboardEventWatchers) socket.on(event, listener);
+
+        // Starting setup with a saved OAuth client reports "awaiting-consent" without any network call.
+        const dashboardSetupStatus = nextSocketEvent(dashboardSocket, AdminDashboardEvents.firebaseSetupStatus.name);
+        const saveOAuthClient = await host.fetch(
+            AdminDashboardOperations.setFcmOAuthClient.path,
+            {
+                method: AdminDashboardOperations.setFcmOAuthClient.method,
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ clientId: "dashboard-room.apps.googleusercontent.com" })
+            },
+            "local-admin"
+        );
+        assert.equal(saveOAuthClient.status, 200);
+        const startSetup = await host.fetch(
+            AdminDashboardOperations.startFirebaseSetup.path,
+            {
+                method: AdminDashboardOperations.startFirebaseSetup.method,
+                headers: { "content-type": "application/json" },
+                body: "{}"
+            },
+            "local-admin"
+        );
+        assert.equal(startSetup.status, 200);
+        assert.deepEqual(await dashboardSetupStatus, { status: "awaiting-consent" });
+
+        // A backup run with no folder chosen reports "running" and then "failed".
+        const dashboardBackupStates: unknown[] = [];
+        const dashboardBackupFinished = new Promise<void>((resolve, reject) => {
+            const event = AdminDashboardEvents.messageBackupStatus.name;
+            const cleanup = (): void => {
+                clearTimeout(timeout);
+                dashboardSocket?.off(event, onStatus);
+            };
+            const onStatus = (data: unknown): void => {
+                const state = (data as { state?: unknown }).state;
+                dashboardBackupStates.push(state);
+                if (state !== "running") {
+                    cleanup();
+                    resolve();
+                }
+            };
+            const timeout = setTimeout(() => {
+                cleanup();
+                reject(new Error("the dashboard's socket did not see the backup run end"));
+            }, 10_000);
+            dashboardSocket!.on(event, onStatus);
+        });
+        void dashboardBackupFinished.catch(() => undefined);
+        const backupConfig = (messageBackupEnabled: boolean) =>
+            host!.fetch(
+                AdminDashboardOperations.updateConfig.path,
+                {
+                    method: AdminDashboardOperations.updateConfig.method,
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ messageBackupEnabled })
+                },
+                "local-admin"
+            );
+        assert.equal((await backupConfig(true)).status, 200);
+        const backupRun = await host.fetch(
+            AdminDashboardOperations.runMessageBackupNow.path,
+            { method: AdminDashboardOperations.runMessageBackupNow.method },
+            "local-admin"
+        );
+        assert.equal(backupRun.status, 200);
+        await dashboardBackupFinished;
+        assert.deepEqual(dashboardBackupStates, ["running", "failed"]);
+        assert.equal((await backupConfig(false)).status, 200);
+
+        // As above: each connection keeps its order, so an event sent to either socket would have
+        // arrived before its answer to this call.
+        for (const socket of [compatibilitySocket, deviceSocket]) {
+            await callSocket(socket, { name: "server-info", method: "GET", path: "/api/v1/server/info" });
+        }
+        for (const { socket, event, listener } of dashboardEventWatchers) socket.off(event, listener);
+        assert.deepEqual(
+            undeliveredDashboardEvents,
+            [],
+            "Firebase setup and backup status reach only the dashboard's socket, never the shared password or a device"
+        );
+
         const disconnected = new Promise<string>((resolve, reject) => {
             const onDisconnect = (reason: string): void => {
                 cleanup();

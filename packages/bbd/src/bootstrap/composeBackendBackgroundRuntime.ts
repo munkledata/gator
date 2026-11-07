@@ -34,7 +34,7 @@ export interface BackendBackgroundRuntimeOptions {
     rcsPhoneEpochGate: RcsControlRuntimeOptions["phoneEpochGate"];
     rcsCache: RcsControlRuntimeOptions["cache"];
     rcsMedia: Pick<RcsMediaComposition, "mediaCache">;
-    emitToAuthed: RcsControlRuntimeOptions["fanout"]["emit"];
+    emitToPhones: RcsControlRuntimeOptions["fanout"]["emit"];
     webhook: Pick<WebhookSubscriber, "onEvent">;
     notifications: Pick<NotificationsComposition, "pushMessage" | "pushBridgeAlert">;
     helperEvents: Pick<HelperEventRelayComposition, "relayEvent">;
@@ -104,7 +104,7 @@ export function composeBackendBackgroundRuntime(
         cache: options.rcsCache,
         media: options.rcsMedia.mediaCache,
         fanout: {
-            emit: (event, data) => options.emitToAuthed(event, data),
+            emit: (event, data) => options.emitToPhones(event, data),
             webhook: (type, dto) => options.webhook.onEvent(type, dto),
             notify: options.notifications.pushMessage,
             // RCS typing retains the exact validated relay used for the Messages helper's typing events.

@@ -15,7 +15,7 @@ test("RCS send errors use the same attempt-aware DTO for socket, webhook, and pu
     const outbound = composeRcsOutbound({
         enabled: () => true,
         identityReady: () => identityReady,
-        emitToAuthed: (event, dto) => delivered.push({ sink: "socket", event, dto }),
+        emitToPhones: (event, dto) => delivered.push({ sink: "socket", event, dto }),
         webhook: {
             onEvent: async (event, dto) => {
                 delivered.push({ sink: "webhook", event, dto });
@@ -65,7 +65,7 @@ test("legacy temp-only failures remain socket/webhook only and omit attemptGuid"
     const outbound = composeRcsOutbound({
         enabled: () => true,
         identityReady: () => true,
-        emitToAuthed: (_event, dto) => delivered.push({ sink: "socket", dto }),
+        emitToPhones: (_event, dto) => delivered.push({ sink: "socket", dto }),
         webhook: {
             onEvent: async (_event, dto) => {
                 delivered.push({ sink: "webhook", dto });
@@ -110,7 +110,7 @@ test("RCS send-error push requires exact messages:write authority and fails clos
         configService: {} as ConfigService,
         initialConfig: config.notifications,
         redirectUri: "http://127.0.0.1/oauth/callback",
-        emitToAuthed: () => undefined,
+        emitToDashboard: () => undefined,
         emitConfig: () => undefined,
         logger: silent,
         fcmFetch: async () => {

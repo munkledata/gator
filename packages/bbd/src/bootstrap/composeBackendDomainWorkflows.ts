@@ -36,7 +36,8 @@ export interface BackendDomainWorkflowsOptions {
     isExistingOneToOneIMessageChat: NonNullable<ScheduledMessagesCompositionDeps["isExistingOneToOneIMessageChat"]>;
     supportsNarrowPdf: NonNullable<ScheduledMessagesCompositionDeps["supportsNarrowPdf"]>;
     supportsNarrowCaption: NonNullable<ScheduledMessagesCompositionDeps["supportsNarrowCaption"]>;
-    emitToAuthed: MessageFanoutCompositionOptions["emit"];
+    /** Message Backup status; production sends it only to the dashboard's socket. */
+    emitToDashboard: AuthenticatedSocketHub["emitToDashboard"];
     emitToDeviceScopes: AuthenticatedSocketHub["emitToDeviceScopes"];
     schedulerIntervalMs?: number;
     scheduledMessageNow?: () => number;
@@ -71,7 +72,6 @@ export function composeBackendDomainWorkflows(
 ): BackendDomainWorkflowsComposition {
     const registry = options.registry;
     const logger = options.logger;
-    const emitToAuthed = options.emitToAuthed;
     const emitMessagesRead = (event: string, data: unknown): void =>
         options.emitToDeviceScopes(["messages:read"], event, data);
     const emitMessagesWrite = (event: string, data: unknown): void =>
@@ -136,7 +136,7 @@ export function composeBackendDomainWorkflows(
         chatDbPath: options.chatDbPath,
         attachmentRoot: path.join(options.messagesDirectory, "Attachments"),
         temporaryDirectory: path.join(options.userDataDirectory, "cache", "message-backup"),
-        emitMessageBackupEvent: emitToAuthed,
+        emitMessageBackupEvent: options.emitToDashboard,
         logger,
         runner: options.appleScriptRunner,
         messageBackupTickIntervalMs: options.messageBackupTickIntervalMs
@@ -146,7 +146,7 @@ export function composeBackendDomainWorkflows(
     // Relay the Messages helper's typing-indicator events to "messages:read" sockets and to webhooks.
     const helperEvents = composeHelperEventRelay({
         imessageTypingEvents: options.imessageTypingEvents,
-        emitToAuthed: emitMessagesRead,
+        emitToPhones: emitMessagesRead,
         webhook: options.webhooks.subscriber,
         logger
     });

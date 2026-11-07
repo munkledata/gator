@@ -48,7 +48,7 @@ function testOptions(t: TestContext): BackendDomainWorkflowsOptions {
         isExistingOneToOneIMessageChat: () => false,
         supportsNarrowPdf: () => false,
         supportsNarrowCaption: () => false,
-        emitToAuthed: () => undefined,
+        emitToDashboard: () => undefined,
         emitToDeviceScopes: () => undefined,
         attachScheduledMessageRevoker: () => undefined,
         webhooks: {
@@ -75,13 +75,13 @@ test("a typing-indicator from the Messages helper reaches messages:read sockets 
         }
     };
     const socketEvents: Array<{ scopes: readonly string[]; event: string; data: unknown }> = [];
-    const authedEvents: Array<{ event: string; data: unknown }> = [];
+    const dashboardEvents: Array<{ event: string; data: unknown }> = [];
     const webhookEvents: Array<{ event: string; data: unknown }> = [];
 
     composeBackendDomainWorkflows({
         ...testOptions(t),
-        emitToAuthed: (event, data) => {
-            authedEvents.push({ event, data });
+        emitToDashboard: (event, data) => {
+            dashboardEvents.push({ event, data });
         },
         emitToDeviceScopes: (scopes, event, data) => {
             socketEvents.push({ scopes, event, data });
@@ -103,7 +103,7 @@ test("a typing-indicator from the Messages helper reaches messages:read sockets 
 
     assert.deepEqual(socketEvents, [{ scopes: ["messages:read"], event: "typing-indicator", data: typing }]);
     assert.deepEqual(webhookEvents, [{ event: "typing-indicator", data: typing }]);
-    assert.deepEqual(authedEvents, [], "typing goes only through the messages:read emitter");
+    assert.deepEqual(dashboardEvents, [], "typing goes only through the messages:read emitter");
 });
 
 /** Give a backup check that the mocked interval started time to finish (the stores are synchronous). */
@@ -123,12 +123,16 @@ async function expectFirstScheduledBackupAt(
 ): Promise<void> {
     t.mock.timers.enable({ apis: ["setInterval"] });
     const scheduledStates: unknown[] = [];
+    const phoneEvents: string[] = [];
     const { backups } = composeBackendDomainWorkflows({
         ...testOptions(t),
         configStore: new InMemoryConfigStore({ messageBackupEnabled: true }),
-        emitToAuthed: (event, data) => {
+        emitToDashboard: (event, data) => {
             const status = data as { state?: unknown; trigger?: unknown };
             if (event === STATUS_EVENT && status.trigger === "scheduled") scheduledStates.push(status.state);
+        },
+        emitToDeviceScopes: (_scopes, event) => {
+            phoneEvents.push(event);
         },
         // Passed even when undefined, as backend.ts does.
         messageBackupTickIntervalMs
@@ -145,6 +149,7 @@ async function expectFirstScheduledBackupAt(
         await backups.service.stop?.();
     }
     assert.deepEqual(scheduledStates, ["running", "failed"], "the first check starts the due backup");
+    assert.deepEqual(phoneEvents, [], "backup status goes only to the dashboard's emitter, never to phones");
 }
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
