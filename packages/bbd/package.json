@@ -21,16 +21,16 @@
     "@noble/ciphers": "2.4.0",
     "@parseaple/typedstream": "2.0.2",
     "better-sqlite3": "13.0.3",
-    "bplist-parser": "^0.3.2",
-    "drizzle-orm": "^0.45.2",
+    "bplist-parser": "^0.5.0",
+    "drizzle-orm": "^0.45.4",
     "fastify": "5.12.8",
     "jpeg-js": "^0.4.4",
     "node-mac-contacts": "1.7.2",
     "node-mac-permissions": "2.5.0",
-    "parse5": "8.0.1",
+    "parse5": "8.1.0",
     "plist": "5.0.0",
     "pngjs": "^7.0.0",
-    "socket.io": "^4.7.0",
+    "socket.io": "^4.8.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -38,8 +38,8 @@
     "@types/node": "^24.0.0",
     "@types/pngjs": "^6.0.5",
     "esbuild": "^0.28.0",
-    "socket.io-client": "^4.7.0",
-    "tsx": "^4.0.0",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.23.15",
     "typescript": "5.9.3"
   }
 }
