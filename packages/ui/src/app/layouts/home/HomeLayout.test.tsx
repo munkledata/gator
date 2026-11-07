@@ -4,18 +4,18 @@ import jsQR from "jsqr";
 import React from "react";
 import { act, renderWithProviders, screen, userEvent, cleanup, waitFor, within } from "../../../test/testUtils";
 
-const { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfig, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
+const { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfigSnapshot, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
     getEnvironment: vi.fn(),
     getRuntimeIdentity: vi.fn(),
     getPrivateApiStatus: vi.fn(),
-    getConfig: vi.fn(),
+    getConfigSnapshot: vi.fn(),
     updateConfig: vi.fn(),
     startZrok: vi.fn(),
     invoke: vi.fn(),
     apiRequest: vi.fn()
 }));
 vi.mock("lib/adminContractClient", () => ({
-    adminContractClient: { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfig, updateConfig, startZrok }
+    adminContractClient: { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfigSnapshot, updateConfig, startZrok }
 }));
 vi.mock("lib/apiClient", () => ({
     invoke,
@@ -53,7 +53,7 @@ beforeEach(() => {
         ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
         messages_helper: { state: 'unavailable' }
     });
-    getConfig.mockReset();
+    getConfigSnapshot.mockReset();
     updateConfig.mockReset();
     startZrok.mockReset();
     invoke.mockReset();
@@ -102,7 +102,7 @@ const environmentInfo = {
 
 const expectNoUnrelatedIdentityCalls = (): void => {
     expect(getEnvironment).toHaveBeenCalledExactlyOnceWith();
-    expect(getConfig).not.toHaveBeenCalled();
+    expect(getConfigSnapshot).not.toHaveBeenCalled();
     expect(updateConfig).not.toHaveBeenCalled();
     expect(startZrok).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalled();

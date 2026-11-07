@@ -1,9 +1,8 @@
 import { configureStore } from "@reduxjs/toolkit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetConfigSnapshot, mockAdminGetConfig, mockIsAdminRouteBridgeAvailable } = vi.hoisted(() => ({
+const { mockGetConfigSnapshot, mockIsAdminRouteBridgeAvailable } = vi.hoisted(() => ({
     mockGetConfigSnapshot: vi.fn(),
-    mockAdminGetConfig: vi.fn(),
     mockIsAdminRouteBridgeAvailable: vi.fn<() => boolean>(() => true)
 }));
 
@@ -17,8 +16,7 @@ vi.mock("lib/apiClient", async importOriginal => {
 
 vi.mock("lib/adminContractClient", () => ({
     adminContractClient: {
-        getConfigSnapshot: mockGetConfigSnapshot,
-        getConfig: mockAdminGetConfig
+        getConfigSnapshot: mockGetConfigSnapshot
     }
 }));
 
@@ -1028,12 +1026,11 @@ describe("versioned config authority (the path production uses)", () => {
         return store;
     };
 
-    it("loads startup config from the versioned snapshot without the legacy reads", async () => {
+    it("loads startup config from the versioned snapshot", async () => {
         const store = await bootstrapVersioned();
 
         expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
-        expect(mockAdminGetConfig).not.toHaveBeenCalled();
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(store.getState().config.socketPort).toBe(2468);
     });

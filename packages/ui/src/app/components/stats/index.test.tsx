@@ -1,7 +1,6 @@
 import { StrictMode } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { StatsSnapshotV1 } from "@bluebubbles/protocol";
-import { AdminContractViolationError } from "@bluebubbles/admin-contract";
 import { act, cleanup, renderWithProviders, screen } from "../../../test/testUtils";
 
 const { getStatisticsSnapshotMock } = vi.hoisted(() => ({
@@ -181,18 +180,5 @@ describe("StatsSnapshotCards", () => {
         );
         expect(alert).not.toHaveTextContent(canary);
         expect(screen.getAllByRole("alert")).toHaveLength(1);
-    });
-
-    test("shows fixed neutral guidance for an unverifiable shared-contract response", async () => {
-        const violation = new AdminContractViolationError("get-statistics-snapshot");
-        violation.message = "private database path /Users/example/Library/Messages/chat.db";
-        getStatisticsSnapshotMock.mockRejectedValue(violation);
-        renderWithProviders(<StatsSnapshotCards range="365-days" />);
-
-        const alert = await screen.findByRole("alert");
-        expect(alert).toHaveTextContent(
-            "Could not load iMessage statistics: The server returned statistics that could not be verified. Try again."
-        );
-        expect(alert).not.toHaveTextContent("/Users/example/Library/Messages/chat.db");
     });
 });

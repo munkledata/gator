@@ -10,14 +10,13 @@ import type { Socket } from 'socket.io-client';
 import {
     ADMIN_BRIDGE_ROUTE_PATTERNS,
     ADMIN_SHELL_CHANNEL_VALUES,
-    ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES,
     AdminDashboardEvents,
-    isBoundedAbsoluteFindMyImportPath,
     type AdminContractMethod,
     type AdminDashboardEventName,
     type AdminShellChannel,
     type AdminShellEraseLocalDataResult,
     type AdminShellInputByChannel,
+    type AdminShellPickedFolderResult,
     type BridgeHttpResponse,
     type RendererLogEntry,
     type AdminShellOpenExternalResult,
@@ -48,127 +47,12 @@ export type ShellChannel = AdminShellChannel;
 export type ShellResetAppResult = AdminShellResetAppResult;
 export type ShellEraseLocalDataResult = AdminShellEraseLocalDataResult;
 export type ShellOpenExternalResult = AdminShellOpenExternalResult;
-const SHELL_VOID_RESULT_CHANNEL_VALUES = ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES;
 export type ShellVoidResultChannel = AdminShellVoidResultChannel;
 const SHELL_CHANNELS: ReadonlySet<ShellChannel> = new Set(SHELL_CHANNEL_VALUES);
-const SHELL_VOID_RESULT_CHANNELS: ReadonlySet<ShellVoidResultChannel> = new Set(SHELL_VOID_RESULT_CHANNEL_VALUES);
 const MAX_OPEN_EXTERNAL_INPUT_CODE_UNITS = 2_048;
-const MAX_OPEN_EXTERNAL_RESULT_MESSAGE_CODE_UNITS = 512;
-const INVALID_SHELL_VOID_RESPONSE_MESSAGE = 'The desktop host returned an invalid action response';
-const INVALID_PICK_FOLDER_RESPONSE_MESSAGE = 'invalid response for pick-folder';
-const INVALID_OPEN_EXTERNAL_RESPONSE_MESSAGE = 'The desktop host returned an invalid URL action response';
-const INVALID_RESET_APP_RESPONSE_MESSAGE = 'The desktop host did not confirm the configuration reset';
-const INVALID_ERASE_LOCAL_DATA_RESPONSE_MESSAGE = 'The desktop host did not confirm the local-data erase';
-const INVALID_OPEN_LOG_LOCATION_RESPONSE_MESSAGE = 'open-log-location failed';
-const INVALID_BINARY_PATH_RESPONSE_MESSAGE = 'invalid path';
 
 const isShellChannel = (value: unknown): value is ShellChannel =>
     typeof value === 'string' && SHELL_CHANNELS.has(value as ShellChannel);
-
-const isShellVoidResultChannel = (value: ShellChannel): value is ShellVoidResultChannel =>
-    SHELL_VOID_RESULT_CHANNELS.has(value as ShellVoidResultChannel);
-
-const hasExactOpenExternalResultShape = (value: unknown): value is ShellOpenExternalResult => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) return false;
-    const keys = Reflect.ownKeys(value);
-    const success = Object.getOwnPropertyDescriptor(value, 'success');
-    if (!success || !success.enumerable || !Object.hasOwn(success, 'value') || typeof success.value !== 'boolean')
-        return false;
-    if (success.value) return keys.length === 1 && keys[0] === 'success';
-    if (keys.length !== 2 || !keys.includes('success') || !keys.includes('message')) return false;
-    const message = Object.getOwnPropertyDescriptor(value, 'message');
-    return Boolean(
-        message &&
-        message.enumerable &&
-        Object.hasOwn(message, 'value') &&
-        typeof message.value === 'string' &&
-        message.value.length > 0 &&
-        message.value.length <= MAX_OPEN_EXTERNAL_RESULT_MESSAGE_CODE_UNITS
-    );
-};
-
-const parseOpenExternalResponse = (value: unknown): ShellOpenExternalResult => {
-    try {
-        if (!hasExactOpenExternalResultShape(value)) throw new Error();
-        const detached = structuredClone(value);
-        if (hasExactOpenExternalResultShape(detached)) return detached;
-    } catch {
-        // Collapse malformed native responses into one fixed URL-free error below.
-    }
-    throw new Error(INVALID_OPEN_EXTERNAL_RESPONSE_MESSAGE);
-};
-
-const hasExactResetAppResultShape = (value: unknown): value is ShellResetAppResult => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) return false;
-    const keys = Reflect.ownKeys(value);
-    if (keys.length !== 1 || keys[0] !== 'success') return false;
-    const success = Object.getOwnPropertyDescriptor(value, 'success');
-    return Boolean(success && success.enumerable && Object.hasOwn(success, 'value') && success.value === true);
-};
-
-const parseResetAppResponse = (value: unknown): ShellResetAppResult => {
-    try {
-        if (!hasExactResetAppResultShape(value)) throw new Error();
-        const detached = structuredClone(value);
-        if (hasExactResetAppResultShape(detached)) return detached;
-    } catch {
-        // Collapse malformed native responses into one fixed configuration-free error below.
-    }
-    throw new Error(INVALID_RESET_APP_RESPONSE_MESSAGE);
-};
-
-const parseEraseLocalDataResponse = (value: unknown): ShellEraseLocalDataResult => {
-    try {
-        if (!hasExactResetAppResultShape(value)) throw new Error();
-        const detached = structuredClone(value);
-        if (hasExactResetAppResultShape(detached)) return detached;
-    } catch {
-        // Collapse malformed native responses into one fixed local-data-free error below.
-    }
-    throw new Error(INVALID_ERASE_LOCAL_DATA_RESPONSE_MESSAGE);
-};
-
-const parseOpenLogLocationResponse = (value: unknown): '' => {
-    if (value !== '') throw new Error(INVALID_OPEN_LOG_LOCATION_RESPONSE_MESSAGE);
-    return value;
-};
-
-const parseBinaryPathResponse = (value: unknown): string => {
-    if (typeof value !== 'string' || value.length > 4_096 || !isBoundedAbsoluteFindMyImportPath(value)) {
-        throw new Error(INVALID_BINARY_PATH_RESPONSE_MESSAGE);
-    }
-    return value;
-};
-
-const parsePickedFolderResponse = (value: unknown): string | null => {
-    try {
-        if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error();
-        const prototype = Object.getPrototypeOf(value);
-        if (prototype !== Object.prototype && prototype !== null) throw new Error();
-        const keys = Reflect.ownKeys(value);
-        if (keys.length !== 1 || keys[0] !== 'path') throw new Error();
-        const descriptor = Object.getOwnPropertyDescriptor(value, 'path');
-        if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) throw new Error();
-        const rawPath = descriptor.value;
-        // Prove the only nested value is a small primitive before cloning the envelope. This keeps
-        // structuredClone from traversing hostile objects or duplicating an oversized string.
-        if (
-            rawPath !== null &&
-            (typeof rawPath !== 'string' || rawPath.length > 4_096 || !isBoundedAbsoluteFindMyImportPath(rawPath))
-        )
-            throw new Error();
-        const detached = structuredClone(value) as { path: unknown };
-        if (detached.path === null) return null;
-        if (isBoundedAbsoluteFindMyImportPath(detached.path)) return detached.path;
-    } catch {
-        // Collapse malformed native responses into one fixed, path-free error below.
-    }
-    throw new Error(INVALID_PICK_FOLDER_RESPONSE_MESSAGE);
-};
 
 /** Exact `METHOD /path` lookup for the static entries of the shared privileged-route list. */
 const STATIC_PRIVILEGED_ROUTES: ReadonlySet<string> = new Set(
@@ -233,83 +117,57 @@ const VALID_STATUSES = {
     503: true
 } as const satisfies Record<ValidStatus, true>;
 type ParsedEnvelope = readonly [data: unknown, error?: ApiError];
-const ENVELOPE_FIELDS = { status: 0, message: '', data: null, error: null, metadata: null };
+/** Types of the optional fields of the envelope's error and metadata objects. */
 const ERROR_FIELDS = { message: '', type: '', retryable: false, requestId: '' };
 const METADATA_FIELDS = { offset: 0, limit: 0, total: 0, count: 0 };
-const BRIDGE_HTTP_RESPONSE_FIELDS = { status: 0, body: null };
 const INVALID_BRIDGE_HTTP_RESPONSE_MESSAGE = 'The desktop host returned an invalid response';
 
-/**
- * Snapshot one plain object's descriptors and validate only frozen known fields. `null` in a shape
- * means any data value is allowed. Unknown additive fields stay unread, including getter-backed ones.
- */
-function descriptors(value: unknown, shape: Record<string, unknown>): PropertyDescriptorMap | undefined {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) return undefined;
-    const fields = Object.getOwnPropertyDescriptors(value);
-    // The null prototype makes every later descriptor-map lookup own-only even if Object.prototype
-    // was polluted. Descriptor records separately require their own data `value` member below.
-    Object.setPrototypeOf(fields, null);
-    for (const key of Object.keys(shape)) {
-        const field = fields[key];
-        const expected = shape[key];
-        if (
-            field &&
-            (!Object.hasOwn(field, 'value') ||
-                (expected !== null && typeof field.value !== typeof expected) ||
-                (typeof expected === 'number' && !Number.isFinite(field.value)))
-        )
-            return undefined;
-    }
-    return fields;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** Whether each field of `shape` that `value` has is of the same type (numbers also finite). */
+function hasFieldTypes(value: Record<string, unknown>, shape: Record<string, unknown>): boolean {
+    return Object.entries(shape).every(([key, sample]) => {
+        if (!Object.hasOwn(value, key)) return true;
+        const field = value[key];
+        return typeof field === typeof sample && (typeof field !== 'number' || Number.isFinite(field));
+    });
 }
 
-/** Admit the untyped preload result before either privileged transport consumes it. */
+const isEnvelopeError = (value: unknown): value is { message: string; type?: string } =>
+    isRecord(value) && typeof value.message === 'string' && hasFieldTypes(value, ERROR_FIELDS);
+
+/** The preload passes on Electron main's `{ status, body }` answer (main.ts proxyPrivilegedRequest). */
 function bridgeHttpResponseFrom(value: unknown): BridgeHttpResponse {
-    try {
-        const fields = descriptors(value, BRIDGE_HTTP_RESPONSE_FIELDS);
-        const status = fields?.status;
-        const body = fields?.body;
-        if (status && body && Number.isInteger(status.value) && status.value >= 100 && status.value <= 599) {
-            // Retain the already IPC-detached body identity; never traverse its graph here.
-            return { status: status.value, body: body.value };
-        }
-    } catch {
-        // Proxy traps and other hostile reflection failures share the fixed error below.
+    if (
+        isRecord(value) &&
+        typeof value.status === 'number' &&
+        Number.isInteger(value.status) &&
+        value.status >= 100 &&
+        value.status <= 599
+    ) {
+        return { status: value.status, body: value.body };
     }
     throw new ApiError(INVALID_BRIDGE_HTTP_RESPONSE_MESSAGE, 500);
 }
 
-/** Validate and detach the envelope fields consumed by this generic transport. */
+/** Read the v1 envelope: its data, or the error it reports. Unknown extra fields are ignored. */
 function envelopeFrom(value: unknown, httpStatus: number): ParsedEnvelope | undefined {
-    try {
-        const fields = descriptors(value, ENVELOPE_FIELDS);
-        const status = fields?.status;
-        const message = fields?.message;
-        const error = fields?.error && descriptors(fields.error.value, ERROR_FIELDS);
-        const metadata = fields?.metadata && descriptors(fields.metadata.value, METADATA_FIELDS);
-        if (
-            !status ||
-            !Object.hasOwn(VALID_STATUSES, status.value) ||
-            !message ||
-            (fields?.error && !error?.message) ||
-            (fields?.metadata && !metadata)
-        )
-            return undefined;
-        return [
-            fields.data?.value,
-            httpStatus >= 400 || status.value >= 400
-                ? new ApiError(
-                      error?.message.value ?? message.value,
-                      status.value >= 400 ? status.value : httpStatus,
-                      error?.type?.value
-                  )
-                : undefined
-        ];
-    } catch {
+    if (!isRecord(value)) return undefined;
+    const { status, message, error, metadata } = value;
+    if (typeof status !== 'number' || !Object.hasOwn(VALID_STATUSES, status) || typeof message !== 'string') {
         return undefined;
     }
+    if (Object.hasOwn(value, 'error') && !isEnvelopeError(error)) return undefined;
+    if (Object.hasOwn(value, 'metadata') && !(isRecord(metadata) && hasFieldTypes(metadata, METADATA_FIELDS))) {
+        return undefined;
+    }
+    if (httpStatus < 400 && status < 400) return [value.data];
+    const reported = isEnvelopeError(error) ? error : undefined;
+    return [
+        value.data,
+        new ApiError(reported?.message ?? message, status >= 400 ? status : httpStatus, reported?.type)
+    ];
 }
 
 function unwrapEnvelope(value: unknown, httpStatus: number): unknown {
@@ -484,28 +342,11 @@ export function invoke(channel: ShellChannel, data?: unknown): Promise<unknown> 
         if (!bridge) {
             request = Promise.reject(bridgeUnavailable(`shell action ${channel}`));
         } else {
-            const physicalRequest = bridge.shell(channel, data as AdminShellInputByChannel[typeof channel]);
-            if (channel === 'pick-folder') {
-                request = physicalRequest.then(parsePickedFolderResponse);
-            } else if (channel === 'open-external') {
-                request = physicalRequest.then(parseOpenExternalResponse);
-            } else if (channel === 'reset-app') {
-                request = physicalRequest.then(parseResetAppResponse);
-            } else if (channel === 'erase-all-local-data') {
-                request = physicalRequest.then(parseEraseLocalDataResponse);
-            } else if (channel === 'open-log-location') {
-                request = physicalRequest.then(parseOpenLogLocationResponse);
-            } else if (channel === 'get-binary-path') {
-                request = physicalRequest.then(parseBinaryPathResponse);
-            } else if (isShellVoidResultChannel(channel)) {
-                request = physicalRequest.then(value => {
-                    if (value !== undefined) throw new Error(INVALID_SHELL_VOID_RESPONSE_MESSAGE);
-                });
-            } else {
-                const unsupportedChannel: never = channel;
-                void unsupportedChannel;
-                request = Promise.reject(new Error('renderer command is not supported'));
-            }
+            const result = bridge.shell(channel, data as AdminShellInputByChannel[typeof channel]);
+            // The folder picker answers { path }; callers want the path itself, or null when cancelled.
+            request = channel === 'pick-folder'
+                ? (result as Promise<AdminShellPickedFolderResult>).then(picked => picked.path ?? null)
+                : result;
         }
     }
     // Several legacy Redux reducers intentionally fire-and-forget config writes. Attach

@@ -9,8 +9,6 @@ import {
     isNonNegativeSafeInteger,
     isRecord,
     isString,
-    PLAIN_DATA_REJECTED,
-    snapshotPlainDataGraph,
     type RuntimeGuard
 } from "./guards";
 import {
@@ -139,14 +137,7 @@ const isMessageBackupStatusEvent: RuntimeGuard<MessageBackupStatusEvent> = (
     );
 };
 
-/** Validate and detach one untrusted message-backup socket event. */
+/** Check one message-backup-status event. */
 export function parseMessageBackupStatusEvent(value: unknown): MessageBackupStatusEvent | null {
-    try {
-        const detached = snapshotPlainDataGraph(value);
-        if (detached === PLAIN_DATA_REJECTED) return null;
-        return isMessageBackupStatusEvent(detached) ? detached : null;
-    } catch {
-        // Hostile reflection failures and malformed/cyclic graphs fail closed.
-        return null;
-    }
+    return isMessageBackupStatusEvent(value) ? value : null;
 }

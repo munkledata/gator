@@ -4,6 +4,7 @@ import {
     createAdminContractClient,
     IssueDeviceCredentialInputSchema,
     ListDeviceCredentialsResultSchema,
+    parseConfigSnapshot,
     RevokeDeviceCredentialInputSchema,
     RevokeDeviceCredentialResultSchema,
     SanitizedConfigResultSchema,
@@ -150,12 +151,10 @@ test("every config response field agrees between the browser boundary and server
         {},
         []
     ];
+    // The dashboard runs this check on every config-snapshot event.
+    const authority = { generation: "11111111-1111-4111-8111-111111111111", revision: 1 };
     const agree = async (value: unknown, label: string): Promise<void> => {
-        const client = createAdminContractClient(async () => value);
-        const accepted = await client.getConfig().then(
-            () => true,
-            () => false
-        );
+        const accepted = parseConfigSnapshot({ authority, config: value }) !== null;
         assert.equal(accepted, SanitizedConfigResultSchema.safeParse(value).success, label);
     };
     for (const key of Object.keys(SanitizedConfigResultSchema.shape)) {

@@ -195,6 +195,7 @@ import {
     WebPushStatusSchema,
     WebPushMutationResultSchema,
     createAdminContractClient,
+    parseConfigSnapshot,
     parseFirebaseSetupState
 } from "../src/index";
 import { AdminDashboardRoutes } from "../src/routes";
@@ -256,23 +257,16 @@ const wireCall = (call: { method: string; path: string; body?: unknown }): WireC
     ...("body" in call ? { json: JSON.stringify(call.body) } : {})
 });
 
-/** Mirror the browser client's deliberately prototype-free record snapshots in trusted fixtures. */
-function detachedFixture(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(detachedFixture);
-    if (value === null || typeof value !== "object") return value;
-
-    const detached = Object.create(null) as Record<string, unknown>;
-    for (const [key, child] of Object.entries(value)) detached[key] = detachedFixture(child);
-    return detached;
-}
-
-function assertDetachedEqual(actual: unknown, expected: unknown, message?: string): void {
-    assert.deepEqual(actual, detachedFixture(expected), message);
-}
-
 /** Compare transport-call data while allowing its validated body records to have null prototypes. */
 function assertPlainDataEqual(actual: unknown, expected: unknown, message?: string): void {
     assert.deepEqual(structuredClone(actual), structuredClone(expected), message);
+}
+
+const TEST_CONFIG_AUTHORITY = { generation: "11111111-1111-4111-8111-111111111111", revision: 1 };
+
+/** The dashboard's own check of a config snapshot's config, which it runs on every config-snapshot event. */
+function browserAcceptsConfig(config: unknown): boolean {
+    return parseConfigSnapshot({ authority: TEST_CONFIG_AUTHORITY, config }) !== null;
 }
 
 test("public HTTPS policy is browser-safe, length-agnostic, and preserves WHATWG URL semantics", () => {
@@ -999,44 +993,23 @@ test("dashboard event registry retains its exact frozen browser-safe wire descri
     assert.deepEqual(names, exactNames);
 });
 
-test("Firebase setup parser detaches valid states and rejects hostile or malformed values", () => {
+test("Firebase setup parser accepts the known states, hides provider error text and rejects malformed values", () => {
     const source = { status: "provisioning", step: "exchanging-token" } as const;
-    const parsed = parseFirebaseSetupState(source);
-    assertDetachedEqual(parsed, source);
-    assert.notEqual(parsed, source);
+    assert.deepEqual(parseFirebaseSetupState(source), source);
     assert.deepEqual(parseFirebaseSetupState({ status: "error", error: "PRIVATE_PROVIDER_ERROR" }), {
         status: "error",
         error: FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE
     });
 
-    let getterReads = 0;
-    const accessor = Object.defineProperty({}, "status", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "idle";
-        }
-    });
-    const throwingProxy = new Proxy(
-        { status: "idle" },
-        {
-            getPrototypeOf() {
-                throw new Error("PRIVATE_PROXY_CANARY");
-            }
-        }
-    );
     for (const malformed of [
         null,
         { status: "idle", extra: true },
         { status: "provisioning", step: "" },
         { status: "completed", projectId: "P".repeat(257) },
-        { status: "error", error: "" },
-        accessor,
-        throwingProxy
+        { status: "error", error: "" }
     ]) {
         assert.equal(parseFirebaseSetupState(malformed), null);
     }
-    assert.equal(getterReads, 0, "hostile Firebase setup accessors are never evaluated");
 });
 
 test("dashboard objects reject extra fields and timestamps that are not numeric milliseconds", () => {
@@ -1085,7 +1058,7 @@ test("dashboard result schemas reject malformed values", () => {
     assert.equal(ListAlertsResultSchema.safeParse(alertText("x".repeat(16_385))).success, false);
 });
 
-test("admin single-device removal binds the result to the requested ID", async () => {
+test("admin single-device removal schemas are exact and the client sends the requested ID", async () => {
     const input = { id: DEVICE_SUMMARY_FIXTURE.id };
     const result = { removed: DEVICE_SUMMARY_FIXTURE.id };
     assert.deepEqual(AdminRemoveDeviceInputSchema.parse(input), input);
@@ -1115,22 +1088,6 @@ test("admin single-device removal binds the result to the requested ID", async (
     });
     assert.deepEqual(await client.removeDevice(input), result);
     assert.deepEqual(calls, [["POST", "/api/v1/admin/devices/remove", input]]);
-
-    const error = await createAdminContractClient(async () => ({ removed: "another-device" }))
-        .removeDevice(input)
-        .catch(reason => reason as Error);
-    assert.ok(error instanceof AdminContractViolationError);
-    assert.equal(error.operation, "admin-remove-device");
-    assert.equal(error.message, "The server returned an invalid response for admin-remove-device");
-
-    const mutationError = await createAdminContractClient(async (_method, _path, body) => {
-        (body as { id: string }).id = "another-device";
-        return { removed: "another-device" };
-    })
-        .removeDevice(input)
-        .catch(reason => reason as Error);
-    assert.ok(mutationError instanceof AdminContractViolationError);
-    assert.equal(mutationError.operation, "admin-remove-device");
 });
 
 test("config patch keys name every setting once, in camelCase", () => {
@@ -1148,7 +1105,7 @@ test("config patch keys name every setting once, in camelCase", () => {
     );
 });
 
-test("config schemas expose the exact finite update surface while keeping legacy reads open", async () => {
+test("config schemas expose the exact finite update surface while keeping legacy reads open", () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
     assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 49);
     assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
@@ -1326,9 +1283,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
     for (const method of ["unset", "login-item"] as const) {
         const response = { ...SANITIZED_CONFIG_FIXTURE, autoStartMethod: method };
         assert.equal(SanitizedConfigResultSchema.safeParse(response).success, true, `${method}: server schema`);
-        assertDetachedEqual(
-            await createAdminContractClient(async () => response).getConfig(),
-            response,
+        assert.equal(
+            browserAcceptsConfig(response),
+            true,
             `${method}: dependency-free browser guard`
         );
     }
@@ -1337,9 +1294,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
     for (const method of ["none", "launch-agent", "launchd", "", true, 1, null, { method: "login-item" }]) {
         const response = { ...SANITIZED_CONFIG_FIXTURE, autoStartMethod: method };
         assert.equal(SanitizedConfigResultSchema.safeParse(response).success, false, `${String(method)}: server schema`);
-        await assert.rejects(
-            createAdminContractClient(async () => response).getConfig(),
-            error => error instanceof AdminContractViolationError && error.operation === "get-config",
+        assert.equal(
+            browserAcceptsConfig(response),
+            false,
             `${String(method)}: dependency-free browser guard`
         );
     }
@@ -1351,9 +1308,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
             true,
             `${provider}: canonical server schema`
         );
-        assertDetachedEqual(
-            await createAdminContractClient(async () => response).getConfig(),
-            response,
+        assert.equal(
+            browserAcceptsConfig(response),
+            true,
             `${provider}: canonical dependency-free browser guard`
         );
     }
@@ -1365,9 +1322,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
             false,
             `${String(provider)}: canonical server schema`
         );
-        await assert.rejects(
-            createAdminContractClient(async () => response).getConfig(),
-            error => error instanceof AdminContractViolationError && error.operation === "get-config",
+        assert.equal(
+            browserAcceptsConfig(response),
+            false,
             `${String(provider)}: canonical dependency-free browser guard`
         );
     }
@@ -1380,9 +1337,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 true,
                 `${key}:${enabled}: server schema`
             );
-            assertDetachedEqual(
-                await createAdminContractClient(async () => response).getConfig(),
-                response,
+            assert.equal(
+                browserAcceptsConfig(response),
+                true,
                 `${key}:${enabled}: dependency-free browser guard`
             );
         }
@@ -1394,9 +1351,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 false,
                 `${key}:${String(enabled)}: server schema`
             );
-            await assert.rejects(
-                createAdminContractClient(async () => response).getConfig(),
-                error => error instanceof AdminContractViolationError && error.operation === "get-config",
+            assert.equal(
+                browserAcceptsConfig(response),
+                false,
                 `${key}:${String(enabled)}: dependency-free browser guard`
             );
         }
@@ -1410,9 +1367,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 true,
                 `${key}:${minutes}: server schema`
             );
-            assertDetachedEqual(
-                await createAdminContractClient(async () => response).getConfig(),
-                response,
+            assert.equal(
+                browserAcceptsConfig(response),
+                true,
                 `${key}:${minutes}: dependency-free browser guard`
             );
         }
@@ -1424,9 +1381,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 false,
                 `${key}:${minutes}: server schema`
             );
-            await assert.rejects(
-                createAdminContractClient(async () => response).getConfig(),
-                error => error instanceof AdminContractViolationError && error.operation === "get-config",
+            assert.equal(
+                browserAcceptsConfig(response),
+                false,
                 `${key}:${minutes}: dependency-free browser guard`
             );
         }
@@ -1440,9 +1397,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 true,
                 `${key}:${port}: server schema`
             );
-            assertDetachedEqual(
-                await createAdminContractClient(async () => response).getConfig(),
-                response,
+            assert.equal(
+                browserAcceptsConfig(response),
+                true,
                 `${key}:${port}: dependency-free browser guard`
             );
         }
@@ -1466,9 +1423,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 false,
                 `${key}:${String(port)}: server schema`
             );
-            await assert.rejects(
-                createAdminContractClient(async () => response).getConfig(),
-                error => error instanceof AdminContractViolationError && error.operation === "get-config",
+            assert.equal(
+                browserAcceptsConfig(response),
+                false,
                 `${key}:${String(port)}: dependency-free browser guard`
             );
         }
@@ -1482,9 +1439,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 true,
                 `${key}:${mode}: server schema`
             );
-            assertDetachedEqual(
-                await createAdminContractClient(async () => response).getConfig(),
-                response,
+            assert.equal(
+                browserAcceptsConfig(response),
+                true,
                 `${key}:${mode}: dependency-free browser guard`
             );
         }
@@ -1506,9 +1463,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 false,
                 `${key}:${String(mode)}: server schema`
             );
-            await assert.rejects(
-                createAdminContractClient(async () => response).getConfig(),
-                error => error instanceof AdminContractViolationError && error.operation === "get-config",
+            assert.equal(
+                browserAcceptsConfig(response),
+                false,
                 `${key}:${String(mode)}: dependency-free browser guard`
             );
         }
@@ -1526,9 +1483,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 true,
                 `${key}:${JSON.stringify(filePath)}: server schema accepts the exact independent string leaf`
             );
-            assertDetachedEqual(
-                await createAdminContractClient(async () => response).getConfig(),
-                response,
+            assert.equal(
+                browserAcceptsConfig(response),
+                true,
                 `${key}:${JSON.stringify(filePath)}: dependency-free browser guard preserves the exact string`
             );
         }
@@ -1540,9 +1497,9 @@ test("config schemas expose the exact finite update surface while keeping legacy
                 false,
                 `${key}:${String(filePath)}: server schema rejects a non-string leaf`
             );
-            await assert.rejects(
-                createAdminContractClient(async () => response).getConfig(),
-                error => error instanceof AdminContractViolationError && error.operation === "get-config",
+            assert.equal(
+                browserAcceptsConfig(response),
+                false,
                 `${key}:${String(filePath)}: dependency-free browser guard rejects a non-string leaf`
             );
         }
@@ -1625,28 +1582,25 @@ test("typed client uses reviewed routes and returns the daemon's answer", async 
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
-        return operationKey({ method, path }) === operationKey(AdminDashboardOperations.queryContacts)
+        return operationKey({ method, path }) === operationKey(AdminDashboardOperations.listContacts)
             ? CONTACTS_SUCCESS_FIXTURE
             : LIST_DEVICES_SUCCESS_FIXTURE;
     });
-    const query = { addresses: ["person@example.test"] };
 
     assert.deepEqual(await client.listDevices(), LIST_DEVICES_SUCCESS_FIXTURE);
-    assert.deepEqual(await client.queryContacts(query), CONTACTS_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.listContacts(), CONTACTS_SUCCESS_FIXTURE);
     assertPlainDataEqual(calls, [
         expectedCall(AdminDashboardOperations.listDevices),
-        expectedCall(AdminDashboardOperations.queryContacts, query)
+        expectedCall(AdminDashboardOperations.listContacts)
     ]);
 });
 
-test("browser client preserves omitted, explicit-empty, and validated-body transport arity", async () => {
+test("browser client preserves omitted, explicit-empty, and request-body transport arity", async () => {
     const calls: Array<{ length: number; values: unknown[] }> = [];
-    const query = { addresses: ["person@example.test"] };
     const client = createAdminContractClient(async (...args) => {
         calls.push({ length: args.length, values: Array.from(args) });
         const [method, path] = args;
         const key = operationKey({ method, path });
-        if (key === operationKey(AdminDashboardOperations.getConfig)) return SANITIZED_CONFIG_FIXTURE;
         if (key === operationKey(AdminDashboardOperations.updateConfig)) return SANITIZED_CONFIG_FIXTURE;
         if (key === operationKey(AdminDashboardOperations.getEnvironment)) return ENVIRONMENT_INFO_FIXTURE;
         if (key === operationKey(AdminDashboardOperations.getRuntimeIdentity)) {
@@ -1668,11 +1622,9 @@ test("browser client preserves omitted, explicit-empty, and validated-body trans
             return START_FIREBASE_SETUP_SUCCESS_FIXTURE;
         }
         if (key === operationKey(AdminDashboardOperations.unpairRcs)) return RCS_UNPAIR_SUCCESS_FIXTURE;
-        if (key === operationKey(AdminDashboardOperations.queryContacts)) return CONTACTS_SUCCESS_FIXTURE;
         throw new Error("unexpected transport call");
     });
 
-    await client.getConfig();
     await client.updateConfig(UPDATE_CONFIG_INPUT_FIXTURE);
     await client.getEnvironment();
     await client.getRuntimeIdentity();
@@ -1682,13 +1634,8 @@ test("browser client preserves omitted, explicit-empty, and validated-body trans
     await client.reconcileKeepAwake();
     await client.startFirebaseSetup();
     await client.unpairRcs();
-    await client.queryContacts(query);
 
     assertPlainDataEqual(calls, [
-        {
-            length: 2,
-            values: [AdminDashboardOperations.getConfig.method, AdminDashboardOperations.getConfig.path]
-        },
         {
             length: 3,
             values: [
@@ -1749,174 +1696,11 @@ test("browser client preserves omitted, explicit-empty, and validated-body trans
         {
             length: 2,
             values: [AdminDashboardOperations.unpairRcs.method, AdminDashboardOperations.unpairRcs.path]
-        },
-        {
-            length: 3,
-            values: [AdminDashboardOperations.queryContacts.method, AdminDashboardOperations.queryContacts.path, query]
         }
     ]);
 });
 
-test("config client preserves reviewed private keys while detaching input and full output", async () => {
-    const mutableResponse = structuredClone(SANITIZED_CONFIG_FIXTURE);
-    let transportedBody: unknown;
-    let transportedSnapshot: unknown;
-    const client = createAdminContractClient(async (method, path, body) => {
-        if (operationKey({ method, path }) === operationKey(AdminDashboardOperations.getConfig)) {
-            return mutableResponse;
-        }
-        if (operationKey({ method, path }) === operationKey(AdminDashboardOperations.updateConfig)) {
-            transportedBody = body;
-            transportedSnapshot = structuredClone(body);
-            const fcm = (
-                body as {
-                    notifications?: { fcm?: { transportOnly?: boolean } };
-                }
-            ).notifications?.fcm;
-            if (fcm) fcm.transportOnly = true;
-            return mutableResponse;
-        }
-        throw new Error("unexpected config transport call");
-    });
-    const mutablePatch = {
-        setupState: "complete" as const,
-        enableZrok: true,
-        notifications: {
-            defaultProvider: "fcm",
-            fcm: {
-                enabled: true,
-                oauthClientSecret: "PRIVATE_OAUTH_BEFORE_CALL"
-            },
-            webpush: {
-                enabled: false,
-                vapidPrivateKey: "PRIVATE_VAPID_BEFORE_CALL"
-            }
-        }
-    };
-
-    const pending = client.updateConfig(mutablePatch as unknown as ConfigPatch);
-    mutablePatch.notifications.fcm.oauthClientSecret = "PRIVATE_OAUTH_CALLER_AFTER_CALL";
-    const updated = await pending;
-    const read = await client.getConfig();
-
-    assert.deepEqual(transportedSnapshot, {
-        setupState: "complete",
-        enableZrok: true,
-        notifications: {
-            defaultProvider: "fcm",
-            fcm: {
-                enabled: true,
-                oauthClientSecret: "PRIVATE_OAUTH_BEFORE_CALL"
-            },
-            webpush: {
-                enabled: false,
-                vapidPrivateKey: "PRIVATE_VAPID_BEFORE_CALL"
-            }
-        }
-    });
-    assert.notEqual(transportedBody, mutablePatch);
-    assert.equal(mutablePatch.notifications.fcm.oauthClientSecret, "PRIVATE_OAUTH_CALLER_AFTER_CALL");
-    assert.equal("transportOnly" in mutablePatch.notifications.fcm, false);
-    assert.notEqual(updated, mutableResponse);
-    assert.notEqual(read, mutableResponse);
-    assert.notEqual(read, updated);
-    mutableResponse.socketPort = 65535;
-    assert.equal(updated.socketPort, SANITIZED_CONFIG_FIXTURE.socketPort);
-    assert.equal(read.socketPort, SANITIZED_CONFIG_FIXTURE.socketPort);
-});
-
-test("config update rejects hostile and non-JSON input before transport without reflection", async () => {
-    let getterReads = 0;
-    const accessor = Object.defineProperty({}, "PRIVATE_CONFIG_INPUT_ACCESSOR", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "must-not-be-read";
-        }
-    });
-    const nonEnumerable = { setupState: "complete" };
-    Object.defineProperty(nonEnumerable, "PRIVATE_CONFIG_INPUT_HIDDEN", {
-        value: true,
-        enumerable: false
-    });
-    const symbol = {
-        setupState: "complete",
-        [Symbol("PRIVATE_CONFIG_INPUT_SYMBOL")]: true
-    };
-    const customPrototype = Object.assign(Object.create({ PRIVATE_CONFIG_INPUT_PROTOTYPE: true }), {
-        setupState: "complete"
-    });
-    const cycle: Record<string, unknown> = {};
-    cycle.self = cycle;
-    const sparse = new Array(1);
-    const unknownOwnKey = (key: string, value: unknown): Record<string, unknown> =>
-        Object.defineProperty({ setupState: "complete" }, key, {
-            value,
-            enumerable: true,
-            configurable: true,
-            writable: true
-        });
-    const hostileInputs = [
-        accessor,
-        new Proxy(
-            { setupState: "complete" },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_CONFIG_INPUT_PROXY");
-                }
-            }
-        ),
-        nonEnumerable,
-        symbol,
-        customPrototype,
-        { password: 42n },
-        { socketPort: Number.NaN },
-        { tlsPort: Number.POSITIVE_INFINITY },
-        { setupState: undefined },
-        { notifications: { nested: undefined } },
-        { notifications: sparse },
-        { notifications: cycle },
-        unknownOwnKey("legacy_plugin", { privateValue: "PRIVATE_PLUGIN_CANARY" }),
-        unknownOwnKey("legacy_plugin", undefined),
-        unknownOwnKey("zrokReservedToken", "PRIVATE_RESERVED_TOKEN_CANARY"),
-        unknownOwnKey("zrokReservedToken", undefined),
-        unknownOwnKey("zrok_reserved_token", "PRIVATE_RESERVED_TOKEN_ALIAS_CANARY"),
-        unknownOwnKey("zrok_reserved_token", undefined),
-        unknownOwnKey("__proto__", "PRIVATE_PROTO_CANARY"),
-        unknownOwnKey("__proto__", undefined),
-        unknownOwnKey("constructor", "PRIVATE_CONSTRUCTOR_CANARY"),
-        unknownOwnKey("constructor", undefined),
-        unknownOwnKey("prototype", "PRIVATE_PROTOTYPE_CANARY"),
-        unknownOwnKey("prototype", undefined),
-        ...retiredConfigKeys.map(key => ({
-            setupState: "complete",
-            [key]: retiredConfigValues[key]
-        })),
-        ...retiredConfigKeys.map(key => ({
-            setupState: "complete",
-            [key]: undefined
-        }))
-    ];
-
-    for (const input of hostileInputs) {
-        let transportCalls = 0;
-        const error = await createAdminContractClient(async () => {
-            transportCalls += 1;
-            return SANITIZED_CONFIG_FIXTURE;
-        })
-            .updateConfig(input as ConfigPatch)
-            .catch(reason => reason as Error);
-
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-update-config input");
-        assert.equal(error.message, "The server returned an invalid response for admin-update-config input");
-        assert.doesNotMatch(error.message, /PRIVATE_/);
-        assert.equal(transportCalls, 0);
-    }
-    assert.equal(getterReads, 0, "config input accessors are rejected without evaluation");
-});
-
-test("config results reject strict-shape drift and hostile graphs with fixed private errors", async () => {
+test("config snapshots reject strict-shape drift with a fixed private error", async () => {
     const malformedOutputs = [
         { ...SANITIZED_CONFIG_FIXTURE, password: "PRIVATE_CONFIG_OUTPUT_PASSWORD" },
         { ...SANITIZED_CONFIG_FIXTURE, privateConfig: "PRIVATE_CONFIG_OUTPUT_UNKNOWN" },
@@ -1943,75 +1727,17 @@ test("config results reject strict-shape drift and hostile graphs with fixed pri
         }))
     ];
     for (const output of malformedOutputs) {
-        for (const [operation, invoke] of [
-            ["get-config", (client: ReturnType<typeof createAdminContractClient>) => client.getConfig()],
-            [
-                "admin-update-config",
-                (client: ReturnType<typeof createAdminContractClient>) =>
-                    client.updateConfig({ setupState: "complete" })
-            ]
-        ] as const) {
-            const error = await invoke(createAdminContractClient(async () => output)).catch(reason => reason as Error);
-            assert.ok(error instanceof AdminContractViolationError);
-            assert.equal(error.operation, operation);
-            assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-            assert.doesNotMatch(error.message, /PRIVATE_CONFIG_OUTPUT/);
-        }
+        assert.equal(SanitizedConfigResultSchema.safeParse(output).success, false);
+        assert.equal(browserAcceptsConfig(output), false);
+        const snapshot = { authority: TEST_CONFIG_AUTHORITY, config: output };
+        const error = await createAdminContractClient(async () => snapshot)
+            .getConfigSnapshot()
+            .catch(reason => reason as Error);
+        assert.ok(error instanceof AdminContractViolationError);
+        assert.equal(error.operation, "get-config-snapshot");
+        assert.equal(error.message, "The server returned an invalid response for get-config-snapshot");
+        assert.doesNotMatch(error.message, /PRIVATE_CONFIG_OUTPUT/);
     }
-
-    let getterReads = 0;
-    const accessor = { ...SANITIZED_CONFIG_FIXTURE } as Record<string, unknown>;
-    Object.defineProperty(accessor, "computerId", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return "PRIVATE_CONFIG_OUTPUT_RETIRED_ACCESSOR";
-        }
-    });
-    const nonEnumerable = { ...SANITIZED_CONFIG_FIXTURE };
-    Object.defineProperty(nonEnumerable, "PRIVATE_CONFIG_OUTPUT_HIDDEN", {
-        value: true,
-        enumerable: false
-    });
-    const symbol = {
-        ...SANITIZED_CONFIG_FIXTURE,
-        [Symbol("PRIVATE_CONFIG_OUTPUT_SYMBOL")]: true
-    };
-    const customPrototype = Object.assign(
-        Object.create({ PRIVATE_CONFIG_OUTPUT_PROTOTYPE: true }),
-        SANITIZED_CONFIG_FIXTURE
-    );
-    const hostileOutputs = [
-        accessor,
-        new Proxy(
-            { ...SANITIZED_CONFIG_FIXTURE },
-            {
-                ownKeys() {
-                    throw new Error("PRIVATE_CONFIG_OUTPUT_PROXY");
-                }
-            }
-        ),
-        nonEnumerable,
-        symbol,
-        customPrototype
-    ];
-    for (const output of hostileOutputs) {
-        for (const [operation, invoke] of [
-            ["get-config", (client: ReturnType<typeof createAdminContractClient>) => client.getConfig()],
-            [
-                "admin-update-config",
-                (client: ReturnType<typeof createAdminContractClient>) =>
-                    client.updateConfig({ setupState: "complete" })
-            ]
-        ] as const) {
-            const error = await invoke(createAdminContractClient(async () => output)).catch(reason => reason as Error);
-            assert.ok(error instanceof AdminContractViolationError);
-            assert.equal(error.operation, operation);
-            assert.equal(error.message, `The server returned an invalid response for ${operation}`);
-            assert.doesNotMatch(error.message, /PRIVATE_CONFIG_OUTPUT/);
-        }
-    }
-    assert.equal(getterReads, 0, "config output accessors are rejected without evaluation");
 });
 
 test("simple client wrappers preserve Promise timing, extraction, arity, and fresh bodies", async () => {
@@ -2115,12 +1841,6 @@ test("simple client wrappers preserve Promise timing, extraction, arity, and fre
                 privateKey: "PRIVATE_INPUT_ONLY"
             },
             SET_FCM_SERVICE_ACCOUNT_SUCCESS_FIXTURE
-        ],
-        [
-            "queryContacts",
-            AdminDashboardOperations.queryContacts,
-            { addresses: ["person@example.test"] },
-            CONTACTS_SUCCESS_FIXTURE
         ],
         [
             "importFindMyKeys",
@@ -2232,7 +1952,7 @@ test("simple client wrappers preserve Promise timing, extraction, arity, and fre
     }
 });
 
-test("browser client derives every migrated route from the descriptor map and validates its wire shape", async () => {
+test("browser client derives every migrated route from the descriptor map and sends its exact wire shape", async () => {
     const configSnapshotFixture = {
         authority: {
             generation: "33333333-3333-4333-8333-333333333333",
@@ -2341,6 +2061,8 @@ test("browser client derives every migrated route from the descriptor map and va
         [operationKey(AdminDashboardOperations.activateLan), ACTIVATE_LAN_SUCCESS_FIXTURE],
         [operationKey(AdminDashboardOperations.startZrok), START_ZROK_READY_FIXTURE]
     ]);
+    // get-config and query-contacts stay daemon operations, but the dashboard never calls them (it
+    // reads /config/snapshot), so the client has no method for either.
     assert.equal(responses.size, Object.keys(AdminDashboardOperations).length);
 
     const webhookId = "legacy.webhook_~-42";
@@ -2380,12 +2102,10 @@ test("browser client derives every migrated route from the descriptor map and va
         if (responses.has(key)) return responses.get(key);
         throw new Error("unexpected transport call");
     });
-    const query = { addresses: ["person@example.test"] };
     const markRead = { ids: [ADMIN_ALERT_FIXTURE.id] };
 
-    assertDetachedEqual(await client.getConfig(), SANITIZED_CONFIG_FIXTURE);
-    assertDetachedEqual(await client.getConfigSnapshot(), configSnapshotFixture);
-    assertDetachedEqual(await client.updateConfig(UPDATE_CONFIG_INPUT_FIXTURE), SANITIZED_CONFIG_FIXTURE);
+    assert.deepEqual(await client.getConfigSnapshot(), configSnapshotFixture);
+    assert.deepEqual(await client.updateConfig(UPDATE_CONFIG_INPUT_FIXTURE), SANITIZED_CONFIG_FIXTURE);
     assert.deepEqual(await client.getAdminHealth(), adminHealthFixture);
     assert.deepEqual(await client.getEnvironment(), ENVIRONMENT_INFO_FIXTURE);
     assert.deepEqual(await client.getCapabilityMatrix(), ADMIN_CAPABILITY_MATRIX_FIXTURE);
@@ -2413,7 +2133,6 @@ test("browser client derives every migrated route from the descriptor map and va
     );
     assert.deepEqual(await client.purgeDevices(), PURGE_DEVICES_SUCCESS_FIXTURE);
     assert.deepEqual(await client.listContacts(), CONTACTS_SUCCESS_FIXTURE);
-    assert.deepEqual(await client.queryContacts(query), CONTACTS_SUCCESS_FIXTURE);
     assert.deepEqual(await client.contactPermissionStatus(), CONTACT_PERMISSION_SUCCESS_FIXTURE);
     assert.deepEqual(await client.requestContactPermission(), CONTACT_PERMISSION_SUCCESS_FIXTURE);
     assert.deepEqual(await client.listAlerts(), LIST_ALERTS_SUCCESS_FIXTURE);
@@ -2423,9 +2142,9 @@ test("browser client derives every migrated route from the descriptor map and va
     assert.deepEqual(await client.sendTestNotification(), SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE);
     assert.deepEqual(await client.getPermissions(), PERMISSIONS_SUCCESS_FIXTURE);
     assert.deepEqual(await client.getPrivateApiRequirements(), PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.getPrivateApiStatus(), PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE);
-    assertDetachedEqual(await client.getTlsStatus(), TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
-    assertDetachedEqual(
+    assert.deepEqual(await client.getPrivateApiStatus(), PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE);
+    assert.deepEqual(await client.getTlsStatus(), TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
+    assert.deepEqual(
         await client.issueLetsEncrypt({
             email: "  owner@example.test  ",
             domain: "  bb.example.test  ",
@@ -2490,13 +2209,12 @@ test("browser client derives every migrated route from the descriptor map and va
         SET_FCM_OAUTH_CLIENT_SUCCESS_FIXTURE
     );
     assert.deepEqual(await client.startFirebaseSetup(), START_FIREBASE_SETUP_SUCCESS_FIXTURE);
-    assertDetachedEqual(await client.getFirebaseSetupStatus(), FIREBASE_SETUP_IDLE_FIXTURE);
+    assert.deepEqual(await client.getFirebaseSetupStatus(), FIREBASE_SETUP_IDLE_FIXTURE);
     assert.deepEqual(await client.getPublicIp(), PUBLIC_IP_SUCCESS_FIXTURE);
     assert.deepEqual(await client.syncCloudflareDdns(), CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE);
     assert.deepEqual(await client.activateLan(), ACTIVATE_LAN_SUCCESS_FIXTURE);
     assert.deepEqual(await client.startZrok(), START_ZROK_READY_FIXTURE);
     assert.deepEqual(calls, [
-        expectedCall(AdminDashboardOperations.getConfig),
         expectedCall(AdminDashboardOperations.getConfigSnapshot),
         expectedCall(AdminDashboardOperations.updateConfig, UPDATE_CONFIG_INPUT_FIXTURE),
         expectedCall(AdminDashboardOperations.getAdminHealth),
@@ -2523,7 +2241,6 @@ test("browser client derives every migrated route from the descriptor map and va
         }),
         expectedCall(AdminDashboardOperations.purgeDevices),
         expectedCall(AdminDashboardOperations.listContacts),
-        expectedCall(AdminDashboardOperations.queryContacts, query),
         expectedCall(AdminDashboardOperations.contactPermissionStatus),
         expectedCall(AdminDashboardOperations.requestContactPermission),
         expectedCall(AdminDashboardOperations.listAlerts),
@@ -2535,9 +2252,10 @@ test("browser client derives every migrated route from the descriptor map and va
         expectedCall(AdminDashboardOperations.getPrivateApiRequirements),
         expectedCall(AdminDashboardOperations.getPrivateApiStatus),
         expectedCall(AdminDashboardOperations.getTlsStatus),
+        // The daemon trims the address and domain itself (IssueLetsEncryptInputSchema).
         expectedCall(AdminDashboardOperations.issueLetsEncrypt, {
-            email: "owner@example.test",
-            domain: "bb.example.test",
+            email: "  owner@example.test  ",
+            domain: "  bb.example.test  ",
             staging: true
         }),
         expectedCall(AdminDashboardOperations.getFindMyKeyStatus),
@@ -2581,14 +2299,15 @@ test("browser client derives every migrated route from the descriptor map and va
             cookies: "  SID=raw-cookie; HSID=raw-cookie  "
         }),
         expectedCall(AdminDashboardOperations.getStatisticsSnapshot, { range: "30-days" }),
-        expectedCall(AdminDashboardOperations.generateVapidKeys, { subject: "mailto:push@example.test" }),
-        expectedCall(AdminDashboardOperations.setWebPushSubject, { subject: "https://example.test/push" }),
+        // The daemon normalizes the subject itself (normalizeWebPushSubject) and the OAuth client below.
+        expectedCall(AdminDashboardOperations.generateVapidKeys, { subject: "  mailto:push@example.test  " }),
+        expectedCall(AdminDashboardOperations.setWebPushSubject, { subject: "  https://example.test/push  " }),
         expectedCall(AdminDashboardOperations.disableWebPush),
         expectedCall(AdminDashboardOperations.setFcmServiceAccount, fcmAccount),
         expectedCall(AdminDashboardOperations.clearFcmServiceAccount),
         expectedCall(AdminDashboardOperations.setFcmOAuthClient, {
-            clientId: "example-client",
-            clientSecret: "secret"
+            clientId: "  example-client  ",
+            clientSecret: "  secret  "
         }),
         expectedCall(AdminDashboardOperations.startFirebaseSetup, {}),
         expectedCall(AdminDashboardOperations.getFirebaseSetupStatus),
@@ -2599,7 +2318,7 @@ test("browser client derives every migrated route from the descriptor map and va
     ].map(wireCall));
 });
 
-test("statistics schemas are exact and relational, and the client binds answers to the requested range", async () => {
+test("statistics schemas are exact and relational, and the client sends the requested range", async () => {
     for (const range of STATS_RANGES) {
         assert.deepEqual(StatisticsSnapshotInputSchema.parse({ range }), { range });
         const result = {
@@ -2618,18 +2337,6 @@ test("statistics schemas are exact and relational, and the client binds answers 
     ]) {
         assert.equal(StatisticsSnapshotInputSchema.safeParse(input).success, false);
     }
-    let invalidInputCalls = 0;
-    const invalidInputClient = createAdminContractClient(async () => {
-        invalidInputCalls += 1;
-        return STATISTICS_SNAPSHOT_FIXTURE;
-    });
-    for (const range of ["week", 7, null, { range: "today" }]) {
-        const error = await invalidInputClient.getStatisticsSnapshot(range as never).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "get-statistics-snapshot input");
-        assert.doesNotMatch(error.message, /week|PRIVATE_STATS/);
-    }
-    assert.equal(invalidInputCalls, 0, "invalid statistics ranges are rejected before transport");
 
     const emptyNames = { ...STATISTICS_SNAPSHOT_FIXTURE, topGroup: "", bestFriend: "" };
     const maximumNames = {
@@ -2660,15 +2367,6 @@ test("statistics schemas are exact and relational, and the client binds answers 
     for (const result of invalidResults) {
         assert.equal(StatisticsSnapshotResultSchema.safeParse(result).success, false);
     }
-
-    const mismatch = await createAdminContractClient(async () => ({
-        ...STATISTICS_SNAPSHOT_FIXTURE,
-        range: "today"
-    }))
-        .getStatisticsSnapshot("30-days")
-        .catch(reason => reason as Error);
-    assert.ok(mismatch instanceof AdminContractViolationError);
-    assert.equal(mismatch.operation, "get-statistics-snapshot");
 
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
@@ -3620,7 +3318,7 @@ test("scheduled list is producer-accurate and sends no body", async () => {
     );
 });
 
-test("scheduled mutation client sends exact transports and binds updates to the requested id", async () => {
+test("scheduled mutation client sends exact transports and refuses an unsafe id", async () => {
     const updatePath = AdminDashboardRoutes.updateScheduledMessage.path.replace(
         ":id",
         encodeURIComponent(UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE.id)
@@ -3667,16 +3365,6 @@ test("scheduled mutation client sends exact transports and binds updates to the 
         ],
         "create sends its body as it was at call time and update keeps its id in the URL only"
     );
-
-    const mismatched = {
-        ...UPDATED_SCHEDULED_MESSAGE_FIXTURE,
-        id: "00000000-0000-0000-0000-000000000000"
-    };
-    const mismatch = await createAdminContractClient(async () => mismatched)
-        .updateScheduledMessage(UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE)
-        .catch(reason => reason as Error);
-    assert.ok(mismatch instanceof AdminContractViolationError);
-    assert.equal(mismatch.operation, "update-scheduled-message");
 
     // URL parsing resolves "." away, so this update would go to PUT /api/v1/scheduled-message/ and could
     // not name the message. The browser refuses it before sending.
@@ -3937,7 +3625,7 @@ test("shared webhook CRUD schemas keep registration strict while legacy output s
     assert.equal(WebhookResultSchema.safeParse({ ...legacy, secret: "PRIVATE_WEBHOOK_SECRET" }).success, false);
 });
 
-test("browser webhook CRUD sends exact transports and binds updates to the requested id", async () => {
+test("browser webhook CRUD sends exact transports and returns the daemon's answer", async () => {
     const calls: unknown[][] = [];
     const listResponse = structuredClone(LIST_WEBHOOKS_SUCCESS_FIXTURE);
     const createdResponse = structuredClone(WEBHOOK_FIXTURE);
@@ -3986,13 +3674,6 @@ test("browser webhook CRUD sends exact transports and binds updates to the reque
         await createAdminContractClient(async () => legacy).createWebhook(CREATE_WEBHOOK_INPUT_FIXTURE),
         legacy
     );
-
-    const mismatched = { ...UPDATED_WEBHOOK_FIXTURE, id: "different-safe-id" };
-    const mismatch = await createAdminContractClient(async () => mismatched)
-        .updateWebhook(UPDATE_WEBHOOK_INPUT_FIXTURE)
-        .catch(reason => reason as Error);
-    assert.ok(mismatch instanceof AdminContractViolationError);
-    assert.equal(mismatch.operation, "update-webhook");
 
     const synchronousFailure = new Error("synchronous webhook transport failure");
     const rejection = createAdminContractClient(() => {
@@ -4407,16 +4088,6 @@ test("FCM contracts reject drift and keep every accepted consent URL openable", 
         }
         throw new Error(`unexpected ${method} ${path}`);
     });
-    await assert.rejects(
-        () => client.setFcmOAuthClient({ clientId: "A".repeat(1_025) }),
-        (error: unknown) =>
-            error instanceof AdminContractViolationError && error.operation === "admin-set-fcm-oauth-client input"
-    );
-    await assert.rejects(
-        () => client.setFcmOAuthClient({ clientSecret: "S".repeat(4_097) }),
-        (error: unknown) =>
-            error instanceof AdminContractViolationError && error.operation === "admin-set-fcm-oauth-client input"
-    );
     assert.deepEqual(await client.startFirebaseSetup(), {
         success: true,
         url: expectedConsentUrl
@@ -4519,22 +4190,14 @@ test("Web Push contracts normalize inputs and reject response drift without expo
     );
 });
 
-test("runtime-status contracts reject shape drift", async () => {
-    const malformed = new Map<string, unknown>([
-        [
-            operationKey(AdminDashboardOperations.getPrivateApiStatus),
-            {
-                ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
-                helperPath: "PRIVATE_HELPER_PATH_CANARY"
-            }
-        ]
-    ]);
-    const malformedClient = createAdminContractClient(async (method, path) =>
-        malformed.get(operationKey({ method, path }))
+test("runtime-status contracts reject shape drift", () => {
+    assert.equal(
+        PrivateApiStatusSchema.safeParse({
+            ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
+            helperPath: "PRIVATE_HELPER_PATH_CANARY"
+        }).success,
+        false
     );
-
-    await assert.rejects(() => malformedClient.getPrivateApiStatus(), AdminContractViolationError);
-
     for (const invalidStatus of [
         {
             ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
@@ -4550,8 +4213,6 @@ test("runtime-status contracts reject shape drift", async () => {
         }
     ]) {
         assert.equal(PrivateApiStatusSchema.safeParse(invalidStatus).success, false);
-        const invalidStatusClient = createAdminContractClient(async () => invalidStatus);
-        await assert.rejects(() => invalidStatusClient.getPrivateApiStatus(), AdminContractViolationError);
     }
 
     const permissionWithDetail = [{ name: "Full Disk Access", pass: true, detail: "PRIVATE_PERMISSION_CANARY" }];
@@ -4583,7 +4244,7 @@ test("runtime-status contracts reject shape drift", async () => {
     }
 });
 
-test("TLS runtime status is exact, relational, detached, and non-reflective", async () => {
+test("TLS runtime status is exact and relational", async () => {
     const disabled = {
         configuredEnabled: false,
         configuredPort: 1235,
@@ -4697,63 +4358,18 @@ test("TLS runtime status is exact, relational, detached, and non-reflective", as
     ];
     for (const value of malformed) {
         assert.equal(TlsRuntimeStatusSchema.safeParse(value).success, false);
-        const client = createAdminContractClient(async () => value);
-        const error = await client.getTlsStatus().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-get-tls-status");
-        assert.equal(error.message, "The server returned an invalid response for admin-get-tls-status");
-        assert.doesNotMatch(error.message, /PRIVATE_TLS_PATH_CANARY|not-an-iso-date/);
     }
 
-    let getterReads = 0;
-    const getterStatus = Object.defineProperty({ ...TLS_RUNTIME_STATUS_FALLBACK_FIXTURE }, "certificate", {
-        enumerable: true,
-        get() {
-            getterReads += 1;
-            return certificate;
-        }
-    });
-    const customPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_TLS_PROTOTYPE_CANARY" }),
-        TLS_RUNTIME_STATUS_FALLBACK_FIXTURE
-    );
-    const symbolStatus = { ...TLS_RUNTIME_STATUS_FALLBACK_FIXTURE };
-    Object.assign(symbolStatus, { [Symbol("PRIVATE_TLS_SYMBOL_CANARY")]: true });
-    for (const hostile of [
-        getterStatus,
-        new Proxy(TLS_RUNTIME_STATUS_FALLBACK_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_TLS_PROXY_CANARY");
-            }
-        }),
-        customPrototype,
-        symbolStatus,
-        {
-            ...TLS_RUNTIME_STATUS_FALLBACK_FIXTURE,
-            certificate: new Date("2035-01-02T03:04:05.000Z")
-        }
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.getTlsStatus().catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.message, "The server returned an invalid response for admin-get-tls-status");
-        assert.doesNotMatch(error.message, /PRIVATE_TLS_(?:PROXY|PROTOTYPE|SYMBOL)_CANARY/);
-    }
-    assert.equal(getterReads, 0, "the browser boundary rejects TLS accessors without evaluating them");
-
-    const mutable = structuredClone(TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, ...(body === undefined ? {} : { body }) });
-        return mutable;
+        return TLS_RUNTIME_STATUS_FALLBACK_FIXTURE;
     });
-    const snapshot = await client.getTlsStatus();
-    mutable.certificate!.domain = "changed-after-validation.example.test";
-    assertDetachedEqual(snapshot, TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
+    assert.deepEqual(await client.getTlsStatus(), TLS_RUNTIME_STATUS_FALLBACK_FIXTURE);
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.getTlsStatus)]);
 });
 
-test("Let's Encrypt issuance input and result are canonical, exact, detached, and non-reflective", async () => {
+test("Let's Encrypt issuance input and result are canonical and exact", async () => {
     const canonicalInput = {
         email: "owner@example.test",
         domain: "bb.example.test",
@@ -4793,91 +4409,14 @@ test("Let's Encrypt issuance input and result are canonical, exact, detached, an
         }
     ]) {
         assert.equal(IssueLetsEncryptResultSchema.safeParse(result).success, false);
-        const client = createAdminContractClient(async () => result);
-        const error = await client.issueLetsEncrypt(canonicalInput).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-issue-letsencrypt");
-        assert.equal(error.message, "The server returned an invalid response for admin-issue-letsencrypt");
-        assert.doesNotMatch(error.message, /PRIVATE_TLS_ISSUE_OUTPUT_CANARY|not-an-iso-date/);
     }
 
-    let inputGetterReads = 0;
-    const accessorInput = Object.defineProperty({ ...canonicalInput }, "domain", {
-        enumerable: true,
-        get() {
-            inputGetterReads += 1;
-            return "bb.example.test";
-        }
-    });
-    const customInputPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_TLS_ISSUE_INPUT_PROTOTYPE_CANARY" }),
-        canonicalInput
-    );
-    const symbolInput = { ...canonicalInput };
-    Object.assign(symbolInput, { [Symbol("PRIVATE_TLS_ISSUE_INPUT_SYMBOL_CANARY")]: true });
-    for (const hostile of [
-        accessorInput,
-        new Proxy(canonicalInput, {
-            ownKeys() {
-                throw new Error("PRIVATE_TLS_ISSUE_INPUT_PROXY_CANARY");
-            }
-        }),
-        customInputPrototype,
-        symbolInput
-    ]) {
-        let calls = 0;
-        const client = createAdminContractClient(async () => {
-            calls += 1;
-            return ISSUE_LETSENCRYPT_SUCCESS_FIXTURE;
-        });
-        const error = await client.issueLetsEncrypt(hostile).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-issue-letsencrypt input");
-        assert.equal(calls, 0, "hostile input is rejected before transport");
-        assert.doesNotMatch(error.message, /PRIVATE_TLS_ISSUE_INPUT_(?:PROXY|PROTOTYPE|SYMBOL)_CANARY/);
-    }
-    assert.equal(inputGetterReads, 0, "the browser boundary rejects input accessors without evaluating them");
-
-    let outputGetterReads = 0;
-    const accessorOutput = Object.defineProperty({ ...ISSUE_LETSENCRYPT_SUCCESS_FIXTURE }, "status", {
-        enumerable: true,
-        get() {
-            outputGetterReads += 1;
-            return ISSUE_LETSENCRYPT_SUCCESS_FIXTURE.status;
-        }
-    });
-    const customOutputPrototype = Object.assign(
-        Object.create({ privatePath: "PRIVATE_TLS_ISSUE_OUTPUT_PROTOTYPE_CANARY" }),
-        ISSUE_LETSENCRYPT_SUCCESS_FIXTURE
-    );
-    for (const hostile of [
-        accessorOutput,
-        new Proxy(ISSUE_LETSENCRYPT_SUCCESS_FIXTURE, {
-            ownKeys() {
-                throw new Error("PRIVATE_TLS_ISSUE_OUTPUT_PROXY_CANARY");
-            }
-        }),
-        customOutputPrototype
-    ]) {
-        const client = createAdminContractClient(async () => hostile);
-        const error = await client.issueLetsEncrypt(canonicalInput).catch(reason => reason as Error);
-        assert.ok(error instanceof AdminContractViolationError);
-        assert.equal(error.operation, "admin-issue-letsencrypt");
-        assert.doesNotMatch(error.message, /PRIVATE_TLS_ISSUE_OUTPUT_(?:PROXY|PROTOTYPE)_CANARY/);
-    }
-    assert.equal(outputGetterReads, 0, "the browser boundary rejects output accessors without evaluating them");
-
-    const mutableInput = { ...canonicalInput };
-    const mutableResult = structuredClone(ISSUE_LETSENCRYPT_SUCCESS_FIXTURE);
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const client = createAdminContractClient(async (method, path, body) => {
         calls.push({ method, path, body });
-        return mutableResult;
+        return ISSUE_LETSENCRYPT_SUCCESS_FIXTURE;
     });
-    const snapshot = await client.issueLetsEncrypt(mutableInput);
-    mutableInput.domain = "changed-after-request.example.test";
-    mutableResult.status.configuredPort = 9443;
-    assertDetachedEqual(snapshot, ISSUE_LETSENCRYPT_SUCCESS_FIXTURE);
+    assert.deepEqual(await client.issueLetsEncrypt(canonicalInput), ISSUE_LETSENCRYPT_SUCCESS_FIXTURE);
     assert.deepEqual(calls, [expectedCall(AdminDashboardOperations.issueLetsEncrypt, canonicalInput)]);
 });
 

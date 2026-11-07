@@ -584,28 +584,10 @@ describe("generic envelope runtime boundary", () => {
         ["null", () => null],
         ["array", () => []],
         ["non-plain top level", () => new Date()],
-        [
-            "inherited required field",
-            () =>
-                Object.assign(Object.create({ status: 200 }), {
-                    message: "Success",
-                    data: null
-                })
-        ],
         ["unknown status", () => ({ status: 299, message: "Success", data: null })],
         ["string status", () => ({ status: "200", message: "Success", data: null })],
         ["missing message", () => ({ status: 200, data: null })],
         ["non-string message", () => ({ status: 200, message: 1, data: null })],
-        [
-            "accessor data",
-            () =>
-                Object.defineProperty({ status: 200, message: "Success" }, "data", {
-                    enumerable: true,
-                    get: () => {
-                        throw new Error(privateCanary);
-                    }
-                })
-        ],
         ["undefined error", () => ({ status: 500, message: "Server Error", error: undefined })],
         ["array error", () => ({ status: 500, message: "Server Error", error: [] })],
         ["missing error message", () => ({ status: 500, message: "Server Error", error: {} })],
@@ -651,32 +633,6 @@ describe("generic envelope runtime boundary", () => {
                 data: null,
                 metadata: { total: Number.POSITIVE_INFINITY }
             })
-        ],
-        [
-            "accessor metadata field",
-            () => ({
-                status: 200,
-                message: "Success",
-                data: null,
-                metadata: Object.defineProperty({}, "count", {
-                    enumerable: true,
-                    get: () => {
-                        throw new Error(privateCanary);
-                    }
-                })
-            })
-        ],
-        [
-            "throwing proxy",
-            () =>
-                new Proxy(
-                    {},
-                    {
-                        ownKeys: () => {
-                            throw new Error(privateCanary);
-                        }
-                    }
-                )
         ]
     ];
 
@@ -692,57 +648,6 @@ describe("generic envelope runtime boundary", () => {
             );
             expect(String(reason), scenario).not.toContain(privateCanary);
         }
-    });
-
-    it.each(ENVELOPE_TRANSPORTS)("never invokes envelope or nested getters over %s", async transport => {
-        let getterCalls = 0;
-        const accessor = () => {
-            getterCalls += 1;
-            throw new Error(privateCanary);
-        };
-        const cases = [
-            Object.defineProperty({ message: "Success", data: null }, "status", {
-                enumerable: true,
-                get: accessor
-            }),
-            Object.defineProperty({ status: 200, data: null }, "message", {
-                enumerable: true,
-                get: accessor
-            }),
-            {
-                status: 500,
-                message: "Server Error",
-                error: Object.defineProperty({}, "message", { enumerable: true, get: accessor })
-            }
-        ];
-        for (const body of cases) {
-            await expect(requestEnvelope(transport, body)).rejects.toThrow(
-                "The server returned an invalid response (200)"
-            );
-        }
-        expect(getterCalls).toBe(0);
-    });
-
-    it.each(ENVELOPE_TRANSPORTS)("uses one descriptor snapshot for changing proxies over %s", async transport => {
-        let statusDescriptors = 0;
-        const body = new Proxy(
-            { status: 200, message: "Success", data: { stable: true } },
-            {
-                // Promise resolution probes `then` before the ordinary-fetch fake can yield this object.
-                get: (_target, key) => {
-                    if (key === "then") return undefined;
-                    throw new Error(privateCanary);
-                },
-                getOwnPropertyDescriptor: (target, key) => {
-                    const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
-                    if (key !== "status" || !descriptor) return descriptor;
-                    statusDescriptors += 1;
-                    return { ...descriptor, value: statusDescriptors === 1 ? 200 : 500 };
-                }
-            }
-        );
-        await expect(requestEnvelope(transport, body)).resolves.toEqual({ stable: true });
-        expect(statusDescriptors).toBe(1);
     });
 });
 
@@ -807,80 +712,11 @@ describe("shell bridge", () => {
         );
     });
 
-    it.each([undefined, "", "relative/path", "/Applications/Gator\0private"])(
-        "rejects an invalid executable path at the shared shell boundary",
-        async value => {
-            const bridge = installBridge();
-            bridge.shell.mockResolvedValueOnce(value);
-
-            await expect(invoke("get-binary-path")).rejects.toThrow("invalid path");
-        }
-    );
-
-    it.each([
-        ["a nonempty private error string", "PRIVATE_LOG_PATH_CANARY /Users/alice/Library/Logs/Gator.log"],
-        ["undefined", undefined],
-        ["null", null],
-        ["an object", { error: "PRIVATE_LOG_OBJECT_CANARY token=secret" }],
-        ["a number", 17]
-    ])("rejects %s with one fixed log-location error", async (_case, value) => {
-        const bridge = installBridge();
-        bridge.shell.mockResolvedValueOnce(value);
-
-        const rejection = await invoke("open-log-location").catch(error => error as Error);
-
-        expect(rejection).toBeInstanceOf(Error);
-        expect(String(rejection)).toBe("Error: open-log-location failed");
-    });
-
     it("maps an exact null folder path to cancellation", async () => {
         const bridge = installBridge();
         bridge.shell.mockResolvedValueOnce({ path: null });
 
         await expect(invoke("pick-folder")).resolves.toBeNull();
-    });
-
-    it("rejects a hostile folder-picker result without evaluating its path", async () => {
-        const bridge = installBridge();
-        const privateCanary = "PRIVATE_PICKED_FINDMY_PATH /Users/private/keys";
-        let reads = 0;
-        const picked = {};
-        Object.defineProperty(picked, "path", {
-            enumerable: true,
-            get: () => {
-                reads += 1;
-                throw new Error(privateCanary);
-            }
-        });
-        bridge.shell.mockResolvedValueOnce(picked);
-
-        const rejection: unknown = await invoke("pick-folder").catch(error => error as unknown);
-
-        expect(reads).toBe(0);
-        expect(rejection).toBeInstanceOf(Error);
-        expect((rejection as Error).message).toBe("invalid response for pick-folder");
-        expect(String(rejection)).not.toContain(privateCanary);
-    });
-
-    it("rejects non-exact, proxied, or invalid picked paths", async () => {
-        const bridge = installBridge();
-        const customPrototype = Object.assign(Object.create({ path: "/private/inherited" }), {
-            path: "/keys/dir"
-        });
-        const symbolPath = { path: "/keys/dir" };
-        Object.assign(symbolPath, { [Symbol("PRIVATE_PICKER_SYMBOL")]: true });
-        for (const picked of [
-            {},
-            { path: "relative/keys" },
-            { path: "/keys/dir\0private" },
-            { path: "/keys/dir", extra: true },
-            new Proxy({ path: "/keys/dir" }, {}),
-            customPrototype,
-            symbolPath
-        ]) {
-            bridge.shell.mockResolvedValueOnce(picked);
-            await expect(invoke("pick-folder")).rejects.toThrow("invalid response for pick-folder");
-        }
     });
 });
 

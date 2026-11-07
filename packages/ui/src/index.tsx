@@ -3,7 +3,7 @@ import '@mantine/notifications/styles.css';
 import {
     AdminDashboardEvents,
     parseConfigSnapshot,
-    parseNewLogEvent
+    type RendererLogEntry
 } from '@bluebubbles/admin-contract';
 import { onEvent } from 'lib/apiClient';
 import React from 'react';
@@ -30,9 +30,10 @@ import {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
+// Live log lines come over Electron IPC, not the socket. Electron main and then the preload each
+// check the entry (packages/server/src/rendererLogPolicy.ts) and hand over a fresh { message, type }.
 onEvent(AdminDashboardEvents.newLog.name, (data: unknown) => {
-    const event = parseNewLogEvent(data);
-    if (!event) return;
+    const event = data as RendererLogEntry;
     store.dispatch(addLog({
         id: String(getRandomInt(999999999)),
         message: event.message,

@@ -49,7 +49,6 @@ import type {
     PrivateApiStatus,
     PublicIpResult,
     PurgeDevicesResult,
-    QueryContactsInput,
     RcsPairStartInput,
     RcsPairStartResult,
     RcsPairStatusResult,
@@ -82,26 +81,19 @@ import type {
     WebPushStatus,
     ZrokStartResult
 } from "./contracts";
-import { hasOnlyAcceptedConfigPatchKeys } from "./configPatchKeys";
 import type { AdminCapabilityMatrixResult } from "./capabilities";
-import type { RendererLogEntry } from "./shell";
 import {
     hasExactOwnKeys,
-    isBoolean,
     isBoundedString,
     isNonNegativeSafeInteger,
-    isNumber,
     isRecord,
     isString,
-    PLAIN_DATA_REJECTED,
-    snapshotPlainDataGraph,
     type RuntimeGuard
 } from "./guards";
 import {
     AdminDashboardRoutes,
     FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE,
     isWebhookDeletionId,
-    normalizeWebPushSubject,
     RCS_REAUTH_COOKIES_MAX_LENGTH
 } from "./routes";
 
@@ -109,7 +101,11 @@ export type AdminContractMethod = "GET" | "POST" | "PUT" | "DELETE";
 
 export type AdminContractTransport = (method: AdminContractMethod, path: string, body?: unknown) => Promise<unknown>;
 
-/** Safe, stable UI error for a request or response that disagrees with the shared contract. */
+/**
+ * Safe, stable UI error for a request the client refuses before sending (an item ID that cannot
+ * name a URL path, or an RCS cookie paste over the daemon's limit), or for a config snapshot or
+ * Firebase setup answer that fails its check below.
+ */
 export class AdminContractViolationError extends Error {
     readonly code = "admin_contract_violation";
 
@@ -160,28 +156,6 @@ const isSanitizedConfigResult: RuntimeGuard<SanitizedConfigResult> = (
     return true;
 };
 
-function isJsonDataValue(value: unknown, ancestors = new WeakSet<object>()): boolean {
-    if (value === null || isString(value) || isBoolean(value)) return true;
-    if (isNumber(value)) return Number.isFinite(value);
-    if (typeof value !== "object" || ancestors.has(value)) return false;
-
-    ancestors.add(value);
-    let valid: boolean;
-    if (Array.isArray(value)) {
-        valid = Reflect.ownKeys(value).length === value.length + 1;
-        for (let index = 0; valid && index < value.length; index += 1) {
-            valid = Object.hasOwn(value, index) && isJsonDataValue(value[index], ancestors);
-        }
-    } else {
-        valid = Object.keys(value).every(key => isJsonDataValue((value as Record<string, unknown>)[key], ancestors));
-    }
-    ancestors.delete(value);
-    return valid;
-}
-
-const isConfigPatch: RuntimeGuard<ConfigPatch> = (value: unknown): value is ConfigPatch =>
-    isRecord(value) && hasOnlyAcceptedConfigPatchKeys(value) && isJsonDataValue(value);
-
 const CONFIG_AUTHORITY_GENERATION_PATTERN =
     /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -198,37 +172,9 @@ const isConfigSnapshotResult: RuntimeGuard<ConfigSnapshotResult> = (value): valu
     isConfigAuthority(value.authority) &&
     isSanitizedConfigResult(value.config);
 
-const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["range"] =>
-    value === "all-time" ||
-    value === "today" ||
-    value === "7-days" ||
-    value === "30-days" ||
-    value === "180-days" ||
-    value === "365-days";
-
-function checkedFcmOAuthClientInput(operation: string, input: unknown): SetFcmOAuthClientInput {
-    try {
-        const detached: unknown = structuredClone(input);
-        if (!isRecord(detached) || !hasExactOwnKeys(detached, [], ["clientId", "clientSecret"])) {
-            throw new Error("invalid input");
-        }
-        const normalize = (value: unknown, maximum: number): string | undefined => {
-            if (value === undefined) return undefined;
-            if (!isString(value) || value.length > maximum) throw new Error("invalid input");
-            return value.trim() || undefined;
-        };
-        const clientId = normalize(detached.clientId, 2_048);
-        const clientSecret = normalize(detached.clientSecret, 4_096);
-        if (clientId !== undefined && (clientId.length > 1_024 || !/^[A-Za-z0-9._-]+$/.test(clientId))) {
-            throw new Error("invalid input");
-        }
-        return {
-            ...(clientId === undefined ? {} : { clientId }),
-            ...(clientSecret === undefined ? {} : { clientSecret })
-        };
-    } catch {
-        throw new AdminContractViolationError(`${operation} input`);
-    }
+/** Check one config snapshot from HTTP or the dashboard's config-snapshot event. */
+export function parseConfigSnapshot(value: unknown): ConfigSnapshotResult | null {
+    return isConfigSnapshotResult(value) ? value : null;
 }
 
 type NonErrorFirebaseSetupState = Exclude<FirebaseSetupState, { status: "error" }>;
@@ -248,228 +194,21 @@ const isNonErrorFirebaseSetupState: RuntimeGuard<NonErrorFirebaseSetupState> = (
     return false;
 };
 
-/** Validate and detach one untrusted Firebase setup snapshot without exposing provider errors. */
+/**
+ * Check one Firebase setup state, from HTTP or the firebase-setup-status event, and replace any
+ * error text with one fixed message.
+ */
 export function parseFirebaseSetupState(value: unknown): FirebaseSetupState | null {
-    try {
-        const detached = snapshotPlainDataGraph(value);
-        if (detached === PLAIN_DATA_REJECTED) return null;
-        if (isNonErrorFirebaseSetupState(detached)) return detached;
-        if (
-            isRecord(detached) &&
-            detached.status === "error" &&
-            hasExactOwnKeys(detached, ["status", "error"]) &&
-            isBoundedString(detached.error, 512)
-        ) {
-            return { status: "error", error: FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE };
-        }
-    } catch {
-        // Hostile reflection failures and malformed graphs share the same null boundary.
+    if (isNonErrorFirebaseSetupState(value)) return value;
+    if (
+        isRecord(value) &&
+        value.status === "error" &&
+        hasExactOwnKeys(value, ["status", "error"]) &&
+        isBoundedString(value.error, 512)
+    ) {
+        return { status: "error", error: FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE };
     }
     return null;
-}
-
-function checkedFirebaseSetupState(operation: string, value: unknown): FirebaseSetupState {
-    const parsed = parseFirebaseSetupState(value);
-    if (parsed !== null) return parsed;
-    throw new AdminContractViolationError(operation);
-}
-
-const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is PrivateApiStatus => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(
-            value,
-            [
-                "available",
-                "connected",
-                "enabled",
-                "unavailable_reason",
-                "ft_available",
-                "ft_connected",
-                "ft_enabled",
-                "ft_unavailable_reason"
-            ],
-            ["messages_helper"]
-        )
-    )
-        return false;
-    if (
-        !isBoolean(value.available) ||
-        !isBoolean(value.connected) ||
-        !isBoolean(value.enabled) ||
-        !isBoolean(value.ft_available) ||
-        !isBoolean(value.ft_connected) ||
-        !isBoolean(value.ft_enabled)
-    )
-        return false;
-    if (
-        value.messages_helper !== undefined &&
-        (!isRecord(value.messages_helper) ||
-            !hasExactOwnKeys(value.messages_helper, ["state"]) ||
-            !isString(value.messages_helper.state) ||
-            !["unavailable", "not_listening", "waiting_for_authentication", "authenticated"].includes(
-                value.messages_helper.state
-            ))
-    )
-        return false;
-    const messagesReasonValid = value.available
-        ? value.unavailable_reason === null
-        : value.unavailable_reason === "trusted_helper_unavailable";
-    const faceTimeReasonValid = value.ft_available
-        ? value.ft_unavailable_reason === null
-        : value.ft_unavailable_reason === "trusted_helper_unavailable";
-    return (
-        messagesReasonValid &&
-        faceTimeReasonValid &&
-        (!value.connected || value.available) &&
-        (!value.ft_connected || value.ft_available)
-    );
-};
-
-const TLS_CERTIFICATE_SOURCES = new Set(["self-signed", "letsencrypt", "custom"]);
-const isTlsCertificateSource = (value: unknown): value is TlsRuntimeStatus["configuredCertificateSource"] =>
-    isString(value) && TLS_CERTIFICATE_SOURCES.has(value);
-
-const isTlsPort = (value: unknown): value is number =>
-    isNumber(value) && Number.isInteger(value) && value >= 1 && value <= 65_535;
-
-const isNullableBoundedString = (value: unknown, maximum: number): value is string | null =>
-    value === null || (isString(value) && value.length <= maximum);
-
-const isCanonicalIsoDateTime = (value: unknown): value is string =>
-    isString(value) &&
-    value.length === 24 &&
-    Number.isFinite(Date.parse(value)) &&
-    new Date(value).toISOString() === value;
-
-const isTlsCertificateSummary = (value: unknown): value is NonNullable<TlsRuntimeStatus["certificate"]> =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["domain", "certExpiry", "issuer", "subjectAltName"]) &&
-    isNullableBoundedString(value.domain, 2_048) &&
-    (value.certExpiry === null || isCanonicalIsoDateTime(value.certExpiry)) &&
-    isNullableBoundedString(value.issuer, 8_192) &&
-    isNullableBoundedString(value.subjectAltName, 32_768);
-
-const isTlsRuntimeStatus: RuntimeGuard<TlsRuntimeStatus> = (value): value is TlsRuntimeStatus => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, [
-            "configuredEnabled",
-            "configuredPort",
-            "configuredMode",
-            "configuredCertificateSource",
-            "serving",
-            "boundPort",
-            "effectiveCertificateSource",
-            "certificate",
-            "fallback",
-            "degraded",
-            "restartRequired"
-        ])
-    )
-        return false;
-    if (
-        !isBoolean(value.configuredEnabled) ||
-        !isTlsPort(value.configuredPort) ||
-        !isTlsCertificateSource(value.configuredMode) ||
-        !isTlsCertificateSource(value.configuredCertificateSource) ||
-        !isBoolean(value.serving) ||
-        (value.boundPort !== null && !isTlsPort(value.boundPort)) ||
-        (value.effectiveCertificateSource !== null && !isTlsCertificateSource(value.effectiveCertificateSource)) ||
-        (value.certificate !== null && !isTlsCertificateSummary(value.certificate)) ||
-        !isBoolean(value.fallback) ||
-        !isBoolean(value.degraded) ||
-        !isBoolean(value.restartRequired)
-    )
-        return false;
-
-    const liveFields = [
-        value.boundPort !== null,
-        value.effectiveCertificateSource !== null,
-        value.certificate !== null
-    ];
-    if ((value.serving && !liveFields.every(Boolean)) || (!value.serving && liveFields.some(Boolean))) return false;
-    if (!value.serving && value.fallback) return false;
-    if (value.fallback && value.effectiveCertificateSource !== "self-signed") return false;
-    if (value.fallback && !value.degraded) return false;
-    if (value.configuredCertificateSource !== value.configuredMode && value.configuredCertificateSource !== "custom")
-        return false;
-    if (value.configuredEnabled !== value.serving && !value.restartRequired) return false;
-    if (value.serving && value.boundPort !== value.configuredPort && !value.restartRequired) return false;
-    return !(
-        value.serving &&
-        value.effectiveCertificateSource !== value.configuredCertificateSource &&
-        !value.restartRequired
-    );
-};
-
-const isRawIssueLetsEncryptInput: RuntimeGuard<IssueLetsEncryptInput> = (value): value is IssueLetsEncryptInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["email", "domain", "staging"]) &&
-    isString(value.email) &&
-    isString(value.domain) &&
-    isBoolean(value.staging);
-
-const isIssueLetsEncryptInput = (value: IssueLetsEncryptInput): boolean =>
-    value.email.length >= 1 &&
-    value.email.length <= 320 &&
-    value.email.trim() === value.email &&
-    value.domain.length >= 1 &&
-    value.domain.length <= 253 &&
-    value.domain.trim() === value.domain;
-
-const isIssueLetsEncryptResult: RuntimeGuard<IssueLetsEncryptResult> = (value): value is IssueLetsEncryptResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["success", "certExpiry", "status"]) &&
-    value.success === true &&
-    isCanonicalIsoDateTime(value.certExpiry) &&
-    isTlsRuntimeStatus(value.status);
-
-const NEW_LOG_MESSAGE_MAX_BYTES = 16 * 1024;
-const NEW_LOG_TYPE_PATTERN = /^[a-z]{1,16}$/u;
-
-export type NewLogEvent = RendererLogEntry;
-
-const isNewLogMessage = (value: unknown): value is string =>
-    isString(value) &&
-    value.length <= NEW_LOG_MESSAGE_MAX_BYTES &&
-    new TextEncoder().encode(value).byteLength <= NEW_LOG_MESSAGE_MAX_BYTES;
-
-const isNewLogType = (value: unknown): value is string => isString(value) && NEW_LOG_TYPE_PATTERN.test(value);
-
-const isNewLogEvent: RuntimeGuard<NewLogEvent> = (value): value is NewLogEvent =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["message", "type"]) &&
-    isNewLogMessage(value.message) &&
-    isNewLogType(value.type);
-
-/** Validate and detach one untrusted Electron log event before renderer state observes it. */
-export function parseNewLogEvent(value: unknown): NewLogEvent | null {
-    try {
-        if (!isRecord(value)) return null;
-        const keys = Reflect.ownKeys(value);
-        if (keys.length !== 2 || !keys.every(key => key === "message" || key === "type")) return null;
-        const prototype = Object.getPrototypeOf(value);
-        if (prototype !== Object.prototype && prototype !== null) return null;
-        const message = Object.getOwnPropertyDescriptor(value, "message");
-        const type = Object.getOwnPropertyDescriptor(value, "type");
-        if (
-            !message ||
-            !message.enumerable ||
-            !Object.hasOwn(message, "value") ||
-            !isNewLogMessage(message.value) ||
-            !type ||
-            !type.enumerable ||
-            !Object.hasOwn(type, "value") ||
-            !isNewLogType(type.value)
-        )
-            return null;
-        const detached: unknown = structuredClone(value);
-        return isNewLogEvent(detached) ? detached : null;
-    } catch {
-        // Accessors, proxies, reflection/clone failures, and hostile graphs fail closed.
-        return null;
-    }
 }
 
 function isScheduledMessagePathId(value: unknown): value is string {
@@ -482,65 +221,20 @@ function isScheduledMessagePathId(value: unknown): value is string {
     }
 }
 
-function checkedValue<T>(operation: string, guard: RuntimeGuard<T>, value: unknown): T {
-    try {
-        // Snapshot only captured own data descriptors. The source graph is never reread after a
-        // nested reflection trap, so it cannot swap a checked field for a getter before admission.
-        const detached = snapshotPlainDataGraph(value);
-        if (detached !== PLAIN_DATA_REJECTED && guard(detached)) return detached;
-    } catch {
-        // Hostile proxy/reflection failures return the same bounded error.
-    }
-    throw new AdminContractViolationError(operation);
-}
-
-function checkedPlainDataValue<T>(operation: string, guard: RuntimeGuard<T>, value: unknown): T {
-    return checkedValue(operation, guard, value);
-}
-
-/** Validate and detach one config snapshot from HTTP or the authenticated dashboard event. */
-export function parseConfigSnapshot(value: unknown): ConfigSnapshotResult | null {
-    try {
-        const detached = snapshotPlainDataGraph(value);
-        if (detached === PLAIN_DATA_REJECTED) return null;
-        return isConfigSnapshotResult(detached) ? detached : null;
-    } catch {
-        // Hostile reflection failures and malformed/cyclic graphs fail closed.
-        return null;
-    }
-}
-
-function checkedConfigSnapshotResult(operation: string, value: unknown): ConfigSnapshotResult {
-    const parsed = parseConfigSnapshot(value);
-    if (parsed === null) throw new AdminContractViolationError(operation);
-    return parsed;
-}
-
-function checkedWebPushSubject(operation: string, value: unknown): string {
-    try {
-        const detached = structuredClone(value);
-        return normalizeWebPushSubject(detached) as string;
-    } catch {
-        throw new AdminContractViolationError(`${operation} input`);
-    }
-}
-
 /**
- * The daemon's Zod schemas remain authoritative for request handling and OpenAPI. The daemon also
- * checks every successful answer against its route's own output schema before sending it, which
- * packages/bbd/test/adminDashboardSchemas.test.ts proves for every dashboard route. So most methods
- * only shape their requests and return the daemon's answer. Eight still check their answers with the
- * small guards above:
- * - getConfig, getConfigSnapshot and updateConfig share their checks with parseConfigSnapshot, which
- *   also reads the config-snapshot socket event (socket events never pass the daemon's output check);
- * - getFirebaseSetupStatus uses parseFirebaseSetupState, which also reads the firebase-setup-status
- *   socket event and replaces provider error text with one fixed message;
- * - getPrivateApiStatus (its answer carries the FaceTime helper fields) and
- *   getTlsStatus and issueLetsEncrypt (built-in HTTPS) keep their guards until those features are
- *   reviewed on their own.
+ * The daemon's Zod schemas check every request, and before it sends a successful answer it checks
+ * that too against the route's own output schema (packages/bbd/test/adminDashboardSchemas.test.ts
+ * proves this for every dashboard route). So the methods below only shape their requests and return
+ * the daemon's answer. Two still check what they get back, because the parser they use also reads a
+ * socket event:
+ * - getConfigSnapshot uses parseConfigSnapshot, which also reads the config-snapshot event;
+ * - getFirebaseSetupStatus uses parseFirebaseSetupState, which also reads the
+ *   firebase-setup-status event (the one event the daemon does not check before sending) and
+ *   replaces provider error text with one fixed message.
+ * The client refuses only what the daemon cannot see: an item ID that cannot name a URL path, and an
+ * RCS cookie paste over the daemon's limit (so the RCS page can show its own message).
  */
 type DashboardRoute = (typeof AdminDashboardRoutes)[keyof typeof AdminDashboardRoutes];
-type ValueChecker = <T>(operation: string, guard: RuntimeGuard<T>, value: unknown) => T;
 
 export function createAdminContractClient(transport: AdminContractTransport) {
     // The transport has already turned an error envelope into a rejection, so these calls only send
@@ -565,44 +259,16 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         }
         return callWithBody<T>(operation, input);
     };
-    const checkedRequest = async <T>(
-        operation: DashboardRoute,
-        guard: RuntimeGuard<T>,
-        checker: ValueChecker,
-        ...body: [] | [unknown]
-    ): Promise<T> => checker(operation.name, guard, await transport(operation.method, operation.path, ...body));
-    const noBody =
-        <T>(
-            operation: DashboardRoute,
-            guard: RuntimeGuard<T>,
-            checker: ValueChecker = checkedValue
-        ): (() => Promise<T>) =>
-        () =>
-            checkedRequest(operation, guard, checker);
-    const strictInput =
-        <I, O>(
-            operation: DashboardRoute,
-            inputGuard: RuntimeGuard<I>,
-            outputGuard: RuntimeGuard<O>,
-            checker: ValueChecker = checkedValue
-        ): ((input: I) => Promise<O>) =>
-        async input => {
-            const detached = checker(`${operation.name} input`, inputGuard, input);
-            return checkedRequest(operation, outputGuard, checker, detached);
-        };
 
     return {
-        getConfig: noBody(AdminDashboardRoutes.getConfig, isSanitizedConfigResult, checkedPlainDataValue),
         async getConfigSnapshot(): Promise<ConfigSnapshotResult> {
             const operation = AdminDashboardRoutes.getConfigSnapshot;
-            return checkedConfigSnapshotResult(operation.name, await transport(operation.method, operation.path));
+            const snapshot = parseConfigSnapshot(await transport(operation.method, operation.path));
+            if (snapshot === null) throw new AdminContractViolationError(operation.name);
+            return snapshot;
         },
-        updateConfig: strictInput(
-            AdminDashboardRoutes.updateConfig,
-            isConfigPatch,
-            isSanitizedConfigResult,
-            checkedPlainDataValue
-        ),
+        updateConfig: (patch: ConfigPatch) =>
+            callWithBody<SanitizedConfigResult>(AdminDashboardRoutes.updateConfig, patch),
         getAdminHealth: () => callWithoutBody<AdminHealthResult>(AdminDashboardRoutes.getAdminHealth),
         getEnvironment: () => callWithoutBody<EnvironmentInfo>(AdminDashboardRoutes.getEnvironment),
         getCapabilityMatrix: () =>
@@ -622,15 +288,8 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         listDevices: () => callWithoutBody<ListDevicesResult>(AdminDashboardRoutes.listDevices),
         sendTestNotification: () =>
             callWithoutBody<SendTestNotificationResult>(AdminDashboardRoutes.sendTestNotification),
-        async removeDevice(input: AdminRemoveDeviceInput): Promise<AdminRemoveDeviceResult> {
-            const operation = AdminDashboardRoutes.removeDevice;
-            // The id is copied before the call and sent in a fresh body, so the answer is checked
-            // against the id that was sent.
-            const id = input.id;
-            const result = await callWithBody<AdminRemoveDeviceResult>(operation, { id });
-            if (result.removed !== id) throw new AdminContractViolationError(operation.name);
-            return result;
-        },
+        removeDevice: (input: AdminRemoveDeviceInput) =>
+            callWithBody<AdminRemoveDeviceResult>(AdminDashboardRoutes.removeDevice, { id: input.id }),
         purgeDevices: () => callWithoutBody<PurgeDevicesResult>(AdminDashboardRoutes.purgeDevices),
         listDeviceCredentials: () =>
             callWithoutBody<ListDeviceCredentialsResult>(AdminDashboardRoutes.listDeviceCredentials),
@@ -643,40 +302,32 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         },
         revokeDeviceCredential: (input: RevokeDeviceCredentialInput) =>
             callWithBody<RevokeDeviceCredentialResult>(AdminDashboardRoutes.revokeDeviceCredential, input),
-        async generateVapidKeys(subject?: string): Promise<GenerateVapidKeysResult> {
-            const operation = AdminDashboardRoutes.generateVapidKeys;
-            const input: GenerateVapidKeysInput =
-                subject === undefined ? {} : { subject: checkedWebPushSubject(operation.name, subject) };
-            return callWithBody<GenerateVapidKeysResult>(operation, input);
+        generateVapidKeys: (subject?: string) => {
+            const input: GenerateVapidKeysInput = subject === undefined ? {} : { subject };
+            return callWithBody<GenerateVapidKeysResult>(AdminDashboardRoutes.generateVapidKeys, input);
         },
-        async setWebPushSubject(subject: string): Promise<WebPushMutationResult> {
-            const operation = AdminDashboardRoutes.setWebPushSubject;
-            const input: SetWebPushSubjectInput = {
-                subject: checkedWebPushSubject(operation.name, subject)
-            };
-            return callWithBody<WebPushMutationResult>(operation, input);
+        setWebPushSubject: (subject: string) => {
+            const input: SetWebPushSubjectInput = { subject };
+            return callWithBody<WebPushMutationResult>(AdminDashboardRoutes.setWebPushSubject, input);
         },
         disableWebPush: () => callWithoutBody<WebPushMutationResult>(AdminDashboardRoutes.disableWebPush),
         setFcmServiceAccount: (input: SetFcmServiceAccountInput) =>
             callWithBody<SetFcmServiceAccountResult>(AdminDashboardRoutes.setFcmServiceAccount, input),
         clearFcmServiceAccount: () => callWithoutBody<FcmMutationResult>(AdminDashboardRoutes.clearFcmServiceAccount),
-        async setFcmOAuthClient(input: SetFcmOAuthClientInput): Promise<SetFcmOAuthClientResult> {
-            const operation = AdminDashboardRoutes.setFcmOAuthClient;
-            const detached = checkedFcmOAuthClientInput(operation.name, input);
-            return callWithBody<SetFcmOAuthClientResult>(operation, detached);
-        },
+        setFcmOAuthClient: (input: SetFcmOAuthClientInput) =>
+            callWithBody<SetFcmOAuthClientResult>(AdminDashboardRoutes.setFcmOAuthClient, input),
         startFirebaseSetup: () => callWithBody<StartFirebaseSetupResult>(AdminDashboardRoutes.startFirebaseSetup, {}),
         async getFirebaseSetupStatus(): Promise<FirebaseSetupState> {
             const operation = AdminDashboardRoutes.getFirebaseSetupStatus;
-            return checkedFirebaseSetupState(operation.name, await transport(operation.method, operation.path));
+            const state = parseFirebaseSetupState(await transport(operation.method, operation.path));
+            if (state === null) throw new AdminContractViolationError(operation.name);
+            return state;
         },
         getPublicIp: () => callWithoutBody<PublicIpResult>(AdminDashboardRoutes.getPublicIp),
         syncCloudflareDdns: () => callWithBody<CloudflareDdnsSyncResult>(AdminDashboardRoutes.syncCloudflareDdns, {}),
         activateLan: () => callWithBody<ActivateLanResult>(AdminDashboardRoutes.activateLan, {}),
         startZrok: () => callWithBody<ZrokStartResult>(AdminDashboardRoutes.startZrok, {}),
         listContacts: () => callWithoutBody<ContactsResult>(AdminDashboardRoutes.listContacts),
-        queryContacts: (input: QueryContactsInput) =>
-            callWithBody<ContactsResult>(AdminDashboardRoutes.queryContacts, input),
         contactPermissionStatus: () =>
             callWithoutBody<ContactPermissionResult>(AdminDashboardRoutes.contactPermissionStatus),
         requestContactPermission: () =>
@@ -684,21 +335,10 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         getPermissions: () => callWithoutBody<PermissionsResult>(AdminDashboardRoutes.getPermissions),
         getPrivateApiRequirements: () =>
             callWithoutBody<PrivateApiRequirementsResult>(AdminDashboardRoutes.getPrivateApiRequirements),
-        getPrivateApiStatus: noBody(AdminDashboardRoutes.getPrivateApiStatus, isPrivateApiStatus),
-        getTlsStatus: noBody(AdminDashboardRoutes.getTlsStatus, isTlsRuntimeStatus, checkedPlainDataValue),
-        async issueLetsEncrypt(input: IssueLetsEncryptInput): Promise<IssueLetsEncryptResult> {
-            const operation = AdminDashboardRoutes.issueLetsEncrypt;
-            const detached = checkedPlainDataValue(`${operation.name} input`, isRawIssueLetsEncryptInput, input);
-            const canonical: IssueLetsEncryptInput = {
-                email: detached.email.trim(),
-                domain: detached.domain.trim(),
-                staging: detached.staging
-            };
-            if (!isIssueLetsEncryptInput(canonical)) {
-                throw new AdminContractViolationError(`${operation.name} input`);
-            }
-            return checkedRequest(operation, isIssueLetsEncryptResult, checkedPlainDataValue, canonical);
-        },
+        getPrivateApiStatus: () => callWithoutBody<PrivateApiStatus>(AdminDashboardRoutes.getPrivateApiStatus),
+        getTlsStatus: () => callWithoutBody<TlsRuntimeStatus>(AdminDashboardRoutes.getTlsStatus),
+        issueLetsEncrypt: (input: IssueLetsEncryptInput) =>
+            callWithBody<IssueLetsEncryptResult>(AdminDashboardRoutes.issueLetsEncrypt, input),
         getFindMyKeyStatus: () => callWithoutBody<FindMyKeysStatus>(AdminDashboardRoutes.getFindMyKeyStatus),
         importFindMyKeys: (input: ImportFindMyKeysInput) =>
             callWithBody<ImportFindMyKeysResult>(AdminDashboardRoutes.importFindMyKeys, input),
@@ -721,26 +361,21 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             callWithBody<ScheduledMessageResult>(AdminDashboardRoutes.createScheduledMessage, input),
         async updateScheduledMessage(input: UpdateScheduledMessageInput): Promise<ScheduledMessageResult> {
             const operation = AdminDashboardRoutes.updateScheduledMessage;
-            // The id is copied before the call; the body keeps the caller's key order.
+            // The id goes in the path; the body keeps the caller's key order.
             const { id, ...body } = input;
             const path = itemPath(operation, id, isScheduledMessagePathId);
-            const result = await callWithBody<ScheduledMessageResult>(operation, body, path);
-            if (result.id !== id) throw new AdminContractViolationError(operation.name);
-            return result;
+            return callWithBody<ScheduledMessageResult>(operation, body, path);
         },
         createWebhook: (input: CreateWebhookInput) =>
             callWithBody<WebhookResult>(AdminDashboardRoutes.createWebhook, input),
         async updateWebhook(input: UpdateWebhookInput): Promise<WebhookResult> {
             const operation = AdminDashboardRoutes.updateWebhook;
-            const id = input.id;
-            const path = itemPath(operation, id, isWebhookDeletionId);
+            const path = itemPath(operation, input.id, isWebhookDeletionId);
             const body: Omit<UpdateWebhookInput, "id"> = {};
             if (input.url !== undefined) body.url = input.url;
             if (input.events !== undefined) body.events = input.events;
             if (input.secret !== undefined) body.secret = input.secret;
-            const result = await callWithBody<WebhookResult>(operation, body, path);
-            if (result.id !== id) throw new AdminContractViolationError(operation.name);
-            return result;
+            return callWithBody<WebhookResult>(operation, body, path);
         },
         async deleteWebhook(input: DeleteWebhookInput): Promise<DeleteWebhookResult> {
             const operation = AdminDashboardRoutes.deleteWebhook;
@@ -756,15 +391,8 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             callWithoutBody<DeleteAllScheduledMessagesResult>(AdminDashboardRoutes.deleteAllScheduledMessages),
         reauthRcsCookies: (input: RcsReauthCookiesInput) =>
             callWithCookies<RcsReauthCookiesResult>(AdminDashboardRoutes.reauthRcsCookies, input),
-        async getStatisticsSnapshot(range: StatisticsSnapshotInput["range"]): Promise<StatisticsSnapshotResult> {
-            const operation = AdminDashboardRoutes.getStatisticsSnapshot;
-            if (!isStatisticsRange(range)) {
-                throw new AdminContractViolationError(`${operation.name} input`);
-            }
-            const result = await callWithBody<StatisticsSnapshotResult>(operation, { range });
-            if (result.range !== range) throw new AdminContractViolationError(operation.name);
-            return result;
-        },
+        getStatisticsSnapshot: (range: StatisticsSnapshotInput["range"]) =>
+            callWithBody<StatisticsSnapshotResult>(AdminDashboardRoutes.getStatisticsSnapshot, { range }),
         listAlerts: () => callWithoutBody<ListAlertsResult>(AdminDashboardRoutes.listAlerts),
         clearAlerts: () => callWithoutBody<ClearAlertsResult>(AdminDashboardRoutes.clearAlerts),
         markAlertsAsRead: (input: MarkAlertsReadInput) =>

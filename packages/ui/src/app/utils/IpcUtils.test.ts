@@ -230,10 +230,9 @@ describe.each([
         name: "Private API status",
         path: "/api/v1/private-api/status",
         read: Ipc.getPrivateApiStatus,
-        valid: PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
-        malformed: { ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE, helperPath: "PRIVATE_HELPER_PATH_CANARY" }
+        valid: PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE
     }
-])("$name shared-contract operation", ({ path, read, valid, malformed }) => {
+])("$name shared-contract operation", ({ path, read, valid }) => {
     it("uses the first-class GET route and returns the daemon's answer", async () => {
         requestMock.mockResolvedValue(valid);
 
@@ -242,18 +241,6 @@ describe.each([
         expect(requestMock).toHaveBeenCalledExactlyOnceWith("GET", path);
         expect(invokeMock).not.toHaveBeenCalled();
     });
-
-    if (malformed !== undefined) {
-        it("rejects malformed private fields with a fixed shared-contract error", async () => {
-            requestMock.mockResolvedValue(malformed);
-
-            const rejection = (await read().catch(reason => reason)) as Error;
-
-            expect(rejection.message).toMatch(/The server returned an invalid response for admin-get-/);
-            expect(String(rejection)).not.toMatch(/PRIVATE_HELPER_PATH_CANARY/);
-            expect(invokeMock).not.toHaveBeenCalled();
-        });
-    }
 
     it("preserves the exact route rejection", async () => {
         const rejection = new Error("ROUTE_REJECTION_PRIVATE_CANARY");
@@ -402,7 +389,7 @@ describe("updateConfig", () => {
         });
 
         await expect(Ipc.updateConfig({ autoCaffeinate: true })).rejects.toThrow(
-            "The server returned an invalid response for admin-update-config"
+            "The server returned unsupported configuration fields"
         );
 
         expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ autoCaffeinate: true });
@@ -431,7 +418,7 @@ describe("updateConfig", () => {
         });
 
         await expect(Ipc.updateConfig({ setupState: "complete" })).rejects.toThrow(
-            "The server returned an invalid response for admin-update-config"
+            "The server returned unsupported configuration fields"
         );
 
         expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setupState: "complete" });
@@ -440,7 +427,7 @@ describe("updateConfig", () => {
 });
 
 describe("generateVapidKeys", () => {
-    it("uses the strict first-class route and normalizes a provided subject", async () => {
+    it("uses the strict first-class route and leaves the subject's spaces to the daemon", async () => {
         requestMock.mockResolvedValue(GENERATE_VAPID_KEYS_SUCCESS_FIXTURE);
 
         await expect(Ipc.generateVapidKeys("  mailto:a@b.test  ")).resolves.toEqual(
@@ -450,7 +437,7 @@ describe("generateVapidKeys", () => {
         expect(requestMock).toHaveBeenCalledExactlyOnceWith(
             "POST",
             "/api/v1/admin/notifications/webpush/keys",
-            { subject: "mailto:a@b.test" }
+            { subject: "  mailto:a@b.test  " }
         );
         expect(invokeMock).not.toHaveBeenCalled();
     });
@@ -480,7 +467,7 @@ describe("Web Push subject and disable mutations", () => {
         expect(requestMock).toHaveBeenCalledExactlyOnceWith(
             "PUT",
             "/api/v1/admin/notifications/webpush/subject",
-            { subject: "https://example.test/contact" }
+            { subject: "  https://example.test/contact  " }
         );
         expect(invokeMock).not.toHaveBeenCalled();
     });

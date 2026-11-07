@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import type { StatsRangeV1, StatsSnapshotV1 } from '@bluebubbles/protocol';
-import { AdminContractViolationError } from '@bluebubbles/admin-contract';
 import { Badge, Box, Skeleton, Text } from '@mantine/core';
 import { ApiError } from 'lib/apiClient';
 import { adminContractClient } from 'lib/adminContractClient';
@@ -20,7 +19,6 @@ import { TotalVideosStatBox } from './TotalVideosStatBox';
 
 const STATS_REFRESH_INTERVAL_MS = 60_000;
 const STATS_FALLBACK_ERROR = 'Check Full Disk Access, then try again.';
-const STATS_CONTRACT_ERROR = 'The server returned statistics that could not be verified. Try again.';
 const pendingSnapshotRequests = new Map<StatsRangeV1, Promise<StatsSnapshotV1>>();
 
 /** Share an in-flight range request so React's development StrictMode cannot double-fetch it. */
@@ -65,11 +63,7 @@ export const StatsSnapshotCards = ({ range }: { range: StatsRangeV1 }): React.JS
                 dispatch(
                     failStatsRequest({
                         range,
-                        message: error instanceof ApiError
-                            ? error.message
-                            : error instanceof AdminContractViolationError
-                                ? STATS_CONTRACT_ERROR
-                                : STATS_FALLBACK_ERROR
+                        message: error instanceof ApiError ? error.message : STATS_FALLBACK_ERROR
                     })
                 );
             })
