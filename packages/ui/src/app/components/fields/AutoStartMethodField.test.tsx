@@ -1,7 +1,7 @@
 import { SANITIZED_CONFIG_FIXTURE, type AutoStartRuntimeStatus } from "@bluebubbles/admin-contract";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { act, cleanup, renderWithProviders, screen, userEvent, waitFor, within } from "../../../test/testUtils";
+import { act, cleanup, fireEvent, renderWithProviders, screen, userEvent, waitFor, within } from "../../../test/testUtils";
 
 const { apiRequest, bridgeAvailable } = vi.hoisted(() => ({
     apiRequest: vi.fn(),
@@ -23,6 +23,7 @@ vi.mock("../../capabilities", () => ({
     }))
 }));
 
+import { setConfig } from "../../slices/ConfigSlice";
 import { AutoStartMethodField } from "./AutoStartMethodField";
 
 function deferred<T>() {
@@ -51,6 +52,7 @@ const confirmedConfig = (method: "unset" | "login-item") => ({
 const STATUS_PATH = "/api/v1/system/auto-start/status";
 const RECONCILE_PATH = "/api/v1/admin/system/auto-start/reconcile";
 const CONFIG_PATH = "/api/v1/admin/config";
+const countCalls = (path: string) => apiRequest.mock.calls.filter(([, calledPath]) => calledPath === path).length;
 
 afterEach(() => {
     cleanup();
@@ -337,5 +339,128 @@ describe("AutoStartMethodField", () => {
         await Promise.resolve();
         expect(screen.getByText("Latest attempt: Startup file created for the next login")).toBeInTheDocument();
         expect(screen.queryByText("Latest attempt: Startup file absent for the next login")).not.toBeInTheDocument();
+    });
+
+    test("keeps a running apply busy after leaving the page and coming back", async () => {
+        const action = deferred<AutoStartRuntimeStatus>();
+        apiRequest.mockImplementation((method: string, path: string) => {
+            if (method === "GET" && path === STATUS_PATH) return Promise.resolve(autoStartStatus());
+            if (method === "POST" && path === RECONCILE_PATH) return action.promise;
+            return Promise.reject(new Error("unexpected request"));
+        });
+        const first = renderWithProviders(<AutoStartMethodField />, {
+            preloadedState: { config: { autoStartMethod: "unset" } }
+        });
+        await screen.findByText("Latest attempt: Startup file absent for the next login");
+        await userEvent.click(screen.getByRole("button", { name: "Apply saved preference" }));
+        expect(countCalls(RECONCILE_PATH)).toBe(1);
+        first.unmount();
+
+        renderWithProviders(
+            <StrictMode>
+                <AutoStartMethodField />
+            </StrictMode>,
+            { store: first.store }
+        );
+        const apply = screen.getByRole("button", { name: "Apply saved preference" });
+        expect(apply).toBeDisabled();
+        expect(screen.getByRole("combobox", { name: "Auto Start Method" })).toBeDisabled();
+        expect(screen.getByText("Applying the saved Auto Start preference…")).toBeInTheDocument();
+        expect(screen.getByText("Waiting for the Auto Start action to finish…")).toBeInTheDocument();
+        fireEvent.click(apply);
+        expect(countCalls(RECONCILE_PATH)).toBe(1);
+
+        action.resolve(autoStartStatus("disabled_next_login", "unset"));
+        expect(
+            await screen.findByText("Apply request completed. Review the latest attempt above.")
+        ).toBeInTheDocument();
+        expect(screen.getByText("Latest attempt: Startup file absent for the next login")).toBeInTheDocument();
+        expect(apply).toBeEnabled();
+        expect(countCalls(RECONCILE_PATH)).toBe(1);
+        expect(countCalls(STATUS_PATH)).toBe(1);
+    });
+
+    test("shows the result of an apply that ended while the page was away, without reading again", async () => {
+        const action = deferred<AutoStartRuntimeStatus>();
+        apiRequest.mockImplementation((method: string, path: string) => {
+            if (method === "GET" && path === STATUS_PATH) return Promise.resolve(autoStartStatus("failed", "unset"));
+            if (method === "POST" && path === RECONCILE_PATH) return action.promise;
+            return Promise.reject(new Error("unexpected request"));
+        });
+        const first = renderWithProviders(<AutoStartMethodField />, {
+            preloadedState: { config: { autoStartMethod: "unset" } }
+        });
+        await screen.findByText("Latest attempt: Latest startup-file update failed");
+        await userEvent.click(screen.getByRole("button", { name: "Apply saved preference" }));
+        first.unmount();
+        await act(async () => {
+            action.resolve(autoStartStatus("disabled_next_login", "unset"));
+        });
+
+        renderWithProviders(<AutoStartMethodField />, { store: first.store });
+        expect(
+            await screen.findByText("Apply request completed. Review the latest attempt above.")
+        ).toBeInTheDocument();
+        expect(screen.getByText("Latest attempt: Startup file absent for the next login")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Apply saved preference" })).toBeEnabled();
+        expect(countCalls(RECONCILE_PATH)).toBe(1);
+        expect(countCalls(STATUS_PATH)).toBe(1);
+    });
+
+    test("a method choice in the same event as an apply sends no save", async () => {
+        const action = deferred<AutoStartRuntimeStatus>();
+        apiRequest.mockImplementation((method: string, path: string) => {
+            if (method === "GET" && path === STATUS_PATH) return Promise.resolve(autoStartStatus());
+            if (method === "POST" && path === RECONCILE_PATH) return action.promise;
+            if (method === "POST" && path === CONFIG_PATH) return Promise.resolve(confirmedConfig("login-item"));
+            return Promise.reject(new Error("unexpected request"));
+        });
+        renderWithProviders(<AutoStartMethodField />, {
+            preloadedState: { config: { autoStartMethod: "unset" } }
+        });
+        await screen.findByText("Latest attempt: Startup file absent for the next login");
+        const select = screen.getByRole("combobox", { name: "Auto Start Method" });
+
+        // The change comes before React renders the apply as busy, so the select is still enabled.
+        act(() => {
+            fireEvent.click(screen.getByRole("button", { name: "Apply saved preference" }));
+            fireEvent.change(select, { target: { value: "login-item" } });
+        });
+        expect(countCalls(RECONCILE_PATH)).toBe(1);
+        expect(countCalls(CONFIG_PATH)).toBe(0);
+
+        action.resolve(autoStartStatus());
+        expect(
+            await screen.findByText("Apply request completed. Review the latest attempt above.")
+        ).toBeInTheDocument();
+        expect(select).toHaveValue("unset");
+        expect(countCalls(CONFIG_PATH)).toBe(0);
+    });
+
+    test("an apply in the same event as a save of the method sends no apply", async () => {
+        const write = deferred<Record<string, unknown>>();
+        apiRequest.mockImplementation((method: string, path: string) => {
+            if (method === "GET" && path === STATUS_PATH) return Promise.resolve(autoStartStatus());
+            if (method === "POST" && path === CONFIG_PATH) return write.promise;
+            if (method === "POST" && path === RECONCILE_PATH) return Promise.resolve(autoStartStatus());
+            return Promise.reject(new Error("unexpected request"));
+        });
+        const { store } = renderWithProviders(<AutoStartMethodField />, {
+            preloadedState: { config: { autoStartMethod: "unset" } }
+        });
+        await screen.findByText("Latest attempt: Startup file absent for the next login");
+        const apply = screen.getByRole("button", { name: "Apply saved preference" });
+
+        // One event, no render in between: the click handler still sees the field as before the save.
+        act(() => {
+            store.dispatch(setConfig({ name: "autoStartMethod", value: "login-item" }));
+            apply.click();
+        });
+        expect(countCalls(CONFIG_PATH)).toBe(1);
+        expect(countCalls(RECONCILE_PATH)).toBe(0);
+
+        write.resolve(confirmedConfig("login-item"));
+        await waitFor(() => expect(screen.getByRole("combobox", { name: "Auto Start Method" })).toBeEnabled());
+        expect(countCalls(RECONCILE_PATH)).toBe(0);
     });
 });

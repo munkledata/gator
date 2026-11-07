@@ -3,16 +3,16 @@ import { Box, Button, NativeSelect, Text } from '@mantine/core';
 import type { AutoStartRuntimeState, AutoStartRuntimeStatus } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
-import type { AutoStartMethod } from '../../configContract';
+import type { AutoStartMethod, ConfigKey } from '../../configContract';
 import { useCapability } from '../../capabilities';
 import { useAppDispatch, useAppSelector } from '../../hooks';
+import { useAdminAction } from '../../hooks/UseAdminAction';
+import { useConfigSaveState } from '../../hooks/UseConfigSaveState';
+import { useStatusRead } from '../../hooks/UseStatusRead';
 import { setConfig } from '../../slices/ConfigSlice';
-import { withTimeout } from '../../utils/TimeoutUtils';
 
-const AUTO_START_STATUS_REQUEST_TIMEOUT_MS = 4000;
 const AUTO_START_RECONCILE_POLL_INTERVAL_MS = 500;
 const AUTO_START_RECONCILE_MAX_POLLS = 8;
-const AUTO_START_STATUS_TIMEOUT = Symbol('auto-start-status-timeout');
 const AUTO_START_STATUS_ERROR = 'Auto Start status is unavailable. Try again.';
 const AUTO_START_RECONCILE_UNCONFIRMED =
     'The Auto Start action was not confirmed. Refresh the latest status before trying again.';
@@ -27,9 +27,12 @@ const AUTO_START_STATE_LABELS: Record<AutoStartRuntimeState, string> = {
     outcome_unconfirmed: 'Latest startup-file update outcome unconfirmed'
 };
 
+const AUTO_START_KEYS = ['autoStartMethod'] as const satisfies readonly ConfigKey[];
+// The native confirmation can outlive Settings or the walkthrough, so applying is one action for the
+// whole page (see UseAdminAction.ts): coming back cannot open a second prompt or lose the result.
+const AUTO_START_RECONCILE = 'auto-start-reconcile';
+
 type AutoStartStatusFreshness = 'checking' | 'current' | 'stale' | 'unavailable';
-type AutoStartStatusRefreshReason = 'initial' | 'manual' | 'save-settlement' | 'reconcile-recovery' | 'reconcile-poll';
-type AutoStartReconcileFeedback = 'pending' | 'completed' | 'unconfirmed';
 
 const autoStartMethodLabel = (method: AutoStartMethod | null): string => {
     if (method === 'login-item') return 'Start on Login';
@@ -37,8 +40,8 @@ const autoStartMethodLabel = (method: AutoStartMethod | null): string => {
     return 'Not reconciled yet';
 };
 
-const withAutoStartStatusDeadline = (request: Promise<AutoStartRuntimeStatus>): Promise<AutoStartRuntimeStatus> =>
-    withTimeout(request, AUTO_START_STATUS_REQUEST_TIMEOUT_MS, AUTO_START_STATUS_TIMEOUT);
+const readAutoStartStatus = (): Promise<AutoStartRuntimeStatus> => adminContractClient.getAutoStartStatus();
+const reconcileAutoStart = (): Promise<AutoStartRuntimeStatus> => adminContractClient.reconcileAutoStart();
 
 export interface AutoStartMethodFieldProps {
     helpText?: string;
@@ -55,130 +58,58 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
     const autoStartConfigured = useAppSelector(state =>
         Object.prototype.hasOwnProperty.call(state.config, 'autoStartMethod')
     );
-    const mutationStatus = useAppSelector(state => state.configMutations.autoStartMethod?.status);
+    const save = useConfigSaveState(AUTO_START_KEYS);
     const adminRouteBridgeAvailable = isAdminRouteBridgeAvailable();
     const canEnableAutoStart = autoStartCapabilityAvailable && adminRouteBridgeAvailable;
     const canReconcileSavedPreference =
         adminRouteBridgeAvailable && (autoStartMethod === 'unset' || autoStartCapabilityAvailable);
-    const [selectionPending, setSelectionPending] = React.useState(false);
-    const [runtimeStatus, setRuntimeStatus] = React.useState<AutoStartRuntimeStatus | null>(null);
-    const [statusFreshness, setStatusFreshness] = React.useState<AutoStartStatusFreshness>('checking');
-    const [statusPending, setStatusPending] = React.useState(true);
-    const [announceStatusFailure, setAnnounceStatusFailure] = React.useState(false);
-    const [reconcilePending, setReconcilePending] = React.useState(false);
-    const [reconcileFeedback, setReconcileFeedback] = React.useState<AutoStartReconcileFeedback | null>(null);
-    const mountedRef = React.useRef(false);
-    const runtimeStatusRef = React.useRef<AutoStartRuntimeStatus | null>(null);
-    const statusRequestRef = React.useRef<Promise<AutoStartRuntimeStatus> | null>(null);
-    const statusGenerationRef = React.useRef(0);
-    const observedSavePendingRef = React.useRef(false);
-    const selectionAdmissionRef = React.useRef(false);
-    const reconcileAdmissionRef = React.useRef(false);
+    const [reconcileResult, setReconcileResult] = React.useState<'completed' | 'unconfirmed' | null>(null);
+    const refreshAfterSaveRef = React.useRef(false);
     const reconcilePollAttemptsRef = React.useRef(0);
     const autoStartStatusRegionRef = React.useRef<HTMLDivElement | null>(null);
     const autoStartMethodSelectRef = React.useRef<HTMLSelectElement | null>(null);
     const restoreSelectionFocusRef = React.useRef(false);
 
-    const acceptRuntimeStatus = React.useCallback((nextStatus: AutoStartRuntimeStatus): void => {
-        runtimeStatusRef.current = nextStatus;
-        setRuntimeStatus(nextStatus);
-        setStatusFreshness('current');
-        setAnnounceStatusFailure(false);
-    }, []);
-
-    const getRuntimeStatusRequest = React.useCallback((): Promise<AutoStartRuntimeStatus> => {
-        const existing = statusRequestRef.current;
-        if (existing) return existing;
-
-        const request = withAutoStartStatusDeadline(
-            Promise.resolve().then(() => adminContractClient.getAutoStartStatus())
-        );
-        statusRequestRef.current = request;
-        const clearRequest = (): void => {
-            if (statusRequestRef.current === request) statusRequestRef.current = null;
-        };
-        void request.then(clearRequest, clearRequest);
-        return request;
-    }, []);
-
-    const invalidateRuntimeStatusRead = React.useCallback((): void => {
-        statusGenerationRef.current += 1;
-        statusRequestRef.current = null;
-        reconcilePollAttemptsRef.current = 0;
-        setStatusPending(false);
-        setAnnounceStatusFailure(false);
-        if (runtimeStatusRef.current !== null) setStatusFreshness('stale');
-    }, []);
-
-    const refreshRuntimeStatus = React.useCallback(
-        (reason: AutoStartStatusRefreshReason): void => {
-            if (!mountedRef.current) return;
-            if (
-                reason === 'manual' &&
-                (statusRequestRef.current || selectionAdmissionRef.current || reconcileAdmissionRef.current)
-            )
+    const reconcile = useAdminAction(AUTO_START_RECONCILE, reconcileAutoStart, {
+        // Runs after the field has rendered, so `status` below is set by then.
+        onSettled: outcome => {
+            if (outcome.ok) {
+                status.accept(outcome.result);
+                setReconcileResult('completed');
                 return;
-            const request = getRuntimeStatusRequest();
-            if (reason === 'manual') {
-                autoStartStatusRegionRef.current?.focus({ preventScroll: true });
             }
-            if (reason !== 'reconcile-poll') reconcilePollAttemptsRef.current = 0;
-            const generation = ++statusGenerationRef.current;
-            setStatusPending(true);
-            if (runtimeStatusRef.current === null) setStatusFreshness('checking');
-            if (reason === 'initial' || reason === 'manual') setAnnounceStatusFailure(false);
-
-            void request
-                .then(nextStatus => {
-                    if (!mountedRef.current || generation !== statusGenerationRef.current) return;
-                    acceptRuntimeStatus(nextStatus);
-                })
-                .catch(() => {
-                    if (!mountedRef.current || generation !== statusGenerationRef.current) return;
-                    setStatusFreshness(runtimeStatusRef.current === null ? 'unavailable' : 'stale');
-                    setAnnounceStatusFailure(true);
-                })
-                .finally(() => {
-                    if (mountedRef.current && generation === statusGenerationRef.current) {
-                        setStatusPending(false);
-                    }
-                });
-        },
-        [acceptRuntimeStatus, getRuntimeStatusRequest]
-    );
+            setReconcileResult('unconfirmed');
+            reconcilePollAttemptsRef.current = 0;
+            status.refresh();
+        }
+    });
+    // No reads while the preference saves or an apply runs; their settlement reads (or brings) the status.
+    const status = useStatusRead(readAutoStartStatus, { paused: save.pending || reconcile.busy });
+    const { refresh: refreshStatus, invalidate: invalidateStatus } = status;
+    const runtimeStatus = status.value;
+    const statusFreshness: AutoStartStatusFreshness =
+        runtimeStatus === null ? (status.failed ? 'unavailable' : 'checking') : status.fresh ? 'current' : 'stale';
+    const reconcileFeedback = reconcile.busy ? 'pending' : reconcileResult;
 
     React.useEffect(() => {
-        mountedRef.current = true;
-        refreshRuntimeStatus('initial');
-        return () => {
-            mountedRef.current = false;
-            statusGenerationRef.current += 1;
-        };
-    }, [refreshRuntimeStatus]);
-
-    React.useEffect(() => {
-        if (mutationStatus === 'pending') {
-            observedSavePendingRef.current = true;
-            setReconcileFeedback(null);
-            invalidateRuntimeStatusRead();
+        if (save.pending) {
+            refreshAfterSaveRef.current = true;
+            setReconcileResult(null);
+            reconcilePollAttemptsRef.current = 0;
+            invalidateStatus();
             return;
         }
-        if (
-            (observedSavePendingRef.current || selectionPending) &&
-            (mutationStatus === 'confirmed' || mutationStatus === 'failed')
-        ) {
-            observedSavePendingRef.current = false;
-            selectionAdmissionRef.current = false;
-            setSelectionPending(false);
-            refreshRuntimeStatus('save-settlement');
+        if (refreshAfterSaveRef.current && (save.confirmed || save.failed)) {
+            refreshAfterSaveRef.current = false;
+            reconcilePollAttemptsRef.current = 0;
+            refreshStatus();
         }
-    }, [invalidateRuntimeStatusRead, mutationStatus, refreshRuntimeStatus, selectionPending]);
+    }, [invalidateStatus, refreshStatus, save.confirmed, save.failed, save.pending]);
 
     React.useEffect(() => {
-        if (selectionPending || mutationStatus === 'pending' || !restoreSelectionFocusRef.current) return;
+        if (save.pending || !restoreSelectionFocusRef.current) return;
         restoreSelectionFocusRef.current = false;
         queueMicrotask(() => {
-            if (!mountedRef.current) return;
             const activeElement = document.activeElement;
             if (
                 !activeElement ||
@@ -188,42 +119,34 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                 autoStartMethodSelectRef.current?.focus({ preventScroll: true });
             }
         });
-    }, [mutationStatus, selectionPending]);
+    }, [save.pending]);
 
+    // While the daemon reports "reconciling", read again every 500 ms, at most 8 times in a row.
     React.useEffect(() => {
         if (runtimeStatus?.state !== 'reconciling') {
             reconcilePollAttemptsRef.current = 0;
             return;
         }
-        if (
-            statusFreshness !== 'current' ||
-            statusPending ||
-            selectionPending ||
-            mutationStatus === 'pending' ||
-            reconcilePending
-        )
-            return;
+        if (statusFreshness !== 'current' || status.pending || save.pending || reconcile.busy) return;
         if (reconcilePollAttemptsRef.current >= AUTO_START_RECONCILE_MAX_POLLS) {
-            setStatusFreshness('stale');
+            invalidateStatus();
             return;
         }
 
         reconcilePollAttemptsRef.current += 1;
-        const timeoutId = setTimeout(
-            () => refreshRuntimeStatus('reconcile-poll'),
-            AUTO_START_RECONCILE_POLL_INTERVAL_MS
-        );
+        const timeoutId = setTimeout(() => refreshStatus(), AUTO_START_RECONCILE_POLL_INTERVAL_MS);
         return () => clearTimeout(timeoutId);
     }, [
-        mutationStatus,
-        reconcilePending,
-        refreshRuntimeStatus,
+        invalidateStatus,
+        reconcile.busy,
+        refreshStatus,
         runtimeStatus,
-        selectionPending,
-        statusFreshness,
-        statusPending
+        save.pending,
+        status.pending,
+        statusFreshness
     ]);
 
+    // pendingNow() and busyNow() also see a save or an apply started earlier in this same event.
     const onAutoStartMethodChange = (event: React.ChangeEvent<HTMLSelectElement>): void => {
         const nextMethod = event.currentTarget.value;
         if (
@@ -231,71 +154,48 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
             (nextMethod !== 'unset' && nextMethod !== 'login-item') ||
             (nextMethod === 'login-item' && !canEnableAutoStart) ||
             nextMethod === autoStartMethod ||
-            selectionAdmissionRef.current ||
-            reconcileAdmissionRef.current
+            save.pendingNow() ||
+            reconcile.busyNow()
         )
             return;
 
-        selectionAdmissionRef.current = true;
         restoreSelectionFocusRef.current = document.activeElement === autoStartMethodSelectRef.current;
-        setSelectionPending(true);
-        setReconcileFeedback(null);
-        invalidateRuntimeStatusRead();
+        refreshAfterSaveRef.current = true;
+        setReconcileResult(null);
+        reconcilePollAttemptsRef.current = 0;
+        invalidateStatus();
         dispatch(setConfig({ name: 'autoStartMethod', value: nextMethod }));
+    };
+
+    const refreshAutoStartStatus = (): void => {
+        if (save.pendingNow() || reconcile.busyNow()) return;
+        autoStartStatusRegionRef.current?.focus({ preventScroll: true });
+        reconcilePollAttemptsRef.current = 0;
+        refreshStatus();
     };
 
     const requestReconcile = (): void => {
         if (
             !adminRouteBridgeAvailable ||
             (autoStartMethod === 'login-item' && !autoStartCapabilityAvailable) ||
-            !mountedRef.current ||
             !autoStartConfigured ||
-            selectionPending ||
-            mutationStatus === 'pending' ||
-            statusPending ||
-            runtimeStatusRef.current?.state === 'reconciling' ||
-            reconcileAdmissionRef.current
+            save.pendingNow() ||
+            status.pending ||
+            runtimeStatus?.state === 'reconciling'
         )
             return;
-
-        reconcileAdmissionRef.current = true;
+        if (!reconcile.start()) return;
         autoStartStatusRegionRef.current?.focus({ preventScroll: true });
-        const generation = ++statusGenerationRef.current;
         reconcilePollAttemptsRef.current = 0;
-        setStatusPending(false);
-        setReconcilePending(true);
-        setReconcileFeedback('pending');
-        setAnnounceStatusFailure(false);
-        if (runtimeStatusRef.current !== null) setStatusFreshness('stale');
-
-        void Promise.resolve()
-            .then(() => adminContractClient.reconcileAutoStart())
-            .then(nextStatus => {
-                if (!mountedRef.current || generation !== statusGenerationRef.current) return;
-                acceptRuntimeStatus(nextStatus);
-                setReconcileFeedback('completed');
-            })
-            .catch(() => {
-                if (!mountedRef.current || generation !== statusGenerationRef.current) return;
-                setStatusFreshness(runtimeStatusRef.current === null ? 'unavailable' : 'stale');
-                setReconcileFeedback('unconfirmed');
-                refreshRuntimeStatus('reconcile-recovery');
-            })
-            .finally(() => {
-                reconcileAdmissionRef.current = false;
-                if (mountedRef.current && generation <= statusGenerationRef.current) {
-                    setReconcilePending(false);
-                }
-            });
+        invalidateStatus();
     };
 
-    const savePending = selectionPending || mutationStatus === 'pending';
     const statusMethodMismatch = Boolean(
         runtimeStatus && runtimeStatus.configuredMethod !== null && runtimeStatus.configuredMethod !== autoStartMethod
     );
 
     return (
-        <Box role="group" aria-label="Auto Start setting" aria-busy={savePending || reconcilePending}>
+        <Box role="group" aria-label="Auto Start setting" aria-busy={save.pending || reconcile.busy}>
             <NativeSelect
                 ref={autoStartMethodSelectRef}
                 id="auto_start_method"
@@ -327,7 +227,7 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                 descriptionProps={{ fz: 'xs', c: 'dimmed' }}
                 styles={{ wrapper: { maxWidth: '15em', marginRight: 12 } }}
                 value={autoStartMethod}
-                disabled={!adminRouteBridgeAvailable || savePending || reconcilePending}
+                disabled={!adminRouteBridgeAvailable || save.pending || reconcile.busy}
                 onChange={onAutoStartMethodChange}
             >
                 <option value="unset">Do Not Auto Start</option>
@@ -335,17 +235,17 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                     Start on Login
                 </option>
             </NativeSelect>
-            {mutationStatus === 'pending' && (
+            {save.pending && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Saving Auto Start preference…
                 </Text>
             )}
-            {mutationStatus === 'confirmed' && !selectionPending && (
+            {save.confirmed && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Auto Start preference saved. Review the latest apply status below.
                 </Text>
             )}
-            {mutationStatus === 'failed' && !selectionPending && (
+            {save.failed && (
                 <Text role="alert" fz="xs" c="red">
                     The Auto Start preference could not be confirmed. The previous confirmed choice was restored;
                     refresh the latest status before trying again.
@@ -356,7 +256,7 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                 mt={8}
                 role="region"
                 aria-label="Auto Start status"
-                aria-busy={statusPending || reconcilePending}
+                aria-busy={status.pending || reconcile.busy}
                 tabIndex={-1}
             >
                 <Text fz="xs" fw={500}>
@@ -364,7 +264,7 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                 </Text>
                 {runtimeStatus === null ? (
                     <Text fz="xs" c={statusFreshness === 'unavailable' ? 'red' : 'dimmed'}>
-                        {reconcilePending
+                        {reconcile.busy
                             ? 'Waiting for the Auto Start action to finish…'
                             : statusFreshness === 'unavailable'
                               ? 'No confirmed Auto Start status is available.'
@@ -390,7 +290,7 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                         Status may be out of date. Refresh before relying on it.
                     </Text>
                 )}
-                {announceStatusFailure && (
+                {status.alert && (
                     <Text role="alert" fz="xs" c="red">
                         {AUTO_START_STATUS_ERROR}
                     </Text>
@@ -420,9 +320,9 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                     mt={4}
                     size="xs"
                     variant="subtle"
-                    disabled={statusPending || savePending || reconcilePending}
+                    disabled={status.pending || save.pending || reconcile.busy}
                     aria-label="Refresh Auto Start status"
-                    onClick={() => refreshRuntimeStatus('manual')}
+                    onClick={refreshAutoStartStatus}
                 >
                     Refresh status
                 </Button>
@@ -433,13 +333,13 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
                         ml={4}
                         size="xs"
                         variant="light"
-                        loading={reconcilePending}
+                        loading={reconcile.busy}
                         disabled={
                             !canReconcileSavedPreference ||
                             !autoStartConfigured ||
-                            statusPending ||
-                            savePending ||
-                            reconcilePending ||
+                            status.pending ||
+                            save.pending ||
+                            reconcile.busy ||
                             runtimeStatus?.state === 'reconciling'
                         }
                         onClick={requestReconcile}
