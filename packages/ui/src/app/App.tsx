@@ -105,7 +105,7 @@ export const AppBootstrapGate = (): React.JSX.Element => {
     const bootstrapPhase = useAppSelector(selectBootstrapPhase);
     const problemResources = useAppSelector(selectProblemBootstrapResources);
     const bootstrapResources = useAppSelector(state => state.bootstrap.resources);
-    const setupState = useAppSelector(state => state.config.setup_state);
+    const setupState = useAppSelector(state => state.config.setupState);
     const configWriteAwaitingSettlement = useAppSelector(state => state.bootstrap.configWriteAwaitingSettlement);
     const setupStateKnown = setupState === 'complete' || setupState === 'required';
 

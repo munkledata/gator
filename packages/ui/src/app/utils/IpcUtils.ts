@@ -293,8 +293,8 @@ const isConfirmedZrokSelection = (value: unknown): boolean => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     try {
         const record = value as Record<PropertyKey, unknown>;
-        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxy_service');
-        const tunnelProvider = Reflect.getOwnPropertyDescriptor(record, 'tunnel_provider');
+        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxyService');
+        const tunnelProvider = Reflect.getOwnPropertyDescriptor(record, 'tunnelProvider');
         return Boolean(
             proxyService &&
             Object.hasOwn(proxyService, 'value') &&
@@ -312,7 +312,7 @@ const performZrokProfileActivation = async (
     onSelectionAuthoritative: () => void | Promise<void>
 ): Promise<ZrokStatus> => {
     try {
-        const confirmed = await updateConfig({ proxy_service: 'Zrok', tunnel_provider: 'zrok' });
+        const confirmed = await updateConfig({ proxyService: 'Zrok', tunnelProvider: 'zrok' });
         if (!isConfirmedZrokSelection(confirmed)) {
             throw new Error('The server did not confirm the Zrok tunnel selection');
         }

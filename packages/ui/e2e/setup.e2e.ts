@@ -61,7 +61,7 @@ test("first-run setup walkthrough completes and lands on the dashboard", async (
     await next.press("Enter");
 
     // Step 5 — finish. The screen flips when the daemon's config-snapshot event arrives
-    // over the socket (setup_state -> complete), or after one reread if that event is late,
+    // over the socket (setupState -> complete), or after one reread if that event is late,
     // not via any client-side navigation.
     await page.getByRole("button", { name: "Finish >" }).press("Enter");
     await expect(page.getByText("Server Information")).toBeVisible({ timeout: 15_000 });

@@ -63,7 +63,7 @@ beforeEach(() => {
         if (method === "GET" && path === STATUS_PATH) return autoStartStatus();
         if (method === "POST" && path === RECONCILE_PATH) return autoStartStatus();
         if (method === "POST" && path === CONFIG_PATH) {
-            const requested = (body as { auto_start_method?: unknown }).auto_start_method;
+            const requested = (body as { autoStartMethod?: unknown }).autoStartMethod;
             return confirmedConfig(requested === "login-item" ? "login-item" : "unset");
         }
         throw new Error(`unexpected request ${method} ${path}`);
@@ -73,7 +73,7 @@ beforeEach(() => {
 describe("AutoStartMethodField", () => {
     test("shows the saved choice, latest apply result, and truthful next-login boundary", async () => {
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
 
         const select = screen.getByRole("combobox", { name: "Auto Start Method" });
@@ -100,7 +100,7 @@ describe("AutoStartMethodField", () => {
             <StrictMode>
                 <AutoStartMethodField />
             </StrictMode>,
-            { preloadedState: { config: { auto_start_method: "unset" } } }
+            { preloadedState: { config: { autoStartMethod: "unset" } } }
         );
 
         await waitFor(() => expect(apiRequest).toHaveBeenCalledTimes(1));
@@ -112,7 +112,7 @@ describe("AutoStartMethodField", () => {
     test("keeps custom help while explaining desktop-only reconciliation in a browser", async () => {
         bridgeAvailable.mockReturnValue(false);
         renderWithProviders(<AutoStartMethodField helpText="custom start help" />, {
-            preloadedState: { config: { auto_start_method: "login-item" } }
+            preloadedState: { config: { autoStartMethod: "login-item" } }
         });
 
         expect(screen.getByRole("combobox", { name: "Auto Start Method" })).toHaveAccessibleDescription(
@@ -139,7 +139,7 @@ describe("AutoStartMethodField", () => {
             return Promise.reject(new Error("unexpected request"));
         });
         const { store } = renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
         const select = screen.getByRole("combobox", { name: "Auto Start Method" });
         await screen.findByText("Latest attempt: Startup file absent for the next login");
@@ -147,14 +147,14 @@ describe("AutoStartMethodField", () => {
         await userEvent.selectOptions(select, "login-item");
 
         expect(apiRequest).toHaveBeenCalledWith("POST", CONFIG_PATH, {
-            auto_start_method: "login-item"
+            autoStartMethod: "login-item"
         });
         expect(select).toBeDisabled();
         expect(screen.getByRole("status")).toHaveTextContent("Saving Auto Start preference…");
         expect(screen.getByRole("button", { name: "Apply saved preference" })).toBeDisabled();
 
         write.resolve(confirmedConfig("login-item"));
-        await waitFor(() => expect(store.getState().configMutations.auto_start_method?.status).toBe("confirmed"));
+        await waitFor(() => expect(store.getState().configMutations.autoStartMethod?.status).toBe("confirmed"));
         expect(select).toHaveValue("login-item");
         expect(select).toBeEnabled();
         expect(await screen.findByText("Latest attempt: Startup file created for the next login")).toBeInTheDocument();
@@ -169,7 +169,7 @@ describe("AutoStartMethodField", () => {
             return Promise.reject(new Error("unexpected request"));
         });
         const { store } = renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
         const select = screen.getByRole("combobox", { name: "Auto Start Method" });
         await screen.findByText("Latest attempt: Startup file absent for the next login");
@@ -180,7 +180,7 @@ describe("AutoStartMethodField", () => {
         expect(alert).toHaveTextContent("The Auto Start preference could not be confirmed");
         expect(alert).not.toHaveTextContent(privateCanary);
         expect(select).toHaveValue("unset");
-        expect(store.getState().config.auto_start_method).toBe("unset");
+        expect(store.getState().config.autoStartMethod).toBe("unset");
     });
 
     test("recovers a failed status read through the named refresh action", async () => {
@@ -189,7 +189,7 @@ describe("AutoStartMethodField", () => {
             .mockRejectedValueOnce(new Error(privateCanary))
             .mockResolvedValueOnce(autoStartStatus("enabled_next_login", "login-item"));
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "login-item" } }
+            preloadedState: { config: { autoStartMethod: "login-item" } }
         });
 
         const alert = await screen.findByRole("alert");
@@ -207,7 +207,7 @@ describe("AutoStartMethodField", () => {
         const read = deferred<AutoStartRuntimeStatus>();
         apiRequest.mockReturnValue(read.promise);
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
         const status = screen.getByRole("region", { name: "Auto Start status" });
 
@@ -240,7 +240,7 @@ describe("AutoStartMethodField", () => {
             return Promise.reject(new Error("unexpected request"));
         });
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "login-item" } }
+            preloadedState: { config: { autoStartMethod: "login-item" } }
         });
 
         expect(await screen.findByText("Latest attempt: Applying the saved preference")).toBeInTheDocument();
@@ -266,7 +266,7 @@ describe("AutoStartMethodField", () => {
             return Promise.reject(new Error("unexpected request"));
         });
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
         const button = screen.getByRole("button", { name: "Apply saved preference" });
         await screen.findByText("Latest attempt: Startup file absent for the next login");
@@ -297,7 +297,7 @@ describe("AutoStartMethodField", () => {
             return Promise.reject(new Error("unexpected request"));
         });
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
         await screen.findByText("Latest attempt: Startup file absent for the next login");
 
@@ -321,13 +321,13 @@ describe("AutoStartMethodField", () => {
                     : Promise.resolve(autoStartStatus("enabled_next_login", "login-item"));
             }
             if (method === "POST" && path === CONFIG_PATH) {
-                const requested = (body as { auto_start_method?: unknown }).auto_start_method;
+                const requested = (body as { autoStartMethod?: unknown }).autoStartMethod;
                 return Promise.resolve(confirmedConfig(requested === "login-item" ? "login-item" : "unset"));
             }
             return Promise.reject(new Error("unexpected request"));
         });
         renderWithProviders(<AutoStartMethodField />, {
-            preloadedState: { config: { auto_start_method: "unset" } }
+            preloadedState: { config: { autoStartMethod: "unset" } }
         });
 
         await userEvent.selectOptions(screen.getByRole("combobox", { name: "Auto Start Method" }), "login-item");

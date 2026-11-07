@@ -69,7 +69,7 @@ beforeEach(() => {
         const patch = payload as Record<string, unknown>;
         return {
             ...SANITIZED_CONFIG_FIXTURE,
-            ...(Object.hasOwn(patch, "rcs_enabled") ? { rcsEnabled: patch.rcs_enabled } : {})
+            ...(Object.hasOwn(patch, "rcsEnabled") ? { rcsEnabled: patch.rcsEnabled } : {})
         };
     });
     getRcsPairStatus.mockResolvedValue({ state: "idle" });
@@ -267,7 +267,7 @@ describe("RcsLayout", () => {
         });
         renderWithProviders(<RcsLayout />, {
             preloadedState: {
-                configMutations: { rcs_enabled: { status: "confirmed", error: null } }
+                configMutations: { rcsEnabled: { status: "confirmed", error: null } }
             }
         });
 
@@ -302,7 +302,7 @@ describe("RcsLayout", () => {
 
         await waitFor(() =>
             expect(apiClient.request).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
-                rcs_enabled: true
+                rcsEnabled: true
             })
         );
         expect(region).toHaveAttribute("aria-busy", "true");
@@ -341,7 +341,7 @@ describe("RcsLayout", () => {
         await userEvent.click(disable);
 
         expect(apiClient.request).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
-            rcs_enabled: false
+            rcsEnabled: false
         });
         expect(region).toHaveAttribute("aria-busy", "true");
         expect(disable).toBeDisabled();
@@ -398,7 +398,7 @@ describe("RcsLayout", () => {
             {
                 preloadedState: {
                     bootstrap: versionedBootstrap(),
-                    config: { rcs_enabled: false }
+                    config: { rcsEnabled: false }
                 }
             }
         );
@@ -424,7 +424,7 @@ describe("RcsLayout", () => {
         expect(region).toHaveAttribute("aria-describedby", alert.id);
         expect(region).toHaveAttribute("aria-busy", "false");
         expect(region).toHaveTextContent("The RCS bridge is off");
-        expect(store.getState().config.rcs_enabled).toBe(false);
+        expect(store.getState().config.rcsEnabled).toBe(false);
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(showSuccessToast).not.toHaveBeenCalled();
 
@@ -470,7 +470,7 @@ describe("RcsLayout", () => {
             state: "disabled"
         });
         const { store } = renderWithProviders(<RcsLayout />, {
-            preloadedState: { config: { rcs_enabled: false } }
+            preloadedState: { config: { rcsEnabled: false } }
         });
 
         await userEvent.click(await screen.findByRole("button", { name: "Enable RCS bridge" }));
@@ -487,8 +487,8 @@ describe("RcsLayout", () => {
         expect(region).toHaveAttribute("aria-describedby", alert.id);
         expect(region).toHaveAttribute("aria-busy", "false");
         expect(region).toHaveTextContent("The RCS bridge is off");
-        expect(store.getState().config.rcs_enabled).toBe(false);
-        expect(document.body).not.toHaveTextContent('{"rcs_enabled":false}');
+        expect(store.getState().config.rcsEnabled).toBe(false);
+        expect(document.body).not.toHaveTextContent('{"rcsEnabled":false}');
         expect(showSuccessToast).not.toHaveBeenCalled();
 
         const retry = screen.getByRole("button", { name: "Enable RCS bridge" });
@@ -497,7 +497,7 @@ describe("RcsLayout", () => {
 
         expect(await screen.findByRole("status", { name: "Starting RCS sidecar" })).toBeInTheDocument();
         expect(apiClient.request).toHaveBeenCalledTimes(2);
-        expect(store.getState().config.rcs_enabled).toBe(true);
+        expect(store.getState().config.rcsEnabled).toBe(true);
         expect(
             screen.queryByText("The RCS preference was not saved. Review the current status and try again.")
         ).not.toBeInTheDocument();

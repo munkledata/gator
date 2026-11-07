@@ -51,11 +51,11 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
         capability: autoStartCapability,
         available: autoStartCapabilityAvailable
     } = useCapability('system.auto_start');
-    const autoStartMethod = useAppSelector(state => state.config.auto_start_method ?? 'unset');
+    const autoStartMethod = useAppSelector(state => state.config.autoStartMethod ?? 'unset');
     const autoStartConfigured = useAppSelector(state =>
-        Object.prototype.hasOwnProperty.call(state.config, 'auto_start_method')
+        Object.prototype.hasOwnProperty.call(state.config, 'autoStartMethod')
     );
-    const mutationStatus = useAppSelector(state => state.configMutations.auto_start_method?.status);
+    const mutationStatus = useAppSelector(state => state.configMutations.autoStartMethod?.status);
     const adminRouteBridgeAvailable = isAdminRouteBridgeAvailable();
     const canEnableAutoStart = autoStartCapabilityAvailable && adminRouteBridgeAvailable;
     const canReconcileSavedPreference =
@@ -241,7 +241,7 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): R
         setSelectionPending(true);
         setReconcileFeedback(null);
         invalidateRuntimeStatusRead();
-        dispatch(setConfig({ name: 'auto_start_method', value: nextMethod }));
+        dispatch(setConfig({ name: 'autoStartMethod', value: nextMethod }));
     };
 
     const requestReconcile = (): void => {

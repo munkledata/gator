@@ -208,8 +208,8 @@ const RcsHealthView = ({ status, now }: { status: RunningRcsStatus; now: number 
 
 export const RcsLayout = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const preferenceMutation = useAppSelector(state => state.configMutations.rcs_enabled);
-    const authoritativePreference = useAppSelector(state => state.config.rcs_enabled);
+    const preferenceMutation = useAppSelector(state => state.configMutations.rcsEnabled);
+    const authoritativePreference = useAppSelector(state => state.config.rcsEnabled);
     const [status, setStatus] = useState<RcsStatus | null>(null);
     // When the shown status arrived, so its times read as "5 minutes ago" without a clock in render.
     const [statusReceivedAt, setStatusReceivedAt] = useState(0);
@@ -350,7 +350,7 @@ export const RcsLayout = (): React.JSX.Element => {
         preferenceAttemptRef.current = enabled;
         setPreferenceAttemptActive(true);
         setPreferenceError(null);
-        dispatch(setConfig({ name: 'rcs_enabled', value: enabled }));
+        dispatch(setConfig({ name: 'rcsEnabled', value: enabled }));
     };
 
     const onStartPairing = async (): Promise<void> => {

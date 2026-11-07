@@ -15,7 +15,7 @@ vi.mock("lib/apiClient", async importOriginal => {
 vi.mock("../../actions/GeneralActions", () => ({
     toggleTutorialCompleted: (toggle: boolean) => async () => {
         const requestedState = toggle ? "complete" : "required";
-        const result = await finishRequestMock("POST", "/api/v1/admin/config", { setup_state: requestedState });
+        const result = await finishRequestMock("POST", "/api/v1/admin/config", { setupState: requestedState });
         if (
             !result ||
             typeof result !== "object" ||
@@ -70,7 +70,7 @@ afterEach(() => {
 });
 
 const configuredSetupState = {
-    config: { proxy_service: "lan" },
+    config: { proxyService: "lan" },
     configMutations: { password: { status: "confirmed" as const, error: null } }
 };
 
@@ -78,6 +78,7 @@ const completedConfigResponse = () => ({
     ...SANITIZED_CONFIG_FIXTURE,
     setupState: "complete" as const,
     tutorialIsDone: true,
+    // ROUND7-STEP-C: the daemon still sends this computed alias; the dashboard ignores it.
     tutorial_is_done: true
 });
 
@@ -197,7 +198,7 @@ describe("walkthrough content", () => {
 
     test("keeps missing connection requirements visible and associated with disabled Next", async () => {
         renderWithProviders(<WalkthroughLayout />, {
-            preloadedState: { config: { password: "", proxy_service: "" } }
+            preloadedState: { config: { password: "", proxyService: "" } }
         });
 
         for (let index = 0; index < 3; index += 1) {
@@ -214,7 +215,7 @@ describe("walkthrough content", () => {
     test("accepts the server's configured-password signal without retaining the secret", async () => {
         renderWithProviders(<WalkthroughLayout />, {
             preloadedState: {
-                config: { proxy_service: "lan", password_configured: true }
+                config: { proxyService: "lan", passwordConfigured: true }
             }
         });
 
@@ -229,7 +230,7 @@ describe("walkthrough content", () => {
     test("does not treat an optimistic password write as configured", async () => {
         renderWithProviders(<WalkthroughLayout />, {
             preloadedState: {
-                config: { password: "temporary-secret", proxy_service: "lan" },
+                config: { password: "temporary-secret", proxyService: "lan" },
                 configMutations: { password: { status: "pending", error: null } }
             }
         });
@@ -289,7 +290,7 @@ describe("walkthrough content", () => {
         await userEvent.click(finish);
 
         expect(finishRequestMock).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
-            setup_state: "complete"
+            setupState: "complete"
         });
         expect(controls).toHaveAttribute("aria-busy", "true");
         expect(finish).toBeDisabled();
@@ -384,7 +385,7 @@ describe("walkthrough content", () => {
 
     test("explains the public-only Zrok boundary without promising reservation changes", () => {
         renderWithProviders(<ConnectionWalkthrough />, {
-            preloadedState: { config: { proxy_service: "zrok" } }
+            preloadedState: { config: { proxyService: "zrok" } }
         });
 
         expect(screen.getByText(/Zrok uses the v2 profile already enrolled on this Mac/)).toBeInTheDocument();
@@ -460,8 +461,8 @@ describe("walkthrough content", () => {
         renderWithProviders(<HomeLayout />, {
             preloadedState: {
                 config: {
-                    server_address: "https://example.test",
-                    socket_port: 1234
+                    serverAddress: "https://example.test",
+                    socketPort: 1234
                 }
             }
         });

@@ -44,9 +44,9 @@ const activateLanMock = vi.mocked(activateLan);
 const invokeMock = vi.mocked(invoke);
 
 const initialConfig = {
-    tunnel_provider: "zrok" as const,
-    server_address: "https://old.example.test",
-    proxy_service: "Zrok"
+    tunnelProvider: "zrok" as const,
+    serverAddress: "https://old.example.test",
+    proxyService: "Zrok"
 };
 const partialOutcomeError =
     "The switch to LAN URL mode could not be confirmed. Zrok may already be stopped. " +
@@ -83,7 +83,7 @@ const savedLanSnapshot = () => ({
 // Like ConnectionSettings: the Connection Mode select stays on the page, and the Zrok field
 // is shown only while Zrok is the saved connection mode.
 const ConnectionModeWithZrokField = () => {
-    const zrokSelected = useAppSelector(state => state.config.proxy_service === "Zrok");
+    const zrokSelected = useAppSelector(state => state.config.proxyService === "Zrok");
     return (
         <>
             <ProxySetupField />
@@ -194,9 +194,9 @@ describe("ZrokDisableField", () => {
         await waitFor(() => expect(dialog).not.toBeInTheDocument());
         await waitFor(() => expect(opener).toHaveFocus());
         expect(store.getState().config).toMatchObject({
-            tunnel_provider: "none",
-            server_address: "http://192.168.1.5:1234",
-            proxy_service: "lan-url"
+            tunnelProvider: "none",
+            serverAddress: "http://192.168.1.5:1234",
+            proxyService: "lan-url"
         });
         expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith({
             id: "settings",

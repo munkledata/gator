@@ -232,9 +232,9 @@ test("default feature switches save and persist their keyboard choices", async (
     await gotoSettings(page);
 
     const switches = [
-        ["Open Find My on Startup", "open_findmy_on_startup"],
-        ["Start Minimized", "start_minimized"],
-        ["Hide Dock Icon", "hide_dock_icon"]
+        ["Open Find My on Startup", "openFindmyOnStartup"],
+        ["Start Minimized", "startMinimized"],
+        ["Hide Dock Icon", "hideDockIcon"]
     ] as const;
 
     for (const [name, key] of switches) {
@@ -271,8 +271,8 @@ test("an uncertain settings write stays visible and holds later changes until se
         await route.fallback();
     });
     try {
-        const firstSaved = page.waitForResponse(response => isConfigWrite(response, "start_minimized", true));
-        const secondSaved = page.waitForResponse(response => isConfigWrite(response, "hide_dock_icon", true));
+        const firstSaved = page.waitForResponse(response => isConfigWrite(response, "startMinimized", true));
+        const secondSaved = page.waitForResponse(response => isConfigWrite(response, "hideDockIcon", true));
         await activate(page, page.getByRole("checkbox", { name: "Start Minimized" }), "Space");
         await arrived;
         await activate(page, page.getByRole("checkbox", { name: "Hide Dock Icon" }), "Space");
@@ -281,7 +281,7 @@ test("an uncertain settings write stays visible and holds later changes until se
         await expect(waiting).toBeVisible({ timeout: 20_000 });
         await expect(waiting).toContainText("Its outcome is not yet confirmed");
         await expect(waiting).toContainText("Later changes are waiting for it to finish");
-        expect(writes).toEqual([{ start_minimized: true }]);
+        expect(writes).toEqual([{ startMinimized: true }]);
         await expect(waiting.getByRole("button")).toHaveCount(0);
         const accessibility = await new AxeBuilder({ page }).include('[role="alert"]').analyze();
         expect(accessibility.violations).toEqual([]);
@@ -291,7 +291,7 @@ test("an uncertain settings write stays visible and holds later changes until se
         expect((await firstSaved).ok()).toBe(true);
         expect((await secondSaved).ok()).toBe(true);
         await expect(waiting).toBeHidden();
-        expect(writes).toEqual([{ start_minimized: true }, { hide_dock_icon: true }]);
+        expect(writes).toEqual([{ startMinimized: true }, { hideDockIcon: true }]);
         await page.reload();
         await expect(page.getByRole("checkbox", { name: "Start Minimized" })).toBeChecked();
         await expect(page.getByRole("checkbox", { name: "Hide Dock Icon" })).toBeChecked();
@@ -454,7 +454,7 @@ test("Dynamic DNS selection, address editing, copy, and Cloudflare conditionals 
     await expect(address).toBeFocused();
 
     await address.fill(DYNAMIC_ADDRESS);
-    const dynamicSaved = page.waitForResponse(response => isConfigWrite(response, "proxy_service", "Dynamic DNS"));
+    const dynamicSaved = page.waitForResponse(response => isConfigWrite(response, "proxyService", "Dynamic DNS"));
     await activate(page, dialog.getByRole("button", { name: "Save" }), "Enter");
     expect((await dynamicSaved).ok()).toBe(true);
     await expect(dialog).toBeHidden();
@@ -476,7 +476,7 @@ test("Dynamic DNS selection, address editing, copy, and Cloudflare conditionals 
     const enabled = cloudflare.getByRole("switch", {
         name: "Keep a Cloudflare DNS record pointed at this server"
     });
-    const enabledSaved = page.waitForResponse(response => isConfigWrite(response, "cloudflare_ddns_enabled", true));
+    const enabledSaved = page.waitForResponse(response => isConfigWrite(response, "cloudflareDdnsEnabled", true));
     await activate(page, enabled, "Space");
     expect((await enabledSaved).ok()).toBe(true);
     await expect(enabled).toBeChecked();
@@ -493,27 +493,27 @@ test("Dynamic DNS selection, address editing, copy, and Cloudflare conditionals 
 
     await token.fill("E2E_SETTINGS_CLOUDFLARE_TOKEN");
     const tokenSaved = page.waitForResponse(response =>
-        isConfigWrite(response, "cloudflare_ddns_api_token", "E2E_SETTINGS_CLOUDFLARE_TOKEN")
+        isConfigWrite(response, "cloudflareDdnsApiToken", "E2E_SETTINGS_CLOUDFLARE_TOKEN")
     );
     await page.keyboard.press("Tab");
     expect((await tokenSaved).ok()).toBe(true);
 
     await record.fill("settings.example.test");
     const recordSaved = page.waitForResponse(response =>
-        isConfigWrite(response, "cloudflare_ddns_record", "settings.example.test")
+        isConfigWrite(response, "cloudflareDdnsRecord", "settings.example.test")
     );
     await page.keyboard.press("Tab");
     expect((await recordSaved).ok()).toBe(true);
 
     const intervalSaved = page.waitForResponse(response =>
-        isConfigWrite(response, "cloudflare_ddns_interval_seconds", 600)
+        isConfigWrite(response, "cloudflareDdnsIntervalSeconds", 600)
     );
     await interval.fill("600");
     // The interval is saved once, when the box is left.
     await page.keyboard.press("Tab");
     expect((await intervalSaved).ok()).toBe(true);
 
-    const proxiedSaved = page.waitForResponse(response => isConfigWrite(response, "cloudflare_ddns_proxied", true));
+    const proxiedSaved = page.waitForResponse(response => isConfigWrite(response, "cloudflareDdnsProxied", true));
     await activate(page, proxied, "Space");
     expect((await proxiedSaved).ok()).toBe(true);
     await expect(proxied).toBeChecked();
@@ -583,7 +583,7 @@ test("TLS disclosure and every certificate-mode branch work without issuing a ce
     await expect(disclosure).toHaveAttribute("aria-expanded", "true");
 
     const tlsToggle = page.getByRole("switch", { name: "Serve HTTPS (TLS) for remote clients" });
-    const enabledSaved = page.waitForResponse(response => isConfigWrite(response, "tls_enabled", true));
+    const enabledSaved = page.waitForResponse(response => isConfigWrite(response, "tlsEnabled", true));
     await tabToConditionalControl(page, tlsToggle, "TLS enable switch");
     await page.keyboard.press("Space");
     expect((await enabledSaved).ok()).toBe(true);
@@ -593,7 +593,7 @@ test("TLS disclosure and every certificate-mode branch work without issuing a ce
     await expect(certificateType).toHaveValue("self-signed");
     await expect(page.getByRole("textbox", { name: "Domain" })).toBeVisible();
 
-    const letsEncryptSaved = page.waitForResponse(response => isConfigWrite(response, "tls_mode", "letsencrypt"));
+    const letsEncryptSaved = page.waitForResponse(response => isConfigWrite(response, "tlsMode", "letsencrypt"));
     await tabToConditionalControl(page, certificateType, "TLS certificate type");
     await page.keyboard.press("l");
     expect((await letsEncryptSaved).ok()).toBe(true);
@@ -601,7 +601,7 @@ test("TLS disclosure and every certificate-mode branch work without issuing a ce
     await expect(page.getByRole("group", { name: "Let's Encrypt certificate settings" })).toBeVisible();
 
     const staging = page.getByRole("switch", { name: /Use Let's Encrypt staging/ });
-    const stagingSaved = page.waitForResponse(response => isConfigWrite(response, "acme_staging", true));
+    const stagingSaved = page.waitForResponse(response => isConfigWrite(response, "acmeStaging", true));
     await tabToConditionalControl(page, staging, "Let's Encrypt staging switch");
     await page.keyboard.press("Space");
     expect((await stagingSaved).ok()).toBe(true);
@@ -615,7 +615,7 @@ test("TLS disclosure and every certificate-mode branch work without issuing a ce
     await expect(page.getByRole("textbox", { name: "Domain" })).toBeFocused();
     expect(issuanceCalls).toBe(0);
 
-    const customSaved = page.waitForResponse(response => isConfigWrite(response, "tls_mode", "custom"));
+    const customSaved = page.waitForResponse(response => isConfigWrite(response, "tlsMode", "custom"));
     await chooseNativeOption(page, certificateType, "c");
     expect((await customSaved).ok()).toBe(true);
     await expect(certificateType).toHaveValue("custom");
@@ -627,14 +627,14 @@ test("TLS disclosure and every certificate-mode branch work without issuing a ce
 
     await certificatePath.fill("/tmp/gator-e2e-settings-cert.pem");
     const certificateSaved = page.waitForResponse(response =>
-        isConfigWrite(response, "tls_cert_path", "/tmp/gator-e2e-settings-cert.pem")
+        isConfigWrite(response, "tlsCertPath", "/tmp/gator-e2e-settings-cert.pem")
     );
     await page.keyboard.press("Tab");
     expect((await certificateSaved).ok()).toBe(true);
 
     await keyPath.fill("/tmp/gator-e2e-settings-key.pem");
     const keySaved = page.waitForResponse(response =>
-        isConfigWrite(response, "tls_key_path", "/tmp/gator-e2e-settings-key.pem")
+        isConfigWrite(response, "tlsKeyPath", "/tmp/gator-e2e-settings-key.pem")
     );
     await page.keyboard.press("Tab");
     expect((await keySaved).ok()).toBe(true);
@@ -828,7 +828,7 @@ test("a visible Let's Encrypt renewal stays inside the mocked route and returns 
 
     const staging = page.getByRole("switch", { name: /Use Let's Encrypt staging/ });
     await tabToConditionalControl(page, staging, "Let's Encrypt staging before renewal");
-    const stagingSaved = page.waitForResponse(response => isConfigWrite(response, "acme_staging", true));
+    const stagingSaved = page.waitForResponse(response => isConfigWrite(response, "acmeStaging", true));
     await page.keyboard.press("Space");
     expect((await stagingSaved).ok()).toBe(true);
     await expect(staging).toBeChecked();
@@ -938,7 +938,7 @@ test("Keep Awake actions and unavailable Auto Start controls expose truthful hos
     await gotoSettings(page);
 
     const keepAwake = page.getByRole("checkbox", { name: "Keep macOS Awake" });
-    const keepAwakeSaved = page.waitForResponse(response => isConfigWrite(response, "auto_caffeinate", true));
+    const keepAwakeSaved = page.waitForResponse(response => isConfigWrite(response, "autoCaffeinate", true));
     await activate(page, keepAwake, "Space");
     expect((await keepAwakeSaved).ok()).toBe(true);
     await expect(keepAwake).toBeChecked();
@@ -997,7 +997,7 @@ test("Message Backup Browse and an unconfigured run have safe keyboard outcomes"
     const backup = page.getByRole("switch", {
         name: "Automatically back up messages and attachments"
     });
-    const enabledSaved = page.waitForResponse(response => isConfigWrite(response, "message_backup_enabled", true));
+    const enabledSaved = page.waitForResponse(response => isConfigWrite(response, "messageBackupEnabled", true));
     await activate(page, backup, "Space");
     expect((await enabledSaved).ok()).toBe(true);
     await expect(backup).toBeChecked();
@@ -1032,7 +1032,7 @@ test("Reset Tutorial affirmative uses only the temporary setup state", async ({ 
     const dialog = page.getByRole("dialog", { name: "Are you sure?" });
     await expect(dialog).toContainText("You will be locked out of your settings");
 
-    const reset = page.waitForResponse(response => isConfigWrite(response, "setup_state", "required"));
+    const reset = page.waitForResponse(response => isConfigWrite(response, "setupState", "required"));
     await activate(page, dialog.getByRole("button", { name: "Yes" }), "Space");
     expect((await reset).ok()).toBe(true);
     await expect(dialog).toBeHidden();

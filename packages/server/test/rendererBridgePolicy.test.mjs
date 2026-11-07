@@ -441,19 +441,33 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
         "socket_port",
         "socketPort",
         "proxy_service",
+        "proxyService",
         "server_address",
+        "serverAddress",
         "tunnel_provider",
+        "tunnelProvider",
         "zrok_reserved_name",
         "cloudflare_ddns_enabled",
+        "cloudflareDdnsEnabled",
+        "cloudflareDdnsApiToken",
         "tls_enabled",
+        "tlsEnabled",
         "acme_email",
+        "acmeEmail",
         "encrypt_coms",
+        "encryptComs",
         "use_custom_certificate",
+        "useCustomCertificate",
         "enable_private_api",
+        "enablePrivateApi",
         "rcs_enabled",
+        "rcsEnabled",
         "message_backup_enabled",
+        "messageBackupEnabled",
         "message_backup_destination_type",
+        "messageBackupDestinationType",
         "message_backup_smb_password",
+        "messageBackupSmbPassword",
         "future_unknown_setting"
     ]) {
         assert.ok(
@@ -466,7 +480,15 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
             key
         );
     }
-    for (const key of ["start_minimized", "hide_dock_icon", "open_findmy_on_startup"]) {
+    for (const key of [
+        "startMinimized",
+        "hideDockIcon",
+        "openFindmyOnStartup",
+        // ROUND7-STEP-C: the snake_case spellings stay harmless until step C removes them.
+        "start_minimized",
+        "hide_dock_icon",
+        "open_findmy_on_startup"
+    ]) {
         assert.equal(
             policy.nativeConfirmationFor({
                 kind: "admin-route",
@@ -497,7 +519,8 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
     }
     for (const data of [
         { setup_state: "complete", password: "replacement" },
-        { setupState: "required", future_unknown_setting: true }
+        { setupState: "required", future_unknown_setting: true },
+        { hideDockIcon: true, tlsEnabled: true }
     ]) {
         assert.ok(
             policy.nativeConfirmationFor({
@@ -676,7 +699,16 @@ test("the config route preserves its reviewed native-confirmation policy", () =>
             data
         });
 
-    for (const data of [{ setup_state: "complete" }, { setupState: "required" }, { start_minimized: true }]) {
+    for (const data of [
+        { setupState: "required" },
+        { startMinimized: true },
+        { hideDockIcon: false },
+        { openFindmyOnStartup: true },
+        { startMinimized: true, hideDockIcon: true, openFindmyOnStartup: false, setupState: "complete" },
+        // ROUND7-STEP-C: the snake_case spellings stay harmless until step C removes them.
+        { setup_state: "complete" },
+        { start_minimized: true }
+    ]) {
         assert.equal(route(data), null);
     }
     for (const data of [{ password: "replacement" }, { future_unknown_setting: true }, null, []]) {

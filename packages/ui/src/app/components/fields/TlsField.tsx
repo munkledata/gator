@@ -33,14 +33,14 @@ const TLS_CONFIG_SAVE_ERROR =
 export const TLS_STATUS_VISIBLE_TIMEOUT_MS = 4_000;
 const TLS_STATUS_VISIBLE_TIMEOUT = new Error('TLS status visible timeout');
 const TLS_CONFIG_KEYS = [
-    'tls_enabled',
-    'tls_mode',
-    'tls_port',
-    'tls_domain',
-    'acme_email',
-    'acme_staging',
-    'tls_cert_path',
-    'tls_key_path'
+    'tlsEnabled',
+    'tlsMode',
+    'tlsPort',
+    'tlsDomain',
+    'acmeEmail',
+    'acmeStaging',
+    'tlsCertPath',
+    'tlsKeyPath'
 ] as const satisfies readonly ConfigKey[];
 type TlsStatusRefreshReason = 'initial' | 'manual' | 'issuance-recovery';
 
@@ -84,14 +84,14 @@ function sourceLabel(source: TlsMode | null): string {
  */
 export const TlsField = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const enabled: boolean = useAppSelector(s => s.config.tls_enabled) ?? false;
-    const mode: string = useAppSelector(s => s.config.tls_mode) ?? 'self-signed';
-    const port: number = useAppSelector(s => s.config.tls_port) ?? 1235;
-    const domain: string = useAppSelector(s => s.config.tls_domain) ?? '';
-    const acmeEmail: string = useAppSelector(s => s.config.acme_email) ?? '';
-    const acmeStaging: boolean = useAppSelector(s => s.config.acme_staging) ?? false;
-    const certPath: string = useAppSelector(s => s.config.tls_cert_path) ?? '';
-    const keyPath: string = useAppSelector(s => s.config.tls_key_path) ?? '';
+    const enabled: boolean = useAppSelector(s => s.config.tlsEnabled) ?? false;
+    const mode: string = useAppSelector(s => s.config.tlsMode) ?? 'self-signed';
+    const port: number = useAppSelector(s => s.config.tlsPort) ?? 1235;
+    const domain: string = useAppSelector(s => s.config.tlsDomain) ?? '';
+    const acmeEmail: string = useAppSelector(s => s.config.acmeEmail) ?? '';
+    const acmeStaging: boolean = useAppSelector(s => s.config.acmeStaging) ?? false;
+    const certPath: string = useAppSelector(s => s.config.tlsCertPath) ?? '';
+    const keyPath: string = useAppSelector(s => s.config.tlsKeyPath) ?? '';
     const configMutations = useAppSelector(s => s.configMutations);
     const configSavePending = TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'pending');
     const configSaveFailed =
@@ -316,7 +316,7 @@ export const TlsField = (): React.JSX.Element => {
             <Box role="group" aria-label="HTTPS settings" aria-busy={configSavePending}>
                 <Switch
                     checked={enabled}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('tls_enabled', e.target.checked)}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('tlsEnabled', e.target.checked)}
                     label="Serve HTTPS (TLS) for remote clients"
                     aria-describedby={enabledHelpId}
                 />
@@ -350,7 +350,7 @@ export const TlsField = (): React.JSX.Element => {
                                     onChange={event => {
                                         const value = event.currentTarget.value;
                                         if (value === 'self-signed' || value === 'letsencrypt' || value === 'custom') {
-                                            save('tls_mode', value);
+                                            save('tlsMode', value);
                                         }
                                     }}
                                 />
@@ -385,8 +385,8 @@ export const TlsField = (): React.JSX.Element => {
                                     }
                                     setPortError('');
                                     setPortInput(String(parsed));
-                                    if (parsed !== port || configMutations.tls_port?.status === 'failed') {
-                                        save('tls_port', parsed);
+                                    if (parsed !== port || configMutations.tlsPort?.status === 'failed') {
+                                        save('tlsPort', parsed);
                                     }
                                 }}
                             />
@@ -411,8 +411,8 @@ export const TlsField = (): React.JSX.Element => {
                                     onBlur={() => {
                                         const normalized = domainInput.trim();
                                         setDomainInput(normalized);
-                                        if (normalized !== domain || configMutations.tls_domain?.status === 'failed') {
-                                            save('tls_domain', normalized);
+                                        if (normalized !== domain || configMutations.tlsDomain?.status === 'failed') {
+                                            save('tlsDomain', normalized);
                                         }
                                     }}
                                 />
@@ -453,9 +453,9 @@ export const TlsField = (): React.JSX.Element => {
                                         setEmailInput(normalized);
                                         if (
                                             normalized !== acmeEmail ||
-                                            configMutations.acme_email?.status === 'failed'
+                                            configMutations.acmeEmail?.status === 'failed'
                                         ) {
-                                            save('acme_email', normalized);
+                                            save('acmeEmail', normalized);
                                         }
                                     }}
                                 />
@@ -463,7 +463,7 @@ export const TlsField = (): React.JSX.Element => {
                                     mt={12}
                                     checked={acmeStaging}
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                                        save('acme_staging', e.target.checked)
+                                        save('acmeStaging', e.target.checked)
                                     }
                                     label="Use Let's Encrypt staging (for testing — avoids rate limits, issues untrusted certs)"
                                 />
@@ -494,9 +494,9 @@ export const TlsField = (): React.JSX.Element => {
                                         setCertInput(normalized);
                                         if (
                                             normalized !== certPath ||
-                                            configMutations.tls_cert_path?.status === 'failed'
+                                            configMutations.tlsCertPath?.status === 'failed'
                                         ) {
-                                            save('tls_cert_path', normalized);
+                                            save('tlsCertPath', normalized);
                                         }
                                     }}
                                 />
@@ -513,9 +513,9 @@ export const TlsField = (): React.JSX.Element => {
                                         setKeyInput(normalized);
                                         if (
                                             normalized !== keyPath ||
-                                            configMutations.tls_key_path?.status === 'failed'
+                                            configMutations.tlsKeyPath?.status === 'failed'
                                         ) {
-                                            save('tls_key_path', normalized);
+                                            save('tlsKeyPath', normalized);
                                         }
                                     }}
                                 />

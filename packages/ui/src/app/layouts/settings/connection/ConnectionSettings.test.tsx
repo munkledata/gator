@@ -79,7 +79,7 @@ describe("ConnectionSettings", () => {
 
     test("shows only public-share guidance and the disable control for zrok", () => {
         const { unmount } = renderWithProviders(<ConnectionSettings />, {
-            preloadedState: { config: { proxy_service: "zrok" } }
+            preloadedState: { config: { proxyService: "zrok" } }
         });
 
         expect(screen.getByText(/Zrok uses the v2 profile already enrolled on this Mac/)).toBeInTheDocument();
@@ -94,7 +94,7 @@ describe("ConnectionSettings", () => {
 
         unmount();
         renderWithProviders(<ConnectionSettings />, {
-            preloadedState: { config: { proxy_service: "dynamic-dns" } }
+            preloadedState: { config: { proxyService: "dynamic-dns" } }
         });
 
         expect(screen.getByText("Cloudflare DDNS field")).toBeInTheDocument();

@@ -36,7 +36,7 @@ export const ServerPasswordField = ({
     const dispatch = useAppDispatch();
 
     const password: string = useAppSelector(state => state.config.password) ?? '';
-    const passwordConfiguredState = useAppSelector(state => state.config.password_configured);
+    const passwordConfiguredState = useAppSelector(state => state.config.passwordConfigured);
     const passwordConfigured = passwordConfiguredState === true;
     const passwordMutation = useAppSelector(state => state.configMutations.password);
     const [showPassword, setShowPassword] = useDisclosure(false);

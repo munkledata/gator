@@ -57,7 +57,7 @@ function responseIsStatsRange(response: Response, range: StatsRangeV1): boolean 
 }
 
 function responseIsPortSave(response: Response, port: number): boolean {
-    return requestIsConfigWrite(response.request(), "socket_port", port);
+    return requestIsConfigWrite(response.request(), "socketPort", port);
 }
 
 function statValue(page: Page, title: string): Locator {
@@ -121,7 +121,7 @@ test("Dashboard timeframe changes query the isolated chat.db through the real st
 test("Local Port shows a validation error, retries a real save, and persists after reload", async ({ page }) => {
     let portWrites = 0;
     page.on("request", request => {
-        if (requestIsConfigWrite(request, "socket_port", SAVED_PORT)) portWrites += 1;
+        if (requestIsConfigWrite(request, "socketPort", SAVED_PORT)) portWrites += 1;
     });
 
     await page.goto("/#/settings");

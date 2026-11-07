@@ -28,10 +28,10 @@ const DEFAULT_FACETIME_HELP = (
 
 export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateApiFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const privateApi: boolean = (useAppSelector(state => state.config.enable_private_api) ?? false);
-    const ftPrivateApi: boolean = (useAppSelector(state => state.config.enable_ft_private_api) ?? false);
-    const privateApiMutationStatus = useAppSelector(state => state.configMutations.enable_private_api?.status);
-    const ftPrivateApiMutationStatus = useAppSelector(state => state.configMutations.enable_ft_private_api?.status);
+    const privateApi: boolean = (useAppSelector(state => state.config.enablePrivateApi) ?? false);
+    const ftPrivateApi: boolean = (useAppSelector(state => state.config.enableFtPrivateApi) ?? false);
+    const privateApiMutationStatus = useAppSelector(state => state.configMutations.enablePrivateApi?.status);
+    const ftPrivateApiMutationStatus = useAppSelector(state => state.configMutations.enableFtPrivateApi?.status);
     const savePending = privateApiMutationStatus === 'pending' || ftPrivateApiMutationStatus === 'pending';
     const saveFailed = !savePending && (
         privateApiMutationStatus === 'failed' || ftPrivateApiMutationStatus === 'failed'
@@ -97,7 +97,7 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
     }, [ftPrivateApiMutationStatus, privateApiMutationStatus, saveConfirmed, savePending]);
 
     const savePreference = (
-        name: 'enable_private_api' | 'enable_ft_private_api',
+        name: 'enablePrivateApi' | 'enableFtPrivateApi',
         event: React.ChangeEvent<HTMLInputElement>
     ): void => {
         const nextValue = event.currentTarget.checked;
@@ -129,7 +129,7 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                     <Checkbox
                         id='enable_private_api'
                         checked={effectivePrivateApi}
-                        onChange={event => savePreference('enable_private_api', event)}
+                        onChange={event => savePreference('enablePrivateApi', event)}
                         disabled={!effectivePrivateApi && (
                             savePending || !availability.confirmed || !availability.messages
                         )}
@@ -142,7 +142,7 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                     <Checkbox
                         id='enable_ft_private_api'
                         checked={effectiveFtPrivateApi}
-                        onChange={event => savePreference('enable_ft_private_api', event)}
+                        onChange={event => savePreference('enableFtPrivateApi', event)}
                         disabled={!effectiveFtPrivateApi && (
                             savePending || !availability.confirmed || !availability.facetime
                         )}

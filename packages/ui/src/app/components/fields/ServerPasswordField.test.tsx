@@ -80,7 +80,7 @@ describe("ServerPasswordField", () => {
 
     test("the credential-free configured flag suppresses the empty-password warning", () => {
         renderWithProviders(<ServerPasswordField errorOnEmpty />, {
-            preloadedState: { config: { password_configured: true } }
+            preloadedState: { config: { passwordConfigured: true } }
         });
 
         expect(screen.queryByText("Enter a password, then select Save password")).not.toBeInTheDocument();
@@ -109,7 +109,7 @@ describe("ServerPasswordField", () => {
 
     test("pre-populates a confirmed unconfigured server with a masked generated password without saving", async () => {
         renderWithProviders(<ServerPasswordField errorOnEmpty />, {
-            preloadedState: { config: { password_configured: false } }
+            preloadedState: { config: { passwordConfigured: false } }
         });
 
         const input = screen.getByLabelText<HTMLInputElement>("Server Password");
@@ -121,7 +121,7 @@ describe("ServerPasswordField", () => {
 
     test("does not generate over a configured server or a draft typed before configuration loads", async () => {
         const configured = renderWithProviders(<ServerPasswordField />, {
-            preloadedState: { config: { password_configured: true } }
+            preloadedState: { config: { passwordConfigured: true } }
         });
         expect(screen.getByLabelText("Server Password")).toHaveValue("");
         configured.unmount();
@@ -130,7 +130,7 @@ describe("ServerPasswordField", () => {
         const input = screen.getByLabelText("Server Password");
         await userEvent.type(input, "owner-written-password");
         act(() => {
-            store.dispatch(setConfig({ name: "password_configured", value: false, saveToDb: false }));
+            store.dispatch(setConfig({ name: "passwordConfigured", value: false, saveToDb: false }));
         });
 
         expect(input).toHaveValue("owner-written-password");

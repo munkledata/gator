@@ -77,7 +77,7 @@ const selectDynamicDns = (store: ReturnType<typeof makeStore>) =>
     selectDynamicDnsProxy(ADDRESS)(store.dispatch as never, store.getState as never, undefined);
 
 // The POST answer when the daemon saved the Dynamic DNS choice.
-const savedDynamicDns = () => ({ proxy_service: "Dynamic DNS", server_address: ADDRESS });
+const savedDynamicDns = () => ({ proxyService: "Dynamic DNS", serverAddress: ADDRESS });
 
 beforeEach(() => {
     vi.clearAllMocks();
@@ -99,8 +99,8 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
 
         await expect(selection).resolves.toBeUndefined();
         expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({
-            proxy_service: "Dynamic DNS",
-            server_address: ADDRESS
+            proxyService: "Dynamic DNS",
+            serverAddress: ADDRESS
         });
         expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
     });
@@ -115,7 +115,7 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
         await expect(selectDynamicDns(store)).resolves.toBeUndefined();
 
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
-        expect(store.getState().config).toMatchObject({ proxy_service: "Dynamic DNS", server_address: ADDRESS });
+        expect(store.getState().config).toMatchObject({ proxyService: "Dynamic DNS", serverAddress: ADDRESS });
     });
 
     it("rereads when the mode was already shown before the save: only a newer revision confirms", async () => {

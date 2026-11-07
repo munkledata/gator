@@ -439,7 +439,7 @@ describe("REST transport", () => {
         const bridge = installBridge();
         const fetchMock = vi.fn();
         vi.stubGlobal("fetch", fetchMock);
-        const patch = { setup_state: "complete" };
+        const patch = { setupState: "complete" };
 
         await expect(apiClient.request("POST", "/api/v1/admin/config", patch)).resolves.toEqual({ allowed: true });
         expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", patch);

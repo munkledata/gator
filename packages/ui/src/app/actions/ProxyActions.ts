@@ -14,9 +14,9 @@ const PROXY_SELECTION_CONFIRMATION_ERROR =
     'The server did not confirm the requested connection mode';
 
 type ProxyConfigExpectation = Readonly<{
-    proxy_service: string;
-    server_address?: string;
-    tunnel_provider?: 'zrok' | 'lan' | 'none';
+    proxyService: string;
+    serverAddress?: string;
+    tunnelProvider?: 'zrok' | 'lan' | 'none';
 }>;
 
 type ProxyThunk<Result> = ThunkAction<Promise<Result>, RootState, undefined, UnknownAction>;
@@ -35,14 +35,14 @@ const hasExpectedProxyConfig = (
     config: RootState['config'],
     expected: ProxyConfigExpectation
 ): boolean =>
-    config.proxy_service === expected.proxy_service &&
+    config.proxyService === expected.proxyService &&
     (
-        expected.server_address === undefined ||
-        config.server_address === expected.server_address
+        expected.serverAddress === undefined ||
+        config.serverAddress === expected.serverAddress
     ) &&
     (
-        expected.tunnel_provider === undefined ||
-        config.tunnel_provider === expected.tunnel_provider
+        expected.tunnelProvider === undefined ||
+        config.tunnelProvider === expected.tunnelProvider
     );
 
 const confirmProxyConfigAuthority = async (
@@ -64,8 +64,8 @@ const isConfirmedDynamicDnsSelection = (value: unknown, requestedAddress: string
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     try {
         const record = value as Record<PropertyKey, unknown>;
-        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxy_service');
-        const serverAddress = Reflect.getOwnPropertyDescriptor(record, 'server_address');
+        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxyService');
+        const serverAddress = Reflect.getOwnPropertyDescriptor(record, 'serverAddress');
         return Boolean(
             proxyService &&
             Object.hasOwn(proxyService, 'value') &&
@@ -83,9 +83,9 @@ export const selectLanProxy = (): ProxyThunk<ActivateLanResult> => async (dispat
     const starting = captureStartingAuthority(getState());
     const result = await activateLan();
     await confirmProxyConfigAuthority(dispatch, getState, starting, {
-        proxy_service: result.proxyService,
-        server_address: result.serverAddress,
-        tunnel_provider: result.tunnelProvider
+        proxyService: result.proxyService,
+        serverAddress: result.serverAddress,
+        tunnelProvider: result.tunnelProvider
     });
     return result;
 };
@@ -95,13 +95,13 @@ export const selectDynamicDnsProxy = (
 ): ProxyThunk<void> => async (dispatch, getState) => {
     const starting = captureStartingAuthority(getState());
     const confirmed = await updateConfig({
-        proxy_service: 'Dynamic DNS',
-        server_address: address
+        proxyService: 'Dynamic DNS',
+        serverAddress: address
     });
     if (!isConfirmedDynamicDnsSelection(confirmed, address)) throw confirmationError();
     await confirmProxyConfigAuthority(dispatch, getState, starting, {
-        proxy_service: 'Dynamic DNS',
-        server_address: address
+        proxyService: 'Dynamic DNS',
+        serverAddress: address
     });
 };
 
@@ -114,8 +114,8 @@ export const selectZrokProxy = (): ProxyThunk<ZrokStatus> => async (dispatch, ge
     }
     return await activateZrokProfile(() =>
         confirmProxyConfigAuthority(dispatch, getState, starting, {
-            proxy_service: 'Zrok',
-            tunnel_provider: 'zrok'
+            proxyService: 'Zrok',
+            tunnelProvider: 'zrok'
         })
     );
 };

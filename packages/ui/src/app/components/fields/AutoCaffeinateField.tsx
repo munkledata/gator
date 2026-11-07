@@ -67,11 +67,11 @@ export interface AutoCaffeinateFieldProps {
 
 export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const keepAwake: boolean = useAppSelector(state => state.config.auto_caffeinate) ?? false;
+    const keepAwake: boolean = useAppSelector(state => state.config.autoCaffeinate) ?? false;
     const keepAwakeConfigured = useAppSelector(state =>
-        Object.prototype.hasOwnProperty.call(state.config, 'auto_caffeinate')
+        Object.prototype.hasOwnProperty.call(state.config, 'autoCaffeinate')
     );
-    const mutationStatus = useAppSelector(state => state.configMutations.auto_caffeinate?.status);
+    const mutationStatus = useAppSelector(state => state.configMutations.autoCaffeinate?.status);
     const savePending = mutationStatus === 'pending';
     const saveAdmissionRef = React.useRef(false);
     const restoreFocusRef = React.useRef(false);
@@ -292,7 +292,7 @@ export const AutoCaffeinateField = ({ helpText }: AutoCaffeinateFieldProps): Rea
         setReconcileFeedback(null);
         refreshAfterSaveRef.current = true;
         invalidateRuntimeStatusRead();
-        dispatch(setConfig({ name: 'auto_caffeinate', value: event.currentTarget.checked }));
+        dispatch(setConfig({ name: 'autoCaffeinate', value: event.currentTarget.checked }));
     };
 
     const requestReconcile = (event: React.MouseEvent<HTMLButtonElement>): void => {

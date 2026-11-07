@@ -14,8 +14,8 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
     const portInputRef = useRef<HTMLInputElement>(null);
     const activeSavePortRef = useRef<number | null>(null);
 
-    const port: number = useAppSelector(state => state.config.socket_port) ?? 1234;
-    const portMutation = useAppSelector(state => state.configMutations.socket_port);
+    const port: number = useAppSelector(state => state.config.socketPort) ?? 1234;
+    const portMutation = useAppSelector(state => state.configMutations.socketPort);
     const [newPort, setNewPort] = useState(port);
     const [portError, setPortError] = useState('');
     const [saveAttemptActive, setSaveAttemptActive] = useState(false);
@@ -72,7 +72,7 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
         portInputRef.current?.focus({ preventScroll: true });
         setSaveAttemptActive(true);
         setPortError('');
-        dispatch(setConfig({ name: 'socket_port', value: theNewPort }));
+        dispatch(setConfig({ name: 'socketPort', value: theNewPort }));
     };
 
     return (

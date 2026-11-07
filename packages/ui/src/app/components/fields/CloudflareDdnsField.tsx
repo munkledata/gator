@@ -24,11 +24,11 @@ const CONFIG_SAVE_ERROR =
 const MAX_DDNS_INTERVAL_SECONDS = 2_147_483;
 const INTERVAL_ERROR = 'Enter a whole number of seconds from 60 to 2,147,483. The saved interval was kept.';
 const CLOUDFLARE_CONFIG_KEYS = [
-    'cloudflare_ddns_enabled',
-    'cloudflare_ddns_api_token',
-    'cloudflare_ddns_record',
-    'cloudflare_ddns_proxied',
-    'cloudflare_ddns_interval_seconds'
+    'cloudflareDdnsEnabled',
+    'cloudflareDdnsApiToken',
+    'cloudflareDdnsRecord',
+    'cloudflareDdnsProxied',
+    'cloudflareDdnsIntervalSeconds'
 ] as const satisfies readonly ConfigKey[];
 
 type CloudflareDdnsSyncOutcome =
@@ -72,15 +72,15 @@ const acquireCloudflareDdnsSyncTask = (): CloudflareDdnsSyncTask => {
  * Cloudflare dynamic DNS — for a home/dynamic-IP server on a custom domain.
  * Keeps a subdomain's A record pointed at the server's current public IP via the
  * Cloudflare API. The bbd `cloudflare-ddns` service does the actual syncing; this just
- * persists its config (flat snake_case keys) and exposes a manual "update now".
+ * persists its config (flat camelCase keys) and exposes a manual "update now".
  */
 export const CloudflareDdnsField = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const enabled: boolean = (useAppSelector(s => s.config.cloudflare_ddns_enabled) ?? false);
-    const apiToken: string = (useAppSelector(s => s.config.cloudflare_ddns_api_token) ?? '');
-    const record: string = (useAppSelector(s => s.config.cloudflare_ddns_record) ?? '');
-    const proxied: boolean = (useAppSelector(s => s.config.cloudflare_ddns_proxied) ?? false);
-    const interval: number = (useAppSelector(s => s.config.cloudflare_ddns_interval_seconds) ?? 300);
+    const enabled: boolean = (useAppSelector(s => s.config.cloudflareDdnsEnabled) ?? false);
+    const apiToken: string = (useAppSelector(s => s.config.cloudflareDdnsApiToken) ?? '');
+    const record: string = (useAppSelector(s => s.config.cloudflareDdnsRecord) ?? '');
+    const proxied: boolean = (useAppSelector(s => s.config.cloudflareDdnsProxied) ?? false);
+    const interval: number = (useAppSelector(s => s.config.cloudflareDdnsIntervalSeconds) ?? 300);
     const configMutations = useAppSelector(s => s.configMutations);
     const configSavePending = CLOUDFLARE_CONFIG_KEYS.some(
         key => configMutations[key]?.status === 'pending'
@@ -235,7 +235,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
         >
             <Switch
                 checked={enabled}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflare_ddns_enabled', e.target.checked)}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflareDdnsEnabled', e.target.checked)}
                 label='Keep a Cloudflare DNS record pointed at this server'
                 aria-describedby={enabledHelpId}
             />
@@ -267,7 +267,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => setToken(e.target.value)}
                         onBlur={() => {
                             const replacement = token.trim();
-                            if (replacement.length > 0) save('cloudflare_ddns_api_token', replacement);
+                            if (replacement.length > 0) save('cloudflareDdnsApiToken', replacement);
                         }}
                     />
                     <TextInput
@@ -292,8 +292,8 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                                 return;
                             }
                             setRecordError('');
-                            if (trimmed !== record || configMutations.cloudflare_ddns_record?.status === 'failed') {
-                                save('cloudflare_ddns_record', trimmed);
+                            if (trimmed !== record || configMutations.cloudflareDdnsRecord?.status === 'failed') {
+                                save('cloudflareDdnsRecord', trimmed);
                             }
                         }}
                     />
@@ -336,16 +336,16 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                                 setIntervalInput(String(parsed));
                                 if (
                                     parsed !== interval ||
-                                    configMutations.cloudflare_ddns_interval_seconds?.status === 'failed'
+                                    configMutations.cloudflareDdnsIntervalSeconds?.status === 'failed'
                                 ) {
-                                    save('cloudflare_ddns_interval_seconds', parsed);
+                                    save('cloudflareDdnsIntervalSeconds', parsed);
                                 }
                             }}
                         />
                         <Switch
                             mb={8}
                             checked={proxied}
-                            onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflare_ddns_proxied', e.target.checked)}
+                            onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflareDdnsProxied', e.target.checked)}
                             label='Proxy through Cloudflare'
                             aria-describedby={proxiedHelpId}
                         />

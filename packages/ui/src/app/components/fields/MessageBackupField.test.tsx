@@ -94,22 +94,22 @@ vi.mock("lib/apiClient", () => ({
         request: vi.fn((_method: string, path: string, body?: Record<string, unknown>) => {
             if (path === "/api/v1/admin/config") {
                 const canonical: Record<string, unknown> = {};
-                const aliases = {
-                    message_backup_enabled: "messageBackupEnabled",
-                    message_backup_destination_type: "messageBackupDestinationType",
-                    message_backup_folder_path: "messageBackupFolderPath",
-                    message_backup_smb_url: "messageBackupSmbUrl",
-                    message_backup_smb_username: "messageBackupSmbUsername",
-                    message_backup_interval: "messageBackupInterval",
-                    message_backup_retain_snapshots: "messageBackupRetainSnapshots"
-                } as const;
-                for (const [legacy, current] of Object.entries(aliases)) {
-                    if (body && Object.hasOwn(body, legacy)) canonical[current] = body[legacy];
+                const echoedFields = [
+                    "messageBackupEnabled",
+                    "messageBackupDestinationType",
+                    "messageBackupFolderPath",
+                    "messageBackupSmbUrl",
+                    "messageBackupSmbUsername",
+                    "messageBackupInterval",
+                    "messageBackupRetainSnapshots"
+                ] as const;
+                for (const key of echoedFields) {
+                    if (body && Object.hasOwn(body, key)) canonical[key] = body[key];
                 }
                 // The canonical route deliberately omits messageBackupSmbPassword.
                 const keepsSmbMode =
                     body !== undefined &&
-                    ["message_backup_smb_url", "message_backup_smb_username", "message_backup_smb_password"].some(key =>
+                    ["messageBackupSmbUrl", "messageBackupSmbUsername", "messageBackupSmbPassword"].some(key =>
                         Object.hasOwn(body, key)
                     );
                 if (keepsSmbMode && canonical.messageBackupDestinationType === undefined) {
@@ -205,9 +205,9 @@ beforeEach(() => {
     confirmedBackupConfig = {};
 });
 
-const enabledState = { config: { message_backup_enabled: true } } as const;
+const enabledState = { config: { messageBackupEnabled: true } } as const;
 const enabledSmbState = {
-    config: { message_backup_enabled: true, message_backup_destination_type: "smb" }
+    config: { messageBackupEnabled: true, messageBackupDestinationType: "smb" }
 } as const;
 
 describe("MessageBackupField", () => {
@@ -219,7 +219,7 @@ describe("MessageBackupField", () => {
         expect(enabledSwitch).toHaveAccessibleDescription(/Each run saves a dated copy/i);
         await userEvent.click(enabledSwitch);
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            message_backup_enabled: true
+            messageBackupEnabled: true
         });
     });
 
@@ -233,7 +233,7 @@ describe("MessageBackupField", () => {
 
         await waitFor(() =>
             expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-                message_backup_folder_path: "/Volumes/Backups"
+                messageBackupFolderPath: "/Volumes/Backups"
             })
         );
     });
@@ -253,10 +253,10 @@ describe("MessageBackupField", () => {
         });
         await waitFor(() =>
             expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-                message_backup_folder_path: "/Volumes/Backups"
+                messageBackupFolderPath: "/Volumes/Backups"
             })
         );
-        expect(configWritePatches()).toEqual([{ message_backup_folder_path: "/Volumes/Backups" }]);
+        expect(configWritePatches()).toEqual([{ messageBackupFolderPath: "/Volumes/Backups" }]);
     });
 
     test("smb mode: address/username save on blur; password saves only when typed", async () => {
@@ -268,7 +268,7 @@ describe("MessageBackupField", () => {
         await userEvent.type(addr, " smb://nas/backups ");
         await userEvent.tab();
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            message_backup_smb_url: "smb://nas/backups"
+            messageBackupSmbUrl: "smb://nas/backups"
         });
 
         const password = screen.getByLabelText("Password");
@@ -282,15 +282,15 @@ describe("MessageBackupField", () => {
         expect(apiClient.request).not.toHaveBeenCalledWith(
             "POST",
             "/api/v1/admin/config",
-            expect.objectContaining({ message_backup_smb_password: "" })
+            expect.objectContaining({ messageBackupSmbPassword: "" })
         );
 
         await userEvent.type(password, "hunter2");
         await userEvent.tab();
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            message_backup_smb_password: "hunter2"
+            messageBackupSmbPassword: "hunter2"
         });
-        expect(store.getState().config.message_backup_smb_url).toBe("smb://nas/backups");
+        expect(store.getState().config.messageBackupSmbUrl).toBe("smb://nas/backups");
         expect(addr).toHaveValue("smb://nas/backups");
     });
 
@@ -298,10 +298,10 @@ describe("MessageBackupField", () => {
         renderWithProviders(<MessageBackupField />, {
             preloadedState: {
                 config: {
-                    message_backup_enabled: true,
-                    message_backup_destination_type: "smb",
-                    message_backup_smb_url: "smb://nas/backups",
-                    message_backup_smb_username: "backup-user"
+                    messageBackupEnabled: true,
+                    messageBackupDestinationType: "smb",
+                    messageBackupSmbUrl: "smb://nas/backups",
+                    messageBackupSmbUsername: "backup-user"
                 }
             }
         });
@@ -326,20 +326,20 @@ describe("MessageBackupField", () => {
         await userEvent.selectOptions(intervalSelect, "weekly");
 
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            message_backup_interval: "weekly"
+            messageBackupInterval: "weekly"
         });
 
         intervalSelect.append(new Option("Unsupported", "unsupported"));
         await userEvent.selectOptions(intervalSelect, "unsupported");
         expect(apiClient.request).not.toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            message_backup_interval: "unsupported"
+            messageBackupInterval: "unsupported"
         });
 
         fireEvent.change(retainInput, { target: { value: "12" } });
         fireEvent.blur(retainInput);
         await waitFor(() =>
             expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-                message_backup_retain_snapshots: 12
+                messageBackupRetainSnapshots: 12
             })
         );
         await waitFor(() => expect(retainInput).toHaveValue(12));
@@ -358,7 +358,7 @@ describe("MessageBackupField", () => {
 
     test("Keep last saves exactly the typed value once, when the box is left", async () => {
         renderWithProviders(<MessageBackupField />, {
-            preloadedState: { config: { message_backup_enabled: true, message_backup_retain_snapshots: 30 } }
+            preloadedState: { config: { messageBackupEnabled: true, messageBackupRetainSnapshots: 30 } }
         });
         const retainInput = screen.getByRole("spinbutton", { name: "Keep last (snapshots)" });
         expect(retainInput).toHaveValue(30);
@@ -370,13 +370,13 @@ describe("MessageBackupField", () => {
         expect(configWritePatches()).toEqual([]);
 
         await userEvent.tab();
-        await waitFor(() => expect(configWritePatches()).toEqual([{ message_backup_retain_snapshots: 14 }]));
+        await waitFor(() => expect(configWritePatches()).toEqual([{ messageBackupRetainSnapshots: 14 }]));
         expect(retainInput).toHaveValue(14);
     });
 
     test.each(["", "0"])("leaving Keep last as %j saves nothing and keeps the saved value", async typed => {
         renderWithProviders(<MessageBackupField />, {
-            preloadedState: { config: { message_backup_enabled: true, message_backup_retain_snapshots: 30 } }
+            preloadedState: { config: { messageBackupEnabled: true, messageBackupRetainSnapshots: 30 } }
         });
         const retainInput = screen.getByRole("spinbutton", { name: "Keep last (snapshots)" });
 
@@ -400,15 +400,15 @@ describe("MessageBackupField", () => {
         expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
 
         await userEvent.tab();
-        await waitFor(() => expect(configWritePatches()).toEqual([{ message_backup_folder_path: "/Volumes/B" }]));
+        await waitFor(() => expect(configWritePatches()).toEqual([{ messageBackupFolderPath: "/Volumes/B" }]));
 
         // Enter also commits the draft.
         await userEvent.type(folder, "ackups{Enter}");
         expect(folder).not.toHaveFocus();
         await waitFor(() =>
             expect(configWritePatches()).toEqual([
-                { message_backup_folder_path: "/Volumes/B" },
-                { message_backup_folder_path: "/Volumes/Backups" }
+                { messageBackupFolderPath: "/Volumes/B" },
+                { messageBackupFolderPath: "/Volumes/Backups" }
             ])
         );
         await waitFor(() => expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled());

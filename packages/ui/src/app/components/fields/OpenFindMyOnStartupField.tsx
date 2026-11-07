@@ -9,11 +9,11 @@ export interface OpenFindMyOnStartupFieldProps {
 
 export const OpenFindMyOnStartupField = ({ helpText }: OpenFindMyOnStartupFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const openFindMyOnStartup: boolean = (useAppSelector(state => state.config.open_findmy_on_startup) ?? false);
+    const openFindMyOnStartup: boolean = (useAppSelector(state => state.config.openFindmyOnStartup) ?? false);
     const openFindMyConfigured = useAppSelector(state =>
-        Object.prototype.hasOwnProperty.call(state.config, 'open_findmy_on_startup')
+        Object.prototype.hasOwnProperty.call(state.config, 'openFindmyOnStartup')
     );
-    const mutationStatus = useAppSelector(state => state.configMutations.open_findmy_on_startup?.status);
+    const mutationStatus = useAppSelector(state => state.configMutations.openFindmyOnStartup?.status);
     const savePending = mutationStatus === 'pending';
     const saveAdmissionRef = useRef(false);
     const restoreFocusRef = useRef(false);
@@ -39,7 +39,7 @@ export const OpenFindMyOnStartupField = ({ helpText }: OpenFindMyOnStartupFieldP
 
         saveAdmissionRef.current = true;
         restoreFocusRef.current = document.activeElement === event.currentTarget;
-        dispatch(setConfig({ name: 'open_findmy_on_startup', value: event.currentTarget.checked }));
+        dispatch(setConfig({ name: 'openFindmyOnStartup', value: event.currentTarget.checked }));
     };
 
     return (

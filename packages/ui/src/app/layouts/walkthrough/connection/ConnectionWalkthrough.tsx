@@ -12,7 +12,7 @@ import { CloudflareDdnsField } from 'app/components/fields/CloudflareDdnsField';
 import { PageTitle, SectionTitle } from '../../../components/PageHeading';
 
 export const ConnectionWalkthrough = (): React.JSX.Element => {
-    const proxyService: string = (useAppSelector(state => state.config.proxy_service) ?? '').toLowerCase().replace(' ', '-');
+    const proxyService: string = (useAppSelector(state => state.config.proxyService) ?? '').toLowerCase().replace(' ', '-');
 
     return (
         <Box>

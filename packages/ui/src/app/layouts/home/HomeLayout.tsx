@@ -82,9 +82,9 @@ const ConnectionQrCode = ({ moduleCount, darkPath }: ConnectionQrCodeData): Reac
 };
 
 export const HomeLayout = (): React.JSX.Element => {
-    const address = useAppSelector(state => state.config.server_address) ?? '';
+    const address = useAppSelector(state => state.config.serverAddress) ?? '';
     const addressAvailable = address.length > 0;
-    const port = useAppSelector(state => state.config.socket_port);
+    const port = useAppSelector(state => state.config.socketPort);
     const statsLoading = useAppSelector(state => state.statistics.loading);
     const [statsRange, setStatsRange] = useState<StatsRangeV1>('30-days');
     const [runtimeIdentity, refreshIdentityRequest] = useBoundedRead(adminContractClient.getRuntimeIdentity);

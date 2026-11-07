@@ -9,13 +9,13 @@ export interface HideDockIconFieldProps {
 
 export const HideDockIconField = ({ helpText }: HideDockIconFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const hideDockIcon: boolean = (useAppSelector(state => state.config.hide_dock_icon) ?? false);
-    const mutationStatus = useAppSelector(state => state.configMutations.hide_dock_icon?.status);
+    const hideDockIcon: boolean = (useAppSelector(state => state.config.hideDockIcon) ?? false);
+    const mutationStatus = useAppSelector(state => state.configMutations.hideDockIcon?.status);
     const helpId = useId();
     const runtimeBoundaryId = useId();
 
     const onHideDockIconChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        dispatch(setConfig({ name: 'hide_dock_icon', value: event.currentTarget.checked }));
+        dispatch(setConfig({ name: 'hideDockIcon', value: event.currentTarget.checked }));
     };
 
     return (

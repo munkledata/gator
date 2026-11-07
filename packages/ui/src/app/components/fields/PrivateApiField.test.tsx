@@ -51,13 +51,13 @@ const privateApiToggleCases = [
         label: "Messages",
         accessibleName: "Legacy all-purpose Messages API",
         otherAccessibleName: "Legacy all-purpose FaceTime API",
-        configKey: "enable_private_api"
+        configKey: "enablePrivateApi"
     },
     {
         label: "FaceTime",
         accessibleName: "Legacy all-purpose FaceTime API",
         otherAccessibleName: "Legacy all-purpose Messages API",
-        configKey: "enable_ft_private_api"
+        configKey: "enableFtPrivateApi"
     }
 ] as const;
 
@@ -89,11 +89,11 @@ beforeEach(() => {
     vi.mocked(apiClient.request).mockImplementation(async (_method, _path, input) => {
         const patch = input as Record<string, unknown>;
         return confirmedPrivateApiPreferences(
-            Object.hasOwn(patch, "enable_private_api")
-                ? patch.enable_private_api === true
+            Object.hasOwn(patch, "enablePrivateApi")
+                ? patch.enablePrivateApi === true
                 : SANITIZED_CONFIG_FIXTURE.enablePrivateApi,
-            Object.hasOwn(patch, "enable_ft_private_api")
-                ? patch.enable_ft_private_api === true
+            Object.hasOwn(patch, "enableFtPrivateApi")
+                ? patch.enableFtPrivateApi === true
                 : SANITIZED_CONFIG_FIXTURE.enableFtPrivateApi
         );
     });
@@ -102,14 +102,14 @@ beforeEach(() => {
         if (!response || typeof response !== "object" || Array.isArray(response)) {
             throw new Error("The server returned an invalid configuration response");
         }
-        const isMessagesPatch = Object.hasOwn(patch, "enable_private_api");
+        const isMessagesPatch = Object.hasOwn(patch, "enablePrivateApi");
         const canonicalKey = isMessagesPatch ? "enablePrivateApi" : "enableFtPrivateApi";
         const confirmed = (response as Record<string, unknown>)[canonicalKey];
         if (typeof confirmed !== "boolean") {
             throw new Error("The server returned an invalid configuration response");
         }
         return {
-            [isMessagesPatch ? "enable_private_api" : "enable_ft_private_api"]: confirmed
+            [isMessagesPatch ? "enablePrivateApi" : "enableFtPrivateApi"]: confirmed
         } as never;
     });
     getPrivateApiRequirementsMock.mockResolvedValue(PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE);
@@ -121,8 +121,8 @@ describe("PrivateApiField", () => {
         renderWithProviders(<PrivateApiField />, {
             preloadedState: {
                 config: {
-                    enable_private_api: true,
-                    enable_ft_private_api: false
+                    enablePrivateApi: true,
+                    enableFtPrivateApi: false
                 }
             }
         });
@@ -275,9 +275,9 @@ describe("PrivateApiField", () => {
         expect(apiClient.request).toHaveBeenCalledExactlyOnceWith(
             "POST",
             "/api/v1/admin/config",
-            { enable_private_api: false }
+            { enablePrivateApi: false }
         );
-        await waitFor(() => expect(store.getState().configMutations.enable_private_api?.status)
+        await waitFor(() => expect(store.getState().configMutations.enablePrivateApi?.status)
             .toBe("confirmed"));
         expect(messages).not.toBeChecked();
         expect(messages).toBeDisabled();
@@ -318,7 +318,7 @@ describe("PrivateApiField", () => {
         vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         getPrivateApiStatusMock.mockResolvedValueOnce(retiredStatus(true));
         renderWithProviders(<PrivateApiField />, {
-            preloadedState: { config: { enable_private_api: true } }
+            preloadedState: { config: { enablePrivateApi: true } }
         });
 
         const group = screen.getByRole("group", { name: PREFERENCES_GROUP });
@@ -349,7 +349,7 @@ describe("PrivateApiField", () => {
                 <PrivateApiField />
                 <button type="button">Next setting</button>
             </>,
-            { preloadedState: { config: { enable_private_api: true } } }
+            { preloadedState: { config: { enablePrivateApi: true } } }
         );
 
         const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
@@ -370,7 +370,7 @@ describe("PrivateApiField", () => {
         vi.mocked(apiClient.request).mockRejectedValueOnce(new Error(privateCanary));
         getPrivateApiStatusMock.mockResolvedValueOnce(retiredStatus(true));
         const { store } = renderWithProviders(<PrivateApiField />, {
-            preloadedState: { config: { enable_private_api: true } }
+            preloadedState: { config: { enablePrivateApi: true } }
         });
         const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         await waitFor(() => expect(messages).toBeEnabled());
@@ -384,8 +384,8 @@ describe("PrivateApiField", () => {
             "the dashboard and refresh legacy Private API status before trying again."
         );
         expect(alert).not.toHaveTextContent(privateCanary);
-        expect(store.getState().config.enable_private_api).toBe(true);
-        expect(store.getState().configMutations.enable_private_api?.status).toBe("failed");
+        expect(store.getState().config.enablePrivateApi).toBe(true);
+        expect(store.getState().configMutations.enablePrivateApi?.status).toBe("failed");
         expect(messages).toBeChecked();
         expect(messages).toBeEnabled();
         expect(screen.getByRole("group", { name: PREFERENCES_GROUP }))
@@ -414,7 +414,7 @@ describe("PrivateApiField", () => {
         vi.mocked(apiClient.request).mockResolvedValueOnce(response);
         getPrivateApiStatusMock.mockResolvedValueOnce(retiredStatus(true));
         const { store } = renderWithProviders(<PrivateApiField />, {
-            preloadedState: { config: { enable_private_api: true } }
+            preloadedState: { config: { enablePrivateApi: true } }
         });
         const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         await waitFor(() => expect(messages).toBeEnabled());
@@ -423,8 +423,8 @@ describe("PrivateApiField", () => {
 
         expect(await screen.findByRole("alert")).toHaveTextContent("remains unconfirmed");
         if (canary) expect(document.body).not.toHaveTextContent(canary);
-        expect(store.getState().config.enable_private_api).toBe(true);
-        expect(store.getState().configMutations.enable_private_api?.status).toBe("failed");
+        expect(store.getState().config.enablePrivateApi).toBe(true);
+        expect(store.getState().configMutations.enablePrivateApi?.status).toBe("failed");
         expect(messages).toBeChecked();
         expect(messages).toBeEnabled();
     });
@@ -433,12 +433,12 @@ describe("PrivateApiField", () => {
         renderWithProviders(<PrivateApiField />, {
             preloadedState: {
                 config: {
-                    enable_private_api: true,
-                    enable_ft_private_api: true
+                    enablePrivateApi: true,
+                    enableFtPrivateApi: true
                 },
                 configMutations: {
-                    enable_private_api: { status: "failed", error: null },
-                    enable_ft_private_api: { status: "confirmed", error: null }
+                    enablePrivateApi: { status: "failed", error: null },
+                    enableFtPrivateApi: { status: "confirmed", error: null }
                 }
             }
         });

@@ -108,7 +108,7 @@ async function installRcsConfigFixture(page: Page, baseline: JsonRecord, calls: 
         const request = route.request();
         calls.push(recordRequest(request));
         const body = requestBody(request) as JsonRecord;
-        const enabled = body?.rcs_enabled;
+        const enabled = body?.rcsEnabled;
         if (request.method() !== "POST" || typeof enabled !== "boolean") {
             await fulfillFailure(route);
             return;
@@ -116,8 +116,7 @@ async function installRcsConfigFixture(page: Page, baseline: JsonRecord, calls: 
 
         await fulfillSuccess(route, {
             ...baseline,
-            rcsEnabled: enabled,
-            ...(Object.hasOwn(baseline, "rcs_enabled") ? { rcs_enabled: enabled } : {})
+            rcsEnabled: enabled
         });
     });
 }
@@ -179,14 +178,14 @@ test("RCS status retry and enable/disable preferences work entirely through the 
             exact: true
         })
     ).toBeVisible();
-    expect(configCalls).toEqual([{ method: "POST", path: CONFIG_PATH, body: { rcs_enabled: true } }]);
+    expect(configCalls).toEqual([{ method: "POST", path: CONFIG_PATH, body: { rcsEnabled: true } }]);
 
     await page.getByRole("button", { name: "Disable RCS bridge" }).press("Enter");
     await expect(page.getByRole("button", { name: "Enable RCS bridge" })).toBeVisible();
     await expect(page.getByText(/The RCS bridge is off/)).toBeVisible();
     expect(configCalls).toEqual([
-        { method: "POST", path: CONFIG_PATH, body: { rcs_enabled: true } },
-        { method: "POST", path: CONFIG_PATH, body: { rcs_enabled: false } }
+        { method: "POST", path: CONFIG_PATH, body: { rcsEnabled: true } },
+        { method: "POST", path: CONFIG_PATH, body: { rcsEnabled: false } }
     ]);
 });
 

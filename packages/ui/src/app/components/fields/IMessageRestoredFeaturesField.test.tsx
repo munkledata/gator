@@ -29,7 +29,7 @@ const LABEL = "Restored iMessage features";
 describe("IMessageRestoredFeaturesField", () => {
     test("reflects the stored state and says what else the features need", () => {
         renderWithProviders(<IMessageRestoredFeaturesField />, {
-            preloadedState: { config: { imessage_restored_features_enabled: true } }
+            preloadedState: { config: { imessageRestoredFeaturesEnabled: true } }
         });
 
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
@@ -51,26 +51,26 @@ describe("IMessageRestoredFeaturesField", () => {
     test("turns the setting on and off through the admin config call", async () => {
         vi.mocked(apiClient.request).mockResolvedValueOnce(confirmed(true)).mockResolvedValueOnce(confirmed(false));
         const { store } = renderWithProviders(<IMessageRestoredFeaturesField />, {
-            preloadedState: { config: { imessage_restored_features_enabled: false } }
+            preloadedState: { config: { imessageRestoredFeaturesEnabled: false } }
         });
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
 
         await userEvent.click(checkbox);
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            imessage_restored_features_enabled: true
+            imessageRestoredFeaturesEnabled: true
         });
         await waitFor(() =>
-            expect(store.getState().configMutations.imessage_restored_features_enabled?.status).toBe("confirmed")
+            expect(store.getState().configMutations.imessageRestoredFeaturesEnabled?.status).toBe("confirmed")
         );
-        expect(store.getState().config.imessage_restored_features_enabled).toBe(true);
+        expect(store.getState().config.imessageRestoredFeaturesEnabled).toBe(true);
         expect(screen.getByRole("status")).toHaveTextContent("Restored iMessage features setting saved.");
 
         await userEvent.click(checkbox);
         await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
         expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", {
-            imessage_restored_features_enabled: false
+            imessageRestoredFeaturesEnabled: false
         });
-        await waitFor(() => expect(store.getState().config.imessage_restored_features_enabled).toBe(false));
+        await waitFor(() => expect(store.getState().config.imessageRestoredFeaturesEnabled).toBe(false));
         expect(invoke).not.toHaveBeenCalled();
     });
 
@@ -78,7 +78,7 @@ describe("IMessageRestoredFeaturesField", () => {
         const privateCanary = "private-restored-features-transport-detail";
         vi.mocked(apiClient.request).mockRejectedValueOnce(new Error(privateCanary));
         const { store } = renderWithProviders(<IMessageRestoredFeaturesField />, {
-            preloadedState: { config: { imessage_restored_features_enabled: false } }
+            preloadedState: { config: { imessageRestoredFeaturesEnabled: false } }
         });
 
         await userEvent.click(screen.getByRole("checkbox", { name: LABEL }));
@@ -89,7 +89,7 @@ describe("IMessageRestoredFeaturesField", () => {
                 "the saved value."
         );
         expect(screen.getByRole("alert")).not.toHaveTextContent(privateCanary);
-        expect(store.getState().config.imessage_restored_features_enabled).toBe(false);
+        expect(store.getState().config.imessageRestoredFeaturesEnabled).toBe(false);
         expect(screen.getByRole("checkbox", { name: LABEL })).not.toBeChecked();
     });
 });

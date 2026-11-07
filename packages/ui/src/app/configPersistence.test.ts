@@ -107,23 +107,23 @@ describe("config persistence listener", () => {
             const first = deferred<Record<string, unknown>>();
             const second = deferred<Record<string, unknown>>();
             mockUpdateConfig.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-            const store = testStore({ server_address: "original" });
-            store.dispatch(setConfig({ name: "server_address", value: "older" }));
+            const store = testStore({ serverAddress: "original" });
+            store.dispatch(setConfig({ name: "serverAddress", value: "older" }));
             await vi.advanceTimersByTimeAsync(0);
-            store.dispatch(setConfig({ name: "server_address", value: "newer" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "newer" }));
             await vi.advanceTimersByTimeAsync(15_000);
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(true);
             expect(mockUpdateConfig).toHaveBeenCalledTimes(1);
-            expect(store.getState().config.server_address).toBe("newer");
-            if (settlement === "resolve") first.resolve({ server_address: "older" });
+            expect(store.getState().config.serverAddress).toBe("newer");
+            if (settlement === "resolve") first.resolve({ serverAddress: "older" });
             else first.reject(new Error("late transport rejection"));
             await vi.advanceTimersByTimeAsync(0);
             expect(mockUpdateConfig).toHaveBeenCalledTimes(2);
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
-            second.resolve({ server_address: "newer" });
+            second.resolve({ serverAddress: "newer" });
             await vi.advanceTimersByTimeAsync(0);
-            expect(store.getState().config.server_address).toBe("newer");
-            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+            expect(store.getState().config.serverAddress).toBe("newer");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
         } finally {
             vi.useRealTimers();
         }
@@ -133,12 +133,12 @@ describe("config persistence listener", () => {
         vi.useFakeTimers();
         try {
             mockUpdateConfig.mockReturnValueOnce(new Promise(() => undefined));
-            const store = testStore({ server_address: "original" });
+            const store = testStore({ serverAddress: "original" });
 
-            store.dispatch(setConfig({ name: "server_address", value: "optimistic" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "optimistic" }));
             await vi.advanceTimersByTimeAsync(14_999);
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
-            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("pending");
 
             await vi.advanceTimersByTimeAsync(1);
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(true);
@@ -148,42 +148,42 @@ describe("config persistence listener", () => {
     });
 
     it("keeps reducers pure and sends one batched daemon patch", async () => {
-        mockUpdateConfig.mockResolvedValue({ socket_port: 4321, server_address: "https://example.test" });
+        mockUpdateConfig.mockResolvedValue({ socketPort: 4321, serverAddress: "https://example.test" });
         const store = testStore();
 
         store.dispatch(setConfigBulk([
-            { name: "socket_port", value: 4321 },
-            { name: "auto_caffeinate", value: true, saveToDb: false },
-            { name: "server_address", value: "https://example.test" }
+            { name: "socketPort", value: 4321 },
+            { name: "autoCaffeinate", value: true, saveToDb: false },
+            { name: "serverAddress", value: "https://example.test" }
         ]));
         await flushEffects();
 
         expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({
-            socket_port: 4321,
-            server_address: "https://example.test"
+            socketPort: 4321,
+            serverAddress: "https://example.test"
         });
         expect(store.getState().config).toEqual({
-            socket_port: 4321,
-            auto_caffeinate: true,
-            server_address: "https://example.test"
+            socketPort: 4321,
+            autoCaffeinate: true,
+            serverAddress: "https://example.test"
         });
-        expect(store.getState().configMutations.socket_port?.status).toBe("confirmed");
+        expect(store.getState().configMutations.socketPort?.status).toBe("confirmed");
     });
 
     it("rolls back an existing value and removes a newly introduced key after rejection", async () => {
         mockUpdateConfig.mockRejectedValue(new Error("native confirmation cancelled"));
-        const store = testStore({ server_address: "before" });
+        const store = testStore({ serverAddress: "before" });
 
         store.dispatch(setConfigBulk([
-            { name: "server_address", value: "optimistic" },
-            { name: "auto_caffeinate", value: true }
+            { name: "serverAddress", value: "optimistic" },
+            { name: "autoCaffeinate", value: true }
         ]));
-        expect(store.getState().config).toEqual({ server_address: "optimistic", auto_caffeinate: true });
-        expect(store.getState().configMutations.server_address?.status).toBe("pending");
+        expect(store.getState().config).toEqual({ serverAddress: "optimistic", autoCaffeinate: true });
+        expect(store.getState().configMutations.serverAddress?.status).toBe("pending");
         await flushEffects();
 
-        expect(store.getState().config).toEqual({ server_address: "before" });
-        expect(store.getState().configMutations.server_address).toEqual({
+        expect(store.getState().config).toEqual({ serverAddress: "before" });
+        expect(store.getState().configMutations.serverAddress).toEqual({
             status: "failed",
             error: "The setting could not be confirmed. The previous confirmed value is shown."
         });
@@ -193,112 +193,112 @@ describe("config persistence listener", () => {
         const first = deferred<Record<string, unknown>>();
         const second = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-        const store = testStore({ proxy_service: "initial" });
+        const store = testStore({ proxyService: "initial" });
 
-        store.dispatch(setConfig({ name: "proxy_service", value: "older" }));
-        store.dispatch(setConfig({ name: "proxy_service", value: "newer" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "older" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "newer" }));
         first.reject(new Error("older request failed"));
-        second.resolve({ proxy_service: "newer" });
+        second.resolve({ proxyService: "newer" });
         await flushEffects();
 
-        expect(store.getState().config.proxy_service).toBe("newer");
-        expect(store.getState().configMutations.proxy_service?.status).toBe("confirmed");
+        expect(store.getState().config.proxyService).toBe("newer");
+        expect(store.getState().configMutations.proxyService?.status).toBe("confirmed");
     });
 
     it("rolls two failed writes back to the last authoritative value, not an optimistic intermediate", async () => {
         mockUpdateConfig.mockRejectedValue(new Error("write rejected"));
-        const store = testStore({ proxy_service: "confirmed" });
+        const store = testStore({ proxyService: "confirmed" });
 
-        store.dispatch(setConfig({ name: "proxy_service", value: "older-optimistic" }));
-        store.dispatch(setConfig({ name: "proxy_service", value: "newer-optimistic" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "older-optimistic" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "newer-optimistic" }));
         await flushEffects();
         await flushEffects();
 
         expect(mockUpdateConfig).toHaveBeenCalledTimes(2);
-        expect(store.getState().config.proxy_service).toBe("confirmed");
+        expect(store.getState().config.proxyService).toBe("confirmed");
     });
 
     it("uses an older confirmed write as the rollback point for a newer rejected write", async () => {
         mockUpdateConfig
-            .mockResolvedValueOnce({ proxy_service: "older-confirmed" })
+            .mockResolvedValueOnce({ proxyService: "older-confirmed" })
             .mockRejectedValueOnce(new Error("newer write rejected"));
-        const store = testStore({ proxy_service: "initial" });
+        const store = testStore({ proxyService: "initial" });
 
-        store.dispatch(setConfig({ name: "proxy_service", value: "older-confirmed" }));
-        store.dispatch(setConfig({ name: "proxy_service", value: "newer-optimistic" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "older-confirmed" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "newer-optimistic" }));
         await flushEffects();
         await flushEffects();
 
-        expect(store.getState().config.proxy_service).toBe("older-confirmed");
+        expect(store.getState().config.proxyService).toBe("older-confirmed");
     });
 
     it("applies a server-normalized value only to the still-current request", async () => {
-        mockUpdateConfig.mockResolvedValue({ server_address: "https://normalized.example" });
-        const store = testStore({ server_address: "https://initial.example" });
+        mockUpdateConfig.mockResolvedValue({ serverAddress: "https://normalized.example" });
+        const store = testStore({ serverAddress: "https://initial.example" });
 
-        store.dispatch(setConfig({ name: "server_address", value: "https://NORMALIZED.example" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "https://NORMALIZED.example" }));
         await flushEffects();
 
-        expect(store.getState().config.server_address).toBe("https://normalized.example");
+        expect(store.getState().config.serverAddress).toBe("https://normalized.example");
     });
 
     it("refreshes unrequested fields from the daemon's complete authoritative response", async () => {
         mockUpdateConfig.mockResolvedValue({
-            socket_port: 4321,
-            server_address: "https://server-authoritative.example"
+            socketPort: 4321,
+            serverAddress: "https://server-authoritative.example"
         });
         const store = testStore({
-            socket_port: 1234,
-            server_address: "https://stale-renderer.example"
+            socketPort: 1234,
+            serverAddress: "https://stale-renderer.example"
         });
 
-        store.dispatch(setConfig({ name: "socket_port", value: 4321 }));
+        store.dispatch(setConfig({ name: "socketPort", value: 4321 }));
         await flushEffects();
 
         expect(store.getState().config).toEqual({
-            socket_port: 4321,
-            server_address: "https://server-authoritative.example"
+            socketPort: 4321,
+            serverAddress: "https://server-authoritative.example"
         });
     });
 
     it("confirms an unrelated write and records normalized authoritative fields", async () => {
         mockUpdateConfig.mockResolvedValue({
-            server_address: "https://confirmed.example",
-            auto_start_method: "login-item",
-            tunnel_provider: "none",
-            proxy_service: ""
+            serverAddress: "https://confirmed.example",
+            autoStartMethod: "login-item",
+            tunnelProvider: "none",
+            proxyService: ""
         });
         const store = testStore({
-            server_address: "https://before.example",
-            auto_start_method: "unset",
-            tunnel_provider: "lan",
-            proxy_service: "Zrok"
+            serverAddress: "https://before.example",
+            autoStartMethod: "unset",
+            tunnelProvider: "lan",
+            proxyService: "Zrok"
         });
 
-        store.dispatch(setConfig({ name: "server_address", value: "https://confirmed.example" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "https://confirmed.example" }));
         await flushEffects();
 
         expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({
-            server_address: "https://confirmed.example"
+            serverAddress: "https://confirmed.example"
         });
         expect(store.getState().config).toEqual({
-            server_address: "https://confirmed.example",
-            auto_start_method: "login-item",
-            tunnel_provider: "none",
-            proxy_service: ""
+            serverAddress: "https://confirmed.example",
+            autoStartMethod: "login-item",
+            tunnelProvider: "none",
+            proxyService: ""
         });
-        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
     });
 
     it("applies a live server snapshot without writing it back to the daemon", async () => {
-        const store = testStore({ server_address: "https://stale.example" });
+        const store = testStore({ serverAddress: "https://stale.example" });
 
         store.dispatch(acceptedSnapshot(1, [
-            { name: "server_address", value: "https://live.example", saveToDb: false }
+            { name: "serverAddress", value: "https://live.example", saveToDb: false }
         ]));
         await flushEffects();
 
-        expect(store.getState().config.server_address).toBe("https://live.example");
+        expect(store.getState().config.serverAddress).toBe("https://live.example");
         expect(mockUpdateConfig).not.toHaveBeenCalled();
     });
 
@@ -309,64 +309,64 @@ describe("config persistence listener", () => {
         mockGetConfigSnapshot.mockResolvedValueOnce(
             versionedSnapshot(GEN_A, 2, { proxyService: "newer-optimistic" })
         );
-        const store = testStore({ proxy_service: "confirmed" });
+        const store = testStore({ proxyService: "confirmed" });
 
-        store.dispatch(setConfig({ name: "proxy_service", value: "newer-optimistic" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "newer-optimistic" }));
         store.dispatch(acceptedSnapshot(1, [
-            { name: "proxy_service", value: "older-live-snapshot", saveToDb: false }
+            { name: "proxyService", value: "older-live-snapshot", saveToDb: false }
         ]));
 
-        expect(store.getState().config.proxy_service).toBe("newer-optimistic");
-        expect(store.getState().configMutations.proxy_service?.status).toBe("pending");
+        expect(store.getState().config.proxyService).toBe("newer-optimistic");
+        expect(store.getState().configMutations.proxyService?.status).toBe("pending");
 
-        write.resolve({ proxy_service: "newer-optimistic" });
+        write.resolve({ proxyService: "newer-optimistic" });
         await flushEffects();
 
-        expect(store.getState().config.proxy_service).toBe("newer-optimistic");
-        expect(store.getState().configMutations.proxy_service?.status).toBe("confirmed");
+        expect(store.getState().config.proxyService).toBe("newer-optimistic");
+        expect(store.getState().configMutations.proxyService?.status).toBe("confirmed");
     });
 
     it("rolls a rejected pending write back to the latest live server snapshot", async () => {
         const write = deferred<Record<string, unknown>>();
         mockUpdateConfig.mockReturnValueOnce(write.promise);
-        const store = testStore({ proxy_service: "initial" });
+        const store = testStore({ proxyService: "initial" });
 
-        store.dispatch(setConfig({ name: "proxy_service", value: "newer-optimistic" }));
+        store.dispatch(setConfig({ name: "proxyService", value: "newer-optimistic" }));
         store.dispatch(acceptedSnapshot(1, [
-            { name: "proxy_service", value: "latest-server-truth", saveToDb: false }
+            { name: "proxyService", value: "latest-server-truth", saveToDb: false }
         ]));
         write.reject(new Error("write rejected"));
         await flushEffects();
 
-        expect(store.getState().config.proxy_service).toBe("latest-server-truth");
-        expect(store.getState().configMutations.proxy_service?.status).toBe("failed");
+        expect(store.getState().config.proxyService).toBe("latest-server-truth");
+        expect(store.getState().configMutations.proxyService?.status).toBe("failed");
     });
 
     it("rolls back when a confirmation violates the reviewed response contract", async () => {
         // Preserve hostile-response coverage without widening the production config result type.
         resolveUncheckedUpdateConfigOnce({ unexpected_server_field: true });
-        const store = testStore({ server_address: "before" });
+        const store = testStore({ serverAddress: "before" });
 
-        store.dispatch(setConfig({ name: "server_address", value: "optimistic" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "optimistic" }));
         await flushEffects();
 
-        expect(store.getState().config.server_address).toBe("before");
-        expect(store.getState().configMutations.server_address?.status).toBe("failed");
+        expect(store.getState().config.serverAddress).toBe("before");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
     });
 
     it("rolls back when a non-secret requested field is absent from confirmation", async () => {
-        mockUpdateConfig.mockResolvedValue({ socket_port: 1234 });
-        const store = testStore({ server_address: "before" });
+        mockUpdateConfig.mockResolvedValue({ socketPort: 1234 });
+        const store = testStore({ serverAddress: "before" });
 
-        store.dispatch(setConfig({ name: "server_address", value: "optimistic" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "optimistic" }));
         await flushEffects();
 
-        expect(store.getState().config.server_address).toBe("before");
-        expect(store.getState().configMutations.server_address?.status).toBe("failed");
+        expect(store.getState().config.serverAddress).toBe("before");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
     });
 
     it("ignores malformed bulk action members before the persistence listener", async () => {
-        mockUpdateConfig.mockResolvedValue({ server_address: "https://safe.example" });
+        mockUpdateConfig.mockResolvedValue({ serverAddress: "https://safe.example" });
         const store = testStore();
 
         expect(() => store.dispatch({
@@ -374,17 +374,17 @@ describe("config persistence listener", () => {
             payload: [
                 null,
                 { name: "removed_plugin_setting", value: true },
-                { name: "socket_port", value: "not-a-number" },
-                { name: "server_address", value: "https://safe.example" }
+                { name: "socketPort", value: "not-a-number" },
+                { name: "serverAddress", value: "https://safe.example" }
             ]
         } as never)).not.toThrow();
         expect(() => store.dispatch({ type: setConfigBulk.type, payload: null } as never)).not.toThrow();
         await flushEffects();
 
         expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({
-            server_address: "https://safe.example"
+            serverAddress: "https://safe.example"
         });
-        expect(store.getState().config.server_address).toBe("https://safe.example");
+        expect(store.getState().config.serverAddress).toBe("https://safe.example");
     });
 
     it("drops stale runtime identity actions before Redux state or transport", async () => {
@@ -431,8 +431,8 @@ describe("config persistence listener", () => {
 
     it.each([
         "password",
-        "cloudflare_ddns_api_token",
-        "message_backup_smb_password"
+        "cloudflareDdnsApiToken",
+        "messageBackupSmbPassword"
     ] as const)("forgets write-only secret %s after a sanitized confirmation", async secretKey => {
         mockUpdateConfig.mockResolvedValue({});
         const store = testStore();
@@ -460,8 +460,8 @@ describe("versioned authority", () => {
         store.dispatch(serverConfigSnapshotReceived({
             authority: { generation: GEN_A, revision: 1 },
             items: [
-                { name: "server_address", value: "https://rev1.example.test", saveToDb: false },
-                { name: "socket_port", value: 1234, saveToDb: false }
+                { name: "serverAddress", value: "https://rev1.example.test", saveToDb: false },
+                { name: "socketPort", value: 1234, saveToDb: false }
             ],
             advanceRevision: true,
             allowGenerationChange: false,
@@ -481,7 +481,7 @@ describe("versioned authority", () => {
         await flushEffects();
 
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
-        expect(store.getState().config.server_address).toBe("https://rev2.example.test");
+        expect(store.getState().config.serverAddress).toBe("https://rev2.example.test");
         expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
     });
@@ -504,7 +504,7 @@ describe("versioned authority", () => {
             "startup.config.authority_reread_stale"
         );
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 1 });
-        expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+        expect(store.getState().config.serverAddress).toBe("https://rev1.example.test");
         expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
     });
 
@@ -522,7 +522,7 @@ describe("versioned authority", () => {
         await flushEffects();
 
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_B, revision: 3 });
-        expect(store.getState().config.server_address).toBe("https://gen-b.example.test");
+        expect(store.getState().config.serverAddress).toBe("https://gen-b.example.test");
         expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
     });
 
@@ -542,7 +542,7 @@ describe("versioned authority", () => {
             );
             expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
             expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 1 });
-            expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+            expect(store.getState().config.serverAddress).toBe("https://rev1.example.test");
         } finally {
             vi.useRealTimers();
         }
@@ -560,16 +560,16 @@ describe("versioned authority", () => {
             await vi.advanceTimersByTimeAsync(5_000);
 
             mockUpdateConfig.mockRejectedValueOnce(new Error("write rejected"));
-            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
             // At 15 s the first read gives up and the shared reread starts its second read, which
             // would give up only at 30 s. The failed save must not wait for that.
             await vi.advanceTimersByTimeAsync(14_999);
             expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
-            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("pending");
 
             await vi.advanceTimersByTimeAsync(1);
-            expect(store.getState().configMutations.server_address?.status).toBe("failed");
-            expect(store.getState().config.server_address).toBe("https://rev1.example.test");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
+            expect(store.getState().config.serverAddress).toBe("https://rev1.example.test");
         } finally {
             vi.useRealTimers();
         }
@@ -593,17 +593,17 @@ describe("versioned authority", () => {
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 1, { serverAddress: "https://rev1.example.test" }))
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" }));
 
-            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
             await vi.advanceTimersByTimeAsync(15_000);
             await settleTimers();
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(true);
-            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
 
-            write.resolve({ server_address: "https://x.example.test" });
+            write.resolve({ serverAddress: "https://x.example.test" });
             await settleTimers();
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
-            expect(store.getState().config.server_address).toBe("https://x.example.test");
-            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+            expect(store.getState().config.serverAddress).toBe("https://x.example.test");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
         } finally {
             vi.useRealTimers();
         }
@@ -619,17 +619,17 @@ describe("versioned authority", () => {
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 1, { serverAddress: "https://rev1.example.test" }))
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://rev1.example.test" }));
 
-            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
             await vi.advanceTimersByTimeAsync(15_000);
             await settleTimers();
-            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
 
             // For example the owner pressed Cancel on the native prompt.
             write.reject(new Error("The owner declined the administrator prompt"));
             await settleTimers();
             expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
-            expect(store.getState().config.server_address).toBe("https://rev1.example.test");
-            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+            expect(store.getState().config.serverAddress).toBe("https://rev1.example.test");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
         } finally {
             vi.useRealTimers();
         }
@@ -648,25 +648,25 @@ describe("versioned authority", () => {
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" }))
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { serverAddress: "https://y.example.test" }));
 
-            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
             await vi.advanceTimersByTimeAsync(15_000);
             await settleTimers();
-            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
 
             // A newer choice queues behind the unsettled write.
-            store.dispatch(setConfig({ name: "server_address", value: "https://y.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://y.example.test" }));
             await settleTimers();
-            first.resolve({ server_address: "https://x.example.test" });
+            first.resolve({ serverAddress: "https://x.example.test" });
             await settleTimers();
             // The late answer must not mark the field saved while the newer choice is pending.
-            expect(store.getState().configMutations.server_address?.status).toBe("pending");
-            expect(store.getState().config.server_address).toBe("https://y.example.test");
-            expect(mockUpdateConfig).toHaveBeenLastCalledWith({ server_address: "https://y.example.test" });
+            expect(store.getState().configMutations.serverAddress?.status).toBe("pending");
+            expect(store.getState().config.serverAddress).toBe("https://y.example.test");
+            expect(mockUpdateConfig).toHaveBeenLastCalledWith({ serverAddress: "https://y.example.test" });
 
-            second.resolve({ server_address: "https://y.example.test" });
+            second.resolve({ serverAddress: "https://y.example.test" });
             await settleTimers();
-            expect(store.getState().config.server_address).toBe("https://y.example.test");
-            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+            expect(store.getState().config.serverAddress).toBe("https://y.example.test");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
         } finally {
             vi.useRealTimers();
         }
@@ -684,22 +684,22 @@ describe("versioned authority", () => {
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { serverAddress: "https://x.example.test" }))
                 .mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { serverAddress: "https://x.example.test" }));
 
-            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
             await vi.advanceTimersByTimeAsync(15_000);
             await settleTimers();
-            expect(store.getState().configMutations.server_address?.status).toBe("failed");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("failed");
 
             // The owner tries the same value again; it queues behind the unsettled first save.
-            store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+            store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
             await settleTimers();
-            first.resolve({ server_address: "https://x.example.test" });
+            first.resolve({ serverAddress: "https://x.example.test" });
             await settleTimers();
             expect(mockUpdateConfig).toHaveBeenCalledTimes(2);
-            expect(store.getState().configMutations.server_address?.status).toBe("pending");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("pending");
 
-            second.resolve({ server_address: "https://x.example.test" });
+            second.resolve({ serverAddress: "https://x.example.test" });
             await settleTimers();
-            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+            expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
         } finally {
             vi.useRealTimers();
         }
@@ -712,16 +712,16 @@ describe("versioned authority", () => {
         mockGetConfigSnapshot.mockReturnValueOnce(reread.promise);
         const store = versionedStore();
 
-        store.dispatch(setConfig({ name: "server_address", value: "https://x.example.test" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "https://x.example.test" }));
         await flushEffects();
-        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ server_address: "https://x.example.test" });
+        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ serverAddress: "https://x.example.test" });
         expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
 
-        // The POST answer carries no revision, so its unrelated socket_port is not shown.
-        post.resolve({ server_address: "https://x.example.test", socket_port: 1111 });
+        // The POST answer carries no revision, so its unrelated socketPort is not shown.
+        post.resolve({ serverAddress: "https://x.example.test", socketPort: 1111 });
         await flushEffects();
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
-        expect(store.getState().config.socket_port).toBe(1234);
+        expect(store.getState().config.socketPort).toBe(1234);
 
         reread.resolve(versionedSnapshot(GEN_A, 2, {
             serverAddress: "https://x.example.test",
@@ -731,10 +731,10 @@ describe("versioned authority", () => {
 
         expect(mockUpdateConfig).toHaveBeenCalledTimes(1);
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
-        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
-        expect(store.getState().config.server_address).toBe("https://x.example.test");
-        expect(store.getState().config.socket_port).toBe(2222);
+        expect(store.getState().config.serverAddress).toBe("https://x.example.test");
+        expect(store.getState().config.socketPort).toBe(2222);
     });
 
     it("confirms a save whose own event arrives before the POST answer, with no stale warning", async () => {
@@ -745,28 +745,28 @@ describe("versioned authority", () => {
         );
         const store = versionedStore();
 
-        store.dispatch(setConfig({ name: "server_address", value: "https://mine.example.test" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "https://mine.example.test" }));
         await flushEffects();
-        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ server_address: "https://mine.example.test" });
+        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ serverAddress: "https://mine.example.test" });
 
         // The usual order in production: the daemon announces this save (revision 2) before it
         // answers the POST, so the follow-up reread finds that same revision, not a newer one.
         store.dispatch(serverConfigSnapshotReceived({
             authority: { generation: GEN_A, revision: 2 },
             items: [
-                { name: "server_address", value: "https://mine.example.test", saveToDb: false },
-                { name: "socket_port", value: 1234, saveToDb: false }
+                { name: "serverAddress", value: "https://mine.example.test", saveToDb: false },
+                { name: "socketPort", value: 1234, saveToDb: false }
             ],
             advanceRevision: true,
             allowGenerationChange: false,
             diagnostics: []
         }));
-        post.resolve({ server_address: "https://mine.example.test" });
+        post.resolve({ serverAddress: "https://mine.example.test" });
         await flushEffects();
 
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
-        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
-        expect(store.getState().config.server_address).toBe("https://mine.example.test");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
+        expect(store.getState().config.serverAddress).toBe("https://mine.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
         // The reread has finished, and an equal revision is normal, not stale: Configuration stays healthy.
         expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
@@ -780,41 +780,41 @@ describe("versioned authority", () => {
         mockGetConfigSnapshot.mockReturnValueOnce(reread.promise);
         const store = versionedStore();
 
-        store.dispatch(setConfig({ name: "server_address", value: "https://mine.example.test" }));
+        store.dispatch(setConfig({ name: "serverAddress", value: "https://mine.example.test" }));
         // Let the write leave the queue, so the POST is really on its way before anything else happens.
         await flushEffects();
-        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ server_address: "https://mine.example.test" });
+        expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({ serverAddress: "https://mine.example.test" });
 
         // While the POST is in flight, another save of the same field is announced as revision 2.
         store.dispatch(serverConfigSnapshotReceived({
             authority: { generation: GEN_A, revision: 2 },
             items: [
-                { name: "server_address", value: "https://theirs.example.test", saveToDb: false },
-                { name: "socket_port", value: 1234, saveToDb: false }
+                { name: "serverAddress", value: "https://theirs.example.test", saveToDb: false },
+                { name: "socketPort", value: 1234, saveToDb: false }
             ],
             advanceRevision: true,
             allowGenerationChange: false,
             diagnostics: []
         }));
 
-        expect(store.getState().config.server_address).toBe("https://mine.example.test");
-        expect(store.getState().configMutations.server_address?.status).toBe("pending");
+        expect(store.getState().config.serverAddress).toBe("https://mine.example.test");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("pending");
 
-        post.resolve({ server_address: "https://mine.example.test" });
+        post.resolve({ serverAddress: "https://mine.example.test" });
         await flushEffects();
 
         // Known limitation, not a requirement: the POST answer carries no revision, so the dashboard
         // does not know which save the daemon applied last. For now it briefly shows the revision-2
         // value, marked confirmed, until the reread below (review findings A16-4 and A16-2). A fix
         // that gives the POST answer its own revision may rightly change what these two checks see.
-        expect(store.getState().config.server_address).toBe("https://theirs.example.test");
-        expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        expect(store.getState().config.serverAddress).toBe("https://theirs.example.test");
+        expect(store.getState().configMutations.serverAddress?.status).toBe("confirmed");
 
         // The reread that follows every versioned write then shows the daemon's latest config.
         reread.resolve(versionedSnapshot(GEN_A, 3, { serverAddress: "https://mine.example.test" }));
         await flushEffects();
 
-        expect(store.getState().config.server_address).toBe("https://mine.example.test");
+        expect(store.getState().config.serverAddress).toBe("https://mine.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
     });
 });
@@ -834,7 +834,7 @@ describe("confirmConfigCommit", () => {
             store.dispatch,
             store.getState,
             { generation: GEN_A, revision: 1 },
-            config => config.server_address === "https://x.example.test"
+            config => config.serverAddress === "https://x.example.test"
         )).resolves.toBe(false);
         expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
         expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);

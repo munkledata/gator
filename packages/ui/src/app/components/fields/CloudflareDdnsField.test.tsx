@@ -35,17 +35,17 @@ vi.mock("lib/apiClient", () => ({
     apiClient: {
         request: vi.fn(async (_method: string, _path: string, patch: Record<string, unknown>) => {
             const canonical: Record<string, unknown> = {};
-            if (Object.hasOwn(patch, "cloudflare_ddns_enabled")) {
-                canonical.cloudflareDdnsEnabled = patch.cloudflare_ddns_enabled;
+            if (Object.hasOwn(patch, "cloudflareDdnsEnabled")) {
+                canonical.cloudflareDdnsEnabled = patch.cloudflareDdnsEnabled;
             }
-            if (Object.hasOwn(patch, "cloudflare_ddns_record")) {
-                canonical.cloudflareDdnsRecord = patch.cloudflare_ddns_record;
+            if (Object.hasOwn(patch, "cloudflareDdnsRecord")) {
+                canonical.cloudflareDdnsRecord = patch.cloudflareDdnsRecord;
             }
-            if (Object.hasOwn(patch, "cloudflare_ddns_proxied")) {
-                canonical.cloudflareDdnsProxied = patch.cloudflare_ddns_proxied;
+            if (Object.hasOwn(patch, "cloudflareDdnsProxied")) {
+                canonical.cloudflareDdnsProxied = patch.cloudflareDdnsProxied;
             }
-            if (Object.hasOwn(patch, "cloudflare_ddns_interval_seconds")) {
-                canonical.cloudflareDdnsIntervalSeconds = patch.cloudflare_ddns_interval_seconds;
+            if (Object.hasOwn(patch, "cloudflareDdnsIntervalSeconds")) {
+                canonical.cloudflareDdnsIntervalSeconds = patch.cloudflareDdnsIntervalSeconds;
             }
             // The canonical route deliberately omits cloudflareDdnsApiToken.
             return {
@@ -104,9 +104,9 @@ beforeEach(() => {
     syncPromise = null;
 });
 
-const enabledState = { config: { cloudflare_ddns_enabled: true } };
+const enabledState = { config: { cloudflareDdnsEnabled: true } };
 const configuredState = {
-    config: { cloudflare_ddns_enabled: true, cloudflare_ddns_record: "bb.example.com" }
+    config: { cloudflareDdnsEnabled: true, cloudflareDdnsRecord: "bb.example.com" }
 };
 
 const deferred = <T,>() => {
@@ -164,7 +164,7 @@ describe("CloudflareDdnsField", () => {
         expect(apiClient.request).toHaveBeenCalledWith(
             "POST",
             "/api/v1/admin/config",
-            { cloudflare_ddns_enabled: true }
+            { cloudflareDdnsEnabled: true }
         );
     });
 
@@ -190,7 +190,7 @@ describe("CloudflareDdnsField", () => {
         expect(apiClient.request).toHaveBeenCalledWith(
             "POST",
             "/api/v1/admin/config",
-            { cloudflare_ddns_api_token: "secret-token" }
+            { cloudflareDdnsApiToken: "secret-token" }
         );
     });
 
@@ -204,7 +204,7 @@ describe("CloudflareDdnsField", () => {
         expect(apiClient.request).not.toHaveBeenCalledWith(
             "POST",
             "/api/v1/admin/config",
-            { cloudflare_ddns_api_token: "" }
+            { cloudflareDdnsApiToken: "" }
         );
     });
 
@@ -218,7 +218,7 @@ describe("CloudflareDdnsField", () => {
         expect(apiClient.request).toHaveBeenCalledWith(
             "POST",
             "/api/v1/admin/config",
-            { cloudflare_ddns_record: "bb.example.com" }
+            { cloudflareDdnsRecord: "bb.example.com" }
         );
     });
 
@@ -243,7 +243,7 @@ describe("CloudflareDdnsField", () => {
 
         fireEvent.change(intervalInput, { target: { value: "120" } });
         fireEvent.blur(intervalInput);
-        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflare_ddns_interval_seconds: 120 }]));
+        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflareDdnsIntervalSeconds: 120 }]));
         await waitFor(() => expect(intervalInput).toHaveValue(120));
 
         // Out-of-range and non-whole values are refused, never clamped: no write, saved value back.
@@ -260,15 +260,15 @@ describe("CloudflareDdnsField", () => {
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         fireEvent.blur(intervalInput);
         await waitFor(() => expect(configWritePatches()).toEqual([
-            { cloudflare_ddns_interval_seconds: 120 },
-            { cloudflare_ddns_interval_seconds: 2147483 }
+            { cloudflareDdnsIntervalSeconds: 120 },
+            { cloudflareDdnsIntervalSeconds: 2147483 }
         ]));
         expect(intervalInput).toHaveValue(2147483);
     });
 
     test("the interval saves exactly the typed value once, when the box is left", async () => {
         renderWithProviders(<CloudflareDdnsField />, {
-            preloadedState: { config: { ...configuredState.config, cloudflare_ddns_interval_seconds: 600 } }
+            preloadedState: { config: { ...configuredState.config, cloudflareDdnsIntervalSeconds: 600 } }
         });
         const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
         expect(intervalInput).toHaveValue(600);
@@ -280,13 +280,13 @@ describe("CloudflareDdnsField", () => {
         expect(configWritePatches()).toEqual([]);
 
         await userEvent.tab();
-        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflare_ddns_interval_seconds: 900 }]));
+        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflareDdnsIntervalSeconds: 900 }]));
         expect(intervalInput).toHaveValue(900);
     });
 
     test.each(["", "0", "59"])("leaving the interval as %j saves nothing and keeps the saved interval", async typed => {
         renderWithProviders(<CloudflareDdnsField />, {
-            preloadedState: { config: { ...configuredState.config, cloudflare_ddns_interval_seconds: 600 } }
+            preloadedState: { config: { ...configuredState.config, cloudflareDdnsIntervalSeconds: 600 } }
         });
         const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
 
@@ -302,8 +302,8 @@ describe("CloudflareDdnsField", () => {
     test("after an unconfirmed interval write, leaving the unchanged box re-saves it", async () => {
         renderWithProviders(<CloudflareDdnsField />, {
             preloadedState: {
-                config: { ...configuredState.config, cloudflare_ddns_interval_seconds: 600 },
-                configMutations: { cloudflare_ddns_interval_seconds: { status: "failed", error: null } }
+                config: { ...configuredState.config, cloudflareDdnsIntervalSeconds: 600 },
+                configMutations: { cloudflareDdnsIntervalSeconds: { status: "failed", error: null } }
             }
         });
         const intervalInput = screen.getByRole("spinbutton", { name: "Check every (seconds)" });
@@ -311,7 +311,7 @@ describe("CloudflareDdnsField", () => {
         await userEvent.click(intervalInput);
         await userEvent.tab();
 
-        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflare_ddns_interval_seconds: 600 }]));
+        await waitFor(() => expect(configWritePatches()).toEqual([{ cloudflareDdnsIntervalSeconds: 600 }]));
     });
 
     test("toggling the proxied switch saves it", async () => {
@@ -324,7 +324,7 @@ describe("CloudflareDdnsField", () => {
         expect(apiClient.request).toHaveBeenCalledWith(
             "POST",
             "/api/v1/admin/config",
-            { cloudflare_ddns_proxied: true }
+            { cloudflareDdnsProxied: true }
         );
     });
 
@@ -636,7 +636,7 @@ describe("CloudflareDdnsField", () => {
             preloadedState: {
                 ...configuredState,
                 configMutations: {
-                    cloudflare_ddns_record: { status: "pending", error: null }
+                    cloudflareDdnsRecord: { status: "pending", error: null }
                 }
             }
         });
@@ -673,7 +673,7 @@ describe("CloudflareDdnsField", () => {
         await waitFor(() => expect(apiClient.request).toHaveBeenCalledExactlyOnceWith(
             "POST",
             "/api/v1/admin/config",
-            { cloudflare_ddns_proxied: true }
+            { cloudflareDdnsProxied: true }
         ));
 
         await act(async () => {
@@ -696,7 +696,7 @@ describe("CloudflareDdnsField", () => {
             preloadedState: {
                 ...configuredState,
                 configMutations: {
-                    cloudflare_ddns_record: {
+                    cloudflareDdnsRecord: {
                         status: "failed",
                         error: "PRIVATE_CONFIG_REJECTION_CANARY token=secret"
                     }

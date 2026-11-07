@@ -44,7 +44,7 @@ vi.mock("app/utils/IpcUtils", async (importOriginal) => ({
         tunnelProvider: "none",
         restartRequired: true
     }),
-    updateConfig: vi.fn().mockResolvedValue({ proxy_service: "lan-url" })
+    updateConfig: vi.fn().mockResolvedValue({ proxyService: "lan-url" })
 }));
 vi.mock("../../utils/GenericUtils", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../../utils/GenericUtils")>()),
@@ -111,7 +111,7 @@ beforeEach(() => {
         tunnelProvider: "none",
         restartRequired: true
     });
-    vi.mocked(updateConfig).mockResolvedValue({ proxy_service: "lan-url" });
+    vi.mocked(updateConfig).mockResolvedValue({ proxyService: "lan-url" });
 });
 
 const withConfig = (config: Record<string, unknown>) => ({
@@ -137,7 +137,7 @@ const deferred = <T,>() => {
 
 describe("ProxySetupField", () => {
     test("starts unselected and renders the three connection modes, the address, and help text", () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ server_address: "http://10.0.0.5:1234" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ serverAddress: "http://10.0.0.5:1234" }));
 
         const select = screen.getByRole("combobox", { name: "Connection Mode" });
         const options = screen.getAllByRole("option").map(o => o.textContent);
@@ -177,13 +177,13 @@ describe("ProxySetupField", () => {
     });
 
     test("showAddress=false hides the address row and copy button", () => {
-        renderWithProviders(<ProxySetupField showAddress={false} />, withConfig({ server_address: "http://x" }));
+        renderWithProviders(<ProxySetupField showAddress={false} />, withConfig({ serverAddress: "http://x" }));
         expect(screen.queryByText(/Address:/)).toBeNull();
         expect(screen.queryByRole("button", { name: "Copy address" })).toBeNull();
     });
 
-    test("the select reflects the stored proxy_service (normalized to the option value)", () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "Dynamic DNS" }));
+    test("the select reflects the stored proxyService (normalized to the option value)", () => {
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "Dynamic DNS" }));
         expect(screen.getByRole("combobox")).toHaveValue("dynamic-dns");
     });
 
@@ -208,7 +208,7 @@ describe("ProxySetupField", () => {
         vi.mocked(activateLan).mockReturnValueOnce(transition.promise);
         renderWithProviders(
             <ProxySetupField />,
-            withConfig({ proxy_service: "zrok", server_address: "http://before.test:1234" })
+            withConfig({ proxyService: "zrok", serverAddress: "http://before.test:1234" })
         );
         const select = screen.getByRole("combobox", { name: "Connection Mode" }) as HTMLSelectElement;
 
@@ -238,7 +238,7 @@ describe("ProxySetupField", () => {
         vi.mocked(activateLan).mockRejectedValueOnce(new Error(privateFailure));
         const { container } = renderWithProviders(
             <ProxySetupField />,
-            withConfig({ proxy_service: "zrok", server_address: "http://before.test:1234" })
+            withConfig({ proxyService: "zrok", serverAddress: "http://before.test:1234" })
         );
         const select = screen.getByRole("combobox", { name: "Connection Mode" });
 
@@ -259,7 +259,7 @@ describe("ProxySetupField", () => {
         vi.mocked(activateLan).mockReturnValueOnce(transition.promise);
         const { store, unmount } = renderWithProviders(
             <ProxySetupField />,
-            withConfig({ proxy_service: "zrok", server_address: "http://before.test:1234" })
+            withConfig({ proxyService: "zrok", serverAddress: "http://before.test:1234" })
         );
         await userEvent.selectOptions(screen.getByRole("combobox", { name: "Connection Mode" }), "lan-url");
         unmount();
@@ -276,23 +276,23 @@ describe("ProxySetupField", () => {
         });
 
         expect(store.getState().config).toMatchObject({
-            proxy_service: "lan-url",
-            server_address: "http://192.168.1.2:1234",
-            tunnel_provider: "none"
+            proxyService: "lan-url",
+            serverAddress: "http://192.168.1.2:1234",
+            tunnelProvider: "none"
         });
     });
 
     test("choosing Dynamic DNS opens the DNS dialog instead of saving", async () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "dynamic-dns");
 
         expect(await screen.findByText("Set Dynamic DNS / Custom URL")).toBeInTheDocument();
-        expect(invoke).not.toHaveBeenCalledWith("set-config", expect.objectContaining({ proxy_service: expect.anything() }));
+        expect(invoke).not.toHaveBeenCalledWith("set-config", expect.objectContaining({ proxyService: expect.anything() }));
     });
 
     test("returns focus to the connection-mode selector after cancelling its DNS dialog", async () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url" }));
 
         const select = screen.getByRole("combobox");
         select.focus();
@@ -313,15 +313,15 @@ describe("ProxySetupField", () => {
         vi.mocked(updateConfig).mockReturnValueOnce(
             new Promise<Awaited<ReturnType<typeof updateConfig>>>((resolve) => {
                 finishSave = () => resolve({
-                    proxy_service: "Dynamic DNS",
-                    server_address: "https://confirmed.example.test:1234",
-                    socket_port: 1234
+                    proxyService: "Dynamic DNS",
+                    serverAddress: "https://confirmed.example.test:1234",
+                    socketPort: 1234
                 });
             })
         );
         renderWithProviders(
             <ProxySetupField />,
-            withConfig({ proxy_service: "lan-url", server_address: "http://before.test:1234" })
+            withConfig({ proxyService: "lan-url", serverAddress: "http://before.test:1234" })
         );
 
         const select = screen.getByRole("combobox", { name: "Connection Mode" });
@@ -337,8 +337,8 @@ describe("ProxySetupField", () => {
         fireEvent.click(save);
 
         expect(updateConfig).toHaveBeenCalledExactlyOnceWith({
-            proxy_service: "Dynamic DNS",
-            server_address: "https://confirmed.example.test:1234"
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://confirmed.example.test:1234"
         });
         expect(screen.getByRole("group", { name: "Dynamic DNS actions" }))
             .toHaveAttribute("aria-busy", "true");
@@ -363,13 +363,13 @@ describe("ProxySetupField", () => {
         expect(screen.getByText("Address: https://confirmed.example.test:1234")).toBeInTheDocument();
         await waitFor(() => expect(select).toHaveFocus());
         expect(invoke).not.toHaveBeenCalledWith("set-config", expect.objectContaining({
-            proxy_service: "Dynamic DNS"
+            proxyService: "Dynamic DNS"
         }));
     });
 
     const accessorConfirmation = Object.defineProperty(
-        { server_address: "https://requested.example.test:1234" },
-        "proxy_service",
+        { serverAddress: "https://requested.example.test:1234" },
+        "proxyService",
         {
             enumerable: true,
             get: () => "Dynamic DNS"
@@ -377,8 +377,8 @@ describe("ProxySetupField", () => {
     );
     const throwingDescriptorProxy = new Proxy(
         {
-            proxy_service: "Dynamic DNS",
-            server_address: "https://requested.example.test:1234"
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://requested.example.test:1234"
         },
         {
             getOwnPropertyDescriptor: () => {
@@ -388,23 +388,23 @@ describe("ProxySetupField", () => {
     );
 
     test.each([
-        ["missing proxy selection", { server_address: "https://requested.example.test:1234" }],
-        ["missing server address", { proxy_service: "Dynamic DNS" }],
+        ["missing proxy selection", { serverAddress: "https://requested.example.test:1234" }],
+        ["missing server address", { proxyService: "Dynamic DNS" }],
         ["contradicting proxy selection", {
-            proxy_service: "lan-url",
-            server_address: "https://requested.example.test:1234"
+            proxyService: "lan-url",
+            serverAddress: "https://requested.example.test:1234"
         }],
         ["contradicting server address", {
-            proxy_service: "Dynamic DNS",
-            server_address: "https://different.example.test:1234"
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://different.example.test:1234"
         }],
         ["malformed proxy selection", {
-            proxy_service: 17,
-            server_address: "https://requested.example.test:1234"
+            proxyService: 17,
+            serverAddress: "https://requested.example.test:1234"
         }],
         ["malformed server address", {
-            proxy_service: "Dynamic DNS",
-            server_address: { url: "https://requested.example.test:1234" }
+            proxyService: "Dynamic DNS",
+            serverAddress: { url: "https://requested.example.test:1234" }
         }],
         ["accessor-backed proxy selection", accessorConfirmation],
         ["throwing descriptor proxy", throwingDescriptorProxy]
@@ -413,7 +413,7 @@ describe("ProxySetupField", () => {
         resolveUncheckedConfigUpdateOnce(response);
         renderWithProviders(
             <ProxySetupField />,
-            withConfig({ proxy_service: "lan-url", server_address: "http://before.test:1234" })
+            withConfig({ proxyService: "lan-url", serverAddress: "http://before.test:1234" })
         );
 
         const select = screen.getByRole("combobox", { name: "Connection Mode" });
@@ -431,8 +431,8 @@ describe("ProxySetupField", () => {
         expect(select).toHaveValue("lan-url");
         expect(screen.getByText("Address: http://before.test:1234")).toBeInTheDocument();
         expect(updateConfig).toHaveBeenCalledExactlyOnceWith({
-            proxy_service: "Dynamic DNS",
-            server_address: "https://requested.example.test:1234"
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://requested.example.test:1234"
         });
         expect(invoke).not.toHaveBeenCalled();
     });
@@ -446,12 +446,12 @@ describe("ProxySetupField", () => {
         vi.mocked(updateConfig)
             .mockRejectedValueOnce(new Error(privateFailure))
             .mockResolvedValueOnce({
-                proxy_service: "Dynamic DNS",
-                server_address: "https://retry.example.test:1234"
+                proxyService: "Dynamic DNS",
+                serverAddress: "https://retry.example.test:1234"
             });
         renderWithProviders(
             <ProxySetupField />,
-            withConfig({ proxy_service: "lan-url", server_address: "http://before.test:1234" })
+            withConfig({ proxyService: "lan-url", serverAddress: "http://before.test:1234" })
         );
 
         const select = screen.getByRole("combobox", { name: "Connection Mode" });
@@ -481,8 +481,8 @@ describe("ProxySetupField", () => {
 
         expect(updateConfig).toHaveBeenCalledTimes(2);
         expect(updateConfig).toHaveBeenLastCalledWith({
-            proxy_service: "Dynamic DNS",
-            server_address: "https://retry.example.test:1234"
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://retry.example.test:1234"
         });
         await waitFor(() => expect(dialog).not.toBeInTheDocument());
         expect(select).toHaveValue("dynamic-dns");
@@ -492,7 +492,7 @@ describe("ProxySetupField", () => {
 
     test("choosing Zrok requires confirmation before activating the enrolled profile", async () => {
         answerConfigRereadWith(SAVED_ZROK);
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
 
@@ -500,7 +500,7 @@ describe("ProxySetupField", () => {
         expect(screen.getByText(/never requests or stores an enrollment token/))
             .toBeInTheDocument();
         expect(activateZrokProfile).not.toHaveBeenCalled();
-        expect(invoke).not.toHaveBeenCalledWith("set-config", expect.objectContaining({ proxy_service: expect.anything() }));
+        expect(invoke).not.toHaveBeenCalledWith("set-config", expect.objectContaining({ proxyService: expect.anything() }));
 
         await userEvent.click(screen.getByRole("button", { name: "Use enrolled profile" }));
 
@@ -519,7 +519,7 @@ describe("ProxySetupField", () => {
             await onSelectionSaved?.();
             throw new ZrokActivationError("readiness_timeout");
         });
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url", tunnelProvider: "none" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
         await userEvent.click(await screen.findByRole("button", { name: "Use enrolled profile" }));
@@ -538,7 +538,7 @@ describe("ProxySetupField", () => {
             await onSelectionSaved?.();
             throw new ZrokActivationError("shutdown_unconfirmed");
         });
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url", tunnelProvider: "none" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
         await userEvent.click(await screen.findByRole("button", { name: "Use enrolled profile" }));
@@ -554,7 +554,7 @@ describe("ProxySetupField", () => {
             await onSelectionSaved?.();
             throw new ZrokActivationError("start_failed");
         });
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url", tunnelProvider: "none" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
         await userEvent.click(await screen.findByRole("button", { name: "Use enrolled profile" }));
@@ -568,7 +568,7 @@ describe("ProxySetupField", () => {
 
     test("a selection-save failure starts nothing and leaves the previous mode selected", async () => {
         vi.mocked(activateZrokProfile).mockRejectedValueOnce(new ZrokActivationError("selection_failed"));
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "lan-url", tunnel_provider: "none" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "lan-url", tunnelProvider: "none" }));
 
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
         await userEvent.click(await screen.findByRole("button", { name: "Use enrolled profile" }));
@@ -581,7 +581,7 @@ describe("ProxySetupField", () => {
     });
 
     test("when Dynamic DNS is active, the edit icon reopens the DNS dialog", async () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "Dynamic DNS" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "Dynamic DNS" }));
 
         await userEvent.click(screen.getByRole("button", { name: "Set address" }));
 
@@ -589,7 +589,7 @@ describe("ProxySetupField", () => {
     });
 
     test("returns focus to the exact address edit button after cancelling its DNS dialog", async () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ proxy_service: "Dynamic DNS" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ proxyService: "Dynamic DNS" }));
 
         const edit = screen.getByRole("button", { name: "Set address" });
         edit.focus();
@@ -602,7 +602,7 @@ describe("ProxySetupField", () => {
     });
 
     test("the copy button copies the current address", async () => {
-        renderWithProviders(<ProxySetupField />, withConfig({ server_address: "http://copy.me:1234" }));
+        renderWithProviders(<ProxySetupField />, withConfig({ serverAddress: "http://copy.me:1234" }));
 
         await userEvent.click(screen.getByRole("button", { name: "Copy address" }));
 

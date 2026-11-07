@@ -29,7 +29,7 @@ const LABEL = "Apple spam screening";
 describe("AppleScreeningField", () => {
     test("reflects the stored state and says that Gator only passes on Apple's marks", () => {
         renderWithProviders(<AppleScreeningField />, {
-            preloadedState: { config: { expose_apple_screening: true } }
+            preloadedState: { config: { exposeAppleScreening: true } }
         });
 
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
@@ -51,24 +51,24 @@ describe("AppleScreeningField", () => {
     test("turns the setting on and off through the admin config call", async () => {
         vi.mocked(apiClient.request).mockResolvedValueOnce(confirmed(true)).mockResolvedValueOnce(confirmed(false));
         const { store } = renderWithProviders(<AppleScreeningField />, {
-            preloadedState: { config: { expose_apple_screening: false } }
+            preloadedState: { config: { exposeAppleScreening: false } }
         });
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
 
         await userEvent.click(checkbox);
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
-            expose_apple_screening: true
+            exposeAppleScreening: true
         });
-        await waitFor(() => expect(store.getState().configMutations.expose_apple_screening?.status).toBe("confirmed"));
-        expect(store.getState().config.expose_apple_screening).toBe(true);
+        await waitFor(() => expect(store.getState().configMutations.exposeAppleScreening?.status).toBe("confirmed"));
+        expect(store.getState().config.exposeAppleScreening).toBe(true);
         expect(screen.getByRole("status")).toHaveTextContent("Apple spam screening setting saved.");
 
         await userEvent.click(checkbox);
         await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
         expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", {
-            expose_apple_screening: false
+            exposeAppleScreening: false
         });
-        await waitFor(() => expect(store.getState().config.expose_apple_screening).toBe(false));
+        await waitFor(() => expect(store.getState().config.exposeAppleScreening).toBe(false));
         expect(invoke).not.toHaveBeenCalled();
     });
 
@@ -76,7 +76,7 @@ describe("AppleScreeningField", () => {
         const privateCanary = "private-apple-screening-transport-detail";
         vi.mocked(apiClient.request).mockRejectedValueOnce(new Error(privateCanary));
         const { store } = renderWithProviders(<AppleScreeningField />, {
-            preloadedState: { config: { expose_apple_screening: false } }
+            preloadedState: { config: { exposeAppleScreening: false } }
         });
 
         await userEvent.click(screen.getByRole("checkbox", { name: LABEL }));
@@ -87,7 +87,7 @@ describe("AppleScreeningField", () => {
                 "the saved value."
         );
         expect(screen.getByRole("alert")).not.toHaveTextContent(privateCanary);
-        expect(store.getState().config.expose_apple_screening).toBe(false);
+        expect(store.getState().config.exposeAppleScreening).toBe(false);
         expect(screen.getByRole("checkbox", { name: LABEL })).not.toBeChecked();
     });
 });

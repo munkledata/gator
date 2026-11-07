@@ -97,7 +97,7 @@ describe("AutoCaffeinateField", () => {
 
     test("reflects the stored config value as checked", () => {
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: true } }
+            preloadedState: { config: { autoCaffeinate: true } }
         });
 
         expect(screen.getByRole("checkbox", { name: "Keep macOS Awake" })).toBeChecked();
@@ -126,29 +126,29 @@ describe("AutoCaffeinateField", () => {
             .mockResolvedValueOnce(confirmedAutoCaffeinate(true))
             .mockResolvedValueOnce(confirmedAutoCaffeinate(false));
         const { store } = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
         const checkbox = screen.getByRole("checkbox", { name: "Keep macOS Awake" });
         await userEvent.click(checkbox);
 
-        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { auto_caffeinate: true });
-        await waitFor(() => expect(store.getState().configMutations.auto_caffeinate?.status).toBe("confirmed"));
-        expect(store.getState().config.auto_caffeinate).toBe(true);
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { autoCaffeinate: true });
+        await waitFor(() => expect(store.getState().configMutations.autoCaffeinate?.status).toBe("confirmed"));
+        expect(store.getState().config.autoCaffeinate).toBe(true);
         expect(screen.getByRole("status")).toHaveTextContent("Keep-awake preference saved.");
         expect(screen.getByRole("status")).not.toHaveTextContent(/currently awake|process.*running/i);
 
         await userEvent.click(checkbox);
         await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", { auto_caffeinate: false });
-        await waitFor(() => expect(store.getState().config.auto_caffeinate).toBe(false));
-        expect(store.getState().configMutations.auto_caffeinate?.status).toBe("confirmed");
+        expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", { autoCaffeinate: false });
+        await waitFor(() => expect(store.getState().config.autoCaffeinate).toBe(false));
+        expect(store.getState().configMutations.autoCaffeinate?.status).toBe("confirmed");
     });
 
     test("blocks duplicate toggles and exposes pending feedback until the write settles", async () => {
         const write = deferred<Record<string, unknown>>();
         vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         const { store } = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
         const checkbox = screen.getByRole("checkbox", { name: "Keep macOS Awake" });
 
@@ -163,7 +163,7 @@ describe("AutoCaffeinateField", () => {
         expect(screen.getByRole("status")).toHaveTextContent("Saving keep-awake preference…");
 
         write.resolve(confirmedAutoCaffeinate(true));
-        await waitFor(() => expect(store.getState().configMutations.auto_caffeinate?.status).toBe("confirmed"));
+        await waitFor(() => expect(store.getState().configMutations.autoCaffeinate?.status).toBe("confirmed"));
         expect(checkbox).toBeEnabled();
         expect(screen.getByRole("group", { name: "Keep macOS Awake setting" })).toHaveAttribute("aria-busy", "false");
     });
@@ -172,7 +172,7 @@ describe("AutoCaffeinateField", () => {
         const write = deferred<Record<string, unknown>>();
         vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         const firstMount = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
 
         fireEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
@@ -195,7 +195,7 @@ describe("AutoCaffeinateField", () => {
                 <AutoCaffeinateField />
                 <button type="button">Next setting</button>
             </>,
-            { preloadedState: { config: { auto_caffeinate: false } } }
+            { preloadedState: { config: { autoCaffeinate: false } } }
         );
 
         await userEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
@@ -219,7 +219,7 @@ describe("AutoCaffeinateField", () => {
             return Promise.reject(new Error("config recovery read unavailable in this fixture"));
         });
         const { store } = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
         const checkbox = screen.getByRole("checkbox", { name: "Keep macOS Awake" });
 
@@ -232,8 +232,8 @@ describe("AutoCaffeinateField", () => {
             "The keep-awake update could not be confirmed. Reload the dashboard to check the saved preference."
         );
         expect(screen.queryByText(/PRIVATE_CONFIG_REJECTION_CANARY|token=secret/)).not.toBeInTheDocument();
-        expect(store.getState().config.auto_caffeinate).toBe(false);
-        expect(store.getState().configMutations.auto_caffeinate?.status).toBe("failed");
+        expect(store.getState().config.autoCaffeinate).toBe(false);
+        expect(store.getState().configMutations.autoCaffeinate?.status).toBe("failed");
         expect(checkbox).toBeEnabled();
         expect(checkbox).not.toBeChecked();
         expect(restoreFocus).toHaveBeenCalledTimes(1);
@@ -244,7 +244,7 @@ describe("AutoCaffeinateField", () => {
         await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
         await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Keep-awake preference saved."));
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-        expect(store.getState().config.auto_caffeinate).toBe(true);
+        expect(store.getState().config.autoCaffeinate).toBe(true);
     });
 
     test("treats an invalid successful response as an unconfirmed outcome", async () => {
@@ -253,7 +253,7 @@ describe("AutoCaffeinateField", () => {
             autoCaffeinate: "PRIVATE_INVALID_RESPONSE_CANARY"
         });
         const { store } = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
 
         await userEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
@@ -262,8 +262,8 @@ describe("AutoCaffeinateField", () => {
             "The keep-awake update could not be confirmed. Reload the dashboard to check the saved preference."
         );
         expect(screen.queryByText(/PRIVATE_INVALID_RESPONSE_CANARY/)).not.toBeInTheDocument();
-        expect(store.getState().config.auto_caffeinate).toBe(false);
-        expect(store.getState().configMutations.auto_caffeinate?.status).toBe("failed");
+        expect(store.getState().config.autoCaffeinate).toBe(false);
+        expect(store.getState().configMutations.autoCaffeinate?.status).toBe("failed");
     });
 });
 
@@ -272,7 +272,7 @@ describe("AutoCaffeinateField live status", () => {
         const read = deferred<KeepAwakeRuntimeStatus>();
         getKeepAwakeStatus.mockReturnValueOnce(read.promise);
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
 
         const region = screen.getByRole("region", { name: "Keep-awake runtime status" });
@@ -302,7 +302,7 @@ describe("AutoCaffeinateField live status", () => {
     ] as const)("renders the %s state with fixed truthful language", async (state, label) => {
         getKeepAwakeStatus.mockResolvedValueOnce(keepAwakeStatus(state, true));
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: true } }
+            preloadedState: { config: { autoCaffeinate: true } }
         });
 
         const region = screen.getByRole("region", { name: "Keep-awake runtime status" });
@@ -313,7 +313,7 @@ describe("AutoCaffeinateField live status", () => {
     test("keeps checkbox intent and an unusual runtime combination visibly separate", async () => {
         getKeepAwakeStatus.mockResolvedValueOnce(keepAwakeStatus("running", false));
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: true } }
+            preloadedState: { config: { autoCaffeinate: true } }
         });
 
         const region = screen.getByRole("region", { name: "Keep-awake runtime status" });
@@ -441,15 +441,15 @@ describe("AutoCaffeinateField live status", () => {
         const postSaveRead = deferred<KeepAwakeRuntimeStatus>();
         getKeepAwakeStatus.mockReturnValueOnce(preSaveRead.promise).mockReturnValueOnce(postSaveRead.promise);
         const { store } = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
         await waitFor(() => expect(getKeepAwakeStatus).toHaveBeenCalledTimes(1));
 
         await userEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
-        await waitFor(() => expect(store.getState().configMutations.auto_caffeinate?.status).toBe("confirmed"));
+        await waitFor(() => expect(store.getState().configMutations.autoCaffeinate?.status).toBe("confirmed"));
         await waitFor(() => expect(getKeepAwakeStatus).toHaveBeenCalledTimes(2));
         expect(apiClient.request).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
-            auto_caffeinate: true
+            autoCaffeinate: true
         });
         expect(reconcileKeepAwake).not.toHaveBeenCalled();
 
@@ -471,7 +471,7 @@ describe("AutoCaffeinateField live status", () => {
             .mockResolvedValueOnce(keepAwakeStatus("disabled", false))
             .mockResolvedValueOnce(keepAwakeStatus("running", true));
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
         await act(async () => vi.advanceTimersByTimeAsync(0));
         await act(async () => vi.advanceTimersByTimeAsync(1_000));
@@ -561,7 +561,7 @@ describe("AutoCaffeinateField manual recovery", () => {
         getKeepAwakeStatus.mockResolvedValueOnce(keepAwakeStatus("failed", true));
         reconcileKeepAwake.mockReturnValueOnce(action.promise);
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: true } }
+            preloadedState: { config: { autoCaffeinate: true } }
         });
 
         const apply = await screen.findByRole("button", { name: "Apply saved preference" });
@@ -756,7 +756,7 @@ describe("AutoCaffeinateField manual recovery", () => {
         vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         getKeepAwakeStatus.mockResolvedValueOnce(keepAwakeStatus("failed", true));
         renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { auto_caffeinate: false } }
+            preloadedState: { config: { autoCaffeinate: false } }
         });
 
         expect(await screen.findByRole("button", { name: "Apply saved preference" })).toBeEnabled();

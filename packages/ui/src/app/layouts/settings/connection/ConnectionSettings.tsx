@@ -21,7 +21,7 @@ import { SectionTitle } from '../../../components/PageHeading';
 
 
 export const ConnectionSettings = (): React.JSX.Element => {
-    const proxyService: string = (useAppSelector(state => state.config.proxy_service) ?? '').toLowerCase().replace(' ', '-');
+    const proxyService: string = (useAppSelector(state => state.config.proxyService) ?? '').toLowerCase().replace(' ', '-');
     const [tlsExpanded, setTlsExpanded] = useState(false);
     const tlsControlId = useId();
     const tlsPanelId = useId();

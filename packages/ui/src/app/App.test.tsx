@@ -50,7 +50,7 @@ const bootstrapState = (
 describe("App bootstrap gate", () => {
     it("explains uncertain settings and clears the message only when the queue owner settles", () => {
         const rendered = renderWithProviders(<AppBootstrapGate />, {
-            preloadedState: { bootstrap: bootstrapState("ready"), config: { setup_state: "complete" } }
+            preloadedState: { bootstrap: bootstrapState("ready"), config: { setupState: "complete" } }
         });
         act(() => rendered.store.dispatch(configWriteSettlementChanged(true)));
         expect(screen.getByRole("alert", { name: "Waiting for a settings change" })).toHaveTextContent("Its outcome is not yet confirmed.");
@@ -81,7 +81,7 @@ describe("App bootstrap gate", () => {
 
         act(() => {
             rendered.store.dispatch(setConfig({
-                name: "setup_state",
+                name: "setupState",
                 value: "complete",
                 saveToDb: false
             }));
@@ -109,7 +109,7 @@ describe("App bootstrap gate", () => {
                             : {}),
                         webhooks: resource("loading")
                     }),
-                    config: { setup_state: setupState, tutorial_is_done: setupState === "complete" }
+                    config: { setupState, tutorialIsDone: setupState === "complete" }
                 }
             });
 
@@ -125,7 +125,7 @@ describe("App bootstrap gate", () => {
         renderWithProviders(<App />, {
             preloadedState: {
                 bootstrap: bootstrapState("ready"),
-                config: { setup_state: "required", tutorial_is_done: true }
+                config: { setupState: "required", tutorialIsDone: true }
             }
         });
 
@@ -166,7 +166,7 @@ describe("App bootstrap gate", () => {
                             diagnostics: ["startup.webhooks.load_failed"]
                         })
                     }),
-                    config: { setup_state: setupState, tutorial_is_done: setupState === "complete" }
+                    config: { setupState, tutorialIsDone: setupState === "complete" }
                 }
             });
 
@@ -189,7 +189,7 @@ describe("App bootstrap gate", () => {
                         diagnostics: ["startup.config.legacy_fields_quarantined"]
                     })
                 }),
-                config: { setup_state: "complete", tutorial_is_done: false }
+                config: { setupState: "complete", tutorialIsDone: false }
             }
         });
 
@@ -208,7 +208,7 @@ describe("App bootstrap gate", () => {
                         diagnostics: ["startup.webhooks.load_failed"]
                     })
                 }),
-                config: { tutorial_is_done: true }
+                config: { tutorialIsDone: true }
             }
         });
 

@@ -28,10 +28,10 @@ export const toggleTutorialCompleted = (
             !requestAuthority
         ) throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
 
-        const confirmed = await updateConfig({ setup_state: requestedState });
+        const confirmed = await updateConfig({ setupState: requestedState });
         if (
-            !Object.hasOwn(confirmed, 'setup_state') ||
-            confirmed.setup_state !== requestedState
+            !Object.hasOwn(confirmed, 'setupState') ||
+            confirmed.setupState !== requestedState
         ) {
             throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
         }
@@ -41,7 +41,7 @@ export const toggleTutorialCompleted = (
             dispatch,
             getState,
             requestAuthority,
-            config => config.setup_state === requestedState
+            config => config.setupState === requestedState
         );
         if (!landed) throw new Error(SETUP_STATE_CONFIRMATION_ERROR);
     } catch {

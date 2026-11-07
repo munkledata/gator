@@ -28,6 +28,6 @@ describe("dashboard entry point", () => {
         });
 
         expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
-        expect(store.getState().config.socket_port).toBe(4321);
+        expect(store.getState().config.socketPort).toBe(4321);
     });
 });

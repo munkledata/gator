@@ -144,7 +144,7 @@ test("Message Backup renders idle status and safely rejects an unconfigured dest
         runs: []
     });
 
-    const enabled = page.waitForResponse(response => isConfigWrite(response, "message_backup_enabled", true));
+    const enabled = page.waitForResponse(response => isConfigWrite(response, "messageBackupEnabled", true));
     const backupToggle = page.getByRole("switch", {
         name: "Automatically back up messages and attachments"
     });
@@ -182,7 +182,7 @@ test("Message Backup renders idle status and safely rejects an unconfigured dest
     await expect(page.getByText("No backup folder is configured.", { exact: true })).toBeVisible();
     await expect(statusRegion).toContainText("No backups yet.");
 
-    const disabled = page.waitForResponse(response => isConfigWrite(response, "message_backup_enabled", false));
+    const disabled = page.waitForResponse(response => isConfigWrite(response, "messageBackupEnabled", false));
     await backupToggle.press("Space");
     expect((await disabled).ok()).toBe(true);
     await expect(backupToggle).not.toBeChecked();
@@ -196,7 +196,7 @@ test("Message Backup configures the full Windows share branch from the keyboard 
     const backupToggle = page.getByRole("switch", {
         name: "Automatically back up messages and attachments"
     });
-    const enabled = page.waitForResponse(response => isConfigWrite(response, "message_backup_enabled", true));
+    const enabled = page.waitForResponse(response => isConfigWrite(response, "messageBackupEnabled", true));
     await tabToVisibleKeyboardFocus(page, backupToggle, 120);
     await page.keyboard.press("Space");
     expect((await enabled).ok()).toBe(true);
@@ -206,7 +206,7 @@ test("Message Backup configures the full Windows share branch from the keyboard 
     await tabToVisibleKeyboardFocus(page, localFolder);
     const windowsShareUnfocused = await focusVisual(windowsShare);
     const destinationWrite = page.waitForResponse(response =>
-        isConfigWrite(response, "message_backup_destination_type", "smb")
+        isConfigWrite(response, "messageBackupDestinationType", "smb")
     );
     await page.keyboard.press("ArrowRight");
     expect((await destinationWrite).ok()).toBe(true);
@@ -217,14 +217,14 @@ test("Message Backup configures the full Windows share branch from the keyboard 
     await tabToVisibleKeyboardFocus(page, shareAddress);
     await page.keyboard.type("smb://keyboard-nas/backups");
     const addressWrite = page.waitForResponse(response =>
-        isConfigWrite(response, "message_backup_smb_url", "smb://keyboard-nas/backups")
+        isConfigWrite(response, "messageBackupSmbUrl", "smb://keyboard-nas/backups")
     );
     const username = page.getByRole("textbox", { name: "Username" });
     await tabToVisibleKeyboardFocus(page, username);
     expect((await addressWrite).ok()).toBe(true);
     await page.keyboard.type("keyboard-backup-user");
     const usernameWrite = page.waitForResponse(response =>
-        isConfigWrite(response, "message_backup_smb_username", "keyboard-backup-user")
+        isConfigWrite(response, "messageBackupSmbUsername", "keyboard-backup-user")
     );
     const password = page.getByLabel("Password", { exact: true });
     await tabToVisibleKeyboardFocus(page, password);
@@ -232,7 +232,7 @@ test("Message Backup configures the full Windows share branch from the keyboard 
     const temporaryPassword = "e2e-smb-password-never-returned";
     await page.keyboard.type(temporaryPassword);
     const passwordWrite = page.waitForResponse(response =>
-        isConfigWrite(response, "message_backup_smb_password", temporaryPassword)
+        isConfigWrite(response, "messageBackupSmbPassword", temporaryPassword)
     );
     const interval = page.getByRole("combobox", { name: "Back up every" });
     await tabToVisibleKeyboardFocus(page, interval);
@@ -241,7 +241,7 @@ test("Message Backup configures the full Windows share branch from the keyboard 
     expect(await passwordWriteResponse.text()).not.toContain(temporaryPassword);
 
     const intervalWrite = page.waitForResponse(response =>
-        isConfigWrite(response, "message_backup_interval", "weekly")
+        isConfigWrite(response, "messageBackupInterval", "weekly")
     );
     await page.keyboard.press("w");
     expect((await intervalWrite).ok()).toBe(true);
@@ -251,7 +251,7 @@ test("Message Backup configures the full Windows share branch from the keyboard 
     await tabToVisibleKeyboardFocus(page, retention);
     await page.keyboard.press("Meta+A");
     const retentionWrite = page.waitForResponse(response =>
-        isConfigWrite(response, "message_backup_retain_snapshots", 12)
+        isConfigWrite(response, "messageBackupRetainSnapshots", 12)
     );
     await page.keyboard.type("12");
     // Leaving the box saves the number. Go back, not forward: Test connection stays disabled

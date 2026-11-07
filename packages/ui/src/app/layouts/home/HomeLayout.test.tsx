@@ -65,9 +65,9 @@ beforeEach(() => {
 });
 
 const config = {
-    server_address: "http://example.com",
+    serverAddress: "http://example.com",
     password: "secret",
-    socket_port: 1234,
+    socketPort: 1234,
     computer_id: "STALE_CONFIG_COMPUTER_CANARY",
     detected_imessage: "STALE_CONFIG_ACCOUNT_CANARY"
 };

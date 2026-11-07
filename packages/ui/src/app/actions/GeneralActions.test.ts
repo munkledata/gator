@@ -73,31 +73,31 @@ beforeEach(() => {
     vi.clearAllMocks();
     mockInvoke.mockResolvedValue({ success: true });
     requestMock.mockResolvedValue(undefined);
-    updateConfigMock.mockResolvedValue({ setup_state: "complete" });
+    updateConfigMock.mockResolvedValue({ setupState: "complete" });
 });
 
 describe("GeneralActions", () => {
     it("toggleTutorialCompleted writes the authoritative setup state", async () => {
         const store = versionedStore();
-        updateConfigMock.mockImplementation(async patch => ({ setup_state: patch.setup_state }) as never);
+        updateConfigMock.mockImplementation(async patch => ({ setupState: patch.setupState }) as never);
 
         mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 2, { setupState: "complete" }));
         await runVersionedToggle(true, store);
-        expect(updateConfigMock).toHaveBeenCalledWith({ setup_state: "complete" });
-        expect(store.getState().config.setup_state).toBe("complete");
+        expect(updateConfigMock).toHaveBeenCalledWith({ setupState: "complete" });
+        expect(store.getState().config.setupState).toBe("complete");
 
         mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { setupState: "required" }));
         await runVersionedToggle(false, store);
-        expect(updateConfigMock).toHaveBeenLastCalledWith({ setup_state: "required" });
-        expect(store.getState().config.setup_state).toBe("required");
+        expect(updateConfigMock).toHaveBeenLastCalledWith({ setupState: "required" });
+        expect(store.getState().config.setupState).toBe("required");
         expect(requestMock).not.toHaveBeenCalled();
         expect(mockInvoke).not.toHaveBeenCalled();
     });
 
     it.each([
         ["missing", undefined],
-        ["wrong", { setup_state: "required" }],
-        ["malformed", { setup_state: 1 }]
+        ["wrong", { setupState: "required" }],
+        ["malformed", { setupState: 1 }]
     ])("rejects a %s successful response that does not confirm completion", async (_label, result) => {
         const store = versionedStore();
         updateConfigMock.mockResolvedValueOnce(result as never);
@@ -122,10 +122,10 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
 
         const toggle = runVersionedToggle(true, store);
         store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { setupState: "complete" })));
-        post.resolve({ setup_state: "complete" });
+        post.resolve({ setupState: "complete" });
 
         await expect(toggle).resolves.toBeUndefined();
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setup_state: "complete" });
+        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setupState: "complete" });
         expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
     });
 
@@ -135,9 +135,9 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
 
         await expect(runVersionedToggle(true, store)).resolves.toBeUndefined();
 
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setup_state: "complete" });
+        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setupState: "complete" });
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
-        expect(store.getState().config.setup_state).toBe("complete");
+        expect(store.getState().config.setupState).toBe("complete");
     });
 
     it("rereads when setup already showed the requested state: only a newer revision confirms", async () => {
@@ -159,7 +159,7 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
             "The server did not confirm the requested setup state"
         );
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
-        expect(store.getState().config.setup_state).toBe("required");
+        expect(store.getState().config.setupState).toBe("required");
     });
 
     it("stops waiting 15 s after its own reread request, even when it joined a reread still running", async () => {
@@ -242,7 +242,7 @@ describe("toggleTutorialCompleted in versioned mode (the path production uses)",
 
         await expect(toggle).resolves.toBeUndefined();
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
-        expect(store.getState().config.setup_state).toBe("complete");
+        expect(store.getState().config.setupState).toBe("complete");
         // The overtaken answer is not counted as a stale read, so Configuration stays healthy.
         expect(store.getState().bootstrap.resources.config).toMatchObject({ status: "ready", diagnostics: [] });
     });

@@ -116,16 +116,16 @@ const CONFIG_SAVE_CONFIRMED =
 const CONFIG_SAVE_ERROR =
     'A Message Backup setting change could not be confirmed. Non-secret fields returned to the last confirmed dashboard state; the dashboard never reads stored SMB passwords back. The server may already have saved the change. Reload or re-save the settings before testing the destination or starting a backup.';
 const MESSAGE_BACKUP_CONFIG_KEYS = [
-    'message_backup_enabled',
-    'message_backup_destination_type',
-    'message_backup_folder_path',
-    'message_backup_smb_url',
-    'message_backup_smb_username',
-    'message_backup_smb_password',
-    'message_backup_interval',
-    'message_backup_retain_snapshots'
+    'messageBackupEnabled',
+    'messageBackupDestinationType',
+    'messageBackupFolderPath',
+    'messageBackupSmbUrl',
+    'messageBackupSmbUsername',
+    'messageBackupSmbPassword',
+    'messageBackupInterval',
+    'messageBackupRetainSnapshots'
 ] as const satisfies readonly ConfigKey[];
-const MESSAGE_BACKUP_PASSWORD_KEY = 'message_backup_smb_password' as const satisfies ConfigKey;
+const MESSAGE_BACKUP_PASSWORD_KEY = 'messageBackupSmbPassword' as const satisfies ConfigKey;
 const runIdOf = (value: unknown): string | null =>
     typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 
@@ -199,13 +199,13 @@ const fmtBytes = (n?: number): string => {
  */
 export const MessageBackupField = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const enabled: boolean = useAppSelector(s => s.config.message_backup_enabled) ?? false;
-    const destType: string = useAppSelector(s => s.config.message_backup_destination_type) ?? 'folder';
-    const folderPath: string = useAppSelector(s => s.config.message_backup_folder_path) ?? '';
-    const smbUrl: string = useAppSelector(s => s.config.message_backup_smb_url) ?? '';
-    const smbUsername: string = useAppSelector(s => s.config.message_backup_smb_username) ?? '';
-    const interval: string = useAppSelector(s => s.config.message_backup_interval) ?? 'daily';
-    const retain: number = useAppSelector(s => s.config.message_backup_retain_snapshots) ?? 7;
+    const enabled: boolean = useAppSelector(s => s.config.messageBackupEnabled) ?? false;
+    const destType: string = useAppSelector(s => s.config.messageBackupDestinationType) ?? 'folder';
+    const folderPath: string = useAppSelector(s => s.config.messageBackupFolderPath) ?? '';
+    const smbUrl: string = useAppSelector(s => s.config.messageBackupSmbUrl) ?? '';
+    const smbUsername: string = useAppSelector(s => s.config.messageBackupSmbUsername) ?? '';
+    const interval: string = useAppSelector(s => s.config.messageBackupInterval) ?? 'daily';
+    const retain: number = useAppSelector(s => s.config.messageBackupRetainSnapshots) ?? 7;
     const configMutations = useAppSelector(s => s.configMutations);
     const configSavePending = MESSAGE_BACKUP_CONFIG_KEYS.some(key => configMutations[key]?.status === 'pending');
     const configSaveFailed =
@@ -414,7 +414,7 @@ export const MessageBackupField = (): React.JSX.Element => {
         try {
             const path = await invoke('pick-folder');
             if (!mounted.current || path === null) return;
-            save('message_backup_folder_path', path);
+            save('messageBackupFolderPath', path);
         } catch {
             if (!mounted.current) return;
             showErrorToast({
@@ -564,7 +564,7 @@ export const MessageBackupField = (): React.JSX.Element => {
         <Box>
             <Switch
                 checked={enabled}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('message_backup_enabled', e.target.checked)}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('messageBackupEnabled', e.target.checked)}
                 label="Automatically back up messages and attachments"
                 aria-describedby={enabledHelpId}
             />
@@ -597,14 +597,14 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 label="Local folder"
                                 value="folder"
                                 checked={destType === 'folder'}
-                                onChange={() => save('message_backup_destination_type', 'folder')}
+                                onChange={() => save('messageBackupDestinationType', 'folder')}
                             />
                             <Radio
                                 name="message-backup-destination"
                                 label="Windows share (SMB)"
                                 value="smb"
                                 checked={destType === 'smb'}
-                                onChange={() => save('message_backup_destination_type', 'smb')}
+                                onChange={() => save('messageBackupDestinationType', 'smb')}
                             />
                         </Group>
                     </Box>
@@ -626,9 +626,9 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     // after a failed write). Each save can raise a confirmation dialog.
                                     if (
                                         folderInput !== folderPath ||
-                                        configMutations.message_backup_folder_path?.status === 'failed'
+                                        configMutations.messageBackupFolderPath?.status === 'failed'
                                     ) {
-                                        save('message_backup_folder_path', folderInput);
+                                        save('messageBackupFolderPath', folderInput);
                                     }
                                 }}
                             />
@@ -649,9 +649,9 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     setUrl(normalized);
                                     if (
                                         normalized !== smbUrl ||
-                                        configMutations.message_backup_smb_url?.status === 'failed'
+                                        configMutations.messageBackupSmbUrl?.status === 'failed'
                                     ) {
-                                        save('message_backup_smb_url', normalized);
+                                        save('messageBackupSmbUrl', normalized);
                                     }
                                 }}
                             />
@@ -666,9 +666,9 @@ export const MessageBackupField = (): React.JSX.Element => {
                                         setUser(normalized);
                                         if (
                                             normalized !== smbUsername ||
-                                            configMutations.message_backup_smb_username?.status === 'failed'
+                                            configMutations.messageBackupSmbUsername?.status === 'failed'
                                         ) {
-                                            save('message_backup_smb_username', normalized);
+                                            save('messageBackupSmbUsername', normalized);
                                         }
                                     }}
                                 />
@@ -686,7 +686,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                         if (password.length === 0) return;
                                         const replacement = password;
                                         setPassword('');
-                                        save('message_backup_smb_password', replacement);
+                                        save('messageBackupSmbPassword', replacement);
                                     }}
                                 />
                             </Group>
@@ -701,7 +701,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                             onChange={event => {
                                 const value = event.currentTarget.value;
                                 if (value === 'hourly' || value === 'daily' || value === 'weekly') {
-                                    save('message_backup_interval', value);
+                                    save('messageBackupInterval', value);
                                 }
                             }}
                             data={[
@@ -747,9 +747,9 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 setRetainInput(String(parsed));
                                 if (
                                     parsed !== retain ||
-                                    configMutations.message_backup_retain_snapshots?.status === 'failed'
+                                    configMutations.messageBackupRetainSnapshots?.status === 'failed'
                                 ) {
-                                    save('message_backup_retain_snapshots', parsed);
+                                    save('messageBackupRetainSnapshots', parsed);
                                 }
                             }}
                         />

@@ -48,7 +48,7 @@ const configWriteCalls = () =>
 describe("LocalPortField", () => {
     test("shows the stored port and default help text", () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 4321 } }
+            preloadedState: { config: { socketPort: 4321 } }
         });
 
         expect(screen.getByRole("spinbutton", { name: "Local Port" })).toHaveValue(4321);
@@ -69,8 +69,8 @@ describe("LocalPortField", () => {
         mockRequest.mockReturnValueOnce(write.promise);
         const { store } = renderWithProviders(<LocalPortField />, {
             preloadedState: {
-                config: { socket_port: 1234 },
-                configMutations: { socket_port: { status: "confirmed", error: null } }
+                config: { socketPort: 1234 },
+                configMutations: { socketPort: { status: "confirmed", error: null } }
             }
         });
 
@@ -83,7 +83,7 @@ describe("LocalPortField", () => {
         await userEvent.type(input, "5555");
         await userEvent.click(saveButton);
 
-        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socket_port: 5555 });
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socketPort: 5555 });
         expect(form).toHaveAttribute("aria-busy", "true");
         expect(input).toHaveAttribute("readonly");
         expect(saveButton).toBeDisabled();
@@ -96,8 +96,8 @@ describe("LocalPortField", () => {
         write.resolve(confirmedPort(5555));
 
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
-        expect(store.getState().config.socket_port).toBe(5555);
-        expect(store.getState().configMutations.socket_port?.status).toBe("confirmed");
+        expect(store.getState().config.socketPort).toBe(5555);
+        expect(store.getState().configMutations.socketPort?.status).toBe("confirmed");
         expect(showSuccessToast).toHaveBeenCalledWith({
             id: "settings",
             duration: 4000,
@@ -114,14 +114,14 @@ describe("LocalPortField", () => {
     test("saves a valid new port when Enter is pressed in the field", async () => {
         mockRequest.mockResolvedValueOnce(confirmedPort(5555));
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton", { name: "Local Port" });
         await userEvent.clear(input);
         await userEvent.type(input, "5555{Enter}");
 
-        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socket_port: 5555 });
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socketPort: 5555 });
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
     });
 
@@ -129,7 +129,7 @@ describe("LocalPortField", () => {
         const write = deferred<Record<string, unknown>>();
         mockRequest.mockReturnValueOnce(write.promise);
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const form = screen.getByRole("form", { name: "Local Port setting" });
@@ -153,7 +153,7 @@ describe("LocalPortField", () => {
         await userEvent.type(input, "5555");
         await userEvent.click(saveButton);
 
-        expect(apiClient.request).toHaveBeenNthCalledWith(2, "POST", "/api/v1/admin/config", { socket_port: 5555 });
+        expect(apiClient.request).toHaveBeenNthCalledWith(2, "POST", "/api/v1/admin/config", { socketPort: 5555 });
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
     });
 
@@ -169,7 +169,7 @@ describe("LocalPortField", () => {
             return Promise.reject(new Error("config recovery read unavailable in this fixture"));
         });
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton", { name: "Local Port" });
@@ -207,7 +207,7 @@ describe("LocalPortField", () => {
     ])("rolls back a response $responseKind", async ({ response }) => {
         mockRequest.mockResolvedValueOnce(response);
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton", { name: "Local Port" });
@@ -224,7 +224,7 @@ describe("LocalPortField", () => {
 
     test("rejects a port below the allowed range with a validation error", async () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton");
@@ -243,7 +243,7 @@ describe("LocalPortField", () => {
 
     test("rejects a port above the allowed range with a validation error", async () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton");
@@ -257,7 +257,7 @@ describe("LocalPortField", () => {
 
     test("rejects a port just above the real TCP maximum (65536) instead of the 65635 typo", async () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton");
@@ -273,7 +273,7 @@ describe("LocalPortField", () => {
     test("accepts the port at the real TCP maximum (65535)", async () => {
         mockRequest.mockResolvedValueOnce(confirmedPort(65535));
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton");
@@ -281,13 +281,13 @@ describe("LocalPortField", () => {
         await userEvent.type(input, "65535");
         await userEvent.click(screen.getByRole("button", { name: "Save port" }));
 
-        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socket_port: 65535 });
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socketPort: 65535 });
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
     });
 
     test("rejects saving an empty (NaN) port instead of dispatching an invalid config", async () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton");
@@ -301,7 +301,7 @@ describe("LocalPortField", () => {
 
     test("rejects saving an unchanged port", async () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         await userEvent.click(screen.getByRole("button", { name: "Save port" }));
@@ -312,7 +312,7 @@ describe("LocalPortField", () => {
 
     test("editing the port after an error clears the error message", async () => {
         renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socket_port: 1234 } }
+            preloadedState: { config: { socketPort: 1234 } }
         });
 
         const input = screen.getByRole("spinbutton");

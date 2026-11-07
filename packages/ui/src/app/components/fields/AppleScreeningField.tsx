@@ -8,15 +8,15 @@ export interface AppleScreeningFieldProps {
 }
 
 /**
- * Owner switch for Apple's Messages screening marks (`expose_apple_screening`, default off). While it
+ * Owner switch for Apple's Messages screening marks (`exposeAppleScreening`, default off). While it
  * is on, chats carry `isFiltered` and messages `isSpam`, and server info advertises
  * `supports_apple_screening`, so paired apps can sort out filtered chats and spam. The server reads it
  * on every request, so saving it needs no restart.
  */
 export const AppleScreeningField = ({ helpText }: AppleScreeningFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const enabled: boolean = useAppSelector(state => state.config.expose_apple_screening) ?? false;
-    const mutationStatus = useAppSelector(state => state.configMutations.expose_apple_screening?.status);
+    const enabled: boolean = useAppSelector(state => state.config.exposeAppleScreening) ?? false;
+    const mutationStatus = useAppSelector(state => state.configMutations.exposeAppleScreening?.status);
     const pendingValueRef = useRef<boolean | null>(null);
     const helpId = useId();
     const boundaryId = useId();
@@ -30,7 +30,7 @@ export const AppleScreeningField = ({ helpText }: AppleScreeningFieldProps): Rea
         if (pendingValueRef.current === nextValue) return;
 
         pendingValueRef.current = nextValue;
-        dispatch(setConfig({ name: 'expose_apple_screening', value: nextValue }));
+        dispatch(setConfig({ name: 'exposeAppleScreening', value: nextValue }));
     };
 
     return (

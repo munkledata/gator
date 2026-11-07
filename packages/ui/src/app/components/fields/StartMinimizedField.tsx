@@ -9,8 +9,8 @@ export interface StartMinimizedFieldProps {
 
 export const StartMinimizedField = ({ helpText }: StartMinimizedFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const startMinimized: boolean = useAppSelector(state => state.config.start_minimized) ?? false;
-    const mutationStatus = useAppSelector(state => state.configMutations.start_minimized?.status);
+    const startMinimized: boolean = useAppSelector(state => state.config.startMinimized) ?? false;
+    const mutationStatus = useAppSelector(state => state.configMutations.startMinimized?.status);
     const pendingValueRef = useRef<boolean | null>(null);
     const helpId = useId();
     const effectBoundaryId = useId();
@@ -24,7 +24,7 @@ export const StartMinimizedField = ({ helpText }: StartMinimizedFieldProps): Rea
         if (pendingValueRef.current === nextValue) return;
 
         pendingValueRef.current = nextValue;
-        dispatch(setConfig({ name: 'start_minimized', value: nextValue }));
+        dispatch(setConfig({ name: 'startMinimized', value: nextValue }));
     };
 
     return (

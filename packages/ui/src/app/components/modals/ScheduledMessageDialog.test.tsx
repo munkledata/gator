@@ -70,7 +70,7 @@ const setup = (props: Partial<React.ComponentProps<typeof ScheduledMessageDialog
             onUpdate={onUpdate}
             {...props}
         />,
-        privateApi ? { preloadedState: { config: { enable_private_api: true } } } : undefined
+        privateApi ? { preloadedState: { config: { enablePrivateApi: true } } } : undefined
     );
     return { onCreate, onUpdate, onClose };
 };
@@ -467,7 +467,7 @@ describe("ScheduledMessageDialog", () => {
         const onCreate = vi.fn();
         renderWithProviders(
             <ScheduledMessageDialog isOpen modalRef={makeRef()} onClose={vi.fn()} onCreate={onCreate} />,
-            { preloadedState: { config: { enable_private_api: true } } }
+            { preloadedState: { config: { enablePrivateApi: true } } }
         );
 
         await userEvent.type(getGuidInput(), "+15551234567");

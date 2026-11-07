@@ -23,9 +23,9 @@ export const WalkthroughLayout = ({ ...rest }: BoxProps): React.JSX.Element => {
     const [step, setStep] = useState(0);
     const [finishing, setFinishing] = useState(false);
     const [finishError, setFinishError] = useState<{ message: string } | null>(null);
-    const proxyService: string = useAppSelector(state => state.config.proxy_service ?? '');
+    const proxyService: string = useAppSelector(state => state.config.proxyService ?? '');
     const password: string = useAppSelector(state => state.config.password ?? '');
-    const passwordConfigured = useAppSelector(state => state.config.password_configured) === true;
+    const passwordConfigured = useAppSelector(state => state.config.passwordConfigured) === true;
     const passwordMutationStatus = useAppSelector(state => state.configMutations.password?.status);
     const passwordIsConfigured =
         passwordConfigured ||

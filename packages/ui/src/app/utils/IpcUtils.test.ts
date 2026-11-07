@@ -370,10 +370,10 @@ describe("openLogLocation", () => {
 });
 
 describe("updateConfig", () => {
-    it("uses the first-class route and returns its validated canonical-to-snake result", async () => {
+    it("uses the first-class route and returns its validated canonical result", async () => {
         const patch: Ipc.ConfigPatch = {
-            proxy_service: "Dynamic DNS",
-            server_address: "https://example.test:1234"
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://example.test:1234"
         };
         requestMock.mockResolvedValue({
             ...SANITIZED_CONFIG_FIXTURE,
@@ -384,10 +384,10 @@ describe("updateConfig", () => {
         });
 
         await expect(Ipc.updateConfig(patch)).resolves.toMatchObject({
-            config_schema_version: 1,
-            setup_state: "complete",
-            proxy_service: "Dynamic DNS",
-            server_address: "https://example.test:1234"
+            configSchemaVersion: 1,
+            setupState: "complete",
+            proxyService: "Dynamic DNS",
+            serverAddress: "https://example.test:1234"
         });
 
         expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith(patch);
@@ -395,32 +395,34 @@ describe("updateConfig", () => {
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
-    it("normalizes reviewed historical aliases in an otherwise valid update confirmation", async () => {
+    it("ignores old stored aliases in an otherwise valid update confirmation", async () => {
         requestMock.mockResolvedValue({
             ...SANITIZED_CONFIG_FIXTURE,
             autoStartMethod: "unset",
             tunnelProvider: "lan",
             proxyService: "Zrok",
+            // ROUND7-STEP-C: old stored aliases with historical values; the dashboard ignores them.
             auto_start_method: "launch-agent",
             tunnel_provider: "cloudflare",
             proxy_service: null
         });
 
-        const result = await Ipc.updateConfig({ auto_caffeinate: true });
+        const result = await Ipc.updateConfig({ autoCaffeinate: true });
 
         expect(result).toMatchObject({
-            auto_start_method: "login-item",
-            tunnel_provider: "none",
-            proxy_service: "Zrok"
+            autoStartMethod: "unset",
+            tunnelProvider: "lan",
+            proxyService: "Zrok"
         });
-        expect(result).not.toHaveProperty("autoStartMethod");
-        expect(result).not.toHaveProperty("tunnelProvider");
-        expect(result).not.toHaveProperty("proxyService");
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ auto_caffeinate: true });
+        // The fixture also carries the computed tutorial_is_done the daemon sends on every read.
+        for (const alias of ["auto_start_method", "tunnel_provider", "proxy_service", "tutorial_is_done"]) {
+            expect(result).not.toHaveProperty(alias);
+        }
+        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ autoCaffeinate: true });
         expect(requestMock).toHaveBeenCalledExactlyOnceWith(
             "POST",
             "/api/v1/admin/config",
-            { auto_caffeinate: true }
+            { autoCaffeinate: true }
         );
         expect(invokeMock).not.toHaveBeenCalled();
     });
@@ -429,13 +431,13 @@ describe("updateConfig", () => {
         const rejection = new Error("native confirmation rejected");
         requestMock.mockRejectedValue(rejection);
 
-        await expect(Ipc.updateConfig({ auto_caffeinate: true })).rejects.toBe(rejection);
+        await expect(Ipc.updateConfig({ autoCaffeinate: true })).rejects.toBe(rejection);
 
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ auto_caffeinate: true });
+        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ autoCaffeinate: true });
         expect(requestMock).toHaveBeenCalledExactlyOnceWith(
             "POST",
             "/api/v1/admin/config",
-            { auto_caffeinate: true }
+            { autoCaffeinate: true }
         );
         expect(invokeMock).not.toHaveBeenCalled();
     });
@@ -446,11 +448,11 @@ describe("updateConfig", () => {
             privateConfigCanary: "must-not-cross-the-config-boundary"
         });
 
-        await expect(Ipc.updateConfig({ setup_state: "complete" })).rejects.toThrow(
+        await expect(Ipc.updateConfig({ setupState: "complete" })).rejects.toThrow(
             "The server returned an invalid response for admin-update-config"
         );
 
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setup_state: "complete" });
+        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setupState: "complete" });
         expect(invokeMock).not.toHaveBeenCalled();
     });
 });
@@ -549,8 +551,8 @@ describe("activateZrokProfile", () => {
 
         expect(requestMock.mock.calls).toEqual([
             ["POST", "/api/v1/admin/config", {
-                proxy_service: "Zrok",
-                tunnel_provider: "zrok"
+                proxyService: "Zrok",
+                tunnelProvider: "zrok"
             }],
             ["POST", "/api/v1/admin/network/zrok/start", {}]
         ]);
@@ -580,8 +582,8 @@ describe("activateZrokProfile", () => {
         });
 
         expect(requestMock).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
-            proxy_service: "Zrok",
-            tunnel_provider: "zrok"
+            proxyService: "Zrok",
+            tunnelProvider: "zrok"
         });
         expect(onSelectionSaved).not.toHaveBeenCalled();
         expect(invokeMock).not.toHaveBeenCalled();
@@ -623,8 +625,8 @@ describe("activateZrokProfile", () => {
         });
 
         expect(requestMock).toHaveBeenNthCalledWith(1, "POST", "/api/v1/admin/config", {
-            proxy_service: "Zrok",
-            tunnel_provider: "zrok"
+            proxyService: "Zrok",
+            tunnelProvider: "zrok"
         });
         expect(requestMock).toHaveBeenNthCalledWith(2, "POST", "/api/v1/admin/network/zrok/start", {});
         expect(confirmSelectionAuthority).toHaveBeenCalledTimes(1);
@@ -672,8 +674,8 @@ describe("activateZrokProfile", () => {
         });
 
         expect(requestMock).toHaveBeenNthCalledWith(1, "POST", "/api/v1/admin/config", {
-            proxy_service: "Zrok",
-            tunnel_provider: "zrok"
+            proxyService: "Zrok",
+            tunnelProvider: "zrok"
         });
         expect(requestMock).toHaveBeenNthCalledWith(2, "POST", "/api/v1/admin/network/zrok/start", {});
         expect(confirmSelectionAuthority).toHaveBeenCalledTimes(1);

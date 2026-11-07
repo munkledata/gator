@@ -8,14 +8,14 @@ export interface IMessageRestoredFeaturesFieldProps {
 }
 
 /**
- * FP-006 owner switch (`imessage_restored_features_enabled`, default off). The server reads it on
+ * FP-006 owner switch (`imessageRestoredFeaturesEnabled`, default off). The server reads it on
  * every check, so saving it needs no restart. It is only one of three conditions: the restored
  * features also need the approved Messages helper build, connected right now.
  */
 export const IMessageRestoredFeaturesField = ({ helpText }: IMessageRestoredFeaturesFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const enabled: boolean = useAppSelector(state => state.config.imessage_restored_features_enabled) ?? false;
-    const mutationStatus = useAppSelector(state => state.configMutations.imessage_restored_features_enabled?.status);
+    const enabled: boolean = useAppSelector(state => state.config.imessageRestoredFeaturesEnabled) ?? false;
+    const mutationStatus = useAppSelector(state => state.configMutations.imessageRestoredFeaturesEnabled?.status);
     const pendingValueRef = useRef<boolean | null>(null);
     const helpId = useId();
     const boundaryId = useId();
@@ -29,7 +29,7 @@ export const IMessageRestoredFeaturesField = ({ helpText }: IMessageRestoredFeat
         if (pendingValueRef.current === nextValue) return;
 
         pendingValueRef.current = nextValue;
-        dispatch(setConfig({ name: 'imessage_restored_features_enabled', value: nextValue }));
+        dispatch(setConfig({ name: 'imessageRestoredFeaturesEnabled', value: nextValue }));
     };
 
     return (

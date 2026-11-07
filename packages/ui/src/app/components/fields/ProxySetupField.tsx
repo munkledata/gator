@@ -62,9 +62,9 @@ export const ProxySetupField = ({ helpText, showAddress = true }: ProxySetupFiel
     const lanSaveAttemptRef = useRef(false);
     const restoreLanSelectionFocusRef = useRef(false);
     const mountedRef = useRef(true);
-    const proxyService: string = (useAppSelector(state => state.config.proxy_service) ?? '').toLowerCase().replace(' ', '-');
-    const address: string = useAppSelector(state => state.config.server_address) ?? '';
-    const port: number = useAppSelector(state => state.config.socket_port) ?? 1234;
+    const proxyService: string = (useAppSelector(state => state.config.proxyService) ?? '').toLowerCase().replace(' ', '-');
+    const address: string = useAppSelector(state => state.config.serverAddress) ?? '';
+    const port: number = useAppSelector(state => state.config.socketPort) ?? 1234;
     const [dnsModalOpen, setDnsModalOpen] = useDisclosure();
     const [zrokModalOpen, setZrokModalOpen] = useDisclosure();
     const dnsFocus = useFocusReturn(proxySelectRef);
