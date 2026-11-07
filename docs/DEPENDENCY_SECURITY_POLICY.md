@@ -101,7 +101,7 @@ current packaged payload match the native manifest.
 One Private API artifact is now admitted: the macOS 26+ Messages helper at the exact
 `private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in the
 hash-pinned repository bundle
-`provenance/bluebubbles-helper/bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle`
+`provenance/bluebubbles-helper/bluebubbles-helper-7c48f212b46bc744844865902653bf8ba1e0d9f3.bundle`
 because the reviewed revision is not published by the historical upstream remote. The build command,
 unsigned and signed hashes, ARM64e architecture, protocol-v3 Messages role, install name, Apple
 Development Team ID, hardened-runtime flag, empty entitlement set, Apache-2.0 helper license, and
@@ -110,18 +110,18 @@ credential on file descriptor 4 binds the per-boot secret to the canonical launc
 retains the socket peer-PID and effective-user checks without using the macOS-27-sandboxed `getppid()`
 call. Earlier artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and existing-chat
 JPEG/PNG and PDF acceptance.
-The current repository artifact is the FP-006 helper built from source revision
-`1881a5650d091b3e1fadfb3b9bbd4f119a32b66b` and pinned at its docs-only descendant
-`7b5d0e16d784f88d3af0807e21fb5ef50234482f`: signed SHA-256
-`7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938`, unsigned SHA-256
-`23ed169dbc4c708608889415756d03fcee67e2ce7d9f729ee6e424780a04f602`, size 658480 bytes, Mach-O
-UUID `E4C958F9-50E3-3DDC-BCE8-4D5268D14000`. Its complete source bundle has SHA-256
-`6fff9ab6b0262e32ff91c67eebc20e7ee5700e9db4a1dfe2a93a1c032c6d6d04`. It keeps every reviewed
-command, adds the FP-006 restore commands, and lets reviewed group commands accept `any;+;`
-addresses through a stricter exact-group proof. The helper validator passed 320 checks with zero
-failures and all 129 checked selectors resolved; source review and Apple Development signature
-verification passed. No package, installation, or live check has run against these bytes, so every
-FP-006 capability stays off by default.
+The current repository artifact is the FP-006 helper built from, and pinned at, source revision
+`7c48f212b46bc744844865902653bf8ba1e0d9f3`: signed SHA-256
+`ed4117045188c819b4fcf207a1c9bc58f4aaa3552d8b4b0d3dac493b69a9c8ce`, unsigned SHA-256
+`8915be4535869ab7ade56fb8586ad858ec1e23ce590efddd6e95f9a8ff86a1ae`, size 675888 bytes, Mach-O
+UUID `885644D2-7047-3B51-B704-B6C773188681`. Its complete source bundle has SHA-256
+`5676676ff1110bfde23b607410bdf040d8ed3a6aeb96786212a5962b8d08a50b`. It keeps every reviewed
+command, adds the FP-006 restore commands and the exact group create and group name removal
+commands, and lets reviewed group commands accept `any;+;` addresses through a stricter
+exact-group proof. The helper validator passed 336 checks with zero failures and all 133 checked
+selectors resolved; source review and Apple Development signature verification passed. No package,
+installation, or live check has run against these bytes yet; every FP-006 capability still defaults
+to off.
 
 The preceding artifact is source revision
 `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, signed SHA-256

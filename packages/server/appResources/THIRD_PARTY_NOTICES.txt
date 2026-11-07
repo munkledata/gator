@@ -32,11 +32,13 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
 Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
-Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-7b5d0e16d784f88d3af0807e21fb5ef50234482f.bundle
-Signed binary SHA-256: 7e098b21646bab9888bb0ee6264661e18cd1cd3785ab6ea7eb1c8c04ddd02938
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-7c48f212b46bc744844865902653bf8ba1e0d9f3.bundle
+Signed binary SHA-256: ed4117045188c819b4fcf207a1c9bc58f4aaa3552d8b4b0d3dac493b69a9c8ce
 
 Application package policy includes only the reviewed macOS Messages helper built from this exact
 source revision. The FaceTime helper and all historical helper binaries are excluded.
+This checkpoint adds two exact commands to the previous one, create-narrow-imessage-group and
+clear-narrow-group-name; bbd sends them only behind their own restored-feature switches.
 The prior admitted artifacts passed protocol-v3, one-to-one new-chat, and narrow JPEG/PNG/PDF
 upload checks. A separately gated plain-text caption passed one local Mac/Samsung development-client
 delivery check on 2026-09-20: one outgoing message contained the caption and one linked PDF
