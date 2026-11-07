@@ -765,12 +765,11 @@ function isSnakeCaseAliasConfigKey(key: string): boolean {
  *   proxyService later must not let a stale `proxy_service: "lan-url"` open the primary listener on
  *   every network interface. A malformed alias is dropped, so a malformed enable_zrok no longer
  *   stops boot; Zrok then stays off unless tunnelProvider is "zrok".
- * - tutorial_is_done in a version-0 row (no own configSchemaVersion): keep it. It is setup input
- *   there, and its snake_case value still wins over tutorialIsDone (legacyTutorialSetupState).
- *   withoutLegacyTutorialFields removes both tutorial spellings after the repairs.
- * - Every other alias, and tutorial_is_done in a version-1 row: delete it and never copy it. The
- *   camelCase value or its default wins, as it already did at runtime. This includes the two secret
- *   aliases, which earlier builds also deleted.
+ * - Every other alias: delete it and never copy it. The camelCase value or its default wins, as it
+ *   already did at runtime. This includes the two secret aliases, which earlier builds also
+ *   deleted, and tutorial_is_done: in a version-0 row (no own configSchemaVersion) the setup
+ *   decision reads it from the original payload, not from this result (legacyTutorialSetupState,
+ *   where its value still wins over tutorialIsDone), so deleting it here changes nothing.
  *
  * camelCase, retired and unknown keys are left alone. A row without aliases keeps exactly the same
  * entries, so the store does not rewrite it, and a second run changes nothing.
@@ -783,11 +782,7 @@ function withoutPersistedSnakeCaseAliases(payload: Record<string, unknown>): Rec
     if (!hasOwn(migrated, "enableZrok") && ZrokEnabledSchema.safeParse(migrated.enable_zrok).success) {
         migrated.enableZrok = migrated.enable_zrok;
     }
-    const isVersionZeroRow = !hasOwn(migrated, "configSchemaVersion");
-    for (const key of SNAKE_CASE_ALIAS_CONFIG_KEYS) {
-        if (key === "tutorial_is_done" && isVersionZeroRow) continue;
-        delete migrated[key];
-    }
+    for (const key of SNAKE_CASE_ALIAS_CONFIG_KEYS) delete migrated[key];
     return migrated;
 }
 
