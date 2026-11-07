@@ -6,6 +6,7 @@ import { adminContractClient } from 'lib/adminContractClient';
 import { ApiError } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { withTimeout } from '../../utils/TimeoutUtils';
 import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
@@ -94,6 +95,9 @@ export const TlsField = (): React.JSX.Element => {
     const keyPath: string = useAppSelector(s => s.config.tlsKeyPath) ?? '';
     const configMutations = useAppSelector(s => s.configMutations);
     const configSavePending = TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'pending');
+    // Each control is disabled while its own setting saves.
+    const saving = (key: ConfigKey): boolean => configMutations[key]?.status === 'pending';
+    const rememberFocus = useSaveFocusReturn(configSavePending);
     const configSaveFailed =
         !configSavePending && TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'failed');
     const configSaveConfirmed =
@@ -230,6 +234,7 @@ export const TlsField = (): React.JSX.Element => {
     }, [issuing]);
 
     const save = <K extends ConfigKey>(name: K, value: ConfigValueMap[K]): void => {
+        rememberFocus();
         configSaveAdmittedRef.current = true;
         statusRequestRef.current = null;
         ++statusRequestVersion.current;
@@ -316,6 +321,7 @@ export const TlsField = (): React.JSX.Element => {
             <Box role="group" aria-label="HTTPS settings" aria-busy={configSavePending}>
                 <Switch
                     checked={enabled}
+                    disabled={saving('tlsEnabled')}
                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('tlsEnabled', e.target.checked)}
                     label="Serve HTTPS (TLS) for remote clients"
                     aria-describedby={enabledHelpId}
@@ -347,6 +353,7 @@ export const TlsField = (): React.JSX.Element => {
                                     label="Certificate type"
                                     data={MODE_OPTIONS}
                                     value={mode}
+                                    disabled={saving('tlsMode')}
                                     onChange={event => {
                                         const value = event.currentTarget.value;
                                         if (value === 'self-signed' || value === 'letsencrypt' || value === 'custom') {
@@ -363,6 +370,7 @@ export const TlsField = (): React.JSX.Element => {
                                 max={65535}
                                 step={1}
                                 value={portInput}
+                                disabled={saving('tlsPort')}
                                 error={portError || undefined}
                                 errorProps={{ role: 'alert' }}
                                 onChange={event => {
@@ -403,6 +411,7 @@ export const TlsField = (): React.JSX.Element => {
                                     errorProps={{ role: 'alert' }}
                                     maw="24em"
                                     value={domainInput}
+                                    disabled={saving('tlsDomain')}
                                     placeholder="bb.example.com"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                                         setDomainError('');
@@ -443,6 +452,7 @@ export const TlsField = (): React.JSX.Element => {
                                     maw="24em"
                                     type="email"
                                     value={emailInput}
+                                    disabled={saving('acmeEmail')}
                                     placeholder="you@example.com"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                                         setEmailError('');
@@ -462,6 +472,7 @@ export const TlsField = (): React.JSX.Element => {
                                 <Switch
                                     mt={12}
                                     checked={acmeStaging}
+                                    disabled={saving('acmeStaging')}
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                                         save('acmeStaging', e.target.checked)
                                     }
@@ -487,6 +498,7 @@ export const TlsField = (): React.JSX.Element => {
                                     label="Certificate file (PEM)"
                                     maw="32em"
                                     value={certInput}
+                                    disabled={saving('tlsCertPath')}
                                     placeholder="/path/to/fullchain.pem"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCertInput(e.target.value)}
                                     onBlur={() => {
@@ -506,6 +518,7 @@ export const TlsField = (): React.JSX.Element => {
                                     mt={12}
                                     maw="32em"
                                     value={keyInput}
+                                    disabled={saving('tlsKeyPath')}
                                     placeholder="/path/to/privkey.pem"
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setKeyInput(e.target.value)}
                                     onBlur={() => {

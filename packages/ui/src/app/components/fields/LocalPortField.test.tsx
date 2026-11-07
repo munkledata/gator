@@ -111,6 +111,27 @@ describe("LocalPortField", () => {
         expect(saveButton).toBeEnabled();
     });
 
+    test("stays read-only after a remount while its save is pending", async () => {
+        const write = deferred<Record<string, unknown>>();
+        mockRequest.mockReturnValueOnce(write.promise);
+        const first = renderWithProviders(<LocalPortField />, {
+            preloadedState: { config: { socketPort: 1234 } }
+        });
+        const input = screen.getByRole("spinbutton", { name: "Local Port" });
+        await userEvent.clear(input);
+        await userEvent.type(input, "5555");
+        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
+        first.unmount();
+
+        renderWithProviders(<LocalPortField />, { store: first.store });
+        expect(screen.getByRole("spinbutton", { name: "Local Port" })).toHaveAttribute("readonly");
+        expect(screen.getByRole("button", { name: "Save port" })).toBeDisabled();
+
+        write.resolve(confirmedPort(5555));
+        await waitFor(() => expect(screen.getByRole("button", { name: "Save port" })).toBeEnabled());
+        expect(configWriteCalls()).toHaveLength(1);
+    });
+
     test("saves a valid new port when Enter is pressed in the field", async () => {
         mockRequest.mockResolvedValueOnce(confirmedPort(5555));
         renderWithProviders(<LocalPortField />, {
@@ -125,9 +146,19 @@ describe("LocalPortField", () => {
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
     });
 
-    test("does not report success when authoritative confirmation supersedes this save", async () => {
+    test("does not report success when the server shows another port after this save", async () => {
         const write = deferred<Record<string, unknown>>();
-        mockRequest.mockReturnValueOnce(write.promise);
+        // The config read back after each save. Another save had set port 6666 meanwhile.
+        let savedPort = 6666;
+        let revision = 1;
+        mockRequest.mockImplementation((method, path) => {
+            if (method === "POST" && path === "/api/v1/admin/config") return write.promise;
+            revision += 1;
+            return Promise.resolve({
+                authority: { generation: "11111111-1111-4111-8111-111111111111", revision },
+                config: confirmedPort(savedPort)
+            });
+        });
         renderWithProviders(<LocalPortField />, {
             preloadedState: { config: { socketPort: 1234 } }
         });
@@ -148,12 +179,13 @@ describe("LocalPortField", () => {
         expect(input).not.toHaveAttribute("readonly");
         expect(saveButton).toBeEnabled();
 
-        mockRequest.mockResolvedValueOnce(confirmedPort(5555));
+        savedPort = 5555;
         await userEvent.clear(input);
         await userEvent.type(input, "5555");
         await userEvent.click(saveButton);
 
-        expect(apiClient.request).toHaveBeenNthCalledWith(2, "POST", "/api/v1/admin/config", { socketPort: 5555 });
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        expect(configWriteCalls()[1]).toEqual(["POST", "/api/v1/admin/config", { socketPort: 5555 }]);
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
     });
 
@@ -193,33 +225,6 @@ describe("LocalPortField", () => {
 
         await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
         expect(configWriteCalls()).toHaveLength(2);
-    });
-
-    test.each([
-        {
-            responseKind: "missing the requested key",
-            response: { serverAddress: "https://example.test" }
-        },
-        {
-            responseKind: "containing a malformed requested value",
-            response: { socketPort: "5555" }
-        }
-    ])("rolls back a response $responseKind", async ({ response }) => {
-        mockRequest.mockResolvedValueOnce(response);
-        renderWithProviders(<LocalPortField />, {
-            preloadedState: { config: { socketPort: 1234 } }
-        });
-
-        const input = screen.getByRole("spinbutton", { name: "Local Port" });
-        await userEvent.clear(input);
-        await userEvent.type(input, "5555");
-        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
-
-        expect(await screen.findByRole("alert")).toHaveTextContent(
-            "The setting could not be confirmed. The previous confirmed value is shown."
-        );
-        await waitFor(() => expect(input).toHaveValue(1234));
-        expect(showSuccessToast).not.toHaveBeenCalled();
     });
 
     test("rejects a port below the allowed range with a validation error", async () => {

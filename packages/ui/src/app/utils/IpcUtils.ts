@@ -24,11 +24,7 @@ import {
     type WebPushStatus,
     type ZrokStartResult
 } from '@bluebubbles/admin-contract';
-import {
-    parseLegacyConfigUpdate,
-    type ConfigState,
-    type ConfigValueMap
-} from '../configContract';
+import type { ConfigValueMap } from '../configContract';
 
 export type {
     AttachmentCacheClearResult,
@@ -44,13 +40,12 @@ export type {
 export type ContactSummary = Contact;
 export type ConfigPatch = Partial<ConfigValueMap>;
 
-export const updateConfig = async (patch: ConfigPatch): Promise<ConfigState> => {
-    const response = await adminContractClient.updateConfig(patch);
-    const parsed = parseLegacyConfigUpdate(response);
-    if (parsed.quarantinedKeys.length > 0) {
-        throw new Error('The server returned unsupported configuration fields');
-    }
-    return parsed.values;
+/**
+ * Save a config patch. The answer (the whole config) is not used: it carries no revision, so the
+ * caller reads /config/snapshot afterwards (configPersistence.ts).
+ */
+export const updateConfig = async (patch: ConfigPatch): Promise<void> => {
+    await adminContractClient.updateConfig(patch);
 };
 
 export const getEnv = async (): Promise<EnvironmentInfo> => {
@@ -287,35 +282,13 @@ const hasErrorType = (error: unknown, type: string): boolean => {
     }
 };
 
-const isConfirmedZrokSelection = (value: unknown): boolean => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    try {
-        const record = value as Record<PropertyKey, unknown>;
-        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxyService');
-        const tunnelProvider = Reflect.getOwnPropertyDescriptor(record, 'tunnelProvider');
-        return Boolean(
-            proxyService &&
-            Object.hasOwn(proxyService, 'value') &&
-            proxyService.value === 'Zrok' &&
-            tunnelProvider &&
-            Object.hasOwn(tunnelProvider, 'value') &&
-            tunnelProvider.value === 'zrok'
-        );
-    } catch {
-        return false;
-    }
-};
-
 const performZrokProfileActivation = async (
     onSelectionAuthoritative: () => void | Promise<void>
 ): Promise<ZrokStatus> => {
     try {
-        const confirmed = await updateConfig({ proxyService: 'Zrok', tunnelProvider: 'zrok' });
-        if (!isConfirmedZrokSelection(confirmed)) {
-            throw new Error('The server did not confirm the Zrok tunnel selection');
-        }
-        // The current dashboard waits for boot-scoped config authority here. Do not start a
-        // public share merely because the unversioned POST response confirmed its own fields.
+        await updateConfig({ proxyService: 'Zrok', tunnelProvider: 'zrok' });
+        // The POST answer carries no config revision. Start the public share only once the config
+        // read back shows the Zrok selection.
         await onSelectionAuthoritative();
     } catch {
         throw new ZrokActivationError('selection_failed');

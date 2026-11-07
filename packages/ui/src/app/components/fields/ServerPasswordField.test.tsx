@@ -247,6 +247,28 @@ describe("ServerPasswordField", () => {
         });
     });
 
+    test("stays busy and read-only after a remount while its save is pending", async () => {
+        const write = deferred<unknown>();
+        vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
+        const first = renderWithProviders(<ServerPasswordField />, withPassword(""));
+        await userEvent.type(screen.getByLabelText("Server Password"), "brand-new-password");
+        await userEvent.click(screen.getByRole("button", { name: "Save password" }));
+        first.unmount();
+
+        renderWithProviders(<ServerPasswordField />, { store: first.store });
+        const input = screen.getByLabelText("Server Password");
+        expect(input).toHaveAttribute("readonly");
+        expect(screen.getByRole("button", { name: "Save password" })).toBeDisabled();
+        expect(screen.getByRole("form", { name: "Server password" })).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            write.resolve(CONFIRMED_PASSWORD_CONFIG);
+            await write.promise;
+        });
+        await waitFor(() => expect(input).not.toHaveAttribute("readonly"));
+        expect(first.store.getState().configMutations.password?.status).toBe("confirmed");
+    });
+
     test("typing clears an existing validation error", async () => {
         renderWithProviders(<ServerPasswordField />, withPassword(EXISTING_PASSWORD));
         const input = screen.getByLabelText("Server Password");

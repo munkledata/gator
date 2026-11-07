@@ -31,6 +31,7 @@ const RCS_PAIR_START_PATH = "/api/v1/rcs/pair/start";
 const RCS_REAUTH_PATH = "/api/v1/rcs/reauth-cookies";
 const RCS_UNPAIR_PATH = "/api/v1/rcs/unpair";
 const CONFIG_PATH = "/api/v1/admin/config";
+const CONFIG_SNAPSHOT_PATH = "/api/v1/config/snapshot";
 const ALERTS_PATH = "/api/v1/alerts";
 const ALERTS_READ_PATH = "/api/v1/alerts/read";
 const TEST_NOTIFICATION_PATH = "/api/v1/devices/test-notification";
@@ -92,18 +93,30 @@ async function updateConfig(request: APIRequestContext, setupComplete: boolean):
     expect(response.ok()).toBe(true);
 }
 
-async function readPublicConfig(request: APIRequestContext): Promise<JsonRecord> {
-    const response = await request.get("/api/v1/config", { headers: E2E_LOCAL_AUTH_HEADERS });
+type ConfigSnapshot = { authority: { generation: string; revision: number }; config: JsonRecord };
+
+async function readConfigSnapshot(request: APIRequestContext): Promise<ConfigSnapshot> {
+    const response = await request.get(CONFIG_SNAPSHOT_PATH, { headers: E2E_LOCAL_AUTH_HEADERS });
     expect(response.ok()).toBe(true);
-    const envelope = (await response.json()) as { data?: unknown };
-    const data = envelope.data;
-    if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("config response omitted its public snapshot");
+    const envelope = (await response.json()) as { data?: ConfigSnapshot };
+    if (!envelope.data?.authority || !envelope.data.config) {
+        throw new Error("config snapshot response omitted its authority or config");
     }
-    return data as JsonRecord;
+    return envelope.data;
 }
 
-async function installRcsConfigFixture(page: Page, baseline: JsonRecord, calls: RecordedRequest[]): Promise<void> {
+/**
+ * Answer the RCS preference saves here, so the real daemon never starts the sidecar. The dashboard
+ * reads the config back after each save, so those reads are answered too: the daemon's own snapshot,
+ * with the saved preference under the next revision.
+ */
+async function installRcsConfigFixture(
+    page: Page,
+    snapshot: ConfigSnapshot,
+    calls: RecordedRequest[]
+): Promise<void> {
+    let revision = snapshot.authority.revision;
+    let rcsEnabled = snapshot.config.rcsEnabled;
     await page.route(`**${CONFIG_PATH}`, async route => {
         const request = route.request();
         calls.push(recordRequest(request));
@@ -114,9 +127,14 @@ async function installRcsConfigFixture(page: Page, baseline: JsonRecord, calls: 
             return;
         }
 
+        rcsEnabled = enabled;
+        revision += 1;
+        await fulfillSuccess(route, { ...snapshot.config, rcsEnabled });
+    });
+    await page.route(`**${CONFIG_SNAPSHOT_PATH}`, async route => {
         await fulfillSuccess(route, {
-            ...baseline,
-            rcsEnabled: enabled
+            authority: { generation: snapshot.authority.generation, revision },
+            config: { ...snapshot.config, rcsEnabled }
         });
     });
 }
@@ -149,7 +167,7 @@ test("RCS status retry and enable/disable preferences work entirely through the 
     const statusCalls: RecordedRequest[] = [];
     const configCalls: RecordedRequest[] = [];
     let statusAttempt = 0;
-    const baseline = await readPublicConfig(request);
+    const snapshot = await readConfigSnapshot(request);
 
     await page.route(`**${RCS_STATUS_PATH}`, async route => {
         statusCalls.push(recordRequest(route.request()));
@@ -160,7 +178,7 @@ test("RCS status retry and enable/disable preferences work entirely through the 
         }
         await fulfillSuccess(route, RCS_STATUS_DISABLED_FIXTURE);
     });
-    await installRcsConfigFixture(page, baseline, configCalls);
+    await installRcsConfigFixture(page, snapshot, configCalls);
 
     await page.goto("/#/rcs");
     await expect(page.getByRole("alert", { name: "RCS status unavailable" })).toBeVisible();

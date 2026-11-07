@@ -78,6 +78,11 @@ const confirmedPrivateApiPreferences = (messages: boolean, faceTime: boolean) =>
     enableFtPrivateApi: faceTime
 });
 
+const configWriteCalls = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config");
+
 afterEach(() => {
     cleanup();
     document.body.removeAttribute("tabindex");
@@ -244,11 +249,7 @@ describe("PrivateApiField", () => {
 
             await userEvent.click(checkedToggle);
 
-            expect(apiClient.request).toHaveBeenCalledExactlyOnceWith(
-                "POST",
-                "/api/v1/admin/config",
-                { [configKey]: false }
-            );
+            expect(configWriteCalls()).toEqual([["POST", "/api/v1/admin/config", { [configKey]: false }]]);
             await waitFor(() => expect(store.getState().configMutations[configKey]?.status)
                 .toBe("confirmed"));
             expect(checkedToggle).not.toBeChecked();
@@ -272,11 +273,7 @@ describe("PrivateApiField", () => {
 
         await userEvent.click(messages);
 
-        expect(apiClient.request).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/config",
-            { enablePrivateApi: false }
-        );
+        expect(configWriteCalls()).toEqual([["POST", "/api/v1/admin/config", { enablePrivateApi: false }]]);
         await waitFor(() => expect(store.getState().configMutations.enablePrivateApi?.status)
             .toBe("confirmed"));
         expect(messages).not.toBeChecked();

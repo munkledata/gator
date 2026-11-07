@@ -18,7 +18,7 @@ import { store } from "./app/store";
 import "./index";
 
 describe("dashboard entry point", () => {
-    it("applies versioned config snapshots and does not listen to the retired config-update event", () => {
+    it("applies config snapshot events and does not listen to the retired config-update event", () => {
         expect([...listeners.keys()]).toContain(AdminDashboardEvents.configSnapshot.name);
         expect([...listeners.keys()]).not.toContain("config-update");
 
@@ -27,7 +27,10 @@ describe("dashboard entry point", () => {
             config: { ...SANITIZED_CONFIG_FIXTURE, socketPort: 4321 }
         });
 
-        expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
+        expect(store.getState().bootstrap.configAuthority).toEqual({
+            generation: "11111111-1111-4111-8111-111111111111",
+            revision: 1
+        });
         expect(store.getState().config.socketPort).toBe(4321);
     });
 });

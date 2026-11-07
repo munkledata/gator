@@ -33,6 +33,11 @@ const confirmedDockPreference = (value: boolean) => ({
     hideDockIcon: value
 });
 
+const configWriteCalls = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config");
+
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
@@ -93,9 +98,6 @@ describe("HideDockIconField", () => {
     });
 
     test("uses the active Provider store and saves both toggle directions", async () => {
-        vi.mocked(apiClient.request)
-            .mockResolvedValueOnce(confirmedDockPreference(true))
-            .mockResolvedValueOnce(confirmedDockPreference(false));
         const { store } = renderWithProviders(<HideDockIconField />, {
             preloadedState: { config: { hideDockIcon: false } }
         });
@@ -116,17 +118,13 @@ describe("HideDockIconField", () => {
         );
 
         await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenLastCalledWith(
-            "POST",
-            "/api/v1/admin/config",
-            { hideDockIcon: false }
-        );
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        expect(configWriteCalls()[1]).toEqual(["POST", "/api/v1/admin/config", { hideDockIcon: false }]);
         await waitFor(() => expect(store.getState().config.hideDockIcon).toBe(false));
         expect(store.getState().configMutations.hideDockIcon?.status).toBe("confirmed");
     });
 
-    test("shows pending feedback while leaving the checkbox available for reversal", async () => {
+    test("shows pending feedback and disables the checkbox while its save is pending", async () => {
         const write = deferred<Record<string, unknown>>();
         vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         const { store } = renderWithProviders(<HideDockIconField />, {
@@ -139,13 +137,19 @@ describe("HideDockIconField", () => {
         expect(store.getState().config.hideDockIcon).toBe(true);
         expect(store.getState().configMutations.hideDockIcon?.status).toBe("pending");
         expect(checkbox).toBeChecked();
-        expect(checkbox).toBeEnabled();
+        expect(checkbox).toBeDisabled();
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "true");
         expect(screen.getByRole("status")).toHaveTextContent("Saving Dock icon preference…");
+
+        // A second click cannot start another save while the first is pending.
+        await userEvent.click(checkbox);
+        expect(checkbox).toBeChecked();
+        expect(configWriteCalls()).toHaveLength(1);
 
         write.resolve(confirmedDockPreference(true));
         await waitFor(() => expect(store.getState().configMutations.hideDockIcon?.status)
             .toBe("confirmed"));
+        expect(checkbox).toBeEnabled();
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "false");
     });
 
@@ -167,41 +171,5 @@ describe("HideDockIconField", () => {
         expect(screen.getByRole("checkbox", { name: LABEL })).not.toBeChecked();
         expect(store.getState().configMutations.hideDockIcon?.status).toBe("failed");
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "false");
-    });
-
-    test("keeps the newest reversal pending when the older write settles", async () => {
-        const firstWrite = deferred<Record<string, unknown>>();
-        const secondWrite = deferred<Record<string, unknown>>();
-        vi.mocked(apiClient.request)
-            .mockReturnValueOnce(firstWrite.promise)
-            .mockReturnValueOnce(secondWrite.promise);
-        const { store } = renderWithProviders(<HideDockIconField />, {
-            preloadedState: { config: { hideDockIcon: false } }
-        });
-        const checkbox = screen.getByRole("checkbox", { name: LABEL });
-
-        await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(1));
-        await userEvent.click(checkbox);
-
-        expect(checkbox).not.toBeChecked();
-        expect(store.getState().config.hideDockIcon).toBe(false);
-        expect(store.getState().configMutations.hideDockIcon?.status).toBe("pending");
-        expect(apiClient.request).toHaveBeenCalledTimes(1);
-
-        firstWrite.resolve(confirmedDockPreference(true));
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-
-        expect(checkbox).not.toBeChecked();
-        expect(store.getState().config.hideDockIcon).toBe(false);
-        expect(store.getState().configMutations.hideDockIcon?.status).toBe("pending");
-        expect(screen.getByRole("status")).toHaveTextContent("Saving Dock icon preference…");
-
-        secondWrite.resolve(confirmedDockPreference(false));
-        await waitFor(() => expect(store.getState().configMutations.hideDockIcon?.status)
-            .toBe("confirmed"));
-
-        expect(checkbox).not.toBeChecked();
-        expect(screen.getByRole("status")).toHaveTextContent("preference saved");
     });
 });

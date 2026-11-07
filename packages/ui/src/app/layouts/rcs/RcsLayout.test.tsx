@@ -46,10 +46,9 @@ import { initialBootstrapState } from "../../bootstrap";
 // One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
 const GEN_A = "11111111-1111-4111-8111-111111111111";
 
-// Like a running dashboard: revision 1 of generation A is the accepted config.
+// Like a running dashboard: it shows revision 1 of generation A.
 const versionedBootstrap = () => ({
     ...initialBootstrapState,
-    configAuthorityMode: "versioned" as const,
     configAuthority: { generation: GEN_A, revision: 1 }
 });
 
@@ -465,8 +464,12 @@ describe("RcsLayout", () => {
         expect(showSuccessToast).toHaveBeenCalledTimes(1);
     });
 
-    test("uses the authoritative disabled value when an enable request is confirmed differently", async () => {
-        request.mockResolvedValueOnce({ ...SANITIZED_CONFIG_FIXTURE, rcsEnabled: false });
+    test("shows the saved value when the config read back after an enable still has RCS off", async () => {
+        // The first read back still has RCS off (another change won); after the retry it is on.
+        const readBack = [rcsSnapshot(2, false), rcsSnapshot(3, true)];
+        request.mockImplementation(async (method: string) =>
+            method === "GET" ? readBack.shift() : { ...SANITIZED_CONFIG_FIXTURE, rcsEnabled: true }
+        );
         getRcsStatus.mockResolvedValue({
             available: true,
             enabled: false,
@@ -502,7 +505,7 @@ describe("RcsLayout", () => {
         await userEvent.click(retry);
 
         expect(await screen.findByRole("status", { name: "Starting RCS sidecar" })).toBeInTheDocument();
-        expect(apiClient.request).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toHaveLength(2);
         expect(store.getState().config.rcsEnabled).toBe(true);
         expect(
             screen.queryByText("The RCS preference was not saved. Review the current status and try again.")
@@ -510,8 +513,11 @@ describe("RcsLayout", () => {
         expect(showSuccessToast).toHaveBeenCalledTimes(1);
     });
 
-    test("treats a missing enable confirmation as failure", async () => {
-        request.mockResolvedValueOnce({});
+    test("keeps the bridge button disabled after a remount while the preference saves", async () => {
+        const write = deferred<unknown>();
+        request.mockImplementation(async (method: string) =>
+            method === "POST" ? write.promise : Promise.reject(new Error("no snapshot in this test"))
+        );
         getRcsStatus.mockResolvedValue({
             available: true,
             enabled: false,
@@ -520,15 +526,18 @@ describe("RcsLayout", () => {
             connected: false,
             state: "disabled"
         });
-        renderWithProviders(<RcsLayout />);
-
+        const first = renderWithProviders(<RcsLayout />, { preloadedState: { config: { rcsEnabled: false } } });
         await userEvent.click(await screen.findByRole("button", { name: "Enable RCS bridge" }));
+        first.unmount();
 
-        expect(
-            await screen.findByText("The RCS preference was not saved. Review the current status and try again.")
-        ).toHaveAttribute("role", "alert");
-        expect(screen.getByRole("region", { name: "RCS bridge status" })).toHaveTextContent("The RCS bridge is off");
-        expect(showSuccessToast).not.toHaveBeenCalled();
+        renderWithProviders(<RcsLayout />, { store: first.store });
+        expect(await screen.findByRole("button", { name: "Enable RCS bridge" })).toBeDisabled();
+
+        write.resolve({ ...SANITIZED_CONFIG_FIXTURE, rcsEnabled: true });
+        await waitFor(() =>
+            expect(first.store.getState().configMutations.rcsEnabled?.status).toBe("confirmed")
+        );
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
     });
 
     test("ignores a status response that began before a confirmed enable", async () => {

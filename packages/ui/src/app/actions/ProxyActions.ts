@@ -1,4 +1,4 @@
-import type { ActivateLanResult, ConfigAuthority } from '@bluebubbles/admin-contract';
+import type { ActivateLanResult } from '@bluebubbles/admin-contract';
 import type { ThunkAction, UnknownAction } from '@reduxjs/toolkit';
 import { confirmConfigCommit } from '../configPersistence';
 import type { AppDispatch, RootState } from '../store';
@@ -6,7 +6,6 @@ import {
     activateLan,
     activateZrokProfile,
     updateConfig,
-    ZrokActivationError,
     type ZrokStatus
 } from '../utils/IpcUtils';
 
@@ -23,14 +22,6 @@ type ProxyThunk<Result> = ThunkAction<Promise<Result>, RootState, undefined, Unk
 
 const confirmationError = (): Error => new Error(PROXY_SELECTION_CONFIRMATION_ERROR);
 
-const captureStartingAuthority = (state: RootState): Readonly<ConfigAuthority> => {
-    const authority = state.bootstrap.configAuthority;
-    if (state.bootstrap.configAuthorityMode !== 'versioned' || !authority) {
-        throw confirmationError();
-    }
-    return { ...authority };
-};
-
 const hasExpectedProxyConfig = (
     config: RootState['config'],
     expected: ProxyConfigExpectation
@@ -45,44 +36,19 @@ const hasExpectedProxyConfig = (
         config.tunnelProvider === expected.tunnelProvider
     );
 
-const confirmProxyConfigAuthority = async (
+/** The POST answers carry no config revision: read the config back and check it shows the new mode. */
+const confirmProxyConfig = async (
     dispatch: AppDispatch,
     getState: () => RootState,
-    starting: Readonly<ConfigAuthority>,
     expected: ProxyConfigExpectation
 ): Promise<void> => {
-    const landed = await confirmConfigCommit(
-        dispatch,
-        getState,
-        starting,
-        config => hasExpectedProxyConfig(config, expected)
-    );
+    const landed = await confirmConfigCommit(dispatch, getState, config => hasExpectedProxyConfig(config, expected));
     if (!landed) throw confirmationError();
 };
 
-const isConfirmedDynamicDnsSelection = (value: unknown, requestedAddress: string): boolean => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    try {
-        const record = value as Record<PropertyKey, unknown>;
-        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxyService');
-        const serverAddress = Reflect.getOwnPropertyDescriptor(record, 'serverAddress');
-        return Boolean(
-            proxyService &&
-            Object.hasOwn(proxyService, 'value') &&
-            proxyService.value === 'Dynamic DNS' &&
-            serverAddress &&
-            Object.hasOwn(serverAddress, 'value') &&
-            serverAddress.value === requestedAddress
-        );
-    } catch {
-        return false;
-    }
-};
-
 export const selectLanProxy = (): ProxyThunk<ActivateLanResult> => async (dispatch, getState) => {
-    const starting = captureStartingAuthority(getState());
     const result = await activateLan();
-    await confirmProxyConfigAuthority(dispatch, getState, starting, {
+    await confirmProxyConfig(dispatch, getState, {
         proxyService: result.proxyService,
         serverAddress: result.serverAddress,
         tunnelProvider: result.tunnelProvider
@@ -93,29 +59,20 @@ export const selectLanProxy = (): ProxyThunk<ActivateLanResult> => async (dispat
 export const selectDynamicDnsProxy = (
     address: string
 ): ProxyThunk<void> => async (dispatch, getState) => {
-    const starting = captureStartingAuthority(getState());
-    const confirmed = await updateConfig({
+    await updateConfig({
         proxyService: 'Dynamic DNS',
         serverAddress: address
     });
-    if (!isConfirmedDynamicDnsSelection(confirmed, address)) throw confirmationError();
-    await confirmProxyConfigAuthority(dispatch, getState, starting, {
+    await confirmProxyConfig(dispatch, getState, {
         proxyService: 'Dynamic DNS',
         serverAddress: address
     });
 };
 
-export const selectZrokProxy = (): ProxyThunk<ZrokStatus> => async (dispatch, getState) => {
-    let starting: Readonly<ConfigAuthority>;
-    try {
-        starting = captureStartingAuthority(getState());
-    } catch {
-        throw new ZrokActivationError('selection_failed');
-    }
-    return await activateZrokProfile(() =>
-        confirmProxyConfigAuthority(dispatch, getState, starting, {
+export const selectZrokProxy = (): ProxyThunk<ZrokStatus> => async (dispatch, getState) =>
+    await activateZrokProfile(() =>
+        confirmProxyConfig(dispatch, getState, {
             proxyService: 'Zrok',
             tunnelProvider: 'zrok'
         })
     );
-};

@@ -140,8 +140,8 @@ export const AppBootstrapGate = (): React.JSX.Element => {
                 <div style={{ position: 'fixed', bottom: 16, right: 16, width: 'min(32rem, calc(100vw - 32px))', zIndex: 1000 }}>
                     <Alert title="Waiting for a settings change" color="yellow" variant="filled">
                         A settings change is taking longer than expected. Its outcome is not yet confirmed.
-                        Later changes are waiting for it to finish. Check for a confirmation prompt on the server Mac;
-                        do not repeat the change while it is pending.
+                        That setting stays unavailable until the server Mac answers. Check for a confirmation
+                        prompt on the server Mac.
                     </Alert>
                 </div>
             ) : null}

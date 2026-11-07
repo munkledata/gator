@@ -11,15 +11,16 @@ import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { adminContractClient } from 'lib/adminContractClient';
 
 import { checkPermissions, getAlerts, getDevices, getPrivateApiRequirements } from './utils/IpcUtils';
-import { configItems, parseLegacyConfigSnapshot, summarizeQuarantinedConfigKeys } from './configContract';
+import type { ConfigState } from './configContract';
 import {
-    configAuthorityRereadFailed,
-    configAuthorityRereadRequested,
-    configAuthorityRereadSettled,
+    applyConfigSnapshot,
+    configRereadFailed,
     configWriteSettlementChanged,
-    serverConfigSnapshotReceived,
-    type ConfigAuthorityMode
+    nextConfigReadSeq,
+    rereadConfig
 } from './configPersistence';
+import { configSnapshotApplied } from './slices/ConfigSlice';
+import type { ConfigMutationState } from './slices/ConfigMutationSlice';
 import { replaceAll as replaceAllDevices } from './slices/DevicesSlice';
 import { replacePermissions, replacePrivateApiRequirements } from './slices/RuntimeStatusSlice';
 import { replaceAll as replaceAllWebhooks } from './slices/WebhooksSlice';
@@ -60,14 +61,16 @@ interface LiveAlertMarker {
 }
 
 export interface BootstrapState {
-    configAuthorityFenceRevision?: number;
-    configAuthorityMode?: ConfigAuthorityMode;
+    /** The boot and revision of the config snapshot shown, once one has been accepted. */
     configAuthority?: ConfigAuthority;
-    configAuthorityRereadRevision?: number;
-    configAuthorityRereadInFlight?: boolean;
+    /** The number of the newest config read whose snapshot was applied (nextConfigReadSeq). */
+    configAppliedRead?: number;
+    /** The settings in that snapshot, as the server sent them (pending choices are not in here). */
+    configServerValues?: ConfigState;
+    /** That snapshot's own diagnostics (unknown fields it carried). */
+    configSnapshotDiagnostics?: string[];
+    /** Shows the "Waiting for a settings change" box. */
     configWriteAwaitingSettlement?: boolean;
-    configAuthorityRereadTargetGeneration?: string | null;
-    configAuthorityRereadTargetRevision?: number | null;
     alertsRevision?: number;
     alertsRefreshRequestRevision?: number;
     liveAlertRevision?: number;
@@ -87,13 +90,8 @@ const resourceState = (): BootstrapResourceState => ({
 });
 
 export const initialBootstrapState: BootstrapState = {
-    configAuthorityFenceRevision: 0,
-    configAuthorityMode: 'unknown',
-    configAuthorityRereadRevision: 0,
-    configAuthorityRereadInFlight: false,
+    configAppliedRead: 0,
     configWriteAwaitingSettlement: false,
-    configAuthorityRereadTargetGeneration: null,
-    configAuthorityRereadTargetRevision: null,
     alertsRevision: 0,
     alertsRefreshRequestRevision: 0,
     liveAlertRevision: 0,
@@ -200,95 +198,27 @@ const BootstrapSlice = createSlice({
     },
     extraReducers: builder => {
         builder
-            .addCase(serverConfigSnapshotReceived, (state, action) => {
-                const payload = action.payload;
-                const current = state.configAuthority;
-                if (state.configAuthorityMode === 'versioned' && current) {
-                    if (current.generation === payload.authority.generation) {
-                        if (payload.authority.revision <= current.revision) return;
-                    } else if (!payload.allowGenerationChange) {
-                        return;
-                    }
-                }
-                state.configAuthorityMode = 'versioned';
-                state.configAuthority = {
-                    generation: payload.authority.generation,
-                    revision: payload.authority.revision
+            .addCase(configSnapshotApplied, (state, action) => {
+                const { authority, readSeq, values, diagnostics } = action.payload;
+                state.configAuthority = { generation: authority.generation, revision: authority.revision };
+                if (readSeq !== null) state.configAppliedRead = Math.max(state.configAppliedRead ?? 0, readSeq);
+                state.configServerValues = values;
+                state.configSnapshotDiagnostics = diagnostics;
+                state.resources.config = {
+                    status: diagnostics.length > 0 ? 'degraded' : 'ready',
+                    retrying: false,
+                    error: null,
+                    diagnostics
                 };
-
-                if (payload.advanceRevision) {
-                    state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
-                }
-                if (payload.diagnostics !== undefined) {
-                    const diagnostics = payload.diagnostics;
-                    state.resources.config = {
-                        status: diagnostics.length > 0 ? 'degraded' : 'ready',
-                        retrying: false,
-                        error: null,
-                        diagnostics
-                    };
-                }
             })
             .addCase(configWriteSettlementChanged, (state, action) => {
                 state.configWriteAwaitingSettlement = action.payload;
             })
-            .addCase(configAuthorityRereadRequested, (state, action) => {
-                const preserveExistingTarget =
-                    action.payload.reason === 'commit' &&
-                    state.configAuthorityRereadInFlight &&
-                    state.configAuthorityRereadTargetGeneration != null &&
-                    state.configAuthorityRereadTargetRevision != null;
-                const targetGeneration =
-                    action.payload.reason === 'generation'
-                        ? action.payload.targetGeneration
-                        : preserveExistingTarget
-                          ? (state.configAuthorityRereadTargetGeneration ?? null)
-                          : null;
-                const targetRevision =
-                    action.payload.reason === 'generation'
-                        ? action.payload.targetRevision
-                        : preserveExistingTarget
-                          ? (state.configAuthorityRereadTargetRevision ?? null)
-                          : null;
-                if (
-                    state.configAuthorityRereadInFlight &&
-                    action.payload.reason === 'generation' &&
-                    state.configAuthorityRereadTargetGeneration === targetGeneration &&
-                    targetRevision !== null &&
-                    targetRevision <= (state.configAuthorityRereadTargetRevision ?? -1)
-                )
-                    return;
-
-                state.configAuthorityRereadRevision = (state.configAuthorityRereadRevision ?? 0) + 1;
-                state.configAuthorityRereadInFlight = true;
-                state.configAuthorityRereadTargetGeneration = targetGeneration;
-                state.configAuthorityRereadTargetRevision = targetRevision;
-                // Fence startup/retry reads.
-                state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
-            })
-            .addCase(configAuthorityRereadSettled, (state, action) => {
-                if ((state.configAuthorityRereadRevision ?? 0) !== action.payload.requestRevision) return;
-                state.configAuthorityRereadInFlight = false;
-                state.configAuthorityRereadTargetGeneration = null;
-                state.configAuthorityRereadTargetRevision = null;
-            })
-            .addCase(configAuthorityRereadFailed, (state, action) => {
-                if ((state.configAuthorityRereadRevision ?? 0) !== action.payload.requestRevision) return;
-                const diagnostic = [
-                    'startup.config.authority_reread_timed_out',
-                    'startup.config.authority_reread_failed',
-                    'startup.config.authority_reread_stale'
-                ].includes(action.payload.diagnostic)
-                    ? action.payload.diagnostic
-                    : 'startup.config.authority_reread_failed';
+            .addCase(configRereadFailed, (state, action) => {
                 const current = state.resources.config;
-                if (!current.diagnostics.includes(diagnostic)) {
-                    current.diagnostics.push(diagnostic);
-                }
+                if (!current.diagnostics.includes(action.payload)) current.diagnostics.push(action.payload);
                 current.retrying = false;
-                if (current.status === 'ready' || current.status === 'loading') {
-                    current.status = 'degraded';
-                }
+                if (current.status === 'ready' || current.status === 'loading') current.status = 'degraded';
             })
             .addCase(addAlert, (state, action) => {
                 if (!state.liveAlertTracking) return;
@@ -342,61 +272,27 @@ export const { resourcesStarted, resourceSucceeded, resourceFailed, resourceDiag
 
 interface BootstrapRootState {
     bootstrap: BootstrapState;
+    config: ConfigState;
+    configMutations: ConfigMutationState;
     notificationStore?: {
         notifications: NotificationItem[];
     };
 }
 
-/** Admit one strictly parsed v2 event without comparing revisions across daemon generations. */
+/**
+ * Show one config-snapshot event. Revisions restart with every daemon boot, so an event from another
+ * boot is not compared with the one shown: it only starts a fresh read.
+ */
 export const acceptLiveVersionedConfigSnapshot =
     (snapshot: ConfigSnapshotResult): ThunkAction<void, BootstrapRootState, unknown, UnknownAction> =>
     (dispatch, getState) => {
         const current = getState().bootstrap.configAuthority;
-        if (getState().bootstrap.configAuthorityMode === 'versioned' && current) {
-            if (current.generation !== snapshot.authority.generation) {
-                dispatch(
-                    configAuthorityRereadRequested({
-                        reason: 'generation',
-                        targetGeneration: snapshot.authority.generation,
-                        targetRevision: snapshot.authority.revision
-                    })
-                );
-                return;
-            }
-            if (snapshot.authority.revision <= current.revision) return;
+        if (current && current.generation !== snapshot.authority.generation) {
+            void rereadConfig(dispatch, getState);
+            return;
         }
-
         try {
-            const parsed = parseLegacyConfigSnapshot(snapshot.config);
-            const diagnostics =
-                parsed.quarantinedKeys.length > 0
-                    ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, 'config-snapshot')]
-                    : [];
-            dispatch(
-                serverConfigSnapshotReceived({
-                    authority: snapshot.authority,
-                    items: configItems(parsed.values),
-                    advanceRevision: true,
-                    allowGenerationChange: false,
-                    diagnostics
-                })
-            );
-            const accepted = getState().bootstrap;
-            if (
-                accepted.configAuthorityRereadInFlight &&
-                accepted.configAuthority?.generation === snapshot.authority.generation &&
-                accepted.configAuthority.revision === snapshot.authority.revision
-            ) {
-                // Supersede any older commit or cross-generation GET. Otherwise its delayed response
-                // could replace this newer same-generation event after the event was already accepted.
-                dispatch(
-                    configAuthorityRereadRequested({
-                        reason: 'generation',
-                        targetGeneration: snapshot.authority.generation,
-                        targetRevision: snapshot.authority.revision
-                    })
-                );
-            }
+            applyConfigSnapshot(dispatch, getState, snapshot, null);
         } catch {
             dispatch(
                 resourceDiagnosticReported({
@@ -522,37 +418,19 @@ type BootstrapLoader = (
 ) => Promise<string[]>;
 
 const LOADERS: Record<BootstrapResource, BootstrapLoader> = {
-    config: async (dispatch, signal, isCurrent, getState) => {
+    config: async (dispatch, signal, _isCurrent, getState) => {
         // A shipped build serves the dashboard from its own daemon, which always has this route.
         // Any failure here, including a 404, is a startup failure with the usual retry.
+        const readSeq = nextConfigReadSeq();
         const snapshot = await adminContractClient.getConfigSnapshot();
         throwIfCancelled(signal);
-        throwIfSuperseded(isCurrent);
-        const parsed = parseLegacyConfigSnapshot(snapshot.config);
-        throwIfSuperseded(isCurrent);
-        const current = getState().bootstrap.configAuthority;
-        if (getState().bootstrap.configAuthorityMode === 'versioned' && current) {
-            if (current.generation !== snapshot.authority.generation) {
-                dispatch(
-                    configAuthorityRereadRequested({
-                        reason: 'generation',
-                        targetGeneration: snapshot.authority.generation,
-                        targetRevision: snapshot.authority.revision
-                    })
-                );
-                throw new BootstrapResourceSupersededError();
-            }
-            if (snapshot.authority.revision <= current.revision) return [];
-        }
-        dispatch(
-            serverConfigSnapshotReceived({
-                authority: snapshot.authority,
-                items: configItems(parsed.values),
-                advanceRevision: false,
-                allowGenerationChange: false
-            })
+        // A snapshot no newer than the one shown (a live event got there first) is still a good
+        // read: it confirms the shown snapshot, so that snapshot's diagnostics stay.
+        return (
+            applyConfigSnapshot(dispatch, getState, snapshot, readSeq) ??
+            getState().bootstrap.configSnapshotDiagnostics ??
+            []
         );
-        return parsed.quarantinedKeys.length > 0 ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys)] : [];
     },
     devices: async (dispatch, signal) => {
         const devices = await getDevices();
@@ -650,31 +528,19 @@ export const bootstrapApplication =
         });
         if (eligible.length === 0) return;
 
-        const startingConfigFenceRevision = eligible.includes('config')
-            ? (getState().bootstrap.configAuthorityFenceRevision ?? 0)
-            : undefined;
         const startingAlertsRevision = eligible.includes('alerts')
             ? (getState().bootstrap.alertsRevision ?? 0)
             : undefined;
+        const configShownAtStart = getState().bootstrap.configAuthority;
         dispatch(resourcesStarted(eligible));
         await Promise.all(
             eligible.map(async resource => {
-                const startingRevision =
-                    resource === 'config'
-                        ? startingConfigFenceRevision
-                        : resource === 'alerts'
-                          ? startingAlertsRevision
-                          : undefined;
+                // A newer live alert refresh fences an older startup read of the alerts. Config needs
+                // no fence: its snapshots carry their own boot and revision (applyConfigSnapshot).
                 const isCurrent =
-                    startingRevision === undefined
+                    resource !== 'alerts'
                         ? undefined
-                        : () => {
-                              const currentRevision =
-                                  resource === 'config'
-                                      ? (getState().bootstrap.configAuthorityFenceRevision ?? 0)
-                                      : (getState().bootstrap.alertsRevision ?? 0);
-                              return currentRevision === startingRevision;
-                          };
+                        : () => (getState().bootstrap.alertsRevision ?? 0) === startingAlertsRevision;
 
                 try {
                     const diagnostics = await loadWithDeadline(resource, dispatch, timeoutMs, getState, isCurrent);
@@ -682,6 +548,8 @@ export const bootstrapApplication =
                     dispatch(resourceSucceeded({ resource, diagnostics }));
                 } catch (error) {
                     if (error instanceof BootstrapResourceSupersededError || (isCurrent && !isCurrent())) return;
+                    // A config snapshot shown while this read was out (a live event) makes its failure moot.
+                    if (resource === 'config' && getState().bootstrap.configAuthority !== configShownAtStart) return;
                     dispatch(
                         resourceFailed({
                             resource,

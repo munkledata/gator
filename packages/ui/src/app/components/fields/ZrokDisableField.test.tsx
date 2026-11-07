@@ -62,10 +62,9 @@ const successResult = {
 // One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
 const GEN_A = "11111111-1111-4111-8111-111111111111";
 
-// Like a running dashboard: revision 1 of generation A is the accepted config.
+// Like a running dashboard: it shows revision 1 of generation A.
 const versionedBootstrap = () => ({
     ...initialBootstrapState,
-    configAuthorityMode: "versioned" as const,
     configAuthority: { generation: GEN_A, revision: 1 }
 });
 

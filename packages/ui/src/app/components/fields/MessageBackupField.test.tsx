@@ -356,6 +356,28 @@ describe("MessageBackupField", () => {
         expect(configWritePatches()).toEqual([]);
     });
 
+    test("disables a setting's control while it saves, and only that control", async () => {
+        const defaultRequest = vi.mocked(apiClient.request).getMockImplementation();
+        let finishSave!: () => void;
+        const held = new Promise<void>(resolve => {
+            finishSave = resolve;
+        });
+        vi.mocked(apiClient.request).mockImplementation(async (method, path, body) => {
+            if (method === "POST" && path === "/api/v1/admin/config") await held;
+            return defaultRequest?.(method, path, body);
+        });
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        const intervalSelect = screen.getByRole("combobox", { name: "Back up every" });
+
+        await userEvent.selectOptions(intervalSelect, "weekly");
+
+        await waitFor(() => expect(intervalSelect).toBeDisabled());
+        expect(screen.getByRole("spinbutton", { name: "Keep last (snapshots)" })).toBeEnabled();
+        expect(screen.getByRole("radio", { name: "Local folder" })).toBeEnabled();
+        finishSave();
+        await waitFor(() => expect(intervalSelect).toBeEnabled());
+    });
+
     test("Keep last saves exactly the typed value once, when the box is left", async () => {
         renderWithProviders(<MessageBackupField />, {
             preloadedState: { config: { messageBackupEnabled: true, messageBackupRetainSnapshots: 30 } }

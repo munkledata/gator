@@ -2,6 +2,7 @@ import React, { useId } from 'react';
 import { Box, Checkbox, Text } from '@mantine/core';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 
 export interface HideDockIconFieldProps {
     helpText?: string;
@@ -11,17 +12,22 @@ export const HideDockIconField = ({ helpText }: HideDockIconFieldProps): React.J
     const dispatch = useAppDispatch();
     const hideDockIcon: boolean = (useAppSelector(state => state.config.hideDockIcon) ?? false);
     const mutationStatus = useAppSelector(state => state.configMutations.hideDockIcon?.status);
+    const saving = mutationStatus === 'pending';
+    const rememberFocus = useSaveFocusReturn(saving);
     const helpId = useId();
     const runtimeBoundaryId = useId();
 
+    // The checkbox is disabled while it saves, so a second change cannot start before the first ends.
     const onHideDockIconChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+        rememberFocus();
         dispatch(setConfig({ name: 'hideDockIcon', value: event.currentTarget.checked }));
     };
 
     return (
-        <Box role="group" aria-label="Dock icon setting" aria-busy={mutationStatus === 'pending'}>
+        <Box role="group" aria-label="Dock icon setting" aria-busy={saving}>
             <Checkbox
                 id='hide_dock_icon'
+                disabled={saving}
                 checked={hideDockIcon}
                 onChange={onHideDockIconChange}
                 label="Hide Dock Icon"
@@ -39,7 +45,7 @@ export const HideDockIconField = ({ helpText }: HideDockIconFieldProps): React.J
                 Gator saves this preference, then asks its macOS desktop app to apply it live when available.
                 This page does not receive final confirmation of the server Mac&apos;s Dock state.
             </Text>
-            {mutationStatus === 'pending' && (
+            {saving && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Saving Dock icon preference…
                 </Text>

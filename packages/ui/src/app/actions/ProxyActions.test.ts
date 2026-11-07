@@ -19,7 +19,7 @@ import BootstrapReducer, {
     initialBootstrapState,
     type BootstrapState
 } from "../bootstrap";
-import { configAuthorityRereadRequested, createConfigPersistenceListener } from "../configPersistence";
+import { createConfigPersistenceListener } from "../configPersistence";
 import ConfigReducer from "../slices/ConfigSlice";
 import ConfigMutationReducer from "../slices/ConfigMutationSlice";
 import { selectDynamicDnsProxy } from "./ProxyActions";
@@ -64,8 +64,7 @@ const makeStore = (bootstrap: BootstrapState = initialBootstrapState) => {
     });
 };
 
-// Versioned mode like a shipped dashboard: revision 1 of generation A is the accepted config,
-// with `overrides` applied to it.
+// Like a running dashboard: it shows revision 1 of generation A, with `overrides` applied to it.
 const versionedStore = (overrides: Partial<ConfigSnapshotResult["config"]> = {}) => {
     const store = makeStore();
     store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 1, overrides)));
@@ -76,17 +75,16 @@ const versionedStore = (overrides: Partial<ConfigSnapshotResult["config"]> = {})
 const selectDynamicDns = (store: ReturnType<typeof makeStore>) =>
     selectDynamicDnsProxy(ADDRESS)(store.dispatch as never, store.getState as never, undefined);
 
-// The POST answer when the daemon saved the Dynamic DNS choice.
-const savedDynamicDns = () => ({ proxyService: "Dynamic DNS", serverAddress: ADDRESS });
-
 beforeEach(() => {
     vi.clearAllMocks();
+    mockUpdateConfig.mockResolvedValue(undefined);
+    mockGetConfigSnapshot.mockRejectedValue(new Error("config snapshot unavailable"));
 });
 
-describe("selectDynamicDnsProxy in versioned mode (the path production uses)", () => {
-    it("resolves without a reread when a live event already showed the new mode", async () => {
+describe("selectDynamicDnsProxy reads the config back", () => {
+    it("resolves when a live event already showed the new mode, even if the read fails", async () => {
         const store = versionedStore();
-        const post = deferred<Awaited<ReturnType<typeof updateConfig>>>();
+        const post = deferred<void>();
         mockUpdateConfig.mockReturnValueOnce(post.promise);
 
         const selection = selectDynamicDns(store);
@@ -95,19 +93,18 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
                 versionedSnapshot(GEN_A, 2, { proxyService: "Dynamic DNS", serverAddress: ADDRESS })
             )
         );
-        post.resolve(savedDynamicDns());
+        post.resolve();
 
         await expect(selection).resolves.toBeUndefined();
         expect(mockUpdateConfig).toHaveBeenCalledExactlyOnceWith({
             proxyService: "Dynamic DNS",
             serverAddress: ADDRESS
         });
-        expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
     });
 
-    it("resolves after the commit reread shows the new mode and address", async () => {
+    it("resolves after the read shows the new mode and address", async () => {
         const store = versionedStore();
-        mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
         mockGetConfigSnapshot.mockResolvedValueOnce(
             versionedSnapshot(GEN_A, 2, { proxyService: "Dynamic DNS", serverAddress: ADDRESS })
         );
@@ -118,10 +115,8 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
         expect(store.getState().config).toMatchObject({ proxyService: "Dynamic DNS", serverAddress: ADDRESS });
     });
 
-    it("rereads when the mode was already shown before the save: only a newer revision confirms", async () => {
-        // Revision 1 already shows this mode and address, but it is from before this save.
+    it("reads back even when the mode was already shown before the save", async () => {
         const store = versionedStore({ proxyService: "Dynamic DNS", serverAddress: ADDRESS });
-        mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
         mockGetConfigSnapshot.mockResolvedValueOnce(
             versionedSnapshot(GEN_A, 2, { proxyService: "Dynamic DNS", serverAddress: ADDRESS })
         );
@@ -132,9 +127,8 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 2 });
     });
 
-    it("rejects when the commit reread shows a different mode", async () => {
+    it("rejects when the read shows a different mode", async () => {
         const store = versionedStore();
-        mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
         mockGetConfigSnapshot.mockResolvedValueOnce(
             versionedSnapshot(GEN_A, 2, { proxyService: "lan-url", serverAddress: "http://192.168.1.2:1234" })
         );
@@ -142,52 +136,35 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
         await expect(selectDynamicDns(store)).rejects.toThrow(CONFIRMATION_ERROR);
     });
 
-    it("rejects when the commit reread fails", async () => {
+    it("rejects when the read fails and nothing showed the new mode", async () => {
         const store = versionedStore();
-        mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
-        mockGetConfigSnapshot.mockRejectedValueOnce(new Error("snapshot read failed"));
 
         await expect(selectDynamicDns(store)).rejects.toThrow(CONFIRMATION_ERROR);
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
     });
 
-    it("rejects when the commit reread does not answer before the deadline", async () => {
+    it("rejects without reading back when the save itself fails", async () => {
+        const store = versionedStore();
+        const failure = new Error("administrator action cancelled");
+        mockUpdateConfig.mockRejectedValueOnce(failure);
+
+        await expect(selectDynamicDns(store)).rejects.toBe(failure);
+        expect(mockGetConfigSnapshot).not.toHaveBeenCalled();
+    });
+
+    it("rejects when the read does not answer within 15 s", async () => {
         vi.useFakeTimers();
         try {
             const store = versionedStore();
-            mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
             mockGetConfigSnapshot.mockReturnValueOnce(new Promise(() => undefined));
-
-            const outcome = expect(selectDynamicDns(store)).rejects.toThrow(CONFIRMATION_ERROR);
-            await vi.advanceTimersByTimeAsync(15_000);
-            await outcome;
-        } finally {
-            vi.useRealTimers();
-        }
-    });
-
-    it("stops waiting 15 s after its own reread request, even when it joined a reread still running", async () => {
-        vi.useFakeTimers();
-        try {
-            const store = versionedStore();
-            mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
-            // Another reread is already running when the selection asks for one, and no read ever answers.
-            mockGetConfigSnapshot
-                .mockReturnValueOnce(new Promise(() => undefined))
-                .mockReturnValueOnce(new Promise(() => undefined));
-            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
-            await vi.advanceTimersByTimeAsync(5_000);
 
             const outcome = vi.fn();
             void selectDynamicDns(store).then(
                 () => outcome("resolved"),
                 (error: Error) => outcome("rejected", error.message)
             );
-            // At 15 s the first read gives up and the shared reread starts its second read, which
-            // would give up only at 30 s. The selection must not wait for that.
             await vi.advanceTimersByTimeAsync(14_999);
-            expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
             expect(outcome).not.toHaveBeenCalled();
-
             await vi.advanceTimersByTimeAsync(1);
             expect(outcome).toHaveBeenCalledExactlyOnceWith("rejected", CONFIRMATION_ERROR);
         } finally {
@@ -195,17 +172,11 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
         }
     });
 
-    it("resolves when a live event shows the new mode while its reread wait runs out", async () => {
+    it("resolves when a live event shows the new mode while its read never answers", async () => {
         vi.useFakeTimers();
         try {
             const store = versionedStore();
-            mockUpdateConfig.mockResolvedValueOnce(savedDynamicDns());
-            // Another reread is already running when the selection asks for one, and no read ever answers.
-            mockGetConfigSnapshot
-                .mockReturnValueOnce(new Promise(() => undefined))
-                .mockReturnValueOnce(new Promise(() => undefined));
-            store.dispatch(configAuthorityRereadRequested({ reason: "commit" }));
-            await vi.advanceTimersByTimeAsync(5_000);
+            mockGetConfigSnapshot.mockReturnValueOnce(new Promise(() => undefined));
 
             const outcome = vi.fn();
             void selectDynamicDns(store).then(
@@ -213,7 +184,6 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
                 (error: Error) => outcome("rejected", error.message)
             );
             await vi.advanceTimersByTimeAsync(5_000);
-            // The selection's own event arrives while the reread is still stuck.
             store.dispatch(
                 acceptLiveVersionedConfigSnapshot(
                     versionedSnapshot(GEN_A, 2, { proxyService: "Dynamic DNS", serverAddress: ADDRESS })
@@ -222,18 +192,11 @@ describe("selectDynamicDnsProxy in versioned mode (the path production uses)", (
             await vi.advanceTimersByTimeAsync(9_999);
             expect(outcome).not.toHaveBeenCalled();
 
-            // 15 s after its reread request the selection stops waiting and finds the change shown.
+            // 15 s after the read began the selection stops waiting and finds the change shown.
             await vi.advanceTimersByTimeAsync(1);
             expect(outcome).toHaveBeenCalledExactlyOnceWith("resolved");
         } finally {
             vi.useRealTimers();
         }
-    });
-
-    it("rejects before saving anything when versioned mode has no authority yet", async () => {
-        const store = makeStore({ ...initialBootstrapState, configAuthorityMode: "versioned" });
-
-        await expect(selectDynamicDns(store)).rejects.toThrow(CONFIRMATION_ERROR);
-        expect(mockUpdateConfig).not.toHaveBeenCalled();
     });
 });

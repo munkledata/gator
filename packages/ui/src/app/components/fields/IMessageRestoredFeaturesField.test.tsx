@@ -17,6 +17,11 @@ const confirmed = (value: boolean) => ({
     imessageRestoredFeaturesEnabled: value
 });
 
+const configWriteCalls = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config");
+
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
@@ -49,7 +54,6 @@ describe("IMessageRestoredFeaturesField", () => {
     });
 
     test("turns the setting on and off through the admin config call", async () => {
-        vi.mocked(apiClient.request).mockResolvedValueOnce(confirmed(true)).mockResolvedValueOnce(confirmed(false));
         const { store } = renderWithProviders(<IMessageRestoredFeaturesField />, {
             preloadedState: { config: { imessageRestoredFeaturesEnabled: false } }
         });
@@ -66,12 +70,35 @@ describe("IMessageRestoredFeaturesField", () => {
         expect(screen.getByRole("status")).toHaveTextContent("Restored iMessage features setting saved.");
 
         await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", {
-            imessageRestoredFeaturesEnabled: false
-        });
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        expect(configWriteCalls()[1]).toEqual(["POST", "/api/v1/admin/config", { imessageRestoredFeaturesEnabled: false }]);
         await waitFor(() => expect(store.getState().config.imessageRestoredFeaturesEnabled).toBe(false));
         expect(invoke).not.toHaveBeenCalled();
+    });
+
+    test("disables the checkbox while its save is pending, so a second change cannot start", async () => {
+        let finishSave!: () => void;
+        vi.mocked(apiClient.request).mockReturnValueOnce(
+            new Promise(resolve => {
+                finishSave = () => resolve(confirmed(true));
+            })
+        );
+        const { store } = renderWithProviders(<IMessageRestoredFeaturesField />, {
+            preloadedState: { config: { imessageRestoredFeaturesEnabled: false } }
+        });
+        const checkbox = screen.getByRole("checkbox", { name: LABEL });
+
+        await userEvent.click(checkbox);
+        expect(checkbox).toBeChecked();
+        expect(checkbox).toBeDisabled();
+        expect(screen.getByRole("status")).toHaveTextContent("Saving Restored iMessage features setting…");
+        await userEvent.click(checkbox);
+        expect(configWriteCalls()).toHaveLength(1);
+
+        finishSave();
+        await waitFor(() => expect(store.getState().configMutations.imessageRestoredFeaturesEnabled?.status).toBe("confirmed"));
+        expect(checkbox).toBeEnabled();
+        expect(checkbox).toBeChecked();
     });
 
     test("restores the previous value and shows fixed guidance when the save fails", async () => {

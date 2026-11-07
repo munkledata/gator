@@ -122,9 +122,6 @@ describe("AutoCaffeinateField", () => {
     });
 
     test("uses the active Provider store and accepts both toggle directions after confirmation", async () => {
-        vi.mocked(apiClient.request)
-            .mockResolvedValueOnce(confirmedAutoCaffeinate(true))
-            .mockResolvedValueOnce(confirmedAutoCaffeinate(false));
         const { store } = renderWithProviders(<AutoCaffeinateField />, {
             preloadedState: { config: { autoCaffeinate: false } }
         });
@@ -138,8 +135,8 @@ describe("AutoCaffeinateField", () => {
         expect(screen.getByRole("status")).not.toHaveTextContent(/currently awake|process.*running/i);
 
         await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", { autoCaffeinate: false });
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        expect(configWriteCalls()[1]).toEqual(["POST", "/api/v1/admin/config", { autoCaffeinate: false }]);
         await waitFor(() => expect(store.getState().config.autoCaffeinate).toBe(false));
         expect(store.getState().configMutations.autoCaffeinate?.status).toBe("confirmed");
     });
@@ -245,25 +242,6 @@ describe("AutoCaffeinateField", () => {
         await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Keep-awake preference saved."));
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         expect(store.getState().config.autoCaffeinate).toBe(true);
-    });
-
-    test("treats an invalid successful response as an unconfirmed outcome", async () => {
-        vi.mocked(apiClient.request).mockResolvedValueOnce({
-            ...SANITIZED_CONFIG_FIXTURE,
-            autoCaffeinate: "PRIVATE_INVALID_RESPONSE_CANARY"
-        });
-        const { store } = renderWithProviders(<AutoCaffeinateField />, {
-            preloadedState: { config: { autoCaffeinate: false } }
-        });
-
-        await userEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
-
-        expect(await screen.findByRole("alert")).toHaveTextContent(
-            "The keep-awake update could not be confirmed. Reload the dashboard to check the saved preference."
-        );
-        expect(screen.queryByText(/PRIVATE_INVALID_RESPONSE_CANARY/)).not.toBeInTheDocument();
-        expect(store.getState().config.autoCaffeinate).toBe(false);
-        expect(store.getState().configMutations.autoCaffeinate?.status).toBe("failed");
     });
 });
 
@@ -448,9 +426,7 @@ describe("AutoCaffeinateField live status", () => {
         await userEvent.click(screen.getByRole("checkbox", { name: "Keep macOS Awake" }));
         await waitFor(() => expect(store.getState().configMutations.autoCaffeinate?.status).toBe("confirmed"));
         await waitFor(() => expect(getKeepAwakeStatus).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
-            autoCaffeinate: true
-        });
+        expect(configWriteCalls()).toEqual([["POST", "/api/v1/admin/config", { autoCaffeinate: true }]]);
         expect(reconcileKeepAwake).not.toHaveBeenCalled();
 
         postSaveRead.resolve(keepAwakeStatus("running", true));

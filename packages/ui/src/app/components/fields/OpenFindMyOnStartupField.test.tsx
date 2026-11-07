@@ -35,10 +35,10 @@ const confirmedOpenFindMyPreference = (value: boolean) => ({
     openFindmyOnStartup: value
 });
 
-const missingOpenFindMyConfirmation: Record<string, unknown> = {
-    ...SANITIZED_CONFIG_FIXTURE
-};
-delete missingOpenFindMyConfirmation.openFindmyOnStartup;
+const configWriteCalls = () =>
+    vi
+        .mocked(apiClient.request)
+        .mock.calls.filter(([method, path]) => method === "POST" && path === "/api/v1/admin/config");
 
 afterEach(() => {
     cleanup();
@@ -95,10 +95,7 @@ describe("OpenFindMyOnStartupField", () => {
         expect(screen.getByRole("checkbox", { name: LABEL })).not.toBeChecked();
     });
 
-    test("uses the active Provider store and saves both directions from canonical confirmations", async () => {
-        vi.mocked(apiClient.request)
-            .mockResolvedValueOnce(confirmedOpenFindMyPreference(true))
-            .mockResolvedValueOnce(confirmedOpenFindMyPreference(false));
+    test("uses the active Provider store and saves both directions", async () => {
         const { store } = renderWithProviders(<OpenFindMyOnStartupField />, {
             preloadedState: { config: { openFindmyOnStartup: false } }
         });
@@ -119,12 +116,8 @@ describe("OpenFindMyOnStartupField", () => {
         );
 
         await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenLastCalledWith(
-            "POST",
-            "/api/v1/admin/config",
-            { openFindmyOnStartup: false }
-        );
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        expect(configWriteCalls()[1]).toEqual(["POST", "/api/v1/admin/config", { openFindmyOnStartup: false }]);
         await waitFor(() => expect(store.getState().config.openFindmyOnStartup).toBe(false));
         expect(store.getState().configMutations.openFindmyOnStartup?.status).toBe("confirmed");
         expect(invoke).not.toHaveBeenCalled();
@@ -153,7 +146,7 @@ describe("OpenFindMyOnStartupField", () => {
         write.resolve(confirmedOpenFindMyPreference(true));
         await waitFor(() => expect(store.getState().configMutations.openFindmyOnStartup?.status)
             .toBe("confirmed"));
-        expect(apiClient.request).toHaveBeenCalledTimes(1);
+        expect(configWriteCalls()).toHaveLength(1);
         expect(checkbox).toBeEnabled();
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "false");
     });
@@ -240,36 +233,5 @@ describe("OpenFindMyOnStartupField", () => {
         expect(store.getState().config.openFindmyOnStartup).toBe(false);
         expect(store.getState().configMutations.openFindmyOnStartup?.status).toBe("failed");
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "false");
-    });
-
-    test("rolls back when the server response omits the requested preference", async () => {
-        vi.mocked(apiClient.request).mockResolvedValueOnce(missingOpenFindMyConfirmation);
-        const { store } = renderWithProviders(<OpenFindMyOnStartupField />, {
-            preloadedState: { config: { openFindmyOnStartup: false } }
-        });
-
-        await userEvent.click(screen.getByRole("checkbox", { name: LABEL }));
-
-        expect(await screen.findByRole("alert")).toHaveTextContent("could not be confirmed");
-        expect(store.getState().config.openFindmyOnStartup).toBe(false);
-        expect(store.getState().configMutations.openFindmyOnStartup?.status).toBe("failed");
-    });
-
-    test("rejects an invalid confirmation without reflecting its value", async () => {
-        const privateCanary = "private-invalid-find-my-value";
-        vi.mocked(apiClient.request).mockResolvedValueOnce({
-            ...SANITIZED_CONFIG_FIXTURE,
-            openFindmyOnStartup: privateCanary
-        });
-        const { store } = renderWithProviders(<OpenFindMyOnStartupField />, {
-            preloadedState: { config: { openFindmyOnStartup: false } }
-        });
-
-        await userEvent.click(screen.getByRole("checkbox", { name: LABEL }));
-
-        expect(await screen.findByRole("alert")).toHaveTextContent("could not be confirmed");
-        expect(screen.getByRole("alert")).not.toHaveTextContent(privateCanary);
-        expect(store.getState().config.openFindmyOnStartup).toBe(false);
-        expect(store.getState().configMutations.openFindmyOnStartup?.status).toBe("failed");
     });
 });

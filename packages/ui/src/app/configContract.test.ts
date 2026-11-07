@@ -4,7 +4,6 @@ import {
     isConfigKey,
     isConfigValue,
     parseLegacyConfigSnapshot,
-    parseLegacyConfigUpdate,
     summarizeQuarantinedConfigKeys
 } from "./configContract";
 
@@ -26,6 +25,15 @@ const validConfigSnapshot = () => ({
         webpush: { enabled: false }
     }
 });
+
+// Read the given fields as part of an otherwise valid snapshot, and return only what became of them.
+const parseFields = (fields: Record<string, unknown>) => {
+    const { values, quarantinedKeys } = parseLegacyConfigSnapshot({ ...validConfigSnapshot(), ...fields });
+    return {
+        values: Object.fromEntries(Object.entries(values).filter(([key]) => Object.hasOwn(fields, key))),
+        quarantinedKeys
+    };
+};
 
 // Every reviewed config field with the snake_case spelling that older dashboards used for it.
 const canonicalConfigFields = [
@@ -112,7 +120,7 @@ describe("dashboard config boundary", () => {
 
     it("treats every snake_case spelling as an unsupported field", () => {
         for (const [, snakeKey, value] of canonicalConfigFields) {
-            expect(parseLegacyConfigUpdate({ [snakeKey]: value })).toEqual({ values: {}, quarantinedKeys: [snakeKey] });
+            expect(parseFields({ [snakeKey]: value })).toEqual({ values: {}, quarantinedKeys: [snakeKey] });
         }
         expect(parseLegacyConfigSnapshot({ ...validConfigSnapshot(), tutorial_is_done: true })).toEqual({
             values: validConfigSnapshot(),
@@ -126,9 +134,9 @@ describe("dashboard config boundary", () => {
             { hideDockIcon: "true", hide_dock_icon: true },
             { proxy_service: "legacy", proxyService: { value: "canonical" } }
         ]) {
-            expect(() => parseLegacyConfigUpdate(update)).toThrow(/The server returned an invalid value for (hideDockIcon|proxyService)/);
+            expect(() => parseFields(update)).toThrow(/The server returned an invalid value for (hideDockIcon|proxyService)/);
         }
-        expect(parseLegacyConfigUpdate({ proxy_service: "lan-url", start_minimized: true })).toEqual({
+        expect(parseFields({ proxy_service: "lan-url", start_minimized: true })).toEqual({
             values: {},
             quarantinedKeys: ["proxy_service", "start_minimized"]
         });
@@ -136,10 +144,10 @@ describe("dashboard config boundary", () => {
 
     it("accepts only the effective RCS ping range", () => {
         for (const minutes of [1, 239]) {
-            expect(parseLegacyConfigUpdate({ rcsPingMinutes: minutes }).values).toEqual({ rcsPingMinutes: minutes });
+            expect(parseFields({ rcsPingMinutes: minutes }).values).toEqual({ rcsPingMinutes: minutes });
         }
         for (const minutes of [0, 240, 1.5, Number.MAX_SAFE_INTEGER]) {
-            expect(() => parseLegacyConfigUpdate({ rcsPingMinutes: minutes })).toThrow(
+            expect(() => parseFields({ rcsPingMinutes: minutes })).toThrow(
                 "The server returned an invalid value for rcsPingMinutes"
             );
         }
@@ -153,11 +161,11 @@ describe("dashboard config boundary", () => {
     });
 
     it("shows a null proxy selection as no selection and stays idempotent for confirmations", () => {
-        const confirmed = parseLegacyConfigUpdate({ proxyService: null }).values;
+        const confirmed = parseFields({ proxyService: null }).values;
 
         expect(confirmed).toEqual({ proxyService: "" });
-        expect(parseLegacyConfigUpdate(confirmed).values).toEqual(confirmed);
-        expect(parseLegacyConfigUpdate({ proxyService: "Zrok" }).values).toEqual({ proxyService: "Zrok" });
+        expect(parseFields(confirmed).values).toEqual(confirmed);
+        expect(parseFields({ proxyService: "Zrok" }).values).toEqual({ proxyService: "Zrok" });
         expect(isConfigValue("proxyService", null)).toBe(false);
         expect(isConfigValue("proxyService", "")).toBe(true);
     });
@@ -169,7 +177,7 @@ describe("dashboard config boundary", () => {
         ["tunnelProvider", "cloudflare"],
         ["tunnelProvider", "ngrok"]
     ] as const)("rejects unreviewed or removed %s value %s", (key, value) => {
-        expect(() => parseLegacyConfigUpdate({ [key]: value })).toThrow(
+        expect(() => parseFields({ [key]: value })).toThrow(
             `The server returned an invalid value for ${key}`
         );
     });
@@ -211,7 +219,7 @@ describe("dashboard config boundary", () => {
 
         for (const [key, values] of exactValues) {
             for (const value of values) {
-                const parsed = parseLegacyConfigUpdate({ [key]: value });
+                const parsed = parseFields({ [key]: value });
                 expect(parsed).toEqual({ values: { [key]: value }, quarantinedKeys: [] });
                 expect(isConfigValue(key, value)).toBe(true);
                 expect(configItems(parsed.values)).toEqual([{ name: key, value, saveToDb: false }]);
@@ -240,7 +248,7 @@ describe("dashboard config boundary", () => {
         ["proxyService", [0, false, ["legacy"], { value: "canonical" }]]
     ] as const)("rejects a malformed %s", (key, values) => {
         for (const value of values) {
-            expect(() => parseLegacyConfigUpdate({ [key]: value })).toThrow(
+            expect(() => parseFields({ [key]: value })).toThrow(
                 `The server returned an invalid value for ${key}`
             );
         }
@@ -272,7 +280,7 @@ describe("dashboard config boundary", () => {
             auto_lock_mac: false
         };
         const snapshot = parseLegacyConfigSnapshot({ ...validConfigSnapshot(), ...retired });
-        const update = parseLegacyConfigUpdate(retired);
+        const update = parseFields(retired);
 
         expect(snapshot.values).toEqual(validConfigSnapshot());
         expect(snapshot.quarantinedKeys).toEqual(Object.keys(retired).sort());
@@ -290,7 +298,7 @@ describe("dashboard config boundary", () => {
             ...validConfigSnapshot(),
             [secretKey]: "must-not-enter-renderer-state"
         })).toThrow(error);
-        expect(() => parseLegacyConfigUpdate({ [secretKey]: "must-not-enter-renderer-state" })).toThrow(error);
+        expect(() => parseFields({ [secretKey]: "must-not-enter-renderer-state" })).toThrow(error);
         expect(isConfigKey(dashboardKey)).toBe(true);
     });
 
@@ -369,13 +377,13 @@ describe("dashboard config boundary", () => {
         }
     );
 
-    it("validates partial authoritative updates without requiring a full snapshot", () => {
-        expect(parseLegacyConfigUpdate({ configSchemaVersion: 1, setupState: "complete" }).values)
+    it("checks each snapshot field by its own rule", () => {
+        expect(parseFields({ configSchemaVersion: 1, setupState: "complete" }).values)
             .toEqual({ configSchemaVersion: 1, setupState: "complete" });
-        expect(() => parseLegacyConfigUpdate({ configSchemaVersion: 2 })).toThrow(/configSchemaVersion/);
-        expect(() => parseLegacyConfigUpdate({ setupState: "done" })).toThrow(/setupState/);
-        expect(parseLegacyConfigUpdate({ socketPort: 4321 }).values).toEqual({ socketPort: 4321 });
-        expect(() => parseLegacyConfigUpdate({ socketPort: 70_000 })).toThrow(/socketPort/);
+        expect(() => parseFields({ configSchemaVersion: 2 })).toThrow(/configSchemaVersion/);
+        expect(() => parseFields({ setupState: "done" })).toThrow(/setupState/);
+        expect(parseFields({ socketPort: 4321 }).values).toEqual({ socketPort: 4321 });
+        expect(() => parseFields({ socketPort: 70_000 })).toThrow(/socketPort/);
         expect(isConfigKey("socketPort")).toBe(true);
         expect(isConfigKey("arbitrary_plugin_key")).toBe(false);
         expect(isConfigValue("tlsMode", "custom")).toBe(true);

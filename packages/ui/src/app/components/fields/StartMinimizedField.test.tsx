@@ -87,10 +87,7 @@ describe("StartMinimizedField", () => {
         );
     });
 
-    test("uses the active Provider store and saves both canonical confirmation directions", async () => {
-        vi.mocked(apiClient.request)
-            .mockResolvedValueOnce(confirmedStartMinimized(true))
-            .mockResolvedValueOnce(confirmedStartMinimized(false));
+    test("uses the active Provider store and saves both directions", async () => {
         const { store } = renderWithProviders(<StartMinimizedField />, {
             preloadedState: { config: { startMinimized: false } }
         });
@@ -101,80 +98,63 @@ describe("StartMinimizedField", () => {
         expect(store.getState().config.startMinimized).toBe(true);
 
         await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(apiClient.request).toHaveBeenLastCalledWith("POST", "/api/v1/admin/config", { startMinimized: false });
-        await waitFor(() => expect(store.getState().config.startMinimized).toBe(false));
-        expect(store.getState().configMutations.startMinimized?.status).toBe("confirmed");
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        expect(configWriteCalls()[1]).toEqual(["POST", "/api/v1/admin/config", { startMinimized: false }]);
+        await waitFor(() => expect(store.getState().configMutations.startMinimized?.status).toBe("confirmed"));
+        expect(store.getState().config.startMinimized).toBe(false);
         expect(invoke).not.toHaveBeenCalled();
     });
 
-    test("keeps a deliberate reversal pending until the newest write settles", async () => {
-        const firstWrite = deferred<Record<string, unknown>>();
-        const secondWrite = deferred<Record<string, unknown>>();
-        vi.mocked(apiClient.request).mockReturnValueOnce(firstWrite.promise).mockReturnValueOnce(secondWrite.promise);
+    test("disables the checkbox while its save is pending, so a second change cannot start", async () => {
+        const write = deferred<Record<string, unknown>>();
+        vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         const { store } = renderWithProviders(<StartMinimizedField />, {
             preloadedState: { config: { startMinimized: false } }
         });
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
 
         await userEvent.click(checkbox);
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(1));
-        expect(checkbox).toBeEnabled();
+        await waitFor(() => expect(configWriteCalls()).toHaveLength(1));
+        expect(checkbox).toBeChecked();
+        expect(checkbox).toBeDisabled();
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "true");
         expect(screen.getByRole("status")).toHaveTextContent("Saving Start Minimized preference…");
 
         await userEvent.click(checkbox);
-        expect(checkbox).not.toBeChecked();
-        expect(store.getState().config.startMinimized).toBe(false);
+        expect(checkbox).toBeChecked();
         expect(store.getState().configMutations.startMinimized?.status).toBe("pending");
-        expect(apiClient.request).toHaveBeenCalledTimes(1);
+        expect(configWriteCalls()).toHaveLength(1);
 
-        firstWrite.resolve(confirmedStartMinimized(true));
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(store.getState().config.startMinimized).toBe(false);
-        expect(store.getState().configMutations.startMinimized?.status).toBe("pending");
-        expect(screen.getByRole("status")).toHaveTextContent("Saving Start Minimized preference…");
-
-        secondWrite.resolve(confirmedStartMinimized(false));
+        write.resolve(confirmedStartMinimized(true));
         await waitFor(() => expect(store.getState().configMutations.startMinimized?.status).toBe("confirmed"));
-        expect(apiClient.request).toHaveBeenCalledTimes(2);
+        expect(checkbox).toBeEnabled();
+        expect(configWriteCalls()).toHaveLength(1);
         expect(screen.getByRole("group", { name: GROUP })).toHaveAttribute("aria-busy", "false");
     });
 
-    test("does not let an older rejection roll back or alert over the newest reversal", async () => {
-        const firstWrite = deferred<Record<string, unknown>>();
-        const secondWrite = deferred<Record<string, unknown>>();
-        let configWriteCount = 0;
-        vi.mocked(apiClient.request).mockImplementation((method, path) => {
-            if (method === "POST" && path === "/api/v1/admin/config") {
-                configWriteCount += 1;
-                return configWriteCount === 1 ? firstWrite.promise : secondWrite.promise;
-            }
-            return Promise.reject(new Error("config recovery read unavailable in this fixture"));
-        });
-        const { store } = renderWithProviders(<StartMinimizedField />, {
-            preloadedState: { config: { startMinimized: false } }
-        });
+    test("returns keyboard focus to the checkbox once its save ends", async () => {
+        const write = deferred<Record<string, unknown>>();
+        vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
+        renderWithProviders(<StartMinimizedField />, { preloadedState: { config: { startMinimized: false } } });
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
 
-        await userEvent.click(checkbox);
-        await userEvent.click(checkbox);
-        firstWrite.reject(new Error("private-older-write-detail"));
-        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
+        checkbox.focus();
+        await userEvent.keyboard(" ");
+        await waitFor(() => expect(checkbox).toBeDisabled());
+        // A browser moves focus off a control that becomes disabled; jsdom does not, so drop it here.
+        const elsewhere = document.body.appendChild(document.createElement("button"));
+        elsewhere.focus();
+        elsewhere.remove();
+        expect(document.activeElement).toBe(document.body);
 
-        expect(store.getState().config.startMinimized).toBe(false);
-        expect(store.getState().configMutations.startMinimized?.status).toBe("pending");
-        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-
-        secondWrite.resolve(confirmedStartMinimized(false));
-        await waitFor(() => expect(store.getState().configMutations.startMinimized?.status).toBe("confirmed"));
-        expect(checkbox).not.toBeChecked();
+        write.resolve(confirmedStartMinimized(true));
+        await waitFor(() => expect(checkbox).toBeEnabled());
+        expect(checkbox).toHaveFocus();
     });
 
-    test("preserves pending authority across remount and accepts a reversal there", async () => {
-        const firstWrite = deferred<Record<string, unknown>>();
-        const secondWrite = deferred<Record<string, unknown>>();
-        vi.mocked(apiClient.request).mockReturnValueOnce(firstWrite.promise).mockReturnValueOnce(secondWrite.promise);
+    test("keeps the checkbox disabled after a remount while the save is still pending", async () => {
+        const write = deferred<Record<string, unknown>>();
+        vi.mocked(apiClient.request).mockReturnValueOnce(write.promise);
         const firstMount = renderWithProviders(<StartMinimizedField />, {
             preloadedState: { config: { startMinimized: false } }
         });
@@ -185,16 +165,13 @@ describe("StartMinimizedField", () => {
 
         const checkbox = screen.getByRole("checkbox", { name: LABEL });
         expect(checkbox).toBeChecked();
-        expect(checkbox).toBeEnabled();
+        expect(checkbox).toBeDisabled();
         expect(screen.getByRole("status")).toHaveTextContent("Saving Start Minimized preference…");
-        await userEvent.click(checkbox);
 
-        firstWrite.resolve(confirmedStartMinimized(true));
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledTimes(2));
-        expect(screen.getByRole("status")).toHaveTextContent("Saving Start Minimized preference…");
-        secondWrite.resolve(confirmedStartMinimized(false));
+        write.resolve(confirmedStartMinimized(true));
         await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Start Minimized preference saved."));
-        expect(checkbox).not.toBeChecked();
+        expect(checkbox).toBeEnabled();
+        expect(checkbox).toBeChecked();
     });
 
     test("rolls a failed absent preference back to omission with fixed guidance", async () => {
@@ -227,36 +204,5 @@ describe("StartMinimizedField", () => {
         expect(await screen.findByRole("alert")).toHaveTextContent("could not be confirmed");
         expect(store.getState().config.startMinimized).toBe(true);
         expect(screen.getByRole("checkbox", { name: LABEL })).toBeChecked();
-    });
-
-    test("rejects missing and invalid confirmations without reflecting private values", async () => {
-        const privateCanary = "private-invalid-start-minimized-value";
-        const confirmations = [
-            SANITIZED_CONFIG_FIXTURE,
-            {
-                ...SANITIZED_CONFIG_FIXTURE,
-                startMinimized: privateCanary
-            }
-        ];
-        vi.mocked(apiClient.request).mockImplementation((method, path) => {
-            if (method === "POST" && path === "/api/v1/admin/config") {
-                return Promise.resolve(confirmations.shift() ?? confirmedStartMinimized(true));
-            }
-            return Promise.reject(new Error("config recovery read unavailable in this fixture"));
-        });
-        const { store } = renderWithProviders(<StartMinimizedField />, {
-            preloadedState: { config: { startMinimized: false } }
-        });
-        const checkbox = screen.getByRole("checkbox", { name: LABEL });
-
-        await userEvent.click(checkbox);
-        expect(await screen.findByRole("alert")).toHaveTextContent("could not be confirmed");
-        expect(store.getState().config.startMinimized).toBe(false);
-
-        await userEvent.click(checkbox);
-        await waitFor(() => expect(configWriteCalls()).toHaveLength(2));
-        expect(await screen.findByRole("alert")).toHaveTextContent("could not be confirmed");
-        expect(screen.getByRole("alert")).not.toHaveTextContent(privateCanary);
-        expect(store.getState().config.startMinimized).toBe(false);
     });
 });

@@ -254,7 +254,7 @@ test("default feature switches save and persist their keyboard choices", async (
     }
 });
 
-test("an uncertain settings write stays visible and holds later changes until settlement", async ({ page }, testInfo) => {
+test("a slow settings write keeps its setting unavailable while other settings save", async ({ page }, testInfo) => {
     await gotoSettings(page);
     let releaseWrite!: () => void;
     const heldWrite = new Promise<void>(resolve => { releaseWrite = resolve; });
@@ -273,15 +273,23 @@ test("an uncertain settings write stays visible and holds later changes until se
     try {
         const firstSaved = page.waitForResponse(response => isConfigWrite(response, "startMinimized", true));
         const secondSaved = page.waitForResponse(response => isConfigWrite(response, "hideDockIcon", true));
-        await activate(page, page.getByRole("checkbox", { name: "Start Minimized" }), "Space");
+        const startMinimized = page.getByRole("checkbox", { name: "Start Minimized" });
+        await activate(page, startMinimized, "Space");
         await arrived;
+        // The setting that is saving is greyed out, so a second change to it cannot start.
+        await expect(startMinimized).toBeDisabled();
+        await expect(startMinimized).toBeChecked();
+
+        // Other settings stay usable, and save at once instead of waiting behind the slow one.
         await activate(page, page.getByRole("checkbox", { name: "Hide Dock Icon" }), "Space");
+        expect((await secondSaved).ok()).toBe(true);
+        expect(writes).toEqual([{ startMinimized: true }, { hideDockIcon: true }]);
 
         const waiting = page.getByRole("alert", { name: "Waiting for a settings change" });
         await expect(waiting).toBeVisible({ timeout: 20_000 });
         await expect(waiting).toContainText("Its outcome is not yet confirmed");
-        await expect(waiting).toContainText("Later changes are waiting for it to finish");
-        expect(writes).toEqual([{ startMinimized: true }]);
+        await expect(waiting).toContainText("That setting stays unavailable until the server Mac answers");
+        await expect(startMinimized).toBeDisabled();
         await expect(waiting.getByRole("button")).toHaveCount(0);
         const accessibility = await new AxeBuilder({ page }).include('[role="alert"]').analyze();
         expect(accessibility.violations).toEqual([]);
@@ -289,8 +297,9 @@ test("an uncertain settings write stays visible and holds later changes until se
 
         releaseWrite();
         expect((await firstSaved).ok()).toBe(true);
-        expect((await secondSaved).ok()).toBe(true);
         await expect(waiting).toBeHidden();
+        await expect(startMinimized).toBeEnabled();
+        await expect(startMinimized).toBeChecked();
         expect(writes).toEqual([{ startMinimized: true }, { hideDockIcon: true }]);
         await page.reload();
         await expect(page.getByRole("checkbox", { name: "Start Minimized" })).toBeChecked();

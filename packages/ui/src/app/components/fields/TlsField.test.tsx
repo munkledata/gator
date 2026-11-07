@@ -276,6 +276,31 @@ describe("TlsField", () => {
         );
     });
 
+    test("disables a setting's control while it saves, and only that control", async () => {
+        const defaultRequest = vi.mocked(apiClient.request).getMockImplementation();
+        let finishSave!: () => void;
+        const held = new Promise<void>(resolve => {
+            finishSave = resolve;
+        });
+        vi.mocked(apiClient.request).mockImplementation(async (method, path, body) => {
+            if (method === "POST" && path === "/api/v1/admin/config") await held;
+            return defaultRequest?.(method, path, body);
+        });
+        renderWithProviders(<TlsField />, enabled({ tlsMode: "self-signed" }));
+        await screen.findByText("Not serving");
+        const domain = screen.getByLabelText("Domain");
+
+        await userEvent.type(domain, "bb.example.org");
+        fireEvent.blur(domain);
+
+        await waitFor(() => expect(domain).toBeDisabled());
+        expect(screen.getByLabelText("HTTPS port")).toBeEnabled();
+        expect(screen.getByLabelText(/Serve HTTPS/i)).toBeEnabled();
+        finishSave();
+        await waitFor(() => expect(domain).toBeEnabled());
+        expect(configWritePatches()).toEqual([{ tlsDomain: "bb.example.org" }]);
+    });
+
     test.each([
         { mode: "letsencrypt", labels: ["Domain", "Account email"] },
         { mode: "custom", labels: ["Certificate file (PEM)", "Private key file (PEM)"] }

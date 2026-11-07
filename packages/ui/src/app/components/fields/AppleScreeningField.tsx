@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useId } from 'react';
 import { Box, Checkbox, Text } from '@mantine/core';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 
 export interface AppleScreeningFieldProps {
     helpText?: string;
@@ -17,26 +18,22 @@ export const AppleScreeningField = ({ helpText }: AppleScreeningFieldProps): Rea
     const dispatch = useAppDispatch();
     const enabled: boolean = useAppSelector(state => state.config.exposeAppleScreening) ?? false;
     const mutationStatus = useAppSelector(state => state.configMutations.exposeAppleScreening?.status);
-    const pendingValueRef = useRef<boolean | null>(null);
+    const saving = mutationStatus === 'pending';
+    const rememberFocus = useSaveFocusReturn(saving);
     const helpId = useId();
     const boundaryId = useId();
 
-    useEffect(() => {
-        if (mutationStatus !== 'pending') pendingValueRef.current = null;
-    }, [mutationStatus]);
-
+    // The checkbox is disabled while it saves, so a second change cannot start before the first ends.
     const onChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        const nextValue = event.currentTarget.checked;
-        if (pendingValueRef.current === nextValue) return;
-
-        pendingValueRef.current = nextValue;
-        dispatch(setConfig({ name: 'exposeAppleScreening', value: nextValue }));
+        rememberFocus();
+        dispatch(setConfig({ name: 'exposeAppleScreening', value: event.currentTarget.checked }));
     };
 
     return (
-        <Box role="group" aria-label="Apple spam screening setting" aria-busy={mutationStatus === 'pending'}>
+        <Box role="group" aria-label="Apple spam screening setting" aria-busy={saving}>
             <Checkbox
                 id="expose_apple_screening"
+                disabled={saving}
                 checked={enabled}
                 onChange={onChange}
                 label="Apple spam screening"
@@ -54,7 +51,7 @@ export const AppleScreeningField = ({ helpText }: AppleScreeningFieldProps): Rea
                 Gator only passes on Apple&apos;s own marks; it does not judge messages itself. The change applies
                 right away; no restart is needed.
             </Text>
-            {mutationStatus === 'pending' && (
+            {saving && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Saving Apple spam screening setting…
                 </Text>

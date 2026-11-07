@@ -220,6 +220,8 @@ export const RcsLayout = (): React.JSX.Element => {
     const [statusLoadState, setStatusLoadState] = useState<StatusLoadState>('loading');
     const [preferenceAttemptActive, setPreferenceAttemptActive] = useState(false);
     const [preferenceError, setPreferenceError] = useState<string | null>(null);
+    // The bridge buttons stay disabled while the preference saves, also after leaving and coming back.
+    const preferenceSaving = preferenceAttemptActive || preferenceMutation?.status === 'pending';
     const confirmRef = useRef(null);
     const statusRegionRef = useRef<HTMLDivElement | null>(null);
     const latestStatusRef = useRef<RcsStatus | null>(null);
@@ -341,7 +343,7 @@ export const RcsLayout = (): React.JSX.Element => {
     }, [preferenceError]);
 
     const saveBridgePreference = (enabled: boolean): void => {
-        if (preferenceAttemptRef.current !== null || pairingAttemptInFlightRef.current) return;
+        if (preferenceAttemptRef.current !== null || preferenceSaving || pairingAttemptInFlightRef.current) return;
 
         statusRegionRef.current?.focus({ preventScroll: true });
         // Invalidate a status result started before the user's choice. Polls remain quiet until
@@ -498,7 +500,7 @@ export const RcsLayout = (): React.JSX.Element => {
     );
     const isStatusRegionBusy = statusLoadState === 'loading'
         || busy
-        || preferenceAttemptActive
+        || preferenceSaving
         || Boolean(status?.available && status.enabled && !status.running && status.state === 'starting')
         || isPairing;
 
@@ -556,8 +558,8 @@ export const RcsLayout = (): React.JSX.Element => {
                     <Button
                         type="button"
                         color="gator"
-                        loading={preferenceAttemptActive}
-                        disabled={preferenceAttemptActive}
+                        loading={preferenceSaving}
+                        disabled={preferenceSaving}
                         onClick={() => saveBridgePreference(true)}
                     >
                         Enable RCS bridge
@@ -583,8 +585,8 @@ export const RcsLayout = (): React.JSX.Element => {
                     <Button
                         type="button"
                         variant="default"
-                        loading={preferenceAttemptActive}
-                        disabled={preferenceAttemptActive}
+                        loading={preferenceSaving}
+                        disabled={preferenceSaving}
                         onClick={() => saveBridgePreference(false)}
                     >
                         Disable RCS bridge
@@ -604,8 +606,8 @@ export const RcsLayout = (): React.JSX.Element => {
                     <Button
                         type="button"
                         variant="default"
-                        loading={preferenceAttemptActive}
-                        disabled={preferenceAttemptActive}
+                        loading={preferenceSaving}
+                        disabled={preferenceSaving}
                         onClick={() => saveBridgePreference(false)}
                     >
                         Disable RCS bridge
@@ -714,7 +716,7 @@ export const RcsLayout = (): React.JSX.Element => {
                     placeholder="curl 'https://messages.google.com/...' -H 'cookie: SID=...; HSID=...' ..."
                     minRows={6}
                     autosize
-                    disabled={busy || preferenceAttemptActive}
+                    disabled={busy || preferenceSaving}
                     value={cookies}
                     onChange={e => setCookies(e.currentTarget.value)}
                 />
@@ -723,7 +725,7 @@ export const RcsLayout = (): React.JSX.Element => {
                         type="button"
                         color="gator"
                         loading={busy}
-                        disabled={!cookies.trim() || busy || preferenceAttemptActive}
+                        disabled={!cookies.trim() || busy || preferenceSaving}
                         onClick={() => void onStartPairing()}
                     >
                         Retry pairing
@@ -741,7 +743,7 @@ export const RcsLayout = (): React.JSX.Element => {
                     placeholder="curl 'https://messages.google.com/...' -H 'cookie: SID=...; HSID=...' ..."
                     minRows={6}
                     autosize
-                    disabled={busy || preferenceAttemptActive}
+                    disabled={busy || preferenceSaving}
                     value={cookies}
                     onChange={e => setCookies(e.currentTarget.value)}
                 />
@@ -750,7 +752,7 @@ export const RcsLayout = (): React.JSX.Element => {
                         type="button"
                         color="gator"
                         loading={busy}
-                        disabled={!cookies.trim() || busy || preferenceAttemptActive}
+                        disabled={!cookies.trim() || busy || preferenceSaving}
                         onClick={() => void onStartPairing()}
                     >
                         Start pairing
@@ -758,8 +760,8 @@ export const RcsLayout = (): React.JSX.Element => {
                     <Button
                         type="button"
                         variant="default"
-                        loading={preferenceAttemptActive}
-                        disabled={preferenceAttemptActive || busy}
+                        loading={preferenceSaving}
+                        disabled={preferenceSaving || busy}
                         onClick={() => saveBridgePreference(false)}
                     >
                         Disable RCS bridge

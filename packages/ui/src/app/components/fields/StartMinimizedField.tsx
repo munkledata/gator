@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useId } from 'react';
 import { Box, Checkbox, Text } from '@mantine/core';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 
 export interface StartMinimizedFieldProps {
     helpText?: string;
@@ -11,26 +12,22 @@ export const StartMinimizedField = ({ helpText }: StartMinimizedFieldProps): Rea
     const dispatch = useAppDispatch();
     const startMinimized: boolean = useAppSelector(state => state.config.startMinimized) ?? false;
     const mutationStatus = useAppSelector(state => state.configMutations.startMinimized?.status);
-    const pendingValueRef = useRef<boolean | null>(null);
+    const saving = mutationStatus === 'pending';
+    const rememberFocus = useSaveFocusReturn(saving);
     const helpId = useId();
     const effectBoundaryId = useId();
 
-    useEffect(() => {
-        if (mutationStatus !== 'pending') pendingValueRef.current = null;
-    }, [mutationStatus]);
-
+    // The checkbox is disabled while it saves, so a second change cannot start before the first ends.
     const onStartMinimizedChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        const nextValue = event.currentTarget.checked;
-        if (pendingValueRef.current === nextValue) return;
-
-        pendingValueRef.current = nextValue;
-        dispatch(setConfig({ name: 'startMinimized', value: nextValue }));
+        rememberFocus();
+        dispatch(setConfig({ name: 'startMinimized', value: event.currentTarget.checked }));
     };
 
     return (
-        <Box role="group" aria-label="Start Minimized setting" aria-busy={mutationStatus === 'pending'}>
+        <Box role="group" aria-label="Start Minimized setting" aria-busy={saving}>
             <Checkbox
                 id="start_minimized"
+                disabled={saving}
                 checked={startMinimized}
                 onChange={onStartMinimizedChange}
                 label="Start Minimized"
@@ -47,7 +44,7 @@ export const StartMinimizedField = ({ helpText }: StartMinimizedFieldProps): Rea
                 This setting affects only Gator&apos;s macOS desktop window on the server Mac. Saving it does not
                 minimize that window now; restart the desktop app before relying on the new preference.
             </Text>
-            {mutationStatus === 'pending' && (
+            {saving && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Saving Start Minimized preference…
                 </Text>

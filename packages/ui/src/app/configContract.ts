@@ -151,9 +151,6 @@ function parseConfigRecord(input: unknown, requireSnapshot: boolean): ParsedConf
 
 export const parseLegacyConfigSnapshot = (input: unknown): ParsedConfig => parseConfigRecord(input, true);
 
-/** Validate a server-authoritative update/confirmation without requiring a complete snapshot. */
-export const parseLegacyConfigUpdate = (input: unknown): ParsedConfig => parseConfigRecord(input, false);
-
 export const configItems = (values: ConfigState, saveToDb = false): ConfigItem[] =>
     Object.entries(values).flatMap(([name, value]) => {
         if (!isConfigKey(name) || !isConfigValue(name, value)) return [];

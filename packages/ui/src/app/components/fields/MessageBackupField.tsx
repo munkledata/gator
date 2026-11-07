@@ -11,6 +11,7 @@ import { adminContractClient } from 'lib/adminContractClient';
 import { ApiError, invoke, onEvent, offEvent } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
 
@@ -208,6 +209,9 @@ export const MessageBackupField = (): React.JSX.Element => {
     const retain: number = useAppSelector(s => s.config.messageBackupRetainSnapshots) ?? 7;
     const configMutations = useAppSelector(s => s.configMutations);
     const configSavePending = MESSAGE_BACKUP_CONFIG_KEYS.some(key => configMutations[key]?.status === 'pending');
+    // Each control is disabled while its own setting saves.
+    const saving = (key: ConfigKey): boolean => configMutations[key]?.status === 'pending';
+    const rememberFocus = useSaveFocusReturn(configSavePending);
     const configSaveFailed =
         !configSavePending && MESSAGE_BACKUP_CONFIG_KEYS.some(key => configMutations[key]?.status === 'failed');
     const configSaveConfirmed =
@@ -395,6 +399,7 @@ export const MessageBackupField = (): React.JSX.Element => {
     }, [applySocketEvent, refreshStatus]);
 
     const save = <K extends ConfigKey>(name: K, value: ConfigValueMap[K]): void => {
+        rememberFocus();
         configSaveAdmittedRef.current = true;
         try {
             dispatch(setConfig(configItem(name, value)));
@@ -564,6 +569,7 @@ export const MessageBackupField = (): React.JSX.Element => {
         <Box>
             <Switch
                 checked={enabled}
+                disabled={saving('messageBackupEnabled')}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('messageBackupEnabled', e.target.checked)}
                 label="Automatically back up messages and attachments"
                 aria-describedby={enabledHelpId}
@@ -597,6 +603,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 label="Local folder"
                                 value="folder"
                                 checked={destType === 'folder'}
+                                disabled={saving('messageBackupDestinationType')}
                                 onChange={() => save('messageBackupDestinationType', 'folder')}
                             />
                             <Radio
@@ -604,6 +611,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 label="Windows share (SMB)"
                                 value="smb"
                                 checked={destType === 'smb'}
+                                disabled={saving('messageBackupDestinationType')}
                                 onChange={() => save('messageBackupDestinationType', 'smb')}
                             />
                         </Group>
@@ -616,6 +624,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 maw="24em"
                                 style={{ flexGrow: 1 }}
                                 value={folderInput}
+                                disabled={saving('messageBackupFolderPath')}
                                 placeholder="/Volumes/Backups or any folder"
                                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFolderInput(e.target.value)}
                                 onKeyDown={event => {
@@ -632,7 +641,12 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     }
                                 }}
                             />
-                            <Button type="button" variant="default" onClick={() => void pickFolder()}>
+                            <Button
+                                type="button"
+                                variant="default"
+                                disabled={saving('messageBackupFolderPath')}
+                                onClick={() => void pickFolder()}
+                            >
                                 Browse…
                             </Button>
                         </Group>
@@ -642,6 +656,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                 label="Share address"
                                 maw="24em"
                                 value={url}
+                                disabled={saving('messageBackupSmbUrl')}
                                 placeholder="smb://server/share"
                                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUrl(e.target.value)}
                                 onBlur={() => {
@@ -660,6 +675,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     label="Username"
                                     maw="11.5em"
                                     value={user}
+                                    disabled={saving('messageBackupSmbUsername')}
                                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUser(e.target.value)}
                                     onBlur={() => {
                                         const normalized = user.trim();
@@ -677,6 +693,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                                     type="password"
                                     maw="11.5em"
                                     value={password}
+                                    disabled={saving('messageBackupSmbPassword')}
                                     placeholder="••••••••"
                                     description="The password is encrypted before storage; only its encryption key is kept in the macOS Keychain. The password is never shown here again. Leave it blank to keep the saved one."
                                     descriptionProps={{ id: passwordHelpId }}
@@ -698,6 +715,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                             label="Back up every"
                             maw="11em"
                             value={interval}
+                            disabled={saving('messageBackupInterval')}
                             onChange={event => {
                                 const value = event.currentTarget.value;
                                 if (value === 'hourly' || value === 'daily' || value === 'weekly') {
@@ -717,6 +735,7 @@ export const MessageBackupField = (): React.JSX.Element => {
                             min={1}
                             step={1}
                             value={retainInput}
+                            disabled={saving('messageBackupRetainSnapshots')}
                             description={
                                 <>
                                     Only database snapshots are pruned — exported conversations and attachments are an

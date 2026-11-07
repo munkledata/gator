@@ -51,7 +51,8 @@ export const ServerPasswordField = ({
     const defaultGenerationAttemptedRef = useRef(false);
     const [showDeliverySinkReview, setShowDeliverySinkReview] = useState(false);
     const passwordIsConfigured = passwordConfigured || password.length > 0 || passwordMutation?.status === 'confirmed';
-    const isSaving = saveInFlightRef.current && passwordMutation?.status === 'pending';
+    // Also after a remount while this page's earlier save is still pending.
+    const isSaving = passwordMutation?.status === 'pending';
 
     useEffect(() => {
         if (saveInFlightRef.current) {
@@ -128,7 +129,7 @@ export const ServerPasswordField = ({
      * @param theNewPassword - The new password to save
      */
     const savePassword = (): void => {
-        if (saveInFlightRef.current) return;
+        if (saveInFlightRef.current || isSaving) return;
         if (!serverPasswordMeetsMinimum(newPassword)) {
             showPasswordError(SERVER_PASSWORD_MINIMUM_MESSAGE);
             return;
@@ -166,6 +167,7 @@ export const ServerPasswordField = ({
                 errorProps={{ role: 'alert' }}
                 type={showPassword ? 'text' : 'password'}
                 maw="20em"
+                readOnly={isSaving}
                 value={newPassword}
                 onChange={event => {
                     userEditedPasswordRef.current = true;

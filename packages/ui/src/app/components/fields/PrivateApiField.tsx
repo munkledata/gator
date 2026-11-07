@@ -130,9 +130,9 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                         id='enable_private_api'
                         checked={effectivePrivateApi}
                         onChange={event => savePreference('enablePrivateApi', event)}
-                        disabled={!effectivePrivateApi && (
+                        disabled={privateApiMutationStatus === 'pending' || (!effectivePrivateApi && (
                             savePending || !availability.confirmed || !availability.messages
-                        )}
+                        ))}
                         label='Legacy all-purpose Messages API'
                         aria-describedby={messagesHelpId}
                     />
@@ -143,9 +143,9 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                         id='enable_ft_private_api'
                         checked={effectiveFtPrivateApi}
                         onChange={event => savePreference('enableFtPrivateApi', event)}
-                        disabled={!effectiveFtPrivateApi && (
+                        disabled={ftPrivateApiMutationStatus === 'pending' || (!effectiveFtPrivateApi && (
                             savePending || !availability.confirmed || !availability.facetime
-                        )}
+                        ))}
                         label='Legacy all-purpose FaceTime API'
                         aria-describedby={faceTimeHelpId}
                     />

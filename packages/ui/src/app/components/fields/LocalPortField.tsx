@@ -19,6 +19,8 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
     const [newPort, setNewPort] = useState(port);
     const [portError, setPortError] = useState('');
     const [saveAttemptActive, setSaveAttemptActive] = useState(false);
+    // Also after a remount while this page's earlier save is still pending.
+    const saving = saveAttemptActive || portMutation?.status === 'pending';
     const hasPortError: boolean = (portError ?? '').length > 0;
 
     useEffect(() => {
@@ -57,7 +59,7 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
      * @param theNewPort - The new port to save
      */
     const savePort = (theNewPort: number): void => {
-        if (activeSavePortRef.current !== null) return;
+        if (activeSavePortRef.current !== null || saving) return;
 
         // Validate the port
         if (Number.isNaN(theNewPort) || theNewPort < 1024 || theNewPort > 65535) {
@@ -79,7 +81,7 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
         <Box
             component="form"
             aria-label="Local Port setting"
-            aria-busy={saveAttemptActive}
+            aria-busy={saving}
             noValidate
             onSubmit={event => {
                 event.preventDefault();
@@ -102,7 +104,7 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
                         type="number"
                         maw="5em"
                         error={hasPortError}
-                        readOnly={saveAttemptActive}
+                        readOnly={saving}
                         value={Number.isNaN(newPort) ? '' : newPort}
                         onChange={event => {
                             if (hasPortError) setPortError('');
@@ -115,7 +117,7 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
                         variant="subtle"
                         style={{ verticalAlign: 'top' }}
                         aria-label="Save port"
-                        disabled={saveAttemptActive}
+                        disabled={saving}
                     >
                         <AiOutlineSave aria-hidden={true} focusable="false" />
                     </ActionIcon>

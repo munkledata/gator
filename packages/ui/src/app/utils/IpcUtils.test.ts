@@ -356,43 +356,21 @@ describe("openLogLocation", () => {
 });
 
 describe("updateConfig", () => {
-    it("uses the first-class route and returns its validated canonical result", async () => {
+    it("uses the first-class route and does not use the answer's config", async () => {
         const patch: Ipc.ConfigPatch = {
             proxyService: "Dynamic DNS",
             serverAddress: "https://example.test:1234"
         };
         requestMock.mockResolvedValue({
             ...SANITIZED_CONFIG_FIXTURE,
-            configSchemaVersion: 1,
-            setupState: "complete",
             proxyService: "Dynamic DNS",
             serverAddress: "https://example.test:1234"
         });
 
-        await expect(Ipc.updateConfig(patch)).resolves.toMatchObject({
-            configSchemaVersion: 1,
-            setupState: "complete",
-            proxyService: "Dynamic DNS",
-            serverAddress: "https://example.test:1234"
-        });
+        await expect(Ipc.updateConfig(patch)).resolves.toBeUndefined();
 
         expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith(patch);
         expect(requestMock).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", patch);
-        expect(invokeMock).not.toHaveBeenCalled();
-    });
-
-    it("rejects a snake_case spelling in an update confirmation like any unknown field", async () => {
-        requestMock.mockResolvedValue({
-            ...SANITIZED_CONFIG_FIXTURE,
-            tunnelProvider: "lan",
-            tunnel_provider: "cloudflare"
-        });
-
-        await expect(Ipc.updateConfig({ autoCaffeinate: true })).rejects.toThrow(
-            "The server returned unsupported configuration fields"
-        );
-
-        expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ autoCaffeinate: true });
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
@@ -411,18 +389,14 @@ describe("updateConfig", () => {
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
-    it("rejects unsupported response fields instead of returning false config truth", async () => {
+    it("does not fail a save over fields this dashboard does not know in the answer", async () => {
         requestMock.mockResolvedValue({
             ...SANITIZED_CONFIG_FIXTURE,
-            privateConfigCanary: "must-not-cross-the-config-boundary"
+            fieldFromANewerDaemon: true
         });
 
-        await expect(Ipc.updateConfig({ setupState: "complete" })).rejects.toThrow(
-            "The server returned unsupported configuration fields"
-        );
-
+        await expect(Ipc.updateConfig({ setupState: "complete" })).resolves.toBeUndefined();
         expect(updateConfigMock).toHaveBeenCalledExactlyOnceWith({ setupState: "complete" });
-        expect(invokeMock).not.toHaveBeenCalled();
     });
 });
 
@@ -497,11 +471,6 @@ describe("activateZrokProfile", () => {
         proxyService: "Zrok",
         tunnelProvider: "zrok" as const
     });
-    const withoutConfirmationKey = (key: "proxyService" | "tunnelProvider"): Record<string, unknown> => {
-        const response: Record<string, unknown> = { ...zrokConfigResponse() };
-        delete response[key];
-        return response;
-    };
 
     it("saves the zrok selection in one config patch before starting the already-enrolled local profile", async () => {
         const order: string[] = [];
@@ -531,16 +500,10 @@ describe("activateZrokProfile", () => {
         expect(invokeMock).not.toHaveBeenCalledWith("register-zrok-email", expect.anything());
     });
 
-    it.each([
-        ["missing proxy selection", withoutConfirmationKey("proxyService")],
-        ["missing tunnel provider", withoutConfirmationKey("tunnelProvider")],
-        ["contradicting proxy selection", { ...zrokConfigResponse(), proxyService: "Dynamic DNS" }],
-        ["contradicting tunnel provider", { ...zrokConfigResponse(), tunnelProvider: "lan" }],
-        ["malformed proxy selection", { ...zrokConfigResponse(), proxyService: 17 }],
-        ["malformed tunnel provider", { ...zrokConfigResponse(), tunnelProvider: "ZROK" }]
-    ])("rejects a %s before mirroring or starting Zrok", async (_case, response) => {
-        const onSelectionSaved = vi.fn();
-        requestMock.mockResolvedValueOnce(response);
+    it("does not start Zrok when the config read back does not show the selection", async () => {
+        // The POST answer carries no revision, so only the caller's read-back check can confirm it.
+        const onSelectionSaved = vi.fn().mockRejectedValue(new Error("The server did not confirm the requested connection mode"));
+        requestMock.mockResolvedValueOnce(zrokConfigResponse());
 
         await expect(Ipc.activateZrokProfile(onSelectionSaved)).rejects.toMatchObject({
             name: "ZrokActivationError",
@@ -554,7 +517,7 @@ describe("activateZrokProfile", () => {
             proxyService: "Zrok",
             tunnelProvider: "zrok"
         });
-        expect(onSelectionSaved).not.toHaveBeenCalled();
+        expect(onSelectionSaved).toHaveBeenCalledTimes(1);
         expect(invokeMock).not.toHaveBeenCalled();
     });
 

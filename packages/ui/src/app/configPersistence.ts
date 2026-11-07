@@ -1,667 +1,234 @@
-import { createAction, createListenerMiddleware, isAnyOf, type Dispatch } from '@reduxjs/toolkit';
-import type { ConfigAuthority, ConfigSnapshotResult } from '@bluebubbles/admin-contract';
+/**
+ * The settings save pipeline, and the one way a server config snapshot reaches the dashboard.
+ *
+ * A setting change is one `setConfig` action. The reducer shows the chosen value at once, and the
+ * listener below saves that one key: it marks the key pending (its control is disabled meanwhile, so
+ * a second change to it cannot start), POSTs it and waits for the answer however long it takes. The
+ * request cannot be cancelled once the desktop shell has it (it may be waiting behind the Mac's
+ * native prompt), and the answer carries no config revision. After 15 s the "Waiting for a settings
+ * change" box appears. When the POST settles, success or failure, the listener reads
+ * /config/snapshot again and shows that; only then does the key stop being pending.
+ *
+ * Every snapshot (startup read, re-read, live event) goes through `applyConfigSnapshot`. Within one
+ * daemon boot (generation) the daemon numbers its saved config changes, so only a higher revision is
+ * applied. Revisions restart with every boot, so a snapshot from another boot is applied only from a
+ * read sent after the last read applied; a live event from another boot only starts such a read.
+ */
+import { createAction, createListenerMiddleware, type Dispatch } from '@reduxjs/toolkit';
+import type { ConfigSnapshotResult } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
-import { updateConfig } from './utils/IpcUtils';
+import type { BootstrapState } from './bootstrap';
+import { updateConfig, type ConfigPatch } from './utils/IpcUtils';
 import { withTimeout } from './utils/TimeoutUtils';
 import {
     isWriteOnlyConfigKey,
-    isConfigKey,
-    parseLegacyConfigSnapshot,
     parseConfigItem,
-    configItems,
-    type ConfigKey,
+    parseLegacyConfigSnapshot,
+    summarizeQuarantinedConfigKeys,
     type ConfigItem,
-    type ConfigValue
+    type ConfigKey,
+    type ConfigState
 } from './configContract';
 import {
     configWriteConfirmed,
     configWriteFailed,
-    configWriteStarted
+    configWriteStarted,
+    type ConfigMutationState
 } from './slices/ConfigMutationSlice';
 import {
     clearWriteOnlyConfig,
-    restoreConfigAfterFailure,
+    configSnapshotApplied,
+    showConfigValues,
     setConfig,
-    setConfigBulk,
-    type ConfigRestoreItem,
-    type ConfigState
+    type ConfigRestoreItem
 } from './slices/ConfigSlice';
 
-interface StateWithConfig {
-    config: ConfigState;
-    bootstrap?: {
-        configAuthorityMode?: ConfigAuthorityMode;
-        configAuthority?: ConfigAuthority;
-        configAuthorityRereadRevision?: number;
-        configAuthorityRereadInFlight?: boolean;
-        configAuthorityRereadTargetGeneration?: string | null;
-        configAuthorityRereadTargetRevision?: number | null;
-    };
-}
+/** After this long the "Waiting for a settings change" box appears. The save itself keeps waiting. */
+export const CONFIG_WRITE_NOTICE_MS = 15_000;
+/** A config read is a plain GET, so it may stop waiting; its late answer is then not used. */
+export const CONFIG_REREAD_TIMEOUT_MS = 15_000;
 
-type PendingConfigWrite = ConfigRestoreItem & {
-    requested: ConfigValue;
-    generation: number;
-    authorityAtStart: ConfigRestoreItem;
-};
-
-export type ConfigAuthorityMode = 'unknown' | 'versioned';
-
-export interface AcceptedServerConfigSnapshot {
-    authority: ConfigAuthority;
-    items: ConfigItem[];
-    advanceRevision: boolean;
-    allowGenerationChange: boolean;
-    diagnostics?: string[];
-}
-
-export type ConfigAuthorityRereadRequest =
-    | { reason: 'commit' }
-    | { reason: 'generation'; targetGeneration: string; targetRevision: number };
-
-/** Route accepted daemon snapshots through the persistence coordinator so they cannot race writes. */
-export const serverConfigSnapshotReceived = createAction<AcceptedServerConfigSnapshot>(
-    'config/serverSnapshotReceived'
-);
-// Presentation only: one queue owner waits for an already dispatched mutation to settle.
-// This action carries no setting names/values and grants no retry or cancellation authority.
+/** Shows or hides the "Waiting for a settings change" box. */
 export const configWriteSettlementChanged = createAction<boolean>('config/writeSettlementChanged');
-export const configAuthorityRereadRequested = createAction<ConfigAuthorityRereadRequest>(
-    'config/authorityRereadRequested'
-);
-export const configAuthorityRereadSettled = createAction<{ requestRevision: number }>(
-    'config/authorityRereadSettled'
-);
-export const configAuthorityRereadFailed = createAction<{
-    requestRevision: number;
-    diagnostic: string;
-}>('config/authorityRereadFailed');
+/** A config re-read failed; the payload is its diagnostic for the Configuration startup check. */
+export const configRereadFailed = createAction<string>('config/rereadFailed');
 
-interface AwaitableConfigAuthorityReread {
-    readonly action: ReturnType<typeof configAuthorityRereadRequested>;
-    readonly completion: Promise<void>;
+export interface ConfigSyncState {
+    config: ConfigState;
+    configMutations: ConfigMutationState;
+    bootstrap: Pick<BootstrapState, 'configAuthority' | 'configAppliedRead' | 'configServerValues'>;
 }
 
-// Keep completion capabilities outside Redux. The exact action identity transfers its one waiter
-// into whichever configured listener receives it, so independently created stores cannot settle
-// one another's work and no callback or configuration value enters action/state serialization.
-const configAuthorityRereadCompletionByAction = new WeakMap<object, () => void>();
+type GetConfigSyncState = () => ConfigSyncState;
 
-const createAwaitableConfigAuthorityReread = (
-    request: ConfigAuthorityRereadRequest
-): AwaitableConfigAuthorityReread => {
-    let complete!: () => void;
-    const completion = new Promise<void>(resolve => {
-        complete = resolve;
-    });
-    const action = configAuthorityRereadRequested(request);
-    configAuthorityRereadCompletionByAction.set(action, complete);
-    return { action, completion };
+class ConfigRereadTimeoutError extends Error {}
+
+let lastConfigReadSeq = 0;
+
+/** Number a config read as it is sent, so that of two reads from different boots the later one wins. */
+export const nextConfigReadSeq = (): number => {
+    lastConfigReadSeq += 1;
+    return lastConfigReadSeq;
 };
-
-const CONFIG_AUTHORITY_REREAD_TIMEOUT_MS = 15_000;
-const CONFIG_WRITE_TIMEOUT_MS = 15_000;
-
-class ConfigAuthorityRereadTimeoutError extends Error {}
-class ConfigWriteTimeoutError extends Error {}
-
-const readConfigAuthorityWithDeadline = (): Promise<ConfigSnapshotResult> =>
-    withTimeout(
-        adminContractClient.getConfigSnapshot(),
-        CONFIG_AUTHORITY_REREAD_TIMEOUT_MS,
-        new ConfigAuthorityRereadTimeoutError()
-    );
-
-interface ConfigWriteAttempt {
-    readonly observed: Promise<Awaited<ReturnType<typeof updateConfig>>>;
-    readonly physical: Promise<Awaited<ReturnType<typeof updateConfig>>>;
-}
-
-const beginConfigWriteWithDeadline = (
-    patch: Parameters<typeof updateConfig>[0]
-): ConfigWriteAttempt => {
-    const physical = updateConfig(patch);
-    const observed = withTimeout(physical, CONFIG_WRITE_TIMEOUT_MS, new ConfigWriteTimeoutError());
-    return { observed, physical };
-};
-
-const waitForConfigAuthorityRereadWithDeadline = (completion: Promise<void>): Promise<void> =>
-    withTimeout(completion, CONFIG_AUTHORITY_REREAD_TIMEOUT_MS, new ConfigAuthorityRereadTimeoutError());
 
 /**
- * Did a config save land? The setup-state and connection-mode saves skip the settings queue and
- * call this once the server has accepted the save. That answer carries no config revision, so it
- * cannot show which config is current. The save has landed once the accepted config passes
- * `matches` under a newer authority than `startingAuthority` (captured before saving): another
- * generation, or a higher revision. A live config event usually shows that already. If not, this
- * asks for one commit reread and waits for it for at most 15 s.
- *
- * Resolves false without a reread when the dashboard is not in versioned mode, and false when the
- * change is still not shown after the wait. A failed or timed-out reread does not reject.
+ * Apply one snapshot from a read (`readSeq`) or a live event (`readSeq` null) if it is newer than the
+ * one shown (see the module comment). Settings whose save is pending keep the chosen value, except
+ * `settling`, the ones whose save has just ended. Returns the snapshot's diagnostics when it was
+ * applied and null when it was not newer; throws when its config cannot be read (configContract.ts).
  */
-export const confirmConfigCommit = async (
+export function applyConfigSnapshot(
     dispatch: Dispatch,
-    getState: () => StateWithConfig,
-    startingAuthority: Readonly<ConfigAuthority>,
-    matches: (config: ConfigState) => boolean
-): Promise<boolean> => {
-    const hasLanded = (state: StateWithConfig): boolean => {
-        const current = state.bootstrap?.configAuthority;
-        if (
-            state.bootstrap?.configAuthorityMode !== 'versioned' ||
-            !current ||
-            !matches(state.config)
-        ) return false;
-        return current.generation !== startingAuthority.generation ||
-            current.revision > startingAuthority.revision;
-    };
-
-    const stateAfterResponse = getState();
-    if (stateAfterResponse.bootstrap?.configAuthorityMode !== 'versioned') return false;
-    // A matching event from this request window is already complete boot-scoped authority.
-    if (hasLanded(stateAfterResponse)) return true;
-
-    // One logical coordinator reread closes a lost-event gap without duplicating its generation
-    // and stale-read policy.
-    const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
-    try {
-        dispatch(reread.action);
-        await waitForConfigAuthorityRereadWithDeadline(reread.completion);
-    } catch {
-        // Only this wait ended. A live event may still have shown the change, so check below.
+    getState: GetConfigSyncState,
+    snapshot: ConfigSnapshotResult,
+    readSeq: number | null,
+    settling: readonly ConfigKey[] = []
+): string[] | null {
+    const { bootstrap, configMutations } = getState();
+    const current = bootstrap.configAuthority;
+    if (current) {
+        const newer = current.generation === snapshot.authority.generation
+            ? snapshot.authority.revision > current.revision
+            : readSeq !== null && readSeq > (bootstrap.configAppliedRead ?? 0);
+        if (!newer) return null;
     }
-    return hasLanded(getState());
-};
+    const parsed = parseLegacyConfigSnapshot(snapshot.config);
+    const diagnostics = parsed.quarantinedKeys.length > 0
+        ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, readSeq === null ? 'config-snapshot' : undefined)]
+        : [];
+    const keep = (Object.keys(configMutations) as ConfigKey[]).filter(
+        key => configMutations[key]?.status === 'pending' && !settling.includes(key)
+    );
+    dispatch(configSnapshotApplied({
+        authority: { generation: snapshot.authority.generation, revision: snapshot.authority.revision },
+        readSeq,
+        values: parsed.values,
+        keep,
+        diagnostics
+    }));
+    return diagnostics;
+}
 
 /**
- * Keep network work outside Redux reducers while preserving the existing synchronous controls.
- * Failed writes roll back only if they are still the newest request for that key, so an older
- * rejection can never overwrite a newer user choice.
+ * Read /config/snapshot and apply it. Returns false when the read failed or ran out of time; the
+ * Configuration startup check then says so and its retry reads again.
  */
+export async function rereadConfig(
+    dispatch: Dispatch,
+    getState: GetConfigSyncState,
+    settling: readonly ConfigKey[] = []
+): Promise<boolean> {
+    const readSeq = nextConfigReadSeq();
+    try {
+        const snapshot = await withTimeout(
+            adminContractClient.getConfigSnapshot(),
+            CONFIG_REREAD_TIMEOUT_MS,
+            new ConfigRereadTimeoutError()
+        );
+        applyConfigSnapshot(dispatch, getState, snapshot, readSeq, settling);
+        return true;
+    } catch (error) {
+        dispatch(configRereadFailed(
+            error instanceof ConfigRereadTimeoutError
+                ? 'startup.config.authority_reread_timed_out'
+                : 'startup.config.authority_reread_failed'
+        ));
+        return false;
+    }
+}
+
+/**
+ * For the saves that do not go through `setConfig` (setup state, connection mode): once the save's
+ * POST has succeeded, read the config back and check that the server shows the change. If the read
+ * fails, a change a live event has already shown still counts.
+ */
+export async function confirmConfigCommit(
+    dispatch: Dispatch,
+    getState: GetConfigSyncState,
+    matches: (config: ConfigState) => boolean
+): Promise<boolean> {
+    await rereadConfig(dispatch, getState);
+    const server = getState().bootstrap.configServerValues;
+    return server !== undefined && matches(server);
+}
+
+/**
+ * Show how a save ended. It is saved when the server said yes, or when the re-read shows the chosen
+ * value (the server never shows a secret, so for a secret only its yes counts). The setting then shows
+ * the server's value, except that a save the server accepted keeps the chosen value when the re-read
+ * failed. A staged secret is forgotten either way.
+ */
+function settleConfigWrite(
+    dispatch: Dispatch,
+    state: ConfigSyncState,
+    item: ConfigItem,
+    shownBefore: ConfigRestoreItem,
+    saved: boolean,
+    reread: boolean
+): void {
+    const key = item.name;
+    if (isWriteOnlyConfigKey(key)) {
+        dispatch(clearWriteOnlyConfig([key]));
+        dispatch(saved ? configWriteConfirmed([key]) : configWriteFailed([key]));
+        return;
+    }
+    const server = state.bootstrap.configServerValues;
+    // Before the first snapshot (only in tests) the last confirmed value is the one shown before this save.
+    const serverValue: ConfigRestoreItem = server
+        ? { name: key, value: server[key], existed: Object.hasOwn(server, key) }
+        : shownBefore;
+    const landed = saved || (reread && serverValue.existed && Object.is(serverValue.value, item.value));
+    if (!landed || (reread && server)) dispatch(showConfigValues([serverValue]));
+    dispatch(landed ? configWriteConfirmed([key]) : configWriteFailed([key]));
+}
+
+/** Saves every setting change; see the module comment. */
 export function createConfigPersistenceListener() {
     const listener = createListenerMiddleware();
-    const generations = new Map<ConfigKey, number>();
-    const authoritative = new Map<ConfigKey, ConfigRestoreItem>();
-    let writeQueue: Promise<void> = Promise.resolve();
-    let nextGeneration = 0;
-    let authorityRereadWork: Promise<void> | null = null;
-    const authorityRereadCompletions = new Set<() => void>();
-    const resolveAuthorityRereadCompletions = (): void => {
-        const completions = [...authorityRereadCompletions];
-        authorityRereadCompletions.clear();
-        for (const complete of completions) complete();
-    };
-    // A versioned POST may normalize only fields from its own patch. Those values belong in the
-    // visible slice, but the unversioned response must not become global or rollback authority.
-    const nonAuthoritativeConfigUpdates = new WeakSet<object>();
+    let overdueWrites = 0;
 
     listener.startListening({
-        actionCreator: serverConfigSnapshotReceived,
-        effect: (action, listenerApi) => {
-            // Listener effects run after reducers. Check the pre-dispatch authority as well as the
-            // resulting state so an equal-revision replay rejected by BootstrapSlice cannot still
-            // update ConfigSlice merely because its authority matches the retained one.
-            const previous = listenerApi.getOriginalState() as StateWithConfig;
-            const previousAuthority = previous.bootstrap?.configAuthority;
-            if (
-                previous.bootstrap?.configAuthorityMode === 'versioned' &&
-                previousAuthority
-            ) {
-                if (
-                    previousAuthority.generation === action.payload.authority.generation
-                ) {
-                    if (action.payload.authority.revision <= previousAuthority.revision) return;
-                } else if (!action.payload.allowGenerationChange) {
-                    return;
-                }
-            }
-
-            const state = listenerApi.getState() as StateWithConfig;
-            const accepted = state.bootstrap?.configAuthority;
-            if (
-                state.bootstrap?.configAuthorityMode !== 'versioned' ||
-                accepted?.generation !== action.payload.authority.generation ||
-                accepted.revision !== action.payload.authority.revision
-            ) return;
-
-            const current = state.config;
-            const updates: ConfigItem[] = [];
-            const removals: ConfigRestoreItem[] = [];
-            const snapshotKeys = new Set<ConfigKey>();
-            const candidates: unknown[] = Array.isArray(action.payload.items)
-                ? action.payload.items
-                : [];
-
-            for (const candidate of candidates) {
-                const item = parseConfigItem(candidate);
-                if (!item || isWriteOnlyConfigKey(item.name)) continue;
-                snapshotKeys.add(item.name);
-
-                // A live snapshot is the newest confirmed rollback point even while a more recent
-                // local choice is still pending. Keep that choice visible until its own request
-                // succeeds or fails, rather than allowing the event to overwrite it.
-                authoritative.set(item.name, { name: item.name, value: item.value, existed: true });
-                if (generations.has(item.name) || Object.is(current[item.name], item.value)) continue;
-                updates.push({ ...item, saveToDb: false });
-            }
-
-            // These events and reads are complete snapshots. Record an explicit tombstone for every
-            // previously visible/authoritative optional field that disappeared, while retaining an
-            // optimistic pending choice until its own request settles.
-            const previouslyKnownKeys = new Set<ConfigKey>(authoritative.keys());
-            for (const key of Object.keys(current)) {
-                if (isConfigKey(key)) previouslyKnownKeys.add(key);
-            }
-            for (const key of previouslyKnownKeys) {
-                if (snapshotKeys.has(key) || isWriteOnlyConfigKey(key)) continue;
-                const tombstone: ConfigRestoreItem = {
-                    name: key,
-                    value: undefined,
-                    existed: false
-                };
-                authoritative.set(key, tombstone);
-                if (
-                    !generations.has(key) &&
-                    Object.prototype.hasOwnProperty.call(current, key)
-                ) removals.push(tombstone);
-            }
-
-            if (removals.length > 0) listenerApi.dispatch(restoreConfigAfterFailure(removals));
-            if (updates.length > 0) listenerApi.dispatch(setConfigBulk(updates));
-        }
-    });
-
-    listener.startListening({
-        actionCreator: configAuthorityRereadRequested,
+        actionCreator: setConfig,
         effect: async (action, listenerApi) => {
-            const completion = configAuthorityRereadCompletionByAction.get(action);
-            if (completion) {
-                configAuthorityRereadCompletionByAction.delete(action);
-                authorityRereadCompletions.add(completion);
-            }
-            if (authorityRereadWork) return;
-            while (true) {
-                const initialState = listenerApi.getState() as StateWithConfig;
-                if (!initialState.bootstrap?.configAuthorityRereadInFlight) return;
-                let ownedRevision = initialState.bootstrap?.configAuthorityRereadRevision ?? 0;
-
-                const work = (async (): Promise<void> => {
-                    const settleUnlessSuperseded = (): boolean => {
-                        listenerApi.dispatch(configAuthorityRereadSettled({
-                            requestRevision: ownedRevision
-                        }));
-                        const latestRevision =
-                            (listenerApi.getState() as StateWithConfig)
-                                .bootstrap?.configAuthorityRereadRevision ?? 0;
-                        if (latestRevision === ownedRevision) return true;
-                        // A synchronous subscriber requested another read during settlement. Retain
-                        // this worker instead of leaving the new in-flight request without an owner.
-                        ownedRevision = latestRevision;
-                        return false;
-                    };
-
-                    while (true) {
-                        try {
-                            const snapshot = await readConfigAuthorityWithDeadline();
-                            let state = listenerApi.getState() as StateWithConfig;
-                            const currentRevision =
-                                state.bootstrap?.configAuthorityRereadRevision ?? 0;
-                            if (currentRevision !== ownedRevision) {
-                                ownedRevision = currentRevision;
-                                continue;
-                            }
-                            const parsed = parseLegacyConfigSnapshot(snapshot.config);
-                            if (parsed.quarantinedKeys.length > 0) {
-                                throw new Error('unsupported configuration fields');
-                            }
-                            const items = configItems(parsed.values);
-                            state = listenerApi.getState() as StateWithConfig;
-                            const revisionAfterParse =
-                                state.bootstrap?.configAuthorityRereadRevision ?? 0;
-                            if (revisionAfterParse !== ownedRevision) {
-                                ownedRevision = revisionAfterParse;
-                                continue;
-                            }
-
-                            const currentAuthority = state.bootstrap?.configAuthority;
-                            const targetGeneration =
-                                state.bootstrap?.configAuthorityRereadTargetGeneration;
-                            const targetRevision =
-                                state.bootstrap?.configAuthorityRereadTargetRevision;
-                            if (
-                                targetGeneration === snapshot.authority.generation &&
-                                targetRevision !== null &&
-                                targetRevision !== undefined &&
-                                snapshot.authority.revision < targetRevision
-                            ) {
-                                listenerApi.dispatch(configAuthorityRereadFailed({
-                                    requestRevision: ownedRevision,
-                                    diagnostic: 'startup.config.authority_reread_stale'
-                                }));
-                                if (settleUnlessSuperseded()) return;
-                                continue;
-                            }
-                            const sameGeneration =
-                                currentAuthority?.generation === snapshot.authority.generation;
-                            if (
-                                sameGeneration &&
-                                snapshot.authority.revision <= (currentAuthority?.revision ?? -1)
-                            ) {
-                                if (snapshot.authority.revision < (currentAuthority?.revision ?? -1)) {
-                                    listenerApi.dispatch(configAuthorityRereadFailed({
-                                        requestRevision: ownedRevision,
-                                        diagnostic: 'startup.config.authority_reread_stale'
-                                    }));
-                                }
-                                if (settleUnlessSuperseded()) return;
-                                continue;
-                            }
-
-                            listenerApi.dispatch(serverConfigSnapshotReceived({
-                                authority: snapshot.authority,
-                                items,
-                                advanceRevision: true,
-                                allowGenerationChange: !sameGeneration,
-                                diagnostics: []
-                            }));
-                            if (settleUnlessSuperseded()) return;
-                            continue;
-                        } catch (error) {
-                            const state = listenerApi.getState() as StateWithConfig;
-                            const currentRevision =
-                                state.bootstrap?.configAuthorityRereadRevision ?? 0;
-                            if (currentRevision !== ownedRevision) {
-                                ownedRevision = currentRevision;
-                                continue;
-                            }
-                            listenerApi.dispatch(configAuthorityRereadFailed({
-                                requestRevision: ownedRevision,
-                                diagnostic: error instanceof ConfigAuthorityRereadTimeoutError
-                                    ? 'startup.config.authority_reread_timed_out'
-                                    : 'startup.config.authority_reread_failed'
-                            }));
-                            if (settleUnlessSuperseded()) return;
-                            continue;
-                        }
-                    }
-                })();
-                authorityRereadWork = work;
-                try {
-                    await work;
-                } finally {
-                    if (authorityRereadWork === work) authorityRereadWork = null;
-                }
-                // A request can arrive after the inner Promise settles but before this finally block
-                // clears its identity. Keep ownership in this same listener turn when that happens.
-                const stateAfterFinalization = listenerApi.getState() as StateWithConfig;
-                if (!stateAfterFinalization.bootstrap?.configAuthorityRereadInFlight) {
-                    resolveAuthorityRereadCompletions();
-                    return;
-                }
-            }
-        }
-    });
-
-    listener.startListening({
-        matcher: isAnyOf(setConfig, setConfigBulk),
-        effect: async (action, listenerApi) => {
-            if (!setConfig.match(action) && !setConfigBulk.match(action)) return;
-            // Redux requires getOriginalState() to be called synchronously, before the first await.
-            const original = (listenerApi.getOriginalState() as StateWithConfig).config;
-            // Typed actions cover normal callers; this runtime guard also closes devtools/plugins
-            // and stale JavaScript bundles that can still dispatch arbitrary action payloads.
-            const candidates: unknown[] = setConfig.match(action)
-                ? [action.payload]
-                : Array.isArray(action.payload) ? action.payload : [];
-            const validByName = new Map<ConfigKey, ConfigItem>();
-            for (const candidate of candidates) {
-                const item = parseConfigItem(candidate);
-                if (
-                    item &&
-                    !(item.saveToDb === false && isWriteOnlyConfigKey(item.name))
-                ) validByName.set(item.name, item);
-            }
-            const validItems = [...validByName.values()];
-            const persisted = validItems.filter(item => item.saveToDb ?? true);
-            const establishesAuthority = !nonAuthoritativeConfigUpdates.delete(action);
-            if (establishesAuthority) {
-                for (const item of validItems) {
-                    if (item.saveToDb === false && !isWriteOnlyConfigKey(item.name)) {
-                        authoritative.set(item.name, {
-                            name: item.name,
-                            value: item.value,
-                            existed: true
-                        });
-                    }
-                }
-            }
-            if (persisted.length === 0) return;
-
-            // One bulk action becomes one atomic daemon patch instead of several independent calls.
-            // A later duplicate key in the action deliberately wins, matching the reducer.
-            const pendingByName = new Map<ConfigKey, PendingConfigWrite>();
-            for (const item of persisted) {
-                let authorityAtStart = authoritative.get(item.name);
-                if (!authorityAtStart) {
-                    authorityAtStart = isWriteOnlyConfigKey(item.name)
-                        ? { name: item.name, value: undefined, existed: false }
-                        : {
-                            name: item.name,
-                            value: original[item.name],
-                            existed: Object.prototype.hasOwnProperty.call(original, item.name)
-                        };
-                    authoritative.set(item.name, authorityAtStart);
-                }
-                const generation = ++nextGeneration;
-                generations.set(item.name, generation);
-                pendingByName.set(item.name, {
-                    name: item.name,
-                    requested: item.value,
-                    value: authorityAtStart.value,
-                    existed: authorityAtStart.existed,
-                    generation,
-                    authorityAtStart
-                });
-            }
-
-            const patch = Object.fromEntries(
-                [...pendingByName.values()].map(item => [item.name, item.requested])
-            );
-            listenerApi.dispatch(configWriteStarted([...pendingByName.keys()]));
-
-            // Config writes are rare and may show native confirmation. Serialize admitted calls so
-            // prompt requests have deterministic server order and two confirmations cannot overlap.
-            // A timed-out physical request is not cancellable, so it must retain queue ownership.
-            let releaseQueue!: () => void;
-            const previousWrite = writeQueue;
-            writeQueue = new Promise<void>(resolve => {
-                releaseQueue = resolve;
-            });
-            await previousWrite;
-
-            const rereadAuthorityAfterAmbiguousWrite = async (): Promise<void> => {
-                // Only a versioned snapshot may establish or replace authority.
-                const reread = createAwaitableConfigAuthorityReread({ reason: 'commit' });
-                try {
-                    listenerApi.dispatch(reread.action);
-                    await waitForConfigAuthorityRereadWithDeadline(reread.completion);
-                } catch {
-                    // The shared reread continues independently if only this observer times out.
-                }
+            const item = parseConfigItem(action.payload);
+            if (!item || item.saveToDb === false) return;
+            const key = item.name;
+            const getState = (): ConfigSyncState => listenerApi.getState() as ConfigSyncState;
+            // Redux allows getOriginalState() only before the first await.
+            const before = listenerApi.getOriginalState() as ConfigSyncState;
+            const shownBefore: ConfigRestoreItem = {
+                name: key,
+                value: before.config[key],
+                existed: Object.hasOwn(before.config, key)
             };
+            if (before.configMutations[key]?.status === 'pending') {
+                // Its control is disabled while it saves, so only a stray dispatch gets here. Undo it
+                // instead of sending a second write for the same setting.
+                listenerApi.dispatch(showConfigValues([shownBefore]));
+                return;
+            }
 
-            const writeAttempt = beginConfigWriteWithDeadline(patch);
-            let observedWriteTimedOut = false;
-            // Fields this write reported failed only because its 15 s observer gave up first.
-            let timedOutFailures: PendingConfigWrite[] = [];
+            listenerApi.dispatch(configWriteStarted([key]));
+            let overdue = false;
+            const notice = setTimeout(() => {
+                overdue = true;
+                overdueWrites += 1;
+                if (overdueWrites === 1) listenerApi.dispatch(configWriteSettlementChanged(true));
+            }, CONFIG_WRITE_NOTICE_MS);
             try {
-                const confirmed = await writeAttempt.observed;
-                const confirmedItems = configItems(confirmed);
-                const confirmedByName = new Map(
-                    confirmedItems.map(item => [item.name, item] as const)
-                );
-                // The current daemon returns the complete sanitized config. An absent requested
-                // non-secret is not an acknowledgement: accepting it would turn an optimistic
-                // value into false server truth. Secret omissions are deliberate sanitization.
-                for (const item of pendingByName.values()) {
-                    if (
-                        !isWriteOnlyConfigKey(item.name) &&
-                        !confirmedByName.has(item.name)
-                    ) {
-                        throw new Error('The server did not confirm every requested configuration field');
-                    }
-                }
-                const responseState = listenerApi.getState() as StateWithConfig;
-                const versionedMode =
-                    responseState.bootstrap?.configAuthorityMode === 'versioned';
-                const current = responseState.config;
-                const normalized: ConfigItem[] = [];
-                const authoritativeRemovals: ConfigRestoreItem[] = [];
-                const confirmedKeys: ConfigKey[] = [];
-                const secretsToClear: ConfigKey[] = [];
-                // The config route returns the complete sanitized config. Record every returned
-                // value as the latest server truth, including fields normalized or changed as a
-                // side effect of this write.
-                if (!versionedMode) {
-                    for (const item of confirmedItems) {
-                        authoritative.set(item.name, {
-                            name: item.name,
-                            value: item.value,
-                            existed: true
-                        });
-                    }
-                }
-                for (const item of pendingByName.values()) {
-                    const isWriteOnly = isWriteOnlyConfigKey(item.name);
-                    if (isWriteOnly) {
-                        authoritative.set(item.name, { name: item.name, value: undefined, existed: false });
-                    }
-                    if (generations.get(item.name) !== item.generation) continue;
-                    generations.delete(item.name);
-                    confirmedKeys.push(item.name);
-                    // The daemon omits write-only secrets from its response. Forget their
-                    // optimistic staging values as soon as this request is authoritatively
-                    // confirmed, without clearing a newer request for the same key.
-                    if (isWriteOnly) {
-                        if (Object.is(current[item.name], item.requested)) secretsToClear.push(item.name);
-                        continue;
-                    }
-                    const latestAuthority = authoritative.get(item.name);
-                    if (versionedMode && latestAuthority !== item.authorityAtStart) {
-                        // A complete v2 snapshot accepted after this write began outranks the
-                        // unversioned POST response. Reveal that retained value (or absence) now
-                        // that this key is no longer hidden by an optimistic pending generation.
-                        const authoritativeItem = latestAuthority?.existed
-                            ? parseConfigItem({
-                                name: item.name,
-                                value: latestAuthority.value,
-                                saveToDb: false
-                            })
-                            : null;
-                        if (authoritativeItem) {
-                            if (!Object.is(current[item.name], authoritativeItem.value)) {
-                                normalized.push(authoritativeItem);
-                            }
-                        } else if (Object.prototype.hasOwnProperty.call(current, item.name)) {
-                            authoritativeRemovals.push({
-                                name: item.name,
-                                value: undefined,
-                                existed: false
-                            });
-                        }
-                        continue;
-                    }
-                    // In versioned mode this response may confirm only fields from this patch. It
-                    // may normalize one of those values, so apply that requested-field result
-                    // without treating the unversioned full response as global or rollback truth.
-                    const confirmedItem = confirmedByName.get(item.name);
-                    if (
-                        versionedMode &&
-                        confirmedItem &&
-                        !Object.is(current[item.name], confirmedItem.value)
-                    ) {
-                        normalized.push({ ...confirmedItem, saveToDb: false });
-                    }
-                }
-                if (!versionedMode) {
-                    for (const item of confirmedItems) {
-                        // Never let an older full response overwrite a newer queued choice.
-                        if (generations.has(item.name) || Object.is(current[item.name], item.value)) continue;
-                        normalized.push({ ...item, saveToDb: false });
-                    }
-                }
-                if (normalized.length > 0) {
-                    const normalizedUpdate = setConfigBulk(normalized);
-                    if (versionedMode) nonAuthoritativeConfigUpdates.add(normalizedUpdate);
-                    listenerApi.dispatch(normalizedUpdate);
-                }
-                if (authoritativeRemovals.length > 0) {
-                    listenerApi.dispatch(restoreConfigAfterFailure(authoritativeRemovals));
-                }
-                if (secretsToClear.length > 0) listenerApi.dispatch(clearWriteOnlyConfig(secretsToClear));
-                if (confirmedKeys.length > 0) listenerApi.dispatch(configWriteConfirmed(confirmedKeys));
-                if (versionedMode) {
-                    // The unversioned POST response acknowledges only this patch. A bounded
-                    // versioned reread supplies all global and future rollback authority.
-                    listenerApi.dispatch(configAuthorityRereadRequested({ reason: 'commit' }));
-                }
-            } catch (error) {
-                observedWriteTimedOut = error instanceof ConfigWriteTimeoutError;
-                if (observedWriteTimedOut) listenerApi.dispatch(configWriteSettlementChanged(true));
-                await rereadAuthorityAfterAmbiguousWrite();
-                const current = (listenerApi.getState() as StateWithConfig).config;
-                const rollback: ConfigRestoreItem[] = [];
-                const failedKeys: ConfigKey[] = [];
-                const failedItems: PendingConfigWrite[] = [];
-                for (const item of pendingByName.values()) {
-                    if (generations.get(item.name) === item.generation) {
-                        failedKeys.push(item.name);
-                        failedItems.push(item);
-                        generations.delete(item.name);
-                        if (!Object.is(current[item.name], item.requested)) continue;
-                        rollback.push(authoritative.get(item.name) ?? item);
-                    }
-                }
-                if (rollback.length > 0) listenerApi.dispatch(restoreConfigAfterFailure(rollback));
-                if (failedKeys.length > 0) listenerApi.dispatch(configWriteFailed(failedKeys));
-                if (observedWriteTimedOut) timedOutFailures = failedItems;
-            } finally {
+                let saved = true;
                 try {
-                    if (observedWriteTimedOut) {
-                        // The bridge request cannot be cancelled. Keep this queue turn until that
-                        // exact physical request settles, then reread once more: a native prompt may
-                        // legitimately outlive the UI deadline and commit after the first recovery
-                        // read. Releasing earlier would let a late older write race a newer choice.
-                        // If the bridge never settles, later writes remain deliberately quarantined;
-                        // admitting them would make their order unknowable without server-side
-                        // preconditions or request cancellation.
-                        try {
-                            await writeAttempt.physical;
-                        } catch {
-                            // Rejection is also ambiguous after the observer timed out. The second
-                            // fenced reread below remains the only authority for the final value.
-                        }
-                        await rereadAuthorityAfterAmbiguousWrite();
-                        // The late answer may have saved exactly what was asked (for example after
-                        // the owner took a minute to press Continue on the native prompt). When the
-                        // second reread shows the requested value, and no newer change to that key
-                        // has started (it would still be pending here, queued behind this write),
-                        // report the field saved instead of leaving the timeout's failure on screen.
-                        // The daemon never echoes secrets back, so write-only fields stay failed.
-                        const settled = (listenerApi.getState() as StateWithConfig).config;
-                        const reconfirmed = timedOutFailures
-                            .filter(
-                                item =>
-                                    !isWriteOnlyConfigKey(item.name) &&
-                                    !generations.has(item.name) &&
-                                    Object.is(settled[item.name], item.requested)
-                            )
-                            .map(item => item.name);
-                        if (reconfirmed.length > 0) listenerApi.dispatch(configWriteConfirmed(reconfirmed));
-                    }
-                } finally {
-                    if (observedWriteTimedOut) listenerApi.dispatch(configWriteSettlementChanged(false));
-                    releaseQueue();
+                    await updateConfig({ [key]: item.value } as ConfigPatch);
+                } catch {
+                    saved = false;
+                }
+                const reread = await rereadConfig(listenerApi.dispatch, getState, [key]);
+                settleConfigWrite(listenerApi.dispatch, getState(), item, shownBefore, saved, reread);
+            } finally {
+                clearTimeout(notice);
+                if (overdue) {
+                    overdueWrites -= 1;
+                    if (overdueWrites === 0) listenerApi.dispatch(configWriteSettlementChanged(false));
                 }
             }
         }

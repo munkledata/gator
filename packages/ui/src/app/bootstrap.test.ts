@@ -49,8 +49,7 @@ import BootstrapReducer, {
     selectFailedBootstrapResources,
     selectProblemBootstrapResources
 } from "./bootstrap";
-import { createConfigPersistenceListener, serverConfigSnapshotReceived } from "./configPersistence";
-import type { ConfigValueMap } from "./configContract";
+import { createConfigPersistenceListener } from "./configPersistence";
 import ConfigReducer, { setConfig } from "./slices/ConfigSlice";
 import ConfigMutationReducer from "./slices/ConfigMutationSlice";
 import DevicesReducer from "./slices/DevicesSlice";
@@ -64,26 +63,6 @@ const mockGetPrivateApiRequirements = vi.mocked(getPrivateApiRequirements);
 const mockCheckPermissions = vi.mocked(checkPermissions);
 const mockUpdateConfig = vi.mocked(updateConfig);
 const mockListWebhooks = vi.mocked(listWebhooks);
-
-const validConfigSnapshot = () =>
-    ({
-        configSchemaVersion: 1,
-        setupState: "complete",
-        socketPort: 1234,
-        serverAddress: "",
-        autoCaffeinate: false,
-        enablePrivateApi: false,
-        tunnelProvider: "none",
-        tlsEnabled: false,
-        rcsEnabled: false,
-        messageBackupEnabled: false,
-        tutorialIsDone: true,
-        notifications: {
-            defaultProvider: "fcm",
-            fcm: { enabled: true },
-            webpush: { enabled: false }
-        }
-    }) satisfies Partial<ConfigValueMap>;
 
 const alertSnapshot = (id: string, message: string, created: number) => ({
     id,
@@ -162,7 +141,7 @@ beforeEach(() => {
     mockGetAlerts.mockResolvedValue([]);
     mockGetPrivateApiRequirements.mockResolvedValue([]);
     mockCheckPermissions.mockResolvedValue([]);
-    mockUpdateConfig.mockResolvedValue(validConfigSnapshot());
+    mockUpdateConfig.mockResolvedValue(undefined);
     mockListWebhooks.mockResolvedValue([]);
 });
 
@@ -726,9 +705,9 @@ describe("application bootstrap coordinator", () => {
             acceptLiveVersionedConfigSnapshot(withUnknownField(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })))
         );
 
-        // The startup read was sent first but answers last. Its later revision is on purpose: the
-        // revision check alone would accept it, so only the startup fence keeps the live snapshot.
-        startupConfig.resolve(versionedSnapshot(GEN_A, 3, { socketPort: 9999 }));
+        // The startup read answers last with an older revision: it confirms the event's snapshot,
+        // whose diagnostic stays.
+        startupConfig.resolve(versionedSnapshot(GEN_A, 1, { socketPort: 9999 }));
         await Promise.all([first, strictModeReplay]);
 
         expect(store.getState().config.socketPort).toBe(4321);
@@ -739,6 +718,23 @@ describe("application bootstrap coordinator", () => {
             diagnostics: ["Ignored 1 unsupported config-snapshot field"]
         });
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it("shows a startup read that answers last with a newer revision than an event", async () => {
+        const startupConfig = deferred<ConfigSnapshotResult>();
+        mockGetConfigSnapshot.mockReturnValueOnce(startupConfig.promise);
+        const store = makeStore();
+
+        const bootstrap = store.dispatch(bootstrapApplication());
+        await Promise.resolve();
+        store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_A, 2, { socketPort: 4321 })));
+        // Revisions of one daemon boot are in order, so revision 3 is newer whenever it arrives.
+        startupConfig.resolve(versionedSnapshot(GEN_A, 3, { socketPort: 9999 }));
+        await bootstrap;
+
+        expect(store.getState().config.socketPort).toBe(9999);
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 3 });
+        expect(selectBootstrapPhase(store.getState())).toBe("ready");
     });
 
     it("keeps a newer live snapshot when an older startup read rejects", async () => {
@@ -795,7 +791,7 @@ describe("application bootstrap coordinator", () => {
             } as never)
         );
 
-        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(0);
+        expect(store.getState().bootstrap.configAuthority).toBeUndefined();
         expect(store.getState().bootstrap.resources.config.diagnostics).toContain(
             "startup.config.invalid_versioned_update_ignored"
         );
@@ -966,7 +962,7 @@ describe("application bootstrap coordinator", () => {
         await store.dispatch(bootstrapApplication());
 
         const retrySnapshot = deferred<ConfigSnapshotResult>();
-        const pendingWrite = deferred<Partial<ConfigValueMap>>();
+        const pendingWrite = deferred<void>();
         mockGetConfigSnapshot.mockReturnValueOnce(retrySnapshot.promise);
         mockUpdateConfig.mockReturnValueOnce(pendingWrite.promise);
 
@@ -983,10 +979,10 @@ describe("application bootstrap coordinator", () => {
         expect(store.getState().config.socketPort).toBe(7777);
         expect(store.getState().bootstrap.resources.config.status).toBe("ready");
 
-        // Once the write is confirmed, the dashboard rereads the versioned snapshot, which now
-        // holds the saved value.
+        // Once the write is answered, the dashboard reads the snapshot again, which now holds the
+        // saved value.
         mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_A, 3, { socketPort: 7777 }));
-        pendingWrite.resolve({ ...validConfigSnapshot(), socketPort: 7777 });
+        pendingWrite.resolve();
         await vi.waitFor(() => {
             expect(store.getState().configMutations.socketPort?.status).toBe("confirmed");
         });
@@ -1029,7 +1025,6 @@ describe("versioned config authority (the path production uses)", () => {
     it("loads startup config from the versioned snapshot", async () => {
         const store = await bootstrapVersioned();
 
-        expect(store.getState().bootstrap.configAuthorityMode).toBe("versioned");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(store.getState().config.socketPort).toBe(2468);
@@ -1037,7 +1032,6 @@ describe("versioned config authority (the path production uses)", () => {
 
     it("applies a newer same-generation event and ignores equal and older revisions", async () => {
         const store = await bootstrapVersioned();
-        const startingFenceRevision = store.getState().bootstrap.configAuthorityFenceRevision ?? 0;
 
         store.dispatch(
             acceptLiveVersionedConfigSnapshot(
@@ -1047,7 +1041,6 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().config.serverAddress).toBe("https://new.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 5 });
-        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(startingFenceRevision + 1);
 
         store.dispatch(
             acceptLiveVersionedConfigSnapshot(
@@ -1062,7 +1055,6 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().config.serverAddress).toBe("https://new.example.test");
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 5 });
-        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(startingFenceRevision + 1);
     });
 
     it("rereads a new daemon generation before showing its values", async () => {
@@ -1075,19 +1067,14 @@ describe("versioned config authority (the path production uses)", () => {
         store.dispatch(acceptLiveVersionedConfigSnapshot(versionedSnapshot(GEN_B, 2, { socketPort: 3579 })));
 
         expect(store.getState().config.socketPort).toBe(2468);
-        expect(store.getState().bootstrap).toMatchObject({
-            configAuthority: { generation: GEN_A, revision: 4 },
-            configAuthorityRereadInFlight: true,
-            configAuthorityRereadTargetGeneration: GEN_B,
-            configAuthorityRereadTargetRevision: 2
-        });
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
 
         reread.resolve(versionedSnapshot(GEN_B, 2, { socketPort: 3579 }));
         await vi.waitFor(() => {
-            expect(store.getState().bootstrap.configAuthorityRereadInFlight).toBe(false);
+            expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_B, revision: 2 });
         });
 
-        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_B, revision: 2 });
         expect(store.getState().config.socketPort).toBe(3579);
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
     });
@@ -1107,26 +1094,5 @@ describe("versioned config authority (the path production uses)", () => {
         );
         expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
         expect(store.getState().config.socketPort).toBe(2468);
-    });
-
-    it("ignores a snapshot dispatched straight to the reducer with an equal revision", async () => {
-        const store = await bootstrapVersioned();
-        const before = store.getState();
-
-        store.dispatch(
-            serverConfigSnapshotReceived({
-                authority: { generation: GEN_A, revision: 4 },
-                items: [{ name: "socketPort", value: 9999, saveToDb: false }],
-                advanceRevision: true,
-                allowGenerationChange: false,
-                diagnostics: []
-            })
-        );
-
-        expect(store.getState().config).toEqual(before.config);
-        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_A, revision: 4 });
-        expect(store.getState().bootstrap.configAuthorityFenceRevision).toBe(
-            before.bootstrap.configAuthorityFenceRevision
-        );
     });
 });

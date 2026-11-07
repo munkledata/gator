@@ -222,6 +222,29 @@ describe("CloudflareDdnsField", () => {
         );
     });
 
+    test("disables a setting's control while it saves, and only that control", async () => {
+        const defaultRequest = vi.mocked(apiClient.request).getMockImplementation();
+        let finishSave!: () => void;
+        const held = new Promise<void>(resolve => {
+            finishSave = resolve;
+        });
+        vi.mocked(apiClient.request).mockImplementation(async (method, path, body) => {
+            if (method === "POST" && path === "/api/v1/admin/config") await held;
+            return defaultRequest?.(method, path, body);
+        });
+        renderWithProviders(<CloudflareDdnsField />, { preloadedState: enabledState });
+        const rec = screen.getByLabelText("Cloudflare subdomain");
+
+        await userEvent.type(rec, "bb.example.com");
+        await userEvent.tab();
+
+        await waitFor(() => expect(rec).toBeDisabled());
+        expect(screen.getByLabelText("Cloudflare API token")).toBeEnabled();
+        expect(screen.getByLabelText("Proxy through Cloudflare")).toBeEnabled();
+        finishSave();
+        await waitFor(() => expect(rec).toBeEnabled());
+    });
+
     test("leaving the unchanged subdomain saves nothing", async () => {
         renderWithProviders(<CloudflareDdnsField />, { preloadedState: configuredState });
         await screen.findByText("Current public IP: 1.2.3.4");

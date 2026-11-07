@@ -57,12 +57,6 @@ import { copyToClipboard } from "../../utils/GenericUtils";
 import { initialBootstrapState } from "../../bootstrap";
 import { ProxySetupField } from "./ProxySetupField";
 
-const resolveUncheckedConfigUpdateOnce = (value: unknown): void => {
-    vi.mocked(updateConfig).mockResolvedValueOnce(
-        value as Awaited<ReturnType<typeof updateConfig>>
-    );
-};
-
 // The two embedded dialogs make this file's import graph heavy; first-render tests
 // can exceed the default 5s under load (same as the modal tests — see D4 notes).
 vi.setConfig({ testTimeout: 15_000 });
@@ -70,10 +64,9 @@ vi.setConfig({ testTimeout: 15_000 });
 // One daemon boot ("generation"). Each boot numbers its saved config changes 1, 2, 3, ...
 const GEN_A = "11111111-1111-4111-8111-111111111111";
 
-// Like a running dashboard: revision 1 of generation A is the accepted config.
+// Like a running dashboard: it shows revision 1 of generation A.
 const versionedBootstrap = () => ({
     ...initialBootstrapState,
-    configAuthorityMode: "versioned" as const,
     configAuthority: { generation: GEN_A, revision: 1 }
 });
 
@@ -111,7 +104,7 @@ beforeEach(() => {
         tunnelProvider: "none",
         restartRequired: true
     });
-    vi.mocked(updateConfig).mockResolvedValue({ proxyService: "lan-url" });
+    vi.mocked(updateConfig).mockResolvedValue(undefined);
 });
 
 const withConfig = (config: Record<string, unknown>) => ({
@@ -311,12 +304,8 @@ describe("ProxySetupField", () => {
         });
         let finishSave: (() => void) | undefined;
         vi.mocked(updateConfig).mockReturnValueOnce(
-            new Promise<Awaited<ReturnType<typeof updateConfig>>>((resolve) => {
-                finishSave = () => resolve({
-                    proxyService: "Dynamic DNS",
-                    serverAddress: "https://confirmed.example.test:1234",
-                    socketPort: 1234
-                });
+            new Promise<void>((resolve) => {
+                finishSave = () => resolve();
             })
         );
         renderWithProviders(
@@ -367,50 +356,19 @@ describe("ProxySetupField", () => {
         }));
     });
 
-    const accessorConfirmation = Object.defineProperty(
-        { serverAddress: "https://requested.example.test:1234" },
-        "proxyService",
-        {
-            enumerable: true,
-            get: () => "Dynamic DNS"
-        }
-    );
-    const throwingDescriptorProxy = new Proxy(
-        {
-            proxyService: "Dynamic DNS",
-            serverAddress: "https://requested.example.test:1234"
-        },
-        {
-            getOwnPropertyDescriptor: () => {
-                throw new Error("PRIVATE_DESCRIPTOR_TRAP_CANARY");
-            }
-        }
-    );
-
     test.each([
-        ["missing proxy selection", { serverAddress: "https://requested.example.test:1234" }],
-        ["missing server address", { proxyService: "Dynamic DNS" }],
-        ["contradicting proxy selection", {
+        ["the old connection mode", {
             proxyService: "lan-url",
-            serverAddress: "https://requested.example.test:1234"
-        }],
-        ["contradicting server address", {
+            serverAddress: "http://before.test:1234"
+        }, "lan-url"],
+        ["another server address", {
             proxyService: "Dynamic DNS",
             serverAddress: "https://different.example.test:1234"
-        }],
-        ["malformed proxy selection", {
-            proxyService: 17,
-            serverAddress: "https://requested.example.test:1234"
-        }],
-        ["malformed server address", {
-            proxyService: "Dynamic DNS",
-            serverAddress: { url: "https://requested.example.test:1234" }
-        }],
-        ["accessor-backed proxy selection", accessorConfirmation],
-        ["throwing descriptor proxy", throwingDescriptorProxy]
-    ])("keeps the Dynamic DNS dialog open for a %s response", async (_case, response) => {
-        // Exercise the runtime confirmation guard with values a typed caller cannot normally supply.
-        resolveUncheckedConfigUpdateOnce(response);
+        }, "dynamic-dns"]
+    ])("keeps the Dynamic DNS dialog open when the config read back shows %s", async (_case, saved, shownMode) => {
+        // The save was accepted, but the config read back does not show the requested address. The
+        // page then shows what the server has.
+        answerConfigRereadWith(saved);
         renderWithProviders(
             <ProxySetupField />,
             withConfig({ proxyService: "lan-url", serverAddress: "http://before.test:1234" })
@@ -428,8 +386,8 @@ describe("ProxySetupField", () => {
         );
         expect(dialog).toBeInTheDocument();
         expect(input).toHaveValue("https://requested.example.test:1234");
-        expect(select).toHaveValue("lan-url");
-        expect(screen.getByText("Address: http://before.test:1234")).toBeInTheDocument();
+        expect(select).toHaveValue(shownMode);
+        expect(screen.getByText(`Address: ${saved.serverAddress}`)).toBeInTheDocument();
         expect(updateConfig).toHaveBeenCalledExactlyOnceWith({
             proxyService: "Dynamic DNS",
             serverAddress: "https://requested.example.test:1234"
@@ -445,10 +403,7 @@ describe("ProxySetupField", () => {
         const privateFailure = "/Users/example/private/DYNAMIC_DNS_TOKEN_canary";
         vi.mocked(updateConfig)
             .mockRejectedValueOnce(new Error(privateFailure))
-            .mockResolvedValueOnce({
-                proxyService: "Dynamic DNS",
-                serverAddress: "https://retry.example.test:1234"
-            });
+            .mockResolvedValueOnce(undefined);
         renderWithProviders(
             <ProxySetupField />,
             withConfig({ proxyService: "lan-url", serverAddress: "http://before.test:1234" })

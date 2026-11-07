@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useId } from 'react';
 import { Box, Checkbox, Text } from '@mantine/core';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 
 export interface IMessageRestoredFeaturesFieldProps {
     helpText?: string;
@@ -16,26 +17,22 @@ export const IMessageRestoredFeaturesField = ({ helpText }: IMessageRestoredFeat
     const dispatch = useAppDispatch();
     const enabled: boolean = useAppSelector(state => state.config.imessageRestoredFeaturesEnabled) ?? false;
     const mutationStatus = useAppSelector(state => state.configMutations.imessageRestoredFeaturesEnabled?.status);
-    const pendingValueRef = useRef<boolean | null>(null);
+    const saving = mutationStatus === 'pending';
+    const rememberFocus = useSaveFocusReturn(saving);
     const helpId = useId();
     const boundaryId = useId();
 
-    useEffect(() => {
-        if (mutationStatus !== 'pending') pendingValueRef.current = null;
-    }, [mutationStatus]);
-
+    // The checkbox is disabled while it saves, so a second change cannot start before the first ends.
     const onChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        const nextValue = event.currentTarget.checked;
-        if (pendingValueRef.current === nextValue) return;
-
-        pendingValueRef.current = nextValue;
-        dispatch(setConfig({ name: 'imessageRestoredFeaturesEnabled', value: nextValue }));
+        rememberFocus();
+        dispatch(setConfig({ name: 'imessageRestoredFeaturesEnabled', value: event.currentTarget.checked }));
     };
 
     return (
-        <Box role="group" aria-label="Restored iMessage features setting" aria-busy={mutationStatus === 'pending'}>
+        <Box role="group" aria-label="Restored iMessage features setting" aria-busy={saving}>
             <Checkbox
                 id="imessage_restored_features_enabled"
+                disabled={saving}
                 checked={enabled}
                 onChange={onChange}
                 label="Restored iMessage features"
@@ -53,7 +50,7 @@ export const IMessageRestoredFeaturesField = ({ helpText }: IMessageRestoredFeat
                 These features work only while the approved Messages helper is connected. The change applies
                 right away; no restart is needed.
             </Text>
-            {mutationStatus === 'pending' && (
+            {saving && (
                 <Text role="status" aria-live="polite" fz="xs">
                     Saving Restored iMessage features setting…
                 </Text>

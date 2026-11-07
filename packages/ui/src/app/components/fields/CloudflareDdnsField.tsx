@@ -12,6 +12,7 @@ import {
 import { adminContractClient } from 'lib/adminContractClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
+import { useSaveFocusReturn } from '../../hooks/UseSaveFocusReturn';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
 
@@ -88,6 +89,9 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
     const configSaveFailed = CLOUDFLARE_CONFIG_KEYS.some(
         key => configMutations[key]?.status === 'failed'
     );
+    // Each control is disabled while its own setting saves.
+    const saving = (key: ConfigKey): boolean => configMutations[key]?.status === 'pending';
+    const rememberFocus = useSaveFocusReturn(configSavePending);
     const inheritedSyncTask = activeCloudflareDdnsSyncTask;
 
     const [token, setToken] = useState(apiToken);
@@ -188,6 +192,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
     }, [observeSyncTask]);
 
     const save = <K extends ConfigKey>(name: K, value: ConfigValueMap[K]): void => {
+        rememberFocus();
         configSaveAdmittedRef.current = true;
         dispatch(setConfig(configItem(name, value)));
         // The listener publishes `pending` synchronously from this action. Retain this separate
@@ -235,6 +240,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
         >
             <Switch
                 checked={enabled}
+                disabled={saving('cloudflareDdnsEnabled')}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflareDdnsEnabled', e.target.checked)}
                 label='Keep a Cloudflare DNS record pointed at this server'
                 aria-describedby={enabledHelpId}
@@ -263,6 +269,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         type='password'
                         maw='24em'
                         value={token}
+                        disabled={saving('cloudflareDdnsApiToken')}
                         placeholder='Token scoped to Zone · DNS · Edit'
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => setToken(e.target.value)}
                         onBlur={() => {
@@ -280,6 +287,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         mt={12}
                         maw='24em'
                         value={rec}
+                        disabled={saving('cloudflareDdnsRecord')}
                         placeholder='bb.example.com'
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                             setRecordError('');
@@ -307,6 +315,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                             max={MAX_DDNS_INTERVAL_SECONDS}
                             step={1}
                             value={intervalInput}
+                            disabled={saving('cloudflareDdnsIntervalSeconds')}
                             error={intervalError || undefined}
                             errorProps={{ role: 'alert' }}
                             onChange={event => {
@@ -345,6 +354,7 @@ export const CloudflareDdnsField = (): React.JSX.Element => {
                         <Switch
                             mb={8}
                             checked={proxied}
+                            disabled={saving('cloudflareDdnsProxied')}
                             onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('cloudflareDdnsProxied', e.target.checked)}
                             label='Proxy through Cloudflare'
                             aria-describedby={proxiedHelpId}

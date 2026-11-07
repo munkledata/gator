@@ -1,10 +1,12 @@
 import { describe, it, expect } from "vitest";
 import ConfigReducer, {
     clearWriteOnlyConfig,
-    restoreConfigAfterFailure,
+    configSnapshotApplied,
     setConfig,
-    setConfigBulk
+    showConfigValues
 } from "./ConfigSlice";
+
+const AUTHORITY = { generation: "11111111-1111-4111-8111-111111111111", revision: 2 };
 
 describe("ConfigSlice", () => {
     it("updates one value without performing side effects in the reducer", () => {
@@ -17,21 +19,25 @@ describe("ConfigSlice", () => {
         expect(ConfigReducer(previous, setConfig({ name: "serverAddress", value: "bar" }))).toBe(previous);
     });
 
-    it("applies bulk server and local values as pure state changes", () => {
+    it("shows a server snapshot, keeping pending choices and staged secrets", () => {
         const next = ConfigReducer(
-            {},
-            setConfigBulk([
-                { name: "socketPort", value: 1234 },
-                { name: "autoCaffeinate", value: true, saveToDb: false }
-            ])
+            { socketPort: 1, serverAddress: "typed", startMinimized: true, password: "staged" },
+            configSnapshotApplied({
+                authority: AUTHORITY,
+                readSeq: null,
+                values: { socketPort: 1234, serverAddress: "https://server.example", autoCaffeinate: true },
+                keep: ["serverAddress"],
+                diagnostics: []
+            })
         );
-        expect(next).toEqual({ socketPort: 1234, autoCaffeinate: true });
+        // startMinimized is not in the snapshot, so it goes; the pending serverAddress keeps its choice.
+        expect(next).toEqual({ socketPort: 1234, serverAddress: "typed", autoCaffeinate: true, password: "staged" });
     });
 
-    it("restores existing keys and removes keys introduced by failed writes", () => {
+    it("shows given values and removes settings that do not exist", () => {
         const next = ConfigReducer(
             { serverAddress: "optimistic", autoCaffeinate: true },
-            restoreConfigAfterFailure([
+            showConfigValues([
                 { name: "serverAddress", value: "previous", existed: true },
                 { name: "autoCaffeinate", value: undefined, existed: false }
             ])
@@ -56,21 +62,12 @@ describe("ConfigSlice", () => {
         expect(injectedSecret).toEqual({});
     });
 
-    it("ignores malformed bulk arrays without throwing or discarding valid items", () => {
-        const malformedAction = {
-            type: setConfigBulk.type,
-            payload: [
-                null,
-                { name: "removed_plugin_setting", value: true },
-                { name: "socketPort", value: "not-a-number" },
-                { name: "autoCaffeinate", value: true }
-            ]
-        } as never;
-
-        expect(() => ConfigReducer({}, malformedAction)).not.toThrow();
-        expect(ConfigReducer({}, malformedAction)).toEqual({ autoCaffeinate: true });
-        expect(ConfigReducer({}, { type: setConfigBulk.type, payload: null } as never)).toEqual({});
+    it("ignores malformed actions without throwing", () => {
         expect(ConfigReducer({}, { type: setConfig.type, payload: null } as never)).toEqual({});
+        expect(ConfigReducer({}, { type: showConfigValues.type, payload: null } as never)).toEqual({});
+        expect(
+            ConfigReducer({}, showConfigValues([{ name: "socketPort", value: "not-a-number", existed: true } as never]))
+        ).toEqual({});
     });
 
     it("forgets only reviewed write-only values after a confirmed save", () => {

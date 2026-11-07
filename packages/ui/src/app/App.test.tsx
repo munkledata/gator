@@ -48,13 +48,15 @@ const bootstrapState = (
 });
 
 describe("App bootstrap gate", () => {
-    it("explains uncertain settings and clears the message only when the queue owner settles", () => {
+    it("explains a slow settings change and clears the message once the change settles", () => {
         const rendered = renderWithProviders(<AppBootstrapGate />, {
             preloadedState: { bootstrap: bootstrapState("ready"), config: { setupState: "complete" } }
         });
         act(() => rendered.store.dispatch(configWriteSettlementChanged(true)));
         expect(screen.getByRole("alert", { name: "Waiting for a settings change" })).toHaveTextContent("Its outcome is not yet confirmed.");
-        expect(screen.getByRole("alert", { name: "Waiting for a settings change" })).toHaveTextContent("Later changes are waiting");
+        expect(screen.getByRole("alert", { name: "Waiting for a settings change" })).toHaveTextContent(
+            "That setting stays unavailable until the server Mac answers."
+        );
         expect(screen.queryByRole("button", { name: /retry.*change/i })).not.toBeInTheDocument();
         act(() => rendered.store.dispatch(configWriteSettlementChanged(false)));
         expect(screen.queryByText("Waiting for a settings change")).not.toBeInTheDocument();
