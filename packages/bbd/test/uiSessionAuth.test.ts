@@ -36,7 +36,26 @@ const adminOperation = defineOperation({
     handler: () => ({ changed: true })
 });
 
-const registry = new OperationRegistry().registerAll([ordinaryOperation, adminOperation]);
+const unlistedOperation = defineOperation({
+    name: "ui-session-unlisted",
+    method: "POST",
+    path: "/api/v1/ui-session/unlisted",
+    auth: true,
+    input: z.object({}).passthrough(),
+    outputSchema: z.object({ ran: z.boolean() }).strict(),
+    handler: () => ({ ran: true })
+});
+
+const registry = new OperationRegistry().registerAll([ordinaryOperation, adminOperation, unlistedOperation]);
+
+/**
+ * Stands in for the dashboard's list (src/api/uiSessionAllowlist.ts). It names the admin operation
+ * too, to prove that being listed never gives the session local-admin trust.
+ */
+const uiSessionAllowlist = {
+    operations: new Set([ordinaryOperation.name, adminOperation.name]),
+    manualRoutes: new Set<string>()
+};
 
 function createHttpApp(options: { allowUiSession: boolean; allowLocalAdmin?: boolean; rateLimiter?: RateLimiter }) {
     const app = Fastify();
@@ -46,6 +65,7 @@ function createHttpApp(options: { allowUiSession: boolean; allowLocalAdmin?: boo
             password: PASSWORD,
             localToken: LOCAL_TOKEN,
             uiSessionToken: UI_SESSION,
+            uiSessionAllowlist,
             rateLimiter: options.rateLimiter
         },
         allowUiSession: options.allowUiSession,
@@ -76,7 +96,49 @@ test("primary HTTP accepts a raw-loopback UI session as ordinary, never trusted 
             payload: {}
         });
         assert.equal(admin.statusCode, 403);
-        assert.equal(admin.json().error.type, "admin_only");
+        assert.equal(admin.json().error.type, "admin_only", "a listed admin operation still needs local admin");
+    } finally {
+        await app.close();
+    }
+});
+
+test("HTTP refuses the UI session any operation off its list, before reading the body", async () => {
+    const app = createHttpApp({ allowUiSession: true });
+    try {
+        for (const [name, payload] of [
+            ["a JSON body", {}],
+            ["a malformed body the JSON parser would refuse with 400", "{not json"]
+        ] as const) {
+            const refused = await app.inject({
+                method: "POST",
+                url: unlistedOperation.path,
+                headers: { [UI_SESSION_HEADER]: UI_SESSION, "content-type": "application/json" },
+                remoteAddress: "127.0.0.1",
+                payload
+            });
+            assert.equal(refused.statusCode, 403, name);
+            assert.deepEqual(
+                refused.json(),
+                {
+                    status: 403,
+                    message: "Forbidden",
+                    error: {
+                        type: "ui_session_forbidden",
+                        message: "the dashboard session does not permit this request"
+                    }
+                },
+                name
+            );
+        }
+
+        const password = await app.inject({
+            method: "POST",
+            url: unlistedOperation.path,
+            headers: { authorization: `Bearer ${PASSWORD}` },
+            remoteAddress: "127.0.0.1",
+            payload: {}
+        });
+        assert.equal(password.statusCode, 200, "the list limits only the dashboard's session");
     } finally {
         await app.close();
     }
@@ -276,6 +338,7 @@ function socketConnector(options: { allowUiSession: boolean; rateLimiter?: RateL
             password: PASSWORD,
             localToken: LOCAL_TOKEN,
             uiSessionToken: UI_SESSION,
+            uiSessionAllowlist,
             rateLimiter: options.rateLimiter
         },
         allowUiSession: options.allowUiSession
@@ -308,14 +371,21 @@ test("primary Socket accepts only the injected loopback header and joins the ord
 
     assert.deepEqual(peer.disconnects, []);
     assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM, DASHBOARD_ROOM], "only the dashboard session joins its room");
-    assert.deepEqual(await callSocket(peer, ordinaryOperation.name), {
+    // The dashboard only listens on its socket, so its session gets no operation handlers at all,
+    // not even for an operation on its list.
+    assert.deepEqual(Object.keys(peer.handlers), [], "the dashboard's socket can call no operation");
+
+    const password = await connect({ auth: { password: PASSWORD } });
+    assert.deepEqual(Object.keys(password.handlers).sort(), [
+        adminOperation.name,
+        ordinaryOperation.name,
+        unlistedOperation.name
+    ]);
+    assert.deepEqual(await callSocket(password, unlistedOperation.name), {
         status: 200,
         message: "Success",
-        data: { trusted: false }
+        data: { ran: true }
     });
-    const admin = await callSocket(peer, adminOperation.name);
-    assert.equal(admin.status, 403);
-    assert.equal(admin.error?.type, "admin_only");
 
     const javascriptVisibleAttempt = await connect({ auth: { uiSession: UI_SESSION } });
     assert.deepEqual(javascriptVisibleAttempt.joinedRooms, []);

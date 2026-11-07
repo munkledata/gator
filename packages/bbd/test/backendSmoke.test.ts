@@ -399,6 +399,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
     const logsDir = path.join(separateLogsRoot, "Gator");
     let backupRoots: readonly string[] | undefined;
     let rendererSocket: ReturnType<typeof io> | undefined;
+    let passwordSocket: ReturnType<typeof io> | undefined;
     const rendererLogs: RendererLogEntry[] = [];
     const cloudflare = createCloudflareDdnsFetch();
     let findMyKeyStatusReads = 0;
@@ -1158,10 +1159,22 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         // SEC-07: Electron's primary-listener session is password-free for ordinary renderer work,
         // but is deliberately NOT local-admin trust. The session is injected as a network header;
         // it is never sent in a Socket.IO auth object or operation payload.
-        const withUiSession = await fetch(`${base}/api/v1/config`, {
+        const withUiSession = await fetch(`${base}/api/v1/config/snapshot`, {
             headers: { "x-bbd-ui-session": "smoke-ui-session" }
         });
-        assert.equal(withUiSession.status, 200);
+        assert.equal(withUiSession.status, 200, "the dashboard's session reads the dashboard's config snapshot");
+        const fullConfigWithUiSession = await fetch(`${base}/api/v1/config`, {
+            headers: { "x-bbd-ui-session": "smoke-ui-session" }
+        });
+        assert.equal(
+            fullConfigWithUiSession.status,
+            403,
+            "the dashboard never calls get-config, so its session may not"
+        );
+        assert.equal(
+            ((await fullConfigWithUiSession.json()) as { error?: { type?: string } }).error?.type,
+            "ui_session_forbidden"
+        );
         const tlsWithUiSession = await fetch(`${base}/api/v1/tls/status`, {
             headers: { "x-bbd-ui-session": "smoke-ui-session" }
         });
@@ -1302,23 +1315,36 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             },
             "the real disabled branch performs no external Zrok work"
         );
+        // The dashboard's own socket only listens: it gets no operation handlers, not even for an
+        // operation its session may call over HTTP (uiSessionAllowlist.test.ts covers this in full).
         rendererSocket = io(base, {
             extraHeaders: { "x-bbd-ui-session": "smoke-ui-session" },
             transports: ["websocket"],
             forceNew: true
         });
         await waitFor(() => rendererSocket?.connected === true, "renderer-session Socket.IO client did not connect");
-        const socketConfig = await new Promise<{ status: number }>(resolve => {
-            rendererSocket!.emit("get-config", {}, resolve);
+        let rendererSocketAcked = false;
+        rendererSocket.emit("admin-get-tls-status", {}, () => {
+            rendererSocketAcked = true;
         });
-        assert.equal(socketConfig.status, 200);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(rendererSocketAcked, false, "the dashboard's socket has no operation handlers");
+        rendererSocket.close();
+        rendererSocket = undefined;
+        // An ordinary shared-password socket carries the socket-surface checks below.
+        passwordSocket = io(base, {
+            auth: { password: "smoke-pass-123" },
+            transports: ["websocket"],
+            forceNew: true
+        });
+        await waitFor(() => passwordSocket?.connected === true, "password Socket.IO client did not connect");
         const socketAdmin = await new Promise<{ status: number; error?: { type?: string } }>(resolve => {
-            rendererSocket!.emit("diagnostics-clear-logs", {}, resolve);
+            passwordSocket!.emit("diagnostics-clear-logs", {}, resolve);
         });
         assert.equal(socketAdmin.status, 403);
         assert.equal(socketAdmin.error?.type, "admin_only");
         const socketTlsStatus = await new Promise<{ status: number; data?: unknown }>(resolve => {
-            rendererSocket!.emit("admin-get-tls-status", {}, resolve);
+            passwordSocket!.emit("admin-get-tls-status", {}, resolve);
         });
         assert.equal(socketTlsStatus.status, 200);
         assert.deepEqual(
@@ -1327,7 +1353,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "the non-admin TLS path remains eligible for authenticated Socket.IO parity"
         );
         const socketAutoStartStatus = await new Promise<{ status: number; data?: unknown }>(resolve => {
-            rendererSocket!.emit("admin-get-auto-start-status", {}, resolve);
+            passwordSocket!.emit("admin-get-auto-start-status", {}, resolve);
         });
         assert.equal(socketAutoStartStatus.status, 200);
         assert.deepEqual(
@@ -1341,7 +1367,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         assert.equal(autoStartStatusReads, autoStartReadBaseline + 4);
         assert.equal(autoStartApplyCalls, 2, "Socket status reads cannot reapply Auto Start");
         const socketKeepAwakeStatus = await new Promise<{ status: number; data?: unknown }>(resolve => {
-            rendererSocket!.emit("admin-get-keep-awake-status", {}, resolve);
+            passwordSocket!.emit("admin-get-keep-awake-status", {}, resolve);
         });
         assert.equal(socketKeepAwakeStatus.status, 200);
         assert.deepEqual(
@@ -1353,7 +1379,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "the non-admin keep-awake status path retains authenticated Socket.IO parity"
         );
         let reconcileKeepAwakeSocketAcked = false;
-        rendererSocket.emit("admin-reconcile-keep-awake", {}, () => {
+        passwordSocket.emit("admin-reconcile-keep-awake", {}, () => {
             reconcileKeepAwakeSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1363,7 +1389,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "the admin-prefixed keep-awake reconcile route remains REST-only"
         );
         let reconcileAutoStartSocketAcked = false;
-        rendererSocket.emit("admin-reconcile-auto-start", {}, () => {
+        passwordSocket.emit("admin-reconcile-auto-start", {}, () => {
             reconcileAutoStartSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1374,7 +1400,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         );
         assert.equal(autoStartApplyCalls, 2, "an unregistered Socket event cannot reconcile Auto Start");
         let findMyStatusSocketAcked = false;
-        rendererSocket.emit("admin-get-findmy-key-status", {}, () => {
+        passwordSocket.emit("admin-get-findmy-key-status", {}, () => {
             findMyStatusSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1385,7 +1411,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         );
         assert.equal(findMyKeyStatusReads, 2, "an unregistered socket event cannot invoke the reader");
         let findMyImportSocketAcked = false;
-        rendererSocket.emit("admin-import-findmy-keys", { sourceDir: "/Users/smoke/socket/keys" }, () => {
+        passwordSocket.emit("admin-import-findmy-keys", { sourceDir: "/Users/smoke/socket/keys" }, () => {
             findMyImportSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1396,7 +1422,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "an unregistered socket event cannot invoke the importer"
         );
         let cloudflareSocketAcked = false;
-        rendererSocket.emit("admin-get-public-ip", {}, () => {
+        passwordSocket.emit("admin-get-public-ip", {}, () => {
             cloudflareSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1406,7 +1432,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "admin-prefix public-IP read stays REST-only even though it is not adminOnly"
         );
         let activateLanSocketAcked = false;
-        rendererSocket.emit("admin-activate-lan", {}, () => {
+        passwordSocket.emit("admin-activate-lan", {}, () => {
             activateLanSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1416,13 +1442,13 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "LAN activation stays REST-only instead of becoming a renderer Socket.IO command"
         );
         let startZrokSocketAcked = false;
-        rendererSocket.emit("admin-start-zrok", {}, () => {
+        passwordSocket.emit("admin-start-zrok", {}, () => {
             startZrokSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
         assert.equal(startZrokSocketAcked, false, "admin-prefixed Zrok start stays REST-only");
         let tlsIssuanceSocketAcked = false;
-        rendererSocket.emit("admin-issue-letsencrypt", tlsIssuanceBody, () => {
+        passwordSocket.emit("admin-issue-letsencrypt", tlsIssuanceBody, () => {
             tlsIssuanceSocketAcked = true;
         });
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -1432,8 +1458,8 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             false,
             "an unregistered socket event cannot commit issuance settings"
         );
-        rendererSocket.close();
-        rendererSocket = undefined;
+        passwordSocket.close();
+        passwordSocket = undefined;
 
         // SEC-11: the destructive diagnostics endpoint is mounted in the real composition root,
         // rejects an ordinary password-authenticated client, and removes memory logs, disk logs,
@@ -1733,6 +1759,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         assert.deepEqual(running.shellSettings, { hideDockIcon: false, startMinimized: false });
     } finally {
         rendererSocket?.close();
+        passwordSocket?.close();
         await running.stop();
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(separateLogsRoot, { recursive: true, force: true });

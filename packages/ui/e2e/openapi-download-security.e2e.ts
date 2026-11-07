@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
     expect,
+    expectUiSessionRefusal,
     test,
     type APIRequestContext,
     E2E_LOCAL_AUTH_HEADERS
@@ -26,6 +27,8 @@ test.afterEach(async ({ request }) => {
 
 test("the ordinary renderer session cannot call a local-admin route directly", async ({ page }) => {
     await page.goto("/#/webhooks");
+    // The page's own fetch carries only the dashboard's session, which may not read this route.
+    expectUiSessionRefusal(page, "GET /api/v1/openapi.json");
 
     const result = await page.evaluate(async () => {
         const response = await fetch("/api/v1/openapi.json", { redirect: "error" });
@@ -35,7 +38,7 @@ test("the ordinary renderer session cannot call a local-admin route directly", a
     expect(result.status).toBe(403);
     expect(result.body).toMatchObject({
         status: 403,
-        error: { type: "local_admin_required" }
+        error: { type: "ui_session_forbidden" }
     });
 });
 

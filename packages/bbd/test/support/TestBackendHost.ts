@@ -95,7 +95,7 @@ export interface TestBackendHostOptions {
     logger?: BackendOptions["logger"];
 }
 
-export type TestBackendAuth = "password" | "local-admin" | "none";
+export type TestBackendAuth = "password" | "local-admin" | "ui-session" | "none";
 
 /** Mutable, in-memory Contacts seam shared with the running real composition root. */
 export class TestContactsSource implements ContactsSource {
@@ -263,6 +263,10 @@ export class TestBackendHost {
             headers.set("authorization", `Bearer ${this.password}`);
         } else if (auth === "local-admin" && !headers.has("x-bbd-local-auth")) {
             headers.set("x-bbd-local-auth", this.localAuthToken);
+        } else if (auth === "ui-session") {
+            // The header Electron injects for the dashboard's page; the host must be created with one.
+            if (!this.uiSessionToken) throw new Error("this test backend host has no dashboard session");
+            headers.set("x-bbd-ui-session", this.uiSessionToken);
         }
         return fetch(new URL(pathname, this.baseUrl), { ...init, headers });
     }

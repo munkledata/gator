@@ -1,4 +1,4 @@
-import { test, expect } from "./renderer-bridge-fixture.mts";
+import { test, expect, E2E_LOCAL_AUTH_HEADERS } from "./renderer-bridge-fixture.mts";
 
 /**
  * First-run smoke: the real daemon serves the real bundle; a fresh config means the app
@@ -10,7 +10,7 @@ import { test, expect } from "./renderer-bridge-fixture.mts";
  * socket event, or one reread if the event is late, not a page reload).
  */
 
-test("first-run setup walkthrough completes and lands on the dashboard", async ({ page }) => {
+test("first-run setup walkthrough completes and lands on the dashboard", async ({ page, request }) => {
     await page.goto("/");
 
     // Step 0 — intro.
@@ -72,10 +72,11 @@ test("first-run setup walkthrough completes and lands on the dashboard", async (
     await expect(page.getByText("Server Information")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("Welcome to Gator!")).not.toBeVisible();
 
-    const durableConfig = await page.evaluate(async () => {
-        const response = await fetch("/api/v1/config");
-        return (await response.json()) as { data: Record<string, unknown> };
-    });
+    // Read the saved config as local admin from the test, not from the page: the dashboard's own
+    // session may read only its config snapshot.
+    const durableConfigResponse = await request.get("/api/v1/config", { headers: E2E_LOCAL_AUTH_HEADERS });
+    expect(durableConfigResponse.ok()).toBe(true);
+    const durableConfig = (await durableConfigResponse.json()) as { data: Record<string, unknown> };
     expect(durableConfig.data).toMatchObject({
         serverAddress: "http://192.168.50.12:1234",
         proxyService: "lan-url",

@@ -4,6 +4,7 @@ import type { Operation, OperationContext } from "./Operation";
 import { authorizeDevicePrincipal, checkApiCredentialAsync, RateLimiter } from "./auth";
 import type { AuthPrincipal, DeviceCredentialAuthority } from "./authPrincipal";
 import type { SharedPasswordVerification } from "./sharedPasswordAuthority";
+import { DASHBOARD_SESSION_ALLOWLIST, uiSessionForbidden, type UiSessionAllowlist } from "./uiSessionAllowlist";
 import {
     IdempotencyCacheError,
     IdempotencyOutcomeUnknownError,
@@ -59,6 +60,11 @@ export interface AuthConfig {
      * password or the stronger local-admin token to renderer JavaScript. It never sets `trusted`.
      */
     uiSessionToken?: string;
+    /**
+     * What that session may call. Absent means the dashboard's own list
+     * ({@link file://./uiSessionAllowlist.ts}); only focused tests with synthetic operations pass one.
+     */
+    uiSessionAllowlist?: UiSessionAllowlist;
     rateLimiter?: RateLimiter;
     /** SQLite-backed verifier authority for locally approved, revocable device bearers. */
     deviceCredentials?: DeviceCredentialAuthority;
@@ -386,6 +392,16 @@ export async function executeOperation<I, O>(
         } else {
             return failure(401, ResponseMessage.UNAUTHORIZED);
         }
+    }
+
+    // 1a. The dashboard's renderer session needs no native prompt, so any script in the dashboard's
+    // page could use it. It may call only the dashboard's own operations; the HTTP adapter also
+    // refuses everything else before reading the body, and its socket gets no operation handlers.
+    if (
+        principal?.kind === "ui-session" &&
+        !(auth.uiSessionAllowlist ?? DASHBOARD_SESSION_ALLOWLIST).operations.has(op.name)
+    ) {
+        return uiSessionForbidden();
     }
 
     // 1b. Admin-only ops require Electron main's trusted proxy (the per-boot local token), never

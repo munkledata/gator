@@ -18,6 +18,7 @@ import { installSafeFastifyErrorHandler } from "./frameworkErrors";
 import type { Logger } from "../core/logger";
 import { DOWNLOAD_GRANT_MINT_PATH, DOWNLOAD_GRANT_QUERY_PARAMETER, type DownloadGrantService } from "./downloadGrant";
 import { REPAIR_SNAPSHOT_HEADER } from "./operations/recoveryOperations";
+import { DASHBOARD_SESSION_ALLOWLIST, uiSessionForbidden } from "./uiSessionAllowlist";
 
 export interface FastifyAdapterDeps {
     logger: Logger;
@@ -468,6 +469,29 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
         return true;
     };
 
+    // The dashboard's renderer session may reach only the dashboard's own routes. Binary routes
+    // (uploads, downloads, photos) never pass through executeOperation, so this is checked here,
+    // before the body is read; executeOperation checks operations again.
+    const uiSessionAllowlist = deps.auth.uiSessionAllowlist ?? DASHBOARD_SESSION_ALLOWLIST;
+    const uiSessionRoutes = new Set([
+        ...registry
+            .all()
+            .filter(op => uiSessionAllowlist.operations.has(op.name))
+            .map(op => `${op.method} ${op.path}`),
+        ...uiSessionAllowlist.manualRoutes
+    ]);
+    const rejectUiSessionRoute = (
+        request: FastifyRequest,
+        reply: FastifyReply,
+        state: FastifyRequestAuthState
+    ): boolean => {
+        if (state.principal?.kind !== "ui-session") return false;
+        if (uiSessionRoutes.has(`${request.method.toUpperCase()} ${request.routeOptions.url}`)) return false;
+        reply.header("Connection", "close");
+        reply.status(403).send(uiSessionForbidden());
+        return true;
+    };
+
     // Fastify runs `onRequest` before its content-type parser. This closes the unauthenticated
     // memory-DoS gap where a large JSON body was buffered before executeOperation checked auth.
     const authenticateBeforeBody = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
@@ -486,6 +510,7 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
         for (const source of observedLegacyQuerySources(request)) warnLegacyCredentialSource(source);
         if (rejectFastifyAuth(reply, state, { concealUnauthorized: concealsUnauthorized(request) })) return;
         if (rejectDeviceAuthorization(request, reply, state)) return;
+        if (rejectUiSessionRoute(request, reply, state)) return;
     };
 
     // API responses can contain message, contact, and configuration data, so this shared response

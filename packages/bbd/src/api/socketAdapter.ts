@@ -420,6 +420,9 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
             void socket.join(AUTHED_ROOM);
             if (principal.kind === "ui-session") void socket.join(DASHBOARD_ROOM);
         }
+        // The dashboard's socket only listens; the dashboard calls every operation over HTTP. So its
+        // socket gets no operation handlers at all (executeOperation would refuse most of them anyway).
+        if (principal.kind === "ui-session") return;
 
         for (const op of registry.all()) {
             // The socket surface must never be WIDER than the REST surface. A TLS-terminating

@@ -160,10 +160,56 @@ async function installRendererBoundary(page: Page, expectedOrigin: string): Prom
     });
 }
 
+/**
+ * The daemon lets the dashboard's session call only the dashboard's own routes
+ * (packages/bbd/src/api/uiSessionAllowlist.ts) and answers anything else with 403
+ * `ui_session_forbidden`. That answer during a test means the dashboard called a route missing
+ * from the list, even where the page shows no error, so the fixture fails the test at its end.
+ */
+const UI_SESSION_REFUSAL_TYPE = "ui_session_forbidden";
+const expectedUiSessionRefusals = new WeakMap<Page, Set<string>>();
+
+/** For a test that checks on purpose that the daemon refuses the session one `METHOD /path`. */
+export function expectUiSessionRefusal(page: Page, route: string): void {
+    const routes = expectedUiSessionRefusals.get(page) ?? new Set<string>();
+    routes.add(route);
+    expectedUiSessionRefusals.set(page, routes);
+}
+
+function watchUiSessionRefusals(page: Page, expectedOrigin: string): () => Promise<string[]> {
+    const checks: Array<Promise<string | null>> = [];
+    page.on("response", response => {
+        if (response.status() !== 403) return;
+        const url = new URL(response.url());
+        if (url.origin !== expectedOrigin || !url.pathname.startsWith("/api/")) return;
+        const route = `${response.request().method()} ${url.pathname}`;
+        checks.push(
+            response.json().then(
+                body =>
+                    (body as { error?: { type?: unknown } } | null)?.error?.type === UI_SESSION_REFUSAL_TYPE
+                        ? route
+                        : null,
+                // A body the browser no longer holds (the page navigated away first) cannot be checked.
+                () => null
+            )
+        );
+    });
+    return async () => {
+        const expected = expectedUiSessionRefusals.get(page) ?? new Set<string>();
+        return (await Promise.all(checks)).filter((route): route is string => route !== null && !expected.has(route));
+    };
+}
+
 export const test = base.extend({
     page: async ({ page, baseURL }, use) => {
         if (!baseURL) throw new Error("The renderer fixture requires an isolated daemon baseURL");
-        await installRendererBoundary(page, new URL(baseURL).origin);
+        const origin = new URL(baseURL).origin;
+        await installRendererBoundary(page, origin);
+        const uiSessionRefusals = watchUiSessionRefusals(page, origin);
         await use(page);
+        expect(
+            await uiSessionRefusals(),
+            "the daemon refused the dashboard's session these routes (packages/bbd/src/api/uiSessionAllowlist.ts)"
+        ).toEqual([]);
     }
 });
