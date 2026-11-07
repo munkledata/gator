@@ -470,7 +470,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         path: "/api/v1/message/attachments/upload",
         summary: "Send several files as one iMessage (FP-006)",
         description:
-            "Answers 503 imessage_restored_send_unavailable before reading any form field (no upload slot, staging or sweep) unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 100 MiB per file, 200 MiB per message, txt/csv at most 1 MiB of valid UTF-8. The chat is checked when the first file starts, before any bytes are staged: a target that is not an iMessage chat address (RCS or SMS, for example) or is not an existing iMessage chat in chat.db is a 400 imessage_restored_send_invalid_target; a group without its switch, a disconnected helper or an unreadable chat.db is a 503 imessage_restored_send_unavailable; it is checked again before dispatch. Every send goes through the durable retry ledger: retrying the same tempGuid with the same files replays a recorded acknowledgement without sending again. When the helper's outcome is unknown, the first attempt and every retry with that tempGuid answer 500 idempotency_outcome_unknown; the message may already have been sent, so it must never be retried. A replay is answered from the ledger only while the route is open: a replay that arrives after the switch was turned off (or while the helper is away) gets the 503 instead, and that 503 does not prove an earlier attempt with that tempGuid was not sent.",
+            "Answers 503 imessage_restored_send_unavailable before reading any form field (no upload slot, staging or sweep) unless server-info `supports_imessage_attachments_v2` is true; a group (`iMessage;+;` or `any;+;`) also needs `supports_imessage_group_attachment_upload`. Fields chatGuid, tempGuid and an optional caption `text` must precede the files. Accepts 1-10 files of the allowlisted kinds (png, jpg/jpeg, gif, heic/heif, mov, mp4, m4v, m4a, mp3, aac, wav, caf, pdf, zip, docx, xlsx, pptx, pages, numbers, key, doc, xls, ppt, rtf, txt, csv); each file's extension and leading bytes must agree. Limits: 1000 MiB per file, 1000 MiB per message (server-info `imessage_restored_attachment_max_file_bytes` and `imessage_restored_attachment_max_total_bytes` state them in bytes), txt/csv at most 1 MiB of valid UTF-8; the whole request must arrive within 60 minutes. The chat is checked when the first file starts, before any bytes are staged: a target that is not an iMessage chat address (RCS or SMS, for example) or is not an existing iMessage chat in chat.db is a 400 imessage_restored_send_invalid_target; a group without its switch, a disconnected helper or an unreadable chat.db is a 503 imessage_restored_send_unavailable; it is checked again before dispatch. Every send goes through the durable retry ledger: retrying the same tempGuid with the same files replays a recorded acknowledgement without sending again. When the helper's outcome is unknown, the first attempt and every retry with that tempGuid answer 500 idempotency_outcome_unknown; the message may already have been sent, so it must never be retried. A replay is answered from the ledger only while the route is open: a replay that arrives after the switch was turned off (or while the helper is away) gets the 503 instead, and that 503 does not prove an earlier attempt with that tempGuid was not sent.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         requestBody: {
@@ -496,7 +496,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
                     attachment: z
                         .string()
                         .describe(
-                            "One file part per attachment, 1-10 parts, each with a filename; at most 100 MiB each and 200 MiB together."
+                            "One file part per attachment, 1-10 parts, each with a filename; at most 1000 MiB each and 1000 MiB together."
                         )
                 })
                 .strict(),
@@ -533,14 +533,14 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
                 409,
                 "imessage_restored_send_rejected: the helper refused the send and nothing was sent; or the tempGuid was already used for different content. (An unknown outcome is answered by the retry ledger as 500 idempotency_outcome_unknown, never as a 409.)"
             ),
-            standardJsonError(413, "A file exceeds 100 MiB or the files together exceed 200 MiB."),
+            standardJsonError(413, "A file exceeds 1000 MiB or the files together exceed 1000 MiB."),
             standardJsonError(
                 500,
                 "idempotency_outcome_unknown: the helper's outcome is unknown, on the first attempt and on every retry with the same tempGuid. The message may already have been sent; never retry it."
             ),
             standardJsonError(
                 503,
-                "imessage_restored_send_unavailable: the attachment switch is off (refused before reading any form field, so even a request without files gets this 503), a group's switch is off, the helper is disconnected, or chat.db cannot be read; or upload capacity or staging is temporarily unavailable. This request sent nothing, but on a REPLAY of a tempGuid whose earlier outcome was unknown, a 503 does not prove the original was not sent."
+                "imessage_restored_send_unavailable: the attachment switch is off (refused before reading any form field, so even a request without files gets this 503), a group's switch is off, the helper is disconnected, or chat.db cannot be read; or upload capacity or staging is temporarily unavailable; or upload_timeout: the whole request did not arrive within 60 minutes (retryable; the connection is then closed). This request sent nothing, but on a REPLAY of a tempGuid whose earlier outcome was unknown, a 503 does not prove the original was not sent."
             )
         ]
     },

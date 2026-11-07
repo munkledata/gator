@@ -714,7 +714,7 @@ test("attachment types: extension AND leading bytes must agree; executables and 
     assert.equal(restoredAttachmentSignatureMatches(".wav", Buffer.from("RIFF\0\0\0\0WAVE", "latin1")), true);
 });
 
-test("attachments sender: switches, group acceptance, 10-file, 100 MiB and 200 MiB caps, signature proof", async () => {
+test("attachments sender: switches, group acceptance, 10-file and 1000 MiB caps, signature proof", async () => {
     const root = await stagingRoot();
     try {
         const png = await stage(root, "photo.png", PNG);
@@ -760,14 +760,24 @@ test("attachments sender: switches, group acceptance, 10-file, 100 MiB and 200 M
             sender.sendAttachments({ chatGuid: GROUP, filePaths: [tooBig] }),
             IMessageRestoredSendInvalidTargetError
         );
-        const seventy = await Promise.all([0, 1, 2].map(index => stage(root, `v${index}.mp4`, MP4, 70 * 1024 * 1024)));
-        await assert.rejects(
-            sender.sendAttachments({ chatGuid: GROUP, filePaths: seventy }),
-            IMessageRestoredSendInvalidTargetError,
-            "210 MiB is over the 200 MiB message cap"
+        // Sparse files: the sizes are real, the bytes are not written.
+        const atFileCap = await stage(root, "max.mp4", MP4, IMESSAGE_RESTORED_ATTACHMENT_MAX_FILE_BYTES);
+        assert.equal(
+            (await sender.sendAttachments({ chatGuid: GROUP, filePaths: [atFileCap] })).guid,
+            SENT,
+            "exactly 1000 MiB in one file is accepted"
         );
-        const twoOk = await sender.sendAttachments({ chatGuid: GROUP, filePaths: seventy.slice(0, 2) });
-        assert.equal(twoOk.guid, SENT);
+        // 500 + 500 MiB is exactly the 1000 MiB message cap; one more 1 MiB video goes over it.
+        const parts = await Promise.all(
+            [500, 500, 1].map((mib, index) => stage(root, `v${index}.mp4`, MP4, mib * 1024 * 1024))
+        );
+        await assert.rejects(
+            sender.sendAttachments({ chatGuid: GROUP, filePaths: parts }),
+            IMessageRestoredSendInvalidTargetError,
+            "1001 MiB is over the 1000 MiB message cap"
+        );
+        const atTotalCap = await sender.sendAttachments({ chatGuid: GROUP, filePaths: parts.slice(0, 2) });
+        assert.equal(atTotalCap.guid, SENT, "exactly 1000 MiB together is accepted");
         const disguised = await stage(root, "fake.jpg", PNG);
         await assert.rejects(
             sender.sendAttachments({ chatGuid: GROUP, filePaths: [disguised] }),
@@ -784,7 +794,7 @@ test("attachments sender: switches, group acceptance, 10-file, 100 MiB and 200 M
             sender.sendAttachments({ chatGuid: GROUP, filePaths: [outside] }),
             IMessageRestoredSendInvalidTargetError
         );
-        assert.equal(on.requests.length, 2, "only the two valid sends reached the helper");
+        assert.equal(on.requests.length, 3, "only the three valid sends reached the helper");
 
         await assert.rejects(
             new HelperIMessageAttachmentsSender(fakeTransport(refused).transport, root, allOn()).sendAttachments({

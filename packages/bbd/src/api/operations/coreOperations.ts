@@ -50,6 +50,10 @@ import { buildAdminCapabilityMatrix } from "../capabilityMatrix";
 import { LEGACY_QUERY_AUTH_REMOVAL_DATE } from "../authCompatibility";
 import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
 import { IMESSAGE_RESTORED_FEATURES, type IMessageRestoredFeature } from "../../private-api/IMessageRestoredFeatures";
+import {
+    IMESSAGE_RESTORED_ATTACHMENT_MAX_FILE_BYTES,
+    IMESSAGE_RESTORED_ATTACHMENT_MAX_TOTAL_BYTES
+} from "../../private-api/restoredAttachmentTypes";
 
 /** Permissive "no meaningful input" schema. */
 const NoInput = z.object({}).passthrough();
@@ -116,6 +120,8 @@ const ServerInfoResultSchema = z
         supports_imessage_subject: z.boolean().optional(),
         supports_imessage_group_name_clear: z.boolean().optional(),
         supports_imessage_group_create: z.boolean().optional(),
+        imessage_restored_attachment_max_file_bytes: z.number().int().positive().optional(),
+        imessage_restored_attachment_max_total_bytes: z.number().int().positive().optional(),
         supports_message_part_topology: z.boolean(),
         supports_repair_snapshot: z.boolean(),
         supports_message_state_sync: z.boolean().optional(),
@@ -1063,6 +1069,10 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                             }
                         })
                     ),
+                    // The multi-file upload route's limits, so the app follows the server instead of a
+                    // hard-coded number (older servers omit them: 100 MiB per file, 200 MiB per message).
+                    imessage_restored_attachment_max_file_bytes: IMESSAGE_RESTORED_ATTACHMENT_MAX_FILE_BYTES,
+                    imessage_restored_attachment_max_total_bytes: IMESSAGE_RESTORED_ATTACHMENT_MAX_TOTAL_BYTES,
                     supports_send_contact: (() => {
                         try {
                             return deps.supportsIMessageContact?.() === true;

@@ -19,6 +19,7 @@ import { composeRcsSidecar } from "./rcs/composeRcsSidecar";
 import { composeBackendReadModel } from "./bootstrap/composeBackendReadModel";
 import { composeBackendRemoteAccess } from "./bootstrap/composeBackendRemoteAccess";
 import { composeAttachmentWrites } from "./api/composeAttachmentWrites";
+import { DEFAULT_UPLOAD_TIMEOUT_MS } from "./api/uploadStaging";
 import { composePrivateApiRuntime } from "./private-api/composePrivateApiRuntime";
 import type { Logger } from "./core/logger";
 import type { LogBuffer } from "./core/logBuffer";
@@ -60,9 +61,11 @@ export { isLanProxyMode } from "./bootstrap/composeBackendAccess";
 // concurrent authenticated requests capable of exhausting the daemon's memory.
 const API_BODY_LIMIT = 1 * 1024 * 1024;
 
-const ATTACHMENT_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+// One source for the streamed-upload deadline (60 minutes): the staging code sizes its slot expiry
+// and its post-hand-off sweep age from this same constant, so the two can never drift apart.
+const ATTACHMENT_UPLOAD_TIMEOUT_MS = DEFAULT_UPLOAD_TIMEOUT_MS;
 const ATTACHMENT_UPLOAD_CONCURRENCY = 2;
-// Keep every listener finite without racing the 30-minute streamed-upload deadline. The socket
+// Keep every listener finite without racing the 60-minute streamed-upload deadline. The socket
 // timeout is an inactivity budget (active uploads reset it); requestTimeout is the whole body
 // receipt budget and stays one minute beyond the route's own timeout so the route can return 503.
 const API_SERVER_TIMEOUTS = {

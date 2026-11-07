@@ -528,7 +528,7 @@ export interface ServerInfoV1 {
      * build and an owner setting. Group tapbacks; emoji tapbacks; tapbacks on part > 0; group
      * replies; replies to part > 0; group edit; group unsend; group effects; group read state; group
      * contact cards; group location cards; the multi-file upload route
-     * (`POST /api/v1/message/attachments/upload`, more types, 100 MiB per file, 200 MiB total);
+     * (`POST /api/v1/message/attachments/upload`, more types, 1000 MiB per file, 1000 MiB total);
      * multi-file uploads to groups; and a subject line on `/api/v1/message/text`.
      */
     supports_imessage_group_reactions?: boolean;
@@ -549,6 +549,13 @@ export interface ServerInfoV1 {
     supports_imessage_group_name_clear?: boolean;
     /** FP-006: start (or reuse) one iMessage group and send its first message (POST /api/v1/chat/new-group). */
     supports_imessage_group_create?: boolean;
+    /**
+     * FP-006 multi-file upload limits in bytes (`POST /api/v1/message/attachments/upload`): one file,
+     * and all files of one message together. Older servers omit both; clients then assume 100 MiB
+     * per file and 200 MiB per message.
+     */
+    imessage_restored_attachment_max_file_bytes?: number;
+    imessage_restored_attachment_max_total_bytes?: number;
     /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
     supports_message_part_topology?: boolean;
     /**

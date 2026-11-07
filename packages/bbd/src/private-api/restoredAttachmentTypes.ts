@@ -1,10 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-/** FP-006 "send-narrow-attachments" caps, mirrored from the helper's BBHNarrowFP006Validation.h. */
+/**
+ * FP-006 "send-narrow-attachments" caps, mirrored from the helper's BBHNarrowFP006Validation.h and
+ * advertised in server-info. 1000 MiB per file and per message since Nov 2026: Apple states no
+ * iMessage limit, and the production Mac's Messages has already sent iMessage files of up to 969 MiB.
+ */
 export const IMESSAGE_RESTORED_ATTACHMENT_MAX_FILES = 10;
-export const IMESSAGE_RESTORED_ATTACHMENT_MAX_FILE_BYTES = 100 * 1024 * 1024;
-export const IMESSAGE_RESTORED_ATTACHMENT_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
+export const IMESSAGE_RESTORED_ATTACHMENT_MAX_FILE_BYTES = 1000 * 1024 * 1024;
+export const IMESSAGE_RESTORED_ATTACHMENT_MAX_TOTAL_BYTES = 1000 * 1024 * 1024;
 export const IMESSAGE_RESTORED_TEXT_FILE_MAX_BYTES = 1024 * 1024;
 
 export type RestoredAttachmentKind = "image" | "video" | "audio" | "document";

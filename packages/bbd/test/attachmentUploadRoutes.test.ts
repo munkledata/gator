@@ -946,7 +946,7 @@ test("one gate admits exactly its slot count, and only one of two racing growths
     }
 });
 
-test("an upload slot that is never released is free again after 40 minutes, and its late release frees nothing else", async t => {
+test("an upload slot that is never released is free again after 70 minutes, and its late release frees nothing else", async t => {
     // tmpDir() names the folder with Date.now(), so create it before the clock is mocked.
     const stagingDir = tmpDir();
     const gate = new UploadConcurrencyGate(1);
@@ -956,12 +956,13 @@ test("an upload slot that is never released is free again after 40 minutes, and 
         const first = await gate.tryAcquire(stagingDir);
         assert.ok(first, "the only slot is free");
 
-        t.mock.timers.tick(40 * 60_000);
-        assert.equal(await gate.tryAcquire(stagingDir), null, "a slot held for exactly 40 minutes is still in use");
+        // The 60-minute body deadline, its 5-minute sweep margin and one 5-minute sweep tick.
+        t.mock.timers.tick(70 * 60_000);
+        assert.equal(await gate.tryAcquire(stagingDir), null, "a slot held for exactly 70 minutes is still in use");
 
         t.mock.timers.tick(1);
         const second = await gate.tryAcquire(stagingDir);
-        assert.ok(second, "a slot held for more than 40 minutes is treated as lost and handed on");
+        assert.ok(second, "a slot held for more than 70 minutes is treated as lost and handed on");
 
         await first();
         assert.equal(await gate.tryAcquire(stagingDir), null, "the late release cannot free the new holder's slot");
@@ -2383,7 +2384,8 @@ test("an iMessage upload succeeds while the request-time sweep removes an old fo
     fs.mkdirSync(strayFolder);
     fs.writeFileSync(path.join(strayFolder, "photo.jpg"), "jpeg");
     fs.writeFileSync(path.join(strayFolder, ".DS_Store"), "finder");
-    const old = new Date(Date.now() - 60 * 60_000);
+    // Two hours: older than the 65-minute sweep age (the 60-minute body deadline plus 5 minutes).
+    const old = new Date(Date.now() - 120 * 60_000);
     fs.utimesSync(strayFolder, old, old);
     const transport = new FakeTransport();
     const routeLogger = new CapturingLogger();

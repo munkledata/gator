@@ -335,7 +335,7 @@ export interface AttachmentUploadDeps {
     uploadGate: UploadConcurrencyGate;
     /** Shared across every listener; owns background RCS payload capacity until each relay settles. */
     rcsMediaDispatchGate?: RcsMediaDispatchGate;
-    /** Wall-clock budget for receiving + staging the multipart body. Defaults to 30 minutes. */
+    /** Wall-clock budget for receiving + staging the multipart body. Defaults to 60 minutes. */
     uploadTimeoutMs?: number;
     /** Injectable writer seam for deterministic ENOSPC cleanup tests. */
     stageFile?: (

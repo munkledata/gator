@@ -33,11 +33,11 @@ import type { UploadConcurrencyGate } from "./uploadStaging";
  * Separate from the reviewed one-file route (`/api/v1/message/attachment/upload`, 10 MiB, one-to-one
  * JPEG/PNG/PDF), which is unchanged. This route answers 503 unless `supports_imessage_attachments_v2`
  * is on (and `supports_imessage_group_attachment_upload` for a group). It takes `chatGuid`,
- * `tempGuid` and an optional `text` caption BEFORE 1-10 files; each file is at most 100 MiB, all of
- * them together at most 200 MiB, and each must be an allowlisted type whose leading bytes match its
+ * `tempGuid` and an optional `text` caption BEFORE 1-10 files; each file is at most 1000 MiB, all of
+ * them together at most 1000 MiB, and each must be an allowlisted type whose leading bytes match its
  * extension. The files are staged in one owner-only `gator-upload-*` folder. After a send that was
  * acknowledged, or whose outcome is unknown, the folder stays for the staging sweeper (at least
- * 35 minutes after the hand-off) so imagent can finish reading large videos.
+ * 65 minutes after the hand-off) so imagent can finish uploading large videos to Apple.
  */
 export const RESTORED_ATTACHMENTS_UPLOAD_PATH = "/api/v1/message/attachments/upload";
 

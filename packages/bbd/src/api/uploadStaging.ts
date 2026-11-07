@@ -30,13 +30,19 @@ export function logSafely(invoke: () => void): void {
     }
 }
 
-/** Default wall-clock budget for receiving and staging one multipart upload. */
-export const DEFAULT_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+/**
+ * Default wall-clock budget for receiving and staging one multipart upload: 60 minutes, so a
+ * 1000 MiB iMessage file still arrives over an uplink of about 2.3 Mbit/s.
+ */
+export const DEFAULT_UPLOAD_TIMEOUT_MS = 60 * 60 * 1000;
 const MIN_STAGING_SWEEP_AGE_MS = 15 * 60 * 1000;
 const STAGING_SWEEP_SAFETY_MS = 5 * 60 * 1000;
 
-/** Maximum bytes all of this daemon's uploads may reserve in staging at once. */
-export const DEFAULT_STAGING_QUOTA_BYTES = 4 * 1024 * 1024 * 1024;
+/**
+ * Maximum bytes all of this daemon's uploads may reserve in staging at once, including handed-off
+ * iMessage files waiting for the sweep: room for several 1000 MiB sends within one hour.
+ */
+export const DEFAULT_STAGING_QUOTA_BYTES = 8 * 1024 * 1024 * 1024;
 /** Always leave at least 1 GiB available on the filesystem that owns the staging directory. */
 export const DEFAULT_MIN_STAGING_FREE_BYTES = 1 * 1024 * 1024 * 1024;
 /** Bound zero-byte/pathless objects as well as bytes; avoids inode and directory exhaustion. */
@@ -49,7 +55,7 @@ export const DEFAULT_STAGING_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 const DEFAULT_STAGING_CHECK_TIMEOUT_MS = 5_000;
 /**
  * Longer than any upload can hold a slot on purpose: the longest body deadline, its sweep margin and
- * one sweep tick (40 minutes).
+ * one sweep tick (70 minutes).
  */
 const UPLOAD_SLOT_EXPIRY_MS = DEFAULT_UPLOAD_TIMEOUT_MS + STAGING_SWEEP_SAFETY_MS + DEFAULT_STAGING_SWEEP_INTERVAL_MS;
 
