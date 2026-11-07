@@ -1520,3 +1520,198 @@ test("a message row whose processing faults twice is skipped with only its ROWID
         db.close();
     }
 });
+
+// A group message sent with an effect (Slam, Loud…) can be read before Messages finishes its parts
+// data (attributedBody, message_summary_info, part_count). Finishing it moves no date the cursor
+// tracks, so the phone kept the unfinished copy, with no Reply, tapbacks or Edit, until a full sync
+// (Nov 5).
+// MessageReader now re-reads messages you sent in the last two minutes and returns a fresh copy
+// once when their parts data changes.
+const EFFECT_STYLE = "com.apple.MobileSMS.expressivesend.impact";
+const NOW_MS = 1_793_900_000_000;
+
+function partsDb(): Database.Database {
+    const db = new Database(":memory:");
+    db.exec(
+        "CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER, " +
+            "date_edited INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, text TEXT, attributedBody BLOB, " +
+            "message_summary_info BLOB, part_count INTEGER, expressive_send_style_id TEXT, " +
+            "schedule_type INTEGER DEFAULT 0, schedule_state INTEGER DEFAULT 0)"
+    );
+    return db;
+}
+
+function insertWithUnsettledParts(db: Database.Database, guid: string, dateMs: number, fromMe = 1): void {
+    db.prepare(
+        "INSERT INTO message(guid, date, is_from_me, attributedBody, expressive_send_style_id) VALUES (?, ?, ?, NULL, ?)"
+    ).run(guid, unixMsToAppleNanos(dateMs), fromMe, EFFECT_STYLE);
+}
+
+function settleParts(db: Database.Database, guid: string): void {
+    db.prepare("UPDATE message SET attributedBody = ?, message_summary_info = ? WHERE guid = ?").run(
+        Buffer.from(`settled-parts-${guid}`),
+        Buffer.from("settled-summary"),
+        guid
+    );
+}
+
+function partsListener(db: Database.Database, clock: { ms: number }) {
+    const reader = new MessageReader(db, introspectTable(db, "message"), { now: () => clock.ms });
+    const bus = new EventBus<DomainEvents>();
+    const news: Record<string, unknown>[] = [];
+    const updates: Record<string, unknown>[] = [];
+    bus.on("new-message", m => news.push(m as Record<string, unknown>));
+    bus.on("updated-message", m => updates.push(m as Record<string, unknown>));
+    return { listener: new IMessageListener(reader, new FakeCursorStore(), bus, silent), news, updates };
+}
+
+test("a sent message whose parts data settles after the first read is sent again exactly once", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    insertWithUnsettledParts(db, "g-effect", NOW_MS);
+    const { listener, news, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length, 1, "the first read is sent, with its parts data still missing");
+    assert.equal(news[0]!.attributedBody, null);
+
+    clock.ms += 5_000;
+    settleParts(db, "g-effect");
+    await listener.poll();
+    assert.equal(updates.length, 1, "the finished copy is sent once");
+    assert.equal(updates[0]!.guid, "g-effect");
+    assert.ok(Buffer.isBuffer(updates[0]!.attributedBody), "the update carries the settled parts data");
+
+    clock.ms += 5_000;
+    await listener.poll();
+    await listener.poll();
+    assert.equal(updates.length, 1, "nothing changed again, so nothing is sent again");
+});
+
+test("a sent message whose part_count is corrected later, with nothing else changed, is sent again once", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    // The parts data is already there, but part_count does not match it yet: an incomplete topology.
+    db.prepare(
+        "INSERT INTO message(guid, date, is_from_me, attributedBody, part_count, expressive_send_style_id) " +
+            "VALUES (?, ?, 1, ?, 0, ?)"
+    ).run("g-count", unixMsToAppleNanos(NOW_MS), Buffer.from("parts"), EFFECT_STYLE);
+    const { listener, news, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length, 1);
+    assert.equal(news[0]!.part_count, 0);
+
+    clock.ms += 5_000;
+    db.prepare("UPDATE message SET part_count = 1 WHERE guid = ?").run("g-count");
+    await listener.poll();
+    await listener.poll();
+    assert.equal(updates.length, 1, "the corrected copy is sent once");
+    assert.equal(updates[0]!.part_count, 1);
+});
+
+test("a Send-Later message is watched from when it goes, not from when it was scheduled", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    // As observed live: a pending Send-Later row carries its future send date (schedule_state 2).
+    const sendAtMs = NOW_MS + 60 * 60 * 1000;
+    db.prepare(
+        "INSERT INTO message(guid, date, is_from_me, attributedBody, expressive_send_style_id, schedule_type, " +
+            "schedule_state) VALUES (?, ?, 1, NULL, ?, 2, 2)"
+    ).run("g-later", unixMsToAppleNanos(sendAtMs), EFFECT_STYLE);
+    const { listener, news, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length + updates.length, 0, "a pending Send-Later message is not sent to the app");
+
+    // An hour later it goes: only schedule_state moves (2 → 3), as observed live.
+    clock.ms = sendAtMs;
+    db.prepare("UPDATE message SET schedule_state = ? WHERE guid = ?").run(SCHEDULE_STATE.SENT, "g-later");
+    await listener.poll();
+    assert.equal(updates.length, 1, "the send itself is one update");
+
+    clock.ms += 5_000;
+    settleParts(db, "g-later");
+    await listener.poll();
+    assert.equal(updates.length, 2, "then its settled parts, once");
+    assert.ok(Buffer.isBuffer(updates[1]!.attributedBody));
+});
+
+test("a received message is not watched for settling parts", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    insertWithUnsettledParts(db, "g-incoming", NOW_MS, 0);
+    const { listener, news, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    settleParts(db, "g-incoming");
+    await listener.poll();
+    assert.equal(news.length, 1);
+    assert.equal(updates.length, 0);
+});
+
+test("parts that settle after two minutes are left to the next full sync", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    insertWithUnsettledParts(db, "g-late", NOW_MS);
+    const { listener, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    clock.ms += 2 * 60 * 1000 + 1;
+    settleParts(db, "g-late");
+    await listener.poll();
+    assert.equal(updates.length, 0);
+});
+
+test("a message already older than two minutes when first read never joins the watch", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    insertWithUnsettledParts(db, "g-old", NOW_MS - 3 * 60 * 1000);
+    const { listener, news, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    settleParts(db, "g-old");
+    await listener.poll();
+    assert.equal(news.length, 1);
+    assert.equal(updates.length, 0);
+});
+
+test("a parts change that also moves a tracked date is sent once, not twice", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    insertWithUnsettledParts(db, "g-edit", NOW_MS);
+    const { listener, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    settleParts(db, "g-edit");
+    db.prepare("UPDATE message SET date_edited = ? WHERE guid = ?").run(unixMsToAppleNanos(NOW_MS + 1_000), "g-edit");
+    await listener.poll();
+    await listener.poll();
+    assert.equal(updates.length, 1);
+});
+
+test("the parts watch keeps at most 64 sent messages, newest first", async () => {
+    const db = partsDb();
+    const clock = { ms: NOW_MS };
+    for (let i = 1; i <= 65; i++) insertWithUnsettledParts(db, `g-${i}`, NOW_MS);
+    const { listener, news, updates } = partsListener(db, clock);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length, 65);
+    settleParts(db, "g-1");
+    settleParts(db, "g-65");
+    await listener.poll();
+    assert.deepEqual(
+        updates.map(row => row.guid),
+        ["g-65"],
+        "the oldest of 65 fell out of the watch; the newest is sent again"
+    );
+});

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type DatabaseType from "better-sqlite3";
 import { hasRecoverableMessageIdentity, introspectTable, tableExists, type ColumnSet } from "./schema";
 import { attributedBodyText, MESSAGE_METADATA_BLOB_MAX_BYTES } from "./attributedBody";
@@ -110,6 +111,18 @@ const TRACKED_SCHEDULED_QUERY_CHUNK = 400;
 export const SEND_OUTCOME_WATCH_MS = 30 * 60 * 1000;
 /** Bound on the in-memory watch list; the lowest (oldest) ROWIDs drop first. */
 export const MAX_SEND_OUTCOME_WATCH_ROWS = 512;
+/**
+ * How long a message you sent is re-read for parts data that Messages finishes after the first
+ * read. A group message sent with an effect (Slam, Loud…) can be read before its parts data
+ * (`attributedBody`, `message_summary_info`, `part_count`) settles, and the part topology needs all
+ * three to agree. Settling moves no date the cursor tracks, so without this watch the phone keeps
+ * the unfinished copy, with no Reply, tapbacks or Edit, until the next full sync.
+ */
+export const PART_SETTLE_WATCH_MS = 2 * 60 * 1000;
+/** Bound on that watch; the lowest (oldest) ROWIDs drop first. */
+export const MAX_PART_SETTLE_WATCH_ROWS = 64;
+/** The message columns the part topology and the shown text are built from (see messageSerializer). */
+const PART_SETTLE_COLUMNS = ["text", "attributedBody", "message_summary_info", "part_count"] as const;
 const BOUNDED_SEARCH_MAX_RESULTS = 50;
 const ATTRIBUTED_BODY_TEXT_SQL_FUNCTION = "gator_attributed_body_text";
 const MESSAGE_HAS_RETRACTION_SQL_FUNCTION = "gator_message_has_retraction";
@@ -142,6 +155,31 @@ function awaitsSendOutcome(row: Record<string, unknown>, sinceAppleNanos: number
         typeof date === "number" &&
         date > sinceAppleNanos
     );
+}
+
+/** One watched sent message: a fingerprint of its parts data and when the watch first saw it. */
+interface PartSettleEntry {
+    fingerprint: string;
+    firstSeenMs: number;
+}
+
+/** A SHA-256 over the parts columns, each with its name and length, so no two values collide. */
+function partFingerprint(row: Record<string, unknown>, columns: readonly string[]): string {
+    const hash = createHash("sha256");
+    for (const column of columns) {
+        const value = row[column];
+        if (value === null || value === undefined) {
+            hash.update(`${column}:none;`);
+        } else if (value instanceof Uint8Array) {
+            hash.update(`${column}:bytes:${value.byteLength}:`);
+            hash.update(value);
+            hash.update(";");
+        } else {
+            const text = String(value);
+            hash.update(`${column}:text:${text.length}:${text};`);
+        }
+    }
+    return hash.digest("hex");
 }
 
 /** A chat.db read date as whole Unix ms, or null when absent/zero. */
@@ -192,6 +230,10 @@ export class MessageReader {
      */
     #sendOutcomeWatch = new Set<number>();
     #sendOutcomeWatchSeeded = false;
+    /** The parts columns this chat.db has; empty means the parts-settle watch is off. */
+    readonly #partSettleColumns: readonly string[];
+    /** Recent sent messages, by ROWID, re-read until their parts data settles. In memory only. */
+    #partSettleWatch = new Map<number, PartSettleEntry>();
 
     constructor(
         db: DatabaseType.Database,
@@ -205,6 +247,10 @@ export class MessageReader {
         this.#exposeAppleScreening = options.exposeAppleScreening;
         this.#now = options.now ?? Date.now;
         this.#watchesSendOutcomes = ["ROWID", "is_from_me", "error", "date"].every(column => message.has(column));
+        // Only columns the reader selects can show a change, so the watch uses exactly those.
+        this.#partSettleColumns = ["ROWID", "is_from_me", "date"].every(column => this.#columns.includes(column))
+            ? PART_SETTLE_COLUMNS.filter(column => this.#columns.includes(column))
+            : [];
 
         // The phone can display a remote-only hit only when it has a stable message GUID, a
         // portable date ordering, and at least one routable chat GUID. Probe every table/column the
@@ -502,6 +548,66 @@ export class MessageReader {
     }
 
     /**
+     * Re-read the messages you sent in the last {@link PART_SETTLE_WATCH_MS} and return the ones
+     * whose parts data changed since it was last returned, so the phone gets the finished copy.
+     * - A sent message joins the watch the first time a delta read returns it. A Send-Later message
+     *   joins only once it has gone: while pending it carries its future send date, so it would
+     *   otherwise use up its window before it is sent.
+     * - A delta row already being returned only refreshes its fingerprint, so it is not sent twice.
+     * - A watched row leaves the watch when it ages out, vanishes, or the watch is full (oldest
+     *   first).
+     * - Like a send failure from the send-outcome watch, each settled copy is returned once. If the
+     *   listener's poll then fails before delivering it (a row fault), the app gets the finished
+     *   copy with its next full sync, as it did before this watch.
+     */
+    #observePartSettling(deltaRows: readonly Record<string, unknown>[]): {
+        settledRows: Record<string, unknown>[];
+        commit: () => void;
+    } {
+        const columns = this.#partSettleColumns;
+        if (columns.length === 0) return { settledRows: [], commit: () => undefined };
+        const now = this.#now();
+        const since = unixMsToAppleNanos(now - PART_SETTLE_WATCH_MS);
+        const inWindow = (entry: PartSettleEntry): boolean => now - entry.firstSeenMs < PART_SETTLE_WATCH_MS;
+
+        const deltaIds = new Set<number>();
+        for (const row of deltaRows) {
+            const rowId = rowIdOf(row);
+            if (rowId !== null) deltaIds.add(rowId);
+        }
+        const toReread = [...this.#partSettleWatch]
+            .filter(([rowId, entry]) => inWindow(entry) && !deltaIds.has(rowId))
+            .map(([rowId]) => rowId);
+
+        const next = new Map<number, PartSettleEntry>();
+        const settledRows: Record<string, unknown>[] = [];
+        for (const row of toReread.length === 0 ? [] : this.#readRowsById(toReread)) {
+            const rowId = rowIdOf(row);
+            const entry = rowId === null ? undefined : this.#partSettleWatch.get(rowId);
+            if (rowId === null || entry === undefined) continue;
+            const fingerprint = partFingerprint(row, columns);
+            if (fingerprint !== entry.fingerprint) settledRows.push(row);
+            next.set(rowId, { fingerprint, firstSeenMs: entry.firstSeenMs });
+        }
+        for (const row of deltaRows) {
+            const rowId = rowIdOf(row);
+            const date = row["date"];
+            if (rowId === null || row["is_from_me"] !== 1 || typeof date !== "number" || date <= since) continue;
+            if (isPendingScheduled(row)) continue;
+            const known = this.#partSettleWatch.get(rowId);
+            if (known !== undefined && !inWindow(known)) continue;
+            next.set(rowId, { fingerprint: partFingerprint(row, columns), firstSeenMs: known?.firstSeenMs ?? now });
+        }
+        const kept = [...next].sort(([left], [right]) => right - left).slice(0, MAX_PART_SETTLE_WATCH_ROWS);
+        return {
+            settledRows,
+            commit: () => {
+                this.#partSettleWatch = new Map(kept);
+            }
+        };
+    }
+
+    /**
      * Read every message new or updated since the cursor, then advance it.
      *
      * Correctness note: a naive `LIMIT` truncation would advance the per-field date
@@ -601,11 +707,19 @@ export class MessageReader {
             const rowId = rowIdOf(row);
             if (rowId !== null) eventRowsById.set(rowId, row);
         }
+        // Parts data that Messages finishes after the first read (a sent message with an effect)
+        // moves no tracked date either, so a fresh copy of each such message is returned once more.
+        const partSettling = this.#observePartSettling(cursorRows);
+        for (const row of partSettling.settledRows) {
+            const rowId = rowIdOf(row);
+            if (rowId !== null && !eventRowsById.has(rowId)) eventRowsById.set(rowId, row);
+        }
         const eventRows = [...eventRowsWithoutId, ...eventRowsById.values()].sort(
             (left, right) => (rowIdOf(left) ?? 0) - (rowIdOf(right) ?? 0)
         );
-        // Every query has succeeded; only now replace the watch list, so a failed read retries it.
+        // Every query has succeeded; only now replace the watch lists, so a failed read retries them.
         sendOutcomes.commit();
+        partSettling.commit();
         return {
             rows: eventRows,
             cursor: nextCursor,
