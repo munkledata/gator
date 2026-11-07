@@ -71,7 +71,6 @@ const ICON_DEFINITIONS = {
     MdDesktopAccessDisabled: STANDARD_ICON,
     MdErrorOutline: STANDARD_ICON,
     RiDragDropLine: STANDARD_ICON,
-    VscDebugRestart: BOOTSTRAP_ICON,
     VscDebugStart: BOOTSTRAP_ICON
 } as const satisfies Record<string, IconDefinition>;
 
@@ -155,5 +154,4 @@ export const IoIosWarning = createIcon('IoIosWarning');
 export const MdDesktopAccessDisabled = createIcon('MdDesktopAccessDisabled');
 export const MdErrorOutline = createIcon('MdErrorOutline');
 export const RiDragDropLine = createIcon('RiDragDropLine');
-export const VscDebugRestart = createIcon('VscDebugRestart');
 export const VscDebugStart = createIcon('VscDebugStart');

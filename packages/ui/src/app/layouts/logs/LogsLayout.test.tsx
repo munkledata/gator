@@ -29,7 +29,6 @@ vi.mock("../../utils/GenericUtils", async importOriginal => {
 
 // The restart/open/copy seams (and the clearDevices/getDevices that the store slices reach).
 vi.mock("../../utils/IpcUtils", () => ({
-    restartServices: vi.fn(),
     fullRestart: vi.fn(),
     restartViaTerminal: vi.fn(),
     openLogLocation: vi.fn(),
@@ -40,7 +39,7 @@ vi.mock("../../utils/IpcUtils", () => ({
 }));
 
 import { LogsLayout } from "./LogsLayout";
-import { getBinaryPath, openLogLocation, restartServices, restartViaTerminal } from "../../utils/IpcUtils";
+import { fullRestart, getBinaryPath, openLogLocation, restartViaTerminal } from "../../utils/IpcUtils";
 import { showErrorToast, showSuccessToast } from "../../utils/ToastUtils";
 
 afterEach(cleanup);
@@ -173,7 +172,6 @@ describe("LogsLayout", () => {
         await userEvent.keyboard("{Enter}");
 
         const actionNames = [
-            "Restart Services",
             "Full Restart",
             "Open Log Location",
             "Open App Location",
@@ -324,9 +322,9 @@ describe("LogsLayout", () => {
         });
     });
 
-    test("keeps Restart Services pending and guarded until its test acknowledgement", async () => {
+    test("keeps Full Restart pending and guarded until its test acknowledgement", async () => {
         let resolveRestart!: () => void;
-        vi.mocked(restartServices).mockReturnValueOnce(
+        vi.mocked(fullRestart).mockReturnValueOnce(
             new Promise<void>(resolve => {
                 resolveRestart = resolve;
             })
@@ -335,7 +333,7 @@ describe("LogsLayout", () => {
         const manage = screen.getByRole("button", { name: "Manage" });
 
         await userEvent.click(manage);
-        await userEvent.click(await screen.findByText("Restart Services"));
+        await userEvent.click(await screen.findByText("Full Restart"));
         const dialog = await screen.findByRole("dialog", { name: "Are you sure?" });
         const accept = screen.getByRole("button", { name: "Yes" });
         const decline = screen.getByRole("button", { name: "No" });
@@ -346,7 +344,7 @@ describe("LogsLayout", () => {
             accept.click();
         });
 
-        await waitFor(() => expect(restartServices).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(fullRestart).toHaveBeenCalledTimes(1));
         expect(dialog).toBeInTheDocument();
         expect(actions).toHaveAttribute("aria-busy", "true");
         expect(accept).toBeDisabled();
@@ -360,7 +358,7 @@ describe("LogsLayout", () => {
         fireEvent.click(decline);
         fireEvent.click(accept);
         expect(dialog).toBeInTheDocument();
-        expect(restartServices).toHaveBeenCalledTimes(1);
+        expect(fullRestart).toHaveBeenCalledTimes(1);
 
         await act(async () => resolveRestart());
 
@@ -372,12 +370,12 @@ describe("LogsLayout", () => {
 
     test("contains a hostile restart rejection in the dialog and requires review before retry", async () => {
         const privateCanary = "RESTART_CANARY /Users/alice/private/process.log token=secret";
-        vi.mocked(restartServices).mockRejectedValueOnce(new Error(privateCanary));
+        vi.mocked(fullRestart).mockRejectedValueOnce(new Error(privateCanary));
         renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
         const manage = screen.getByRole("button", { name: "Manage" });
 
         await userEvent.click(manage);
-        await userEvent.click(await screen.findByText("Restart Services"));
+        await userEvent.click(await screen.findByText("Full Restart"));
         const dialog = await screen.findByRole("dialog", { name: "Are you sure?" });
         await userEvent.click(screen.getByRole("button", { name: "Yes" }));
 
@@ -396,7 +394,7 @@ describe("LogsLayout", () => {
         expect(screen.queryByRole("button", { name: "Yes" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "No" })).not.toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
-        expect(restartServices).toHaveBeenCalledTimes(1);
+        expect(fullRestart).toHaveBeenCalledTimes(1);
         expect(showSuccessToast).not.toHaveBeenCalled();
         expect(showErrorToast).not.toHaveBeenCalled();
 
@@ -405,11 +403,11 @@ describe("LogsLayout", () => {
         await waitFor(() => expect(manage).toHaveFocus());
 
         await userEvent.click(manage);
-        await userEvent.click(await screen.findByText("Restart Services"));
+        await userEvent.click(await screen.findByText("Full Restart"));
         const retryDialog = await screen.findByRole("dialog", { name: "Are you sure?" });
         await userEvent.click(screen.getByRole("button", { name: "Yes" }));
 
-        await waitFor(() => expect(restartServices).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(fullRestart).toHaveBeenCalledTimes(2));
         await waitFor(() => expect(retryDialog).not.toBeInTheDocument());
         await waitFor(() => expect(manage).toHaveFocus());
         expect(document.body).not.toHaveTextContent(privateCanary);
@@ -418,7 +416,7 @@ describe("LogsLayout", () => {
     });
 
     test.each([
-        ["Manage", "Restart Services"],
+        ["Manage", "Full Restart"],
         ["Debug Actions", "Restart via Terminal"]
     ])("returns focus to %s after cancelling %s from its removed menu item", async (triggerName, actionName) => {
         renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
@@ -442,7 +440,7 @@ describe("LogsLayout", () => {
 
         await waitFor(() => expect(dialog).not.toBeInTheDocument());
         await waitFor(() => expect(trigger).toHaveFocus());
-        expect(restartServices).not.toHaveBeenCalled();
+        expect(fullRestart).not.toHaveBeenCalled();
         expect(restartViaTerminal).not.toHaveBeenCalled();
     });
 });

@@ -232,8 +232,8 @@ current Gator has no matching listener.
 
 Remove those calls, controls, background actions, and retry paths from integrations. For an
 operator-initiated restart, open the Electron desktop application on the server Mac and use its
-local **Debug & Logs → Manage** actions, such as **Restart Services** or **Full Restart**; **Restart
-via Terminal** is also available under the local debug actions. These controls cross the closed
+local **Logs & Debugging → Manage → Full Restart** action; **Restart via Terminal** is also available
+under the local **Debug Actions**. These controls cross the closed
 Electron shell bridge and require local confirmation. They are not remote APIs and must not be
 re-created through a browser, mobile client, proxy exception, or reusable credential.
 

@@ -116,7 +116,6 @@ describe("IpcUtils typed shell wrappers", () => {
     it.each([
         ["openAppLocation", "open-app-location"],
         ["restartViaTerminal", "restart-via-terminal"],
-        ["restartServices", "full-restart"],
         ["fullRestart", "full-restart"],
         ["openFullDiskPrefs", "open-fulldisk-preferences"],
         ["openAccessibilityPrefs", "open-accessibility-preferences"],

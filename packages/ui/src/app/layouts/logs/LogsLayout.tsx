@@ -8,8 +8,7 @@ import {
     BsTerminal,
     FiCopy,
     FiExternalLink,
-    GoFileSubmodule,
-    VscDebugRestart
+    GoFileSubmodule
 } from 'app/components/UiIcon';
 import { LogsTable } from '../../components/tables/LogsTable';
 import { showErrorToast, showSuccessToast } from '../../utils/ToastUtils';
@@ -25,7 +24,6 @@ import {
     openLogLocation,
     openAppLocation,
     restartViaTerminal,
-    restartServices,
     fullRestart,
     getBinaryPath
 } from '../../utils/IpcUtils';
@@ -43,13 +41,6 @@ const confirmationActions = {
             'Your configuration and pairing are preserved. ' +
             'Closing that Terminal session may stop Gator.',
         func: restartViaTerminal
-    },
-    restartServices: {
-        message:
-            'Are you sure you want to restart services?<br /><br />' +
-            'This will restart supported services such as the HTTP service, ' +
-            'proxy services, and background workers.',
-        func: restartServices
     },
     fullRestart: {
         message:
@@ -241,13 +232,6 @@ export const LogsLayout = (): React.JSX.Element => {
                                 </Button>
                             </Menu.Target>
                             <Menu.Dropdown>
-                                <Menu.Item
-                                    type="button"
-                                    leftSection={<VscDebugRestart aria-hidden="true" focusable="false" />}
-                                    onClick={() => openConfirmation('restartServices', 'manage')}
-                                >
-                                    Restart Services
-                                </Menu.Item>
                                 <Menu.Item
                                     type="button"
                                     leftSection={<BsBootstrapReboot aria-hidden="true" focusable="false" />}

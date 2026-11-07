@@ -236,7 +236,6 @@ test("Logs information, host actions, and every restart confirmation use keyboar
     );
 
     const restartActions = [
-        ["Manage", "Restart Services", "full-restart"],
         ["Manage", "Full Restart", "full-restart"],
         ["Debug Actions", "Restart via Terminal", "restart-via-terminal"]
     ] as const;
@@ -259,7 +258,6 @@ test("Logs information, host actions, and every restart confirmation use keyboar
         "open-log-location",
         "open-app-location",
         "get-binary-path",
-        "full-restart",
         "full-restart",
         "restart-via-terminal"
     ]);
