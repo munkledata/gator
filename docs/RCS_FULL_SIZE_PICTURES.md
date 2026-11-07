@@ -108,15 +108,13 @@ RCS pictures over about 21 KB reach `rcs.db` with no file. Smaller ones arrive w
     - Google's replay of older messages after a reconnect.
 - **Pictures the owner sends no longer show twice, from the release after 2.0.37.** Until then sends
   did not link to the server's copy, so every picture sent from the app showed twice, and the owner
-  accepted that: a stored picture was worth more than a single bubble. Google never returns our
-  tmpID (Gator 2.0.36's diagnostic, 2026-10-28), so bbd now links each send to Google's copy by chat,
-  words, file kind and time ("How a send links to its copy" in `docs/RCS_RUNBOOK.md`). A picture sent
-  from the app then shows once. When its full picture arrives, the server stores it under the same
-  message, and the app keeps showing its own copy of the picture. A picture whose type Google changes
-  on the way (for example GIF to video), or whose copy arrives more than 30 minutes after the send,
-  still shows twice, and so can a large picture sent with a separate text that has the same words as
-  its caption ("A text and a picture with the same words" in `docs/RCS_RUNBOOK.md`). Pictures from
-  other people never doubled.
+  accepted that: a stored picture was worth more than a single bubble. From the release after 2.0.37
+  bbd linked each send to Google's copy by chat, words, file kind and time, because Google never
+  returned the short tmpID Gator sent then (Gator 2.0.36's diagnostic, 2026-10-28). Google does echo
+  the UUID tmpID Gator sends since 2.0.51, and bbd now links a send to its copy by that id alone ("How
+  a send links to its copy" in `docs/RCS_RUNBOOK.md`). A picture sent from the app then shows once.
+  When its full picture arrives, the server stores it under the same message, and the app keeps
+  showing its own copy of the picture. Pictures from other people never doubled.
 - Inline `MediaData` parts stay unsupported. The counter shows whether they occur at all.
 - The counter confirms the cause only for parts that carry a `ThumbnailMediaID`. If the lost pictures
   turn out to be "not ready" parts with neither id, nothing is requested. That needs a different fix,

@@ -219,15 +219,12 @@ event/message shape, update `normalize.go` and the bbd `RcsListener`/`rcsMapping
 in lockstep. The sidecar is isolated — a broken bump never takes down iMessage; just pin
 back to the last-good version.
 
-When gator-rcs next changes, also reword two comments that the release after 2.0.37 left as they
-were, so that the helper binary stayed byte-identical:
-
-- the comment on `report()` in `packages/rcs-sidecar/fullsize.go` still mentions bbd's hourly
-  own-frame summary, which that release removed;
-- the comment on `TmpID` in `packages/rcs-sidecar/normalize.go` still says libgm echoes our tmpID
-  back on our own message frames, so that bbd can match a failure to the app's bubble. Google does
-  not do that; bbd links a send to its copy by content instead (see "How a send links to its copy"
-  below).
+When gator-rcs next changes, also reword a comment that the release after 2.0.37 left as it was,
+so that the helper binary stayed byte-identical: the comment on `report()` in
+`packages/rcs-sidecar/fullsize.go` still mentions bbd's hourly own-frame summary, which that
+release removed. (The comment on `TmpID` in `packages/rcs-sidecar/normalize.go`, which says libgm
+echoes our tmpID back on our own message frames, is true again since Gator 2.0.51 sends UUIDs; see
+"How a send links to its copy" below.)
 
 ## Architecture quick map
 
@@ -319,16 +316,15 @@ the ops-relevant summary of what the server half now does.
   `retryable: false` instead of sending the picture twice. A key reused for different content
   returns `409 idempotency_key_reused`.
 - Each admitted RCS send receives one server-owned UUID attempt identity. BBD combines that identity
-  with the logical `tempGuid` in an attempt envelope. The sidecar's `tmpID` is a short Google-shaped
-  id (`tmp_` and 12 random digits); `rcs.db` keeps the envelope it stands for in
-  `rcs_outbound_tmp_ids`, bound to the pairing and conversation, and the cache resolves an echoed id
-  from outbound frames. Google does not echo it: on 2026-10-28 the temporary own-frame diagnostic
-  (in Gator 2.0.32 to 2.0.37) found no tmpID on any of our own frames, live or swept, so that lookup
-  never fires. From the release after 2.0.37, each row also records what its send carried, and bbd
-  links Google's copy to the send by content (see "How a send links to its copy" below). If that
-  table cannot be written, the send carries the envelope itself, as before, and is not recorded for
-  linking: the `unrecorded=` count of the hourly send-linking line counts such sends (the RCS
-  cache's health detail counts them too, but no screen or log shows a health detail).
+  with the logical `tempGuid` in an attempt envelope. The sidecar's `tmpID` is a fresh UUID, the
+  shape the native app uses; `rcs.db` keeps the envelope it stands for in `rcs_outbound_tmp_ids`,
+  bound to the pairing and conversation, and the cache resolves the id Google echoes on our own
+  frames back to that envelope (see "How a send links to its copy" below). Gator 2.0.31 to 2.0.50
+  sent a short Google-shaped id instead (`tmp_` and 12 random digits), which Google never echoed: on
+  2026-10-28 the temporary own-frame diagnostic (in Gator 2.0.32 to 2.0.37) found no tmpID on any of
+  our own frames, live or swept. If that table cannot be written, the send carries the envelope
+  itself, as before, and its copy does not link (the RCS cache's health detail counts such sends,
+  but no screen or log shows a health detail).
   A later frame naming the exact attempt of the same send replaces its bare stored temp id, never a
   different send's correlation. A live frame then tells the app with a push, and a reconcile sweep
   tells an app that is connected at the time; a history backfill only stores it, and the app sees it
@@ -343,7 +339,7 @@ the ops-relevant summary of what the server half now does.
     the frame's own flag for `INCOMING_` statuses, tombstones, `STATUS_UNKNOWN` and
     `MESSAGE_DELETED`, and has no participant-id fallback. Gator 2.0.32 and 2.0.33 store such a
     frame as an incoming message; the release after 2.0.33 fixes this. That did not stop the
-    duplicates, because Google does not echo our tmpID (see above).
+    duplicates, because Google did not echo the short tmpID those builds sent (see above).
   - From the release after 2.0.33, a message bbd still holds as ours stays ours, for live frames,
     history backfill and sweeps alike. On 2.0.33 and older, a later live or backfill frame without
     IsMe could flip one back to incoming (sweeps were already guarded).
@@ -359,23 +355,21 @@ the ops-relevant summary of what the server half now does.
       or attempt, the app hears about it. Otherwise a row stored as incoming before the release
       after 2.0.33 reaches the app as ours only with a later live update or a chat reload.
     - A live `failed` frame of a send made elsewhere now counts as ours by its status. If it
-      carries a tmpID that is not one of ours and not Google's short shape, the failure can be
-      reported under that id rather than under the message's guid; an unknown short id goes to the
+      carries a tmpID that is neither a UUID nor Google's short shape, the failure can be reported
+      under that id rather than under the message's guid; an unknown UUID or short id goes to the
       message's guid, as above. Nothing has been seen to trigger this.
     - A live or backfill `MESSAGE_DELETED` frame for a message bbd no longer holds (for example one
       retention removed) is stored as a new, empty message, incoming when it has no IsMe, and a live
       one reaches the app; sweeps skip such frames. Nothing has been seen to trigger this.
   - `rcs.db` commits with SQLite's NORMAL durability, which survives a crash of Gator but can lose
-    the last commits on a power cut or kernel panic. A send made just before one can lose its short
-    id row, which is also its record for linking, after the message went to Google; its copy then
-    links to nothing (the old duplicate bubble), and a later failure of it is not matched to its
-    bubble.
-  - Rollback: Gator 2.0.30 and older read an echoed short id as a plain temp id. RCS sends made in
-    the minutes before a rollback can therefore show twice, and one that later fails can keep
-    showing as sent; check those chats on the phone. After rolling forward to a build with the lookup
-    of saved short ids (the release after 2.0.33), the next frame of such a send looks the saved short
-    id up and restores its attempt, as long as the older build made no unpair or re-pair. Gator 2.0.31
-    to 2.0.33 drop the saved short id on that send's next frame instead.
+    the last commits on a power cut or kernel panic. A send made just before one can lose its tmp id
+    row after the message went to Google; its copy then links to nothing (a duplicate bubble), and a
+    later failure of it is not matched to its bubble.
+  - Rollback: Gator 2.0.50 and older read an echoed UUID as a plain temp id (2.0.30 and older keep
+    no tmp id table at all). RCS sends made in the minutes before a rollback to one of them can
+    therefore show twice, and one that later fails can keep showing as sent; check those chats on the
+    phone. After rolling forward, the next frame of such a send looks the saved UUID up and restores
+    its attempt, as long as the older build made no unpair or re-pair.
 - Each attachment from the sidecar also carries Google's id for its part of the message (`partID`,
   Google's ActionMessageID). Google can give a part a new `mediaID` later, most often when the phone
   re-uploads a picture this server sent. The part id is expected to stay the same across that
@@ -504,191 +498,60 @@ socket/webhook/FCM DTOs. A crash after Google accepts `/send` but before BBD per
 correlated message frame is still unprovable because the sidecar has no durable outbound spool or
 acknowledgement containing the real message id. Correlation follows the cache's 90-day/50,000-message
 retention bounds, so an exceptionally late status after its row is pruned falls back to a non-exact
-socket/webhook event rather than risking cross-attempt FCM deduplication. Short `tmpID` rows follow
-the same age and count bounds and are cleared on unpair or a new pairing. Production showed that
-Google does not echo the short `tmpID` (see above), so a send links to its copy by content instead
-(see "How a send links to its copy" below); a paired phone must prove that the link, and the matching
-FCM error, reach the app. Do not treat host mocks as that native/service evidence.
+socket/webhook event rather than risking cross-attempt FCM deduplication. `tmpID` rows follow the
+same age and count bounds and are cleared on unpair or a new pairing. Production showed on
+2026-11-06 that Google echoes the UUID `tmpID` on its copy of a text (see "How a send links to its
+copy" below); a paired phone must still prove it for a picture and a captioned picture, and that the
+matching FCM error reaches the app. Do not treat host mocks as that native/service evidence.
 
-### How a send links to its copy (from the release after 2.0.37)
+### How a send links to its copy
 
-Google answers a send with a status only, never a message id, and it does not echo our tmpID. Its
-copy of our message reaches bbd as a message of its own, so without a link the app showed every RCS
-message sent from it twice. bbd now links the copy to the send by what was sent:
+Google answers a send with a status only, never a message id, and its copy of our message reaches
+bbd as a message of its own. Since Gator 2.0.51 that copy carries back the UUID `tmpID` the send
+carried: production logged the first echo on 2026-11-06, 3 seconds after an RCS text from the
+Samsung's Gator app, and that hour's counts showed the send linked by its echo and a text from
+Google Messages on the phone correctly left unlinked. bbd links a copy to its send by that id alone:
 
-- **The record.** Each send's row in `rcs_outbound_tmp_ids` also keeps a SHA-256 fingerprint of its
-  tidied text (Unicode NFC, every run of white space made one space, none at either end; never the
-  text itself), the file's broad kind (image, video, audio or other; none for a text), a state and
-  the server time of the hand-off to gator-rcs. A text's record opens when it is handed over. A
-  file's opens only when its bytes are handed over, so a file refused as busy never opens. A file's
-  record has the fingerprint of no words, even when it has a caption, because Google returns a
-  captioned file as two messages (see "A picture with a caption" below); a file with a caption gets
-  a second row, its caption record, with the caption's fingerprint and the file's kind. Any
-  failure of the send call, an unknown result such as a 504 included, closes the record: the app
-  already shows that send as failed, so a late copy of it never takes that record, and the retry or
-  re-send makes a new record of its own. The late copy can still take the retry's record when they
-  have the same words (see "What it cannot tell apart" below). Only a running bbd closes records: if
-  bbd crashes, is force-quit or loses power during a send, that send's record stays open, so its
-  copy can still link for up to 30 minutes, even if the app saw the request fail.
-- **Which messages may link** (all must hold): bbd takes the message as ours (its "is me" flag or an
-  outgoing status); bbd is storing it for the first time; the frame carries no tmpID at all (our own
-  short tmpID still uses the exact lookup, which also takes that send's record so that no other
-  message takes it, and any other tmpID was made elsewhere); its status is sending, sent, delivered,
-  read or failed (a tombstone arrives as `received`); it names the paired phone and the pairing
-  `rcs.db` is bound to; it lists at most one file; its timestamp is not 0.
-- **Which record it may take** (all must hold): the same pairing and conversation; the same
-  fingerprint; still open; handed to gator-rcs at most 30 minutes ago by the server's clock; and the
-  message's own time no more than 5 minutes before that hand-off, so an old identical message read
-  from history never takes a new send. A text's record takes only a message without a file. A file's
-  takes a message without a file yet (Google sends a large picture's file later) or with one file of
-  the same broad kind; sizes are never compared, because Google re-encodes pictures. A message
-  without a file that both a text's record and a file's record (or a caption record) fit takes
-  neither (see "A text and a picture with the same words" below). Otherwise, when several fit, the
-  one handed over first wins, a caption record after any other, and each record is taken once.
-- The claim is saved in the same database transaction as the message, so both are kept or neither
-  is. It is fail-soft: if it fails, the message is stored unlinked, as before. Live frames, Google's
-  replays, history backfill and sweeps all store messages the same way, so all of them link. A live
-  copy reaches the app with `tempGuid`, `attemptGuid` and `clientAttemptGeneration`, and the app
-  swaps its sending bubble for it; a sweep tells an app that is connected at the time; a backfilled
-  copy reaches the app with the chat's next load or the message's next update. A first frame that is
-  already a failure reaches the app as `message-send-error` under the app's temp id.
-- **A copy that arrives before its file send fails.** The app is answered as soon as a file (a
-  picture, another file or a contact card) is handed to gator-rcs, and the send finishes in the
-  background, so Google's copy can take the file's record while gator-rcs is still sending it. If
-  that send then fails with an unknown result (a 502, a 504, a timeout or a lost answer), bbd does not
-  tell the app it failed: the copy shows the file reached Google, and the app already shows it as
-  sent. Telling it would mark a delivered message failed for good. A failure Google reports later
-  still reaches the app, and an upload's failure is still logged
-  (`attachment rcs background send failed`). A refused connection proves the file never left, so
-  that failure is still reported. A text needs none of this: its failure is the answer to the app's
-  own request, which the app ignores once a copy has replaced its bubble.
-- **A picture with a caption.** gator-rcs hands Google a file and its caption in one send, but
-  Google stores them as two messages: the caption on its own, then the file without words (device
-  check of 2.0.38 on 2026-10-29, a ~0.9 MB picture captioned in the self-chat; Google Messages on the
-  phone showed the caption, then the picture). 2.0.38 kept one record under the caption's words, so
-  the caption's copy took it and the picture's copy found nothing: the app showed the picture twice
-  and downloaded it again. Now the file's copy (no words, its file listed or still to come) takes
-  the file's record and links, so the picture takes the app's bubble. The caption's copy (the
-  caption's words, no file) takes the caption record and links to nothing: it shows as the message
-  of its own Google made. A message with the caption and a file of the same kind (one message with
-  both, as an MMS can be) is the whole send: it takes both records and links; if another copy
-  without words already took the file's record, it takes neither and shows as a message of its own,
-  so no two messages link to one send. If the send then ends with an unknown result after its
-  caption's copy arrived, nothing is closed, because Google got it: the app is not told the send
-  failed, and the picture's copy can still link. If that picture's copy then never arrives, or
-  arrives more than 30 minutes after the hand-off, the app's bubble stays sent, not failed, with no
-  server message of its own. **In the app** the sending bubble keeps the caption it was sent with
-  (the app never clears a bubble's words when a copy has none), so on the phone that sent it the
-  caption shows twice: first as its own message, then under the picture. The bubble takes the
-  picture copy's time when that copy links, so it moves once, to just below the caption; that is
-  expected, not a bug. The picture shows once and is not downloaded again. Other devices, and the
-  app after a reinstall, show it as Google does. Showing the caption once needs a change in the app.
-- **What it cannot tell apart.** Nothing ties a copy to one particular send, so another message with
-  the same words can take a send's record before that send's own copy arrives:
-    - A text typed in Google Messages on the paired phone also arrives as our own message without a
-      tmpID. With the same words, in the same chat, within 30 minutes of an app send whose copy has
-      not arrived yet, it can take that send's record.
-    - Google can return the copies of two same-word sends out of order.
-    - Every picture's own copy now carries no words, so two pictures of the same kind in one chat
-      within minutes, with captions or without, can take each other's records (see "What a wrong
-      link does").
-    - A large picture sent as one message with its caption (an MMS) whose first copy has no file
-      yet looks like a caption's copy: it takes the caption record and links to nothing, so that
-      picture shows twice.
-    - A late copy of a send that failed (for example with a 504, although Google got it) can take
-      the record of the app's retry with the same words. That happens when bbd first stores it (for
-      example from a replay or a sweep) after the retry was handed over, and it is dated no more than
-      5 minutes before that hand-off. The retry's own copy then shows as a message of its own.
-- **A text and a picture with the same words.** This build keys a file's record on no words, and a
-  text never has none, but a captioned file's caption record has the caption's words. A caption's
-  copy and a text's copy with the same words look the same, and Google can return either first (a
-  large picture's records open before its upload, so a text sent during the upload can reach Google
-  first). So a copy without a file that fits both an open text's record and an open caption record
-  takes neither, keeping 2.0.38's rule that a copy may show twice but never goes into another send's
-  bubble: had the caption's copy taken the text's record, the text's bubble would carry the caption
-  message's server id, and a text send that then failed would show as sent. The cost is that a text
-  sent within 30 minutes of a picture with the same caption (either one first) shows twice, and if
-  that text's send ends with an unknown result (a 502, a 504 or a timeout) it is marked failed in
-  the app even if it went out. The picture's own copy still links. The rest of this item describes
-  2.0.38's records; a file record 2.0.38 wrote under its caption that is still open after an upgrade
-  (at most 30 minutes) still follows it. A picture's record opens when it is handed to
-  gator-rcs, before gator-rcs uploads the file to Google, and a large picture's first copy comes
-  without its file. So a copy without a file that has the same words as both an open text's record
-  and an open file's record could be either one's copy, and bbd links it to neither. For example, a
-  text sent while a picture with the same caption is still uploading shows twice. A small picture's
-  copy lists its file, so it still takes the picture's record. A large picture's copy that arrives
-  while that text's record is still open (up to 30 minutes after the text) is left unlinked too, so
-  that picture shows twice as well. Neither shows in the other's bubble, with one exception: a send
-  whose record is already closed (it ended with an unknown result such as a 504, although Google got
-  it) or whose copy arrives more than 30 minutes after its hand-off is invisible to this rule, so
-  its copy can still take the other send's record and show in its bubble. And because neither copy
-  links, a send of the pair that then ends with an unknown result (a 502, a 504 or a timeout) is
-  marked failed in the app even if it went out, as before linking existed. A picture without a
-  caption is not affected: the app never sends a text without words. A caption of white space only
-  counts as no caption and gets no caption record.
-- **What a wrong link does.** Usually the bubble count stays right and the bubbles hold the same
-  words; only which server id each one gets swaps. But a bubble's delivery status comes with its
-  server id: if the message that took the record fails (a failed text typed on the phone, or the
-  failed send's late copy above), the app marks its sending or sent bubble failed, while the app's
-  message that did go out shows separately as delivered. Sending it again then gives the recipient
-  the words twice. For files the worst case is two caption-less files in one chat within minutes,
-  of the same kind or not (for example a picture and a video, whose first copies can both come
-  without their file and return out of order): a bubble can then keep showing its own local file
-  while holding the other file's server id, until the app downloads it again.
-- **What still shows twice:** a copy whose words or file type Google changed on the way (for example
-  GIF to video, or a long SMS split in parts), a copy that arrives more than 30 minutes after the
-  hand-off, a copy from a phone whose clock is more than 5 minutes behind the Mac's, a copy dated 0,
-  the text and large picture of "A text and a picture with the same words" above, a text sent within
-  30 minutes of a picture with the same caption, a large picture sent as one message with its
-  caption whose first copy has no file (see "What it cannot tell apart"), and a send whose record
-  could not be written. A picture sent with a caption shows once, but its caption shows twice on the
-  phone that sent it (see "A picture with a caption"). A phone clock that runs fast (or a Mac clock
-  that runs slow) still links, but stretches the 5-minute history guard by the same amount: a
-  message with the same words typed on the phone up to 5 minutes plus that difference before the
-  send, and stored for the first time after it (by a sweep or a replay), can then take the send's
-  record. Duplicates already in the app from before this release stay; nothing re-links old
-  messages.
-- **The hourly send-linking line.** bbd.log gets at most one line an hour about linking, counts
-  only, and only in an hour when one of its counts is above 0. It is a warning, so it is there
-  without `persistLogs`:
-  `rcs: send linking in the last hour: linked=2 unmatched=1 unrecorded=0`
-    - `linked`: our own messages that took a send's record when bbd first stored them (or carried
-      our own short tmpID). A captioned picture counts twice: its picture, which links, and its
-      caption, which took its caption record but stays a message of its own.
-    - `unmatched`: our own messages that passed every check under "Which messages may link" but took
-      no record: none fit, both a text's record and a file's or caption record fit (see "A text and
-      a picture with the same words"), or the lookup failed. A message typed in Google Messages on
-      the paired phone passes the same checks and finds no record, so it counts here too.
-      `unmatched` above 0 on its own is therefore normal; an `unmatched` count that rises in hours
-      when the app is sending is the sign that sends from the app show twice again.
-    - `unrecorded`: sends from the app that could not be recorded for linking (no short tmpID could
-      be kept, or the record could not be opened or closed). When it is above 0, the line ends with
-      `; unrecorded sends may show twice in the app`. If that keeps coming, check free disk space,
-      then quit and reopen Gator.
-    - Each message counts once, when bbd first stores it from a live frame, Google's replay, a
-      history backfill or a sweep; its later frames do not count. A message dated more than 35
-      minutes before bbd stores it is not counted, since no open record could fit it.
-    - The counts start at 0 when bbd starts. The line is checked with each line of the RCS event
-      stream (gator-rcs sends a heartbeat every 20 seconds), so after a gap in the stream the counts
-      cover the whole gap.
-- **Checking it:** in the owner's counts-only check10, the `linked=` column shows `yes` for sends
-  from the app and `no` for a text sent from Google Messages on the phone. The next send-linking
-  lines in bbd.log (at most one an hour) count those sends from the app under `linked`, and the text
-  from Google Messages under `unmatched`.
-  For a captioned picture, send one ~1 MB JPEG with a caption from the app to the self-chat. It
-  passes when the picture shows once, the Caddy access log shows no GET of
-  `/api/v1/rcs/attachment/<id>/download` for it, and the caption shows as its own message (on that
-  phone the caption comes first, then the picture with the caption still under it, after the
-  picture's bubble moves once to below the caption); check10 shows `linked=yes` for the picture's
-  message and `no` for the caption's, and the send-linking line counts both under `linked`. If a
-  text with the same words as the caption was sent from the app in that chat in the last 30
-  minutes, the caption's copy takes nothing and counts under `unmatched` instead.
-- **Rollback:** an older Gator ignores the four new columns and simply stops linking. 2.0.38 looks
-  only for records in the `open` state, so it never takes a caption record (`open-caption`), and it
-  links a captioned picture's own copy to the file's record keyed on no words, as this build does.
-  Links already saved stay, and older builds read them the same way. Gator 2.0.31 and later insert
-  into that table by column name, so they keep working on the upgraded file, and the rows they write
-  have no state, so this build never links them by content after rolling forward.
+- **Minting.** Every RCS send mints its UUID, and keeps the attempt envelope it stands for in
+  `rcs_outbound_tmp_ids`, before its hand-off to gator-rcs: a text right before it, a file before
+  its bytes are read, so even a copy that arrives while the send call is still running finds it.
+  This covers texts, the first text of a new chat, JSON attachments and streamed uploads, in
+  one-to-one and group chats alike. RCS has no reply path (a reply target is refused), and
+  reactions carry no tmpID. gator-rcs puts the one id on the single Google request of a text, a
+  file, or a file with its caption.
+- **Linking.** Every frame of ours bbd stores, live, replayed, from a history backfill or a sweep,
+  is looked up by its tmpID, only inside the pairing and conversation it was sent in. A copy that
+  carries one of ours reaches the app with `tempGuid`, `attemptGuid` and `clientAttemptGeneration`,
+  and the app swaps its sending bubble for it; a first frame that is already a failure reaches the
+  app as `message-send-error` under the app's temp id. A copy of an attempt that failed and was
+  retried names that attempt, never the retry. A message without one of our tmpIDs (typed in Google
+  Messages on the phone, for example) stays a message of its own, whatever its words.
+- **A file whose background send fails.** The app is answered as soon as a file is handed to
+  gator-rcs, and the send finishes in the background. If it then fails with an unknown result (a
+  502, a 504, a timeout or a lost answer) when Google's copy, carrying the tmpID, is already stored,
+  bbd does not tell the app it failed: the file reached Google, and the app already shows it as
+  sent. A refused connection proves the file never left, so that failure is still reported. A text
+  needs none of this: its failure is the answer to the app's own request.
+- **What can still show twice:** a send whose tmpID could not be kept (it carries its long attempt
+  envelope instead, which Google does not carry back; the RCS cache's health detail counts such
+  sends) and a copy that Google returns without the tmpID. Production proved the echo for a text.
+  Pictures and captioned pictures are expected to behave the same, because gator-rcs sends them the
+  same way and upstream's own bridge matches every send it makes by this id alone, but they still
+  need a device check. Google returns a captioned picture as two messages, the caption and then the
+  picture (device check of 2.0.38 on 2026-10-29); if both carry the tmpID, both reach the app under
+  the send's ids.
+- **Upgrade and rollback.** From 2.0.38 until Google's echo replaced it, bbd also linked a copy to
+  its send by a fingerprint of its words and the time, in four more columns of
+  `rcs_outbound_tmp_ids` and a second "caption record" row for a captioned file. The first start of
+  a build without it drops those columns and caption rows; every other row stays, so the copy of a
+  send made just before the upgrade still links. A rollback to one of those builds adds the columns
+  back at its own start and links by words again while it runs; rolling forward drops them again.
+  The hourly `rcs: send linking in the last hour` line and the one-time `rcs: Google echoed our tmp
+  id` line are gone with it.
+- **Checking it:** ten quick identical texts from the Samsung's Gator app each show as sent exactly
+  once, and so do a picture and a picture with a caption (round 6's device check). In the owner's
+  counts-only check10, the `linked=` column shows `yes` for sends from the app and `no` for a text
+  sent from Google Messages on the phone.
 
 ### Large pictures: full-size requests (from the release after 2.0.34)
 
