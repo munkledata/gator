@@ -86,12 +86,21 @@ import { hasOnlyAcceptedConfigPatchKeys } from "./configPatchKeys";
 import type { AdminCapabilityMatrixResult } from "./capabilities";
 import type { RendererLogEntry } from "./shell";
 import {
+    hasExactOwnKeys,
+    isBoolean,
+    isBoundedString,
+    isNonNegativeSafeInteger,
+    isNumber,
+    isRecord,
+    isString,
+    PLAIN_DATA_REJECTED,
+    snapshotPlainDataGraph,
+    type RuntimeGuard
+} from "./guards";
+import {
     AdminDashboardRoutes,
     FIREBASE_SETUP_PUBLIC_ERROR_MESSAGE,
     isWebhookDeletionId,
-    MESSAGE_BACKUP_ID_MAX_LENGTH,
-    MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX,
-    MESSAGE_BACKUP_STRING_MAX_LENGTH,
     normalizeWebPushSubject,
     RCS_REAUTH_COOKIES_MAX_LENGTH
 } from "./routes";
@@ -108,24 +117,6 @@ export class AdminContractViolationError extends Error {
         super(`The server returned an invalid response for ${operation}`);
         this.name = "AdminContractViolationError";
     }
-}
-
-const isString = (value: unknown): value is string => typeof value === "string";
-const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
-const isNumber = (value: unknown): value is number => typeof value === "number";
-
-type RuntimeGuard<T> = (value: unknown) => value is T;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-    value !== null && typeof value === "object" && !Array.isArray(value);
-
-function hasExactOwnKeys(
-    value: Record<string, unknown>,
-    required: readonly string[],
-    optional: readonly string[] = []
-): boolean {
-    const allowed = new Set([...required, ...optional]);
-    return required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => allowed.has(key));
 }
 
 type UnknownGuard = (value: unknown) => boolean;
@@ -191,9 +182,6 @@ function isJsonDataValue(value: unknown, ancestors = new WeakSet<object>()): boo
 const isConfigPatch: RuntimeGuard<ConfigPatch> = (value: unknown): value is ConfigPatch =>
     isRecord(value) && hasOnlyAcceptedConfigPatchKeys(value) && isJsonDataValue(value);
 
-const isNonNegativeSafeInteger = (value: unknown): value is number =>
-    isNumber(value) && Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
-
 const CONFIG_AUTHORITY_GENERATION_PATTERN =
     /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -210,9 +198,6 @@ const isConfigSnapshotResult: RuntimeGuard<ConfigSnapshotResult> = (value): valu
     isConfigAuthority(value.authority) &&
     isSanitizedConfigResult(value.config);
 
-const isBoundedString = (value: unknown, maximum: number): value is string =>
-    isString(value) && value.length >= 1 && value.length <= maximum;
-
 const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["range"] =>
     value === "all-time" ||
     value === "today" ||
@@ -220,69 +205,6 @@ const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["ra
     value === "30-days" ||
     value === "180-days" ||
     value === "365-days";
-
-const isSetFcmServiceAccountInput: RuntimeGuard<SetFcmServiceAccountInput> = (
-    value
-): value is SetFcmServiceAccountInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["projectId", "clientEmail", "privateKey"]) &&
-    isBoundedString(value.projectId, 256) &&
-    isBoundedString(value.clientEmail, 512) &&
-    isBoundedString(value.privateKey, 32_768);
-
-export const FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES = 256 * 1024;
-
-type FcmOwnDataValue = { ok: true; value: unknown } | { ok: false };
-
-function fcmOwnDataValue(record: Record<string, unknown>, key: string): FcmOwnDataValue {
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-    if (!descriptor) return { ok: true, value: undefined };
-    return Object.hasOwn(descriptor, "value") ? { ok: true, value: descriptor.value } : { ok: false };
-}
-
-/** Parse and detach the three credential fields from a Firebase service-account file or record. */
-export function parseFcmServiceAccountCredential(input: unknown): SetFcmServiceAccountInput | null {
-    try {
-        let value = input;
-        if (isString(input)) {
-            if (
-                input.length > FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES ||
-                new TextEncoder().encode(input).byteLength > FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES ||
-                input.trim() === ""
-            )
-                return null;
-            value = JSON.parse(input) as unknown;
-        }
-        if (!isRecord(value)) return null;
-        const prototype = Object.getPrototypeOf(value);
-        if (prototype !== Object.prototype && prototype !== null) return null;
-
-        const snakeProjectId = fcmOwnDataValue(value, "project_id");
-        const camelProjectId = fcmOwnDataValue(value, "projectId");
-        const snakeClientEmail = fcmOwnDataValue(value, "client_email");
-        const camelClientEmail = fcmOwnDataValue(value, "clientEmail");
-        const snakePrivateKey = fcmOwnDataValue(value, "private_key");
-        const camelPrivateKey = fcmOwnDataValue(value, "privateKey");
-        if (
-            !snakeProjectId.ok ||
-            !camelProjectId.ok ||
-            !snakeClientEmail.ok ||
-            !camelClientEmail.ok ||
-            !snakePrivateKey.ok ||
-            !camelPrivateKey.ok
-        )
-            return null;
-
-        const candidate = {
-            projectId: snakeProjectId.value ?? camelProjectId.value,
-            clientEmail: snakeClientEmail.value ?? camelClientEmail.value,
-            privateKey: snakePrivateKey.value ?? camelPrivateKey.value
-        };
-        return isSetFcmServiceAccountInput(candidate) ? candidate : null;
-    } catch {
-        return null;
-    }
-}
 
 function checkedFcmOAuthClientInput(operation: string, input: unknown): SetFcmOAuthClientInput {
     try {
@@ -503,17 +425,6 @@ const isIssueLetsEncryptResult: RuntimeGuard<IssueLetsEncryptResult> = (value): 
     isCanonicalIsoDateTime(value.certExpiry) &&
     isTlsRuntimeStatus(value.status);
 
-const isMessageBackupId = (value: unknown): value is string =>
-    isBoundedString(value, MESSAGE_BACKUP_ID_MAX_LENGTH) && value.length >= 1 && value.trim().length > 0;
-
-const isMessageBackupString = (value: unknown): value is string =>
-    isString(value) && value.length <= MESSAGE_BACKUP_STRING_MAX_LENGTH;
-
-const isMessageBackupTimestamp = (value: unknown): value is number =>
-    isNonNegativeSafeInteger(value) && value <= MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX;
-
-export const MESSAGE_BACKUP_FAILURE_MESSAGE = "Backup failed. Check the destination settings and try again.";
-
 const NEW_LOG_MESSAGE_MAX_BYTES = 16 * 1024;
 const NEW_LOG_TYPE_PATTERN = /^[a-z]{1,16}$/u;
 
@@ -561,127 +472,6 @@ export function parseNewLogEvent(value: unknown): NewLogEvent | null {
     }
 }
 
-type MessageBackupEventIdentity = {
-    runId: string;
-    trigger: "manual" | "scheduled";
-};
-
-type MessageBackupRunningStatusEvent = MessageBackupEventIdentity & {
-    state: "running";
-} & (
-        | {
-              phase: "mounting" | "snapshot" | "conversations";
-              copied?: never;
-              total?: never;
-          }
-        | {
-              phase: "attachments";
-              copied?: never;
-              total?: never;
-          }
-        | {
-              phase: "attachments";
-              copied: number;
-              total: number;
-          }
-    );
-
-type MessageBackupSuccessStatusEvent = MessageBackupEventIdentity & {
-    state: "success";
-    finishedAt: number;
-    snapshotName: string;
-    snapshotBytes: number;
-    chatsExported: number;
-    chatsSkipped: number;
-    attachmentsCopied: number;
-    attachmentsMissing: number;
-    bytesCopied: number;
-};
-
-type MessageBackupFailedStatusEvent = MessageBackupEventIdentity & {
-    state: "failed";
-    error: typeof MESSAGE_BACKUP_FAILURE_MESSAGE;
-};
-
-export type MessageBackupStatusEvent =
-    MessageBackupRunningStatusEvent | MessageBackupSuccessStatusEvent | MessageBackupFailedStatusEvent;
-
-const isMessageBackupEventIdentity = (
-    value: Record<string, unknown>
-): value is Record<string, unknown> & MessageBackupEventIdentity =>
-    isMessageBackupId(value.runId) && (value.trigger === "manual" || value.trigger === "scheduled");
-
-const isMessageBackupStatusEvent: RuntimeGuard<MessageBackupStatusEvent> = (
-    value
-): value is MessageBackupStatusEvent => {
-    if (!isRecord(value) || !isMessageBackupEventIdentity(value)) return false;
-
-    if (value.state === "running") {
-        if (
-            value.phase !== "mounting" &&
-            value.phase !== "snapshot" &&
-            value.phase !== "conversations" &&
-            value.phase !== "attachments"
-        )
-            return false;
-
-        const hasProgress = Object.hasOwn(value, "copied") || Object.hasOwn(value, "total");
-        if (!hasProgress) {
-            return hasExactOwnKeys(value, ["state", "phase", "runId", "trigger"]);
-        }
-        return (
-            value.phase === "attachments" &&
-            hasExactOwnKeys(value, ["state", "phase", "runId", "trigger", "copied", "total"]) &&
-            isNonNegativeSafeInteger(value.copied) &&
-            isNonNegativeSafeInteger(value.total)
-        );
-    }
-
-    if (value.state === "success") {
-        return (
-            hasExactOwnKeys(value, [
-                "state",
-                "runId",
-                "trigger",
-                "finishedAt",
-                "snapshotName",
-                "snapshotBytes",
-                "chatsExported",
-                "chatsSkipped",
-                "attachmentsCopied",
-                "attachmentsMissing",
-                "bytesCopied"
-            ]) &&
-            isMessageBackupTimestamp(value.finishedAt) &&
-            isMessageBackupString(value.snapshotName) &&
-            isNonNegativeSafeInteger(value.snapshotBytes) &&
-            isNonNegativeSafeInteger(value.chatsExported) &&
-            isNonNegativeSafeInteger(value.chatsSkipped) &&
-            isNonNegativeSafeInteger(value.attachmentsCopied) &&
-            isNonNegativeSafeInteger(value.attachmentsMissing) &&
-            isNonNegativeSafeInteger(value.bytesCopied)
-        );
-    }
-
-    return (
-        value.state === "failed" &&
-        hasExactOwnKeys(value, ["state", "runId", "trigger", "error"]) &&
-        value.error === MESSAGE_BACKUP_FAILURE_MESSAGE
-    );
-};
-
-/** Validate and detach one untrusted message-backup socket event. */
-export function parseMessageBackupStatusEvent(value: unknown): MessageBackupStatusEvent | null {
-    try {
-        const detached = snapshotPlainDataGraph(value);
-        if (detached === PLAIN_DATA_REJECTED) return null;
-        return isMessageBackupStatusEvent(detached) ? detached : null;
-    } catch {
-        // Hostile reflection failures and malformed/cyclic graphs fail closed.
-        return null;
-    }
-}
-
 function isScheduledMessagePathId(value: unknown): value is string {
     if (!isString(value) || value.length < 1 || value === "." || value === "..") return false;
     try {
@@ -702,63 +492,6 @@ function checkedValue<T>(operation: string, guard: RuntimeGuard<T>, value: unkno
         // Hostile proxy/reflection failures return the same bounded error.
     }
     throw new AdminContractViolationError(operation);
-}
-
-const PLAIN_DATA_REJECTED = Symbol("plain-data-rejected");
-
-/** Build a detached JSON-like graph without evaluating accessors or retaining source identities. */
-function snapshotPlainDataGraph(value: unknown, seen = new WeakMap<object, object>()): unknown {
-    if (value === null) return null;
-    if (typeof value === "symbol" || typeof value === "function") return PLAIN_DATA_REJECTED;
-    if (typeof value !== "object") return value;
-    const existing = seen.get(value);
-    if (existing) return existing;
-
-    try {
-        const isArray = Array.isArray(value);
-        const expectedPrototype = isArray ? Array.prototype : Object.prototype;
-        const prototype = Object.getPrototypeOf(value);
-        if (prototype !== expectedPrototype && prototype !== null) return PLAIN_DATA_REJECTED;
-        const descriptors = Object.getOwnPropertyDescriptors(value) as Record<PropertyKey, PropertyDescriptor>;
-        Object.setPrototypeOf(descriptors, null);
-
-        let detached: Record<PropertyKey, unknown> | unknown[];
-        if (isArray) {
-            const length = descriptors.length;
-            if (
-                !length ||
-                !Object.hasOwn(length, "value") ||
-                !isNumber(length.value) ||
-                !Number.isInteger(length.value) ||
-                length.value < 0
-            )
-                return PLAIN_DATA_REJECTED;
-            detached = new Array(length.value);
-        } else {
-            detached = Object.create(null) as Record<PropertyKey, unknown>;
-        }
-        seen.set(value, detached);
-
-        for (const key of Reflect.ownKeys(descriptors)) {
-            if (isArray && key === "length") continue;
-            if (!isString(key)) return PLAIN_DATA_REJECTED;
-            const descriptor = descriptors[key];
-            if (!descriptor || !Object.hasOwn(descriptor, "value") || !descriptor.enumerable) {
-                return PLAIN_DATA_REJECTED;
-            }
-            const child = snapshotPlainDataGraph(descriptor.value, seen);
-            if (child === PLAIN_DATA_REJECTED) return PLAIN_DATA_REJECTED;
-            Object.defineProperty(detached, key, {
-                value: child,
-                enumerable: true,
-                configurable: true,
-                writable: true
-            });
-        }
-        return detached;
-    } catch {
-        return PLAIN_DATA_REJECTED;
-    }
 }
 
 function checkedPlainDataValue<T>(operation: string, guard: RuntimeGuard<T>, value: unknown): T {
