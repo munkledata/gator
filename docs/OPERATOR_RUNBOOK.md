@@ -718,7 +718,9 @@ for a permission prompt on the Mac's screen. Then wait until
       printf '%s\n' "$open_handles" | /usr/bin/head -n 5 >&2
       return 1
     }
-    for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
+    # rcs-refresh.sock belonged to the retired cookie-refresh helper. Gator no longer creates it,
+    # so a leftover one from an older version is harmless and can be deleted.
+    for entry in SingletonCookie SingletonLock SingletonSocket; do
       if test -e "${state_root}/${entry}" || test -L "${state_root}/${entry}"; then
         echo "Gator still has a transient runtime entry: ${entry}" >&2
         return 1
@@ -970,7 +972,9 @@ database there cannot block the restore.
       printf '%s\n' "$open_handles" | /usr/bin/head -n 5 >&2
       return 1
     }
-    for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
+    # rcs-refresh.sock belonged to the retired cookie-refresh helper. Gator no longer creates it,
+    # so a leftover one from an older version is harmless and can be deleted.
+    for entry in SingletonCookie SingletonLock SingletonSocket; do
       if test -e "${state_root}/${entry}" || test -L "${state_root}/${entry}"; then
         echo "Gator still has a transient runtime entry: ${entry}" >&2
         return 1
@@ -1193,7 +1197,9 @@ directory into an existing live-state directory.
       printf '%s\n' "$open_handles" | /usr/bin/head -n 5 >&2
       return 1
     }
-    for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
+    # rcs-refresh.sock belonged to the retired cookie-refresh helper. Gator no longer creates it,
+    # so a leftover one from an older version is harmless and can be deleted.
+    for entry in SingletonCookie SingletonLock SingletonSocket; do
       if test -e "${state_root}/${entry}" || test -L "${state_root}/${entry}"; then
         echo "Gator still has a transient runtime entry: ${entry}" >&2
         return 1

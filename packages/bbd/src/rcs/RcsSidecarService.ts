@@ -450,6 +450,8 @@ export const FORWARDED_SIDECAR_MESSAGES: readonly string[] = [
     "RCS bridge is disconnected before a send — reconnecting first",
     "pre-send reconnect failed — the send will surface its own error",
     "Gave up waiting for in-flight Google calls; the session was left unchanged",
+    // Shutdown stops waiting after the same 30-second drain instead of hanging behind a stuck call.
+    "Stopped waiting for in-flight Google calls; shutting down anyway",
     "Pairing completed but the session could not be saved",
     "Recovered panic in handler",
     "Initial conversation snapshot failed",

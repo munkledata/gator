@@ -1760,6 +1760,24 @@ test("the hourly picture-part counts line is forwarded at warn with every number
     );
 });
 
+test("the sidecar's shutdown drain warning reaches bbd.log at warn", async () => {
+    const { fc, svc, captured } = await startSidecarWithCapturedLogs();
+    try {
+        fc.emitStdout(
+            bridgeLogLine("WRN", "Stopped waiting for in-flight Google calls; shutting down anyway", {
+                active_mutations: "1"
+            })
+        );
+    } finally {
+        await svc.stop();
+    }
+
+    assert.deepEqual(
+        captured.filter(call => String(call.args[0]).startsWith("rcs sidecar: ")),
+        [{ level: "warn", args: ["rcs sidecar: Stopped waiting for in-flight Google calls; shutting down anyway"] }]
+    );
+});
+
 test("an unknown coloured WRN line from the sidecar is summarised at warn without its text", async () => {
     const { fc, svc, captured } = await startSidecarWithCapturedLogs();
     try {

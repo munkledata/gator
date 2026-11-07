@@ -468,12 +468,12 @@ const SIDECAR_RESTART_READY_TIMEOUT_MS = 15_000;
 const SIDECAR_RESTART_PROBE_INTERVAL_MS = 250;
 
 /**
- * POST /unpair or /pair/start. Both first wait for every Google call the sidecar already accepted.
- * When the phone is lost or wiped, such a call can wait forever and nothing inside the sidecar can
- * stop it, so the sidecar gives up after 30 seconds and answers 503. Only a new process ends that
- * call: restart the sidecar, wait until it answers, and try once more. The caller keeps local RCS
- * writers paused throughout. A 503 that outlives the restart becomes the usual retryable
- * RcsUnavailableError instead of an opaque 500.
+ * POST /unpair or /pair/start. Both first wait, for at most the sidecar's 30-second drain, for the
+ * Google calls it already accepted. Phone requests end at their own deadline, but a stalled media
+ * upload or download has none, so the drain can still run out; the sidecar then leaves the session
+ * as it was and answers 503. A new process ends that stalled call: restart the sidecar, wait until
+ * it answers, and try once more. The caller keeps local RCS writers paused throughout. A 503 that
+ * outlives the restart becomes the usual retryable RcsUnavailableError instead of an opaque 500.
  */
 async function postSessionChange(
     deps: RcsOperationDeps,
