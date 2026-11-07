@@ -64,7 +64,13 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 beforeEach(() => {
-    vi.clearAllMocks();
+    // Reset, not just clear: clearAllMocks keeps values a test queued with mockReturnValueOnce (and
+    // the like) but never used, so one failing test could hand them to later tests and make those
+    // hang. resetAllMocks drops them along with every implementation, so the defaults follow here.
+    vi.resetAllMocks();
+    // No RCS status arrives unless the test says so: a poll after a test's own values are used up
+    // waits instead of crashing on an undefined status.
+    getRcsStatus.mockReturnValue(new Promise(() => {}));
     request.mockImplementation(async (_method: string, _path: string, payload: unknown) => {
         const patch = payload as Record<string, unknown>;
         return {
