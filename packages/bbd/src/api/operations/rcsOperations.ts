@@ -564,8 +564,9 @@ function createExclusiveRunner(): ExclusiveRunner {
             });
         },
         tryRun<T>(work: () => Promise<T>): Promise<ExclusiveRunResult<T> | { acquired: false }> {
-            // The check and reservation are synchronous. A reconciler that is itself being
-            // drained by unpair must never queue behind that unpair and deadlock the lifecycle.
+            // The check and reservation are synchronous. Automatic maintenance never queues behind
+            // pair or unpair work, which may change the session it was meant for; the reconciler
+            // retries on a later tick instead.
             if (pending !== 0) return Promise.resolve({ acquired: false });
             pending += 1;
             return enqueue(work)

@@ -249,6 +249,24 @@ test("each child gets a fresh bearer", async () => {
     await t.svc.stop();
 });
 
+test("each child start moves the request generation once; a port report or an exit does not", async () => {
+    const t = makeService({ enabled: true, pingMinutes: 20 });
+    const before = t.svc.admissionGeneration();
+    await t.svc.start();
+    const first = t.svc.admissionGeneration();
+    assert.equal(first, before + 1, "starting a child moves the counter");
+    assert.equal(t.svc.isRunning(), true, "the child has reported its port");
+    assert.equal(t.svc.admissionGeneration(), first, "the port report does not move it");
+
+    t.fc.emitExit(1);
+    assert.equal(t.svc.admissionGeneration(), first, "the exit alone does not move it");
+    assert.equal(t.svc.secret, "", "while no child holds the port nothing can be sent");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(t.spawns(), 2);
+    assert.equal(t.svc.admissionGeneration(), first + 1, "the restarted child moves it once more");
+    await t.svc.stop();
+});
+
 test("a port report that names another port is ignored", async () => {
     const fc = fakeChild({ reportPort: null });
     const probes: string[] = [];

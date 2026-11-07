@@ -1435,7 +1435,7 @@ test("overlapping ticks cannot run concurrently", async () => {
     }
 });
 
-test("pause waits for an accepted sweep and a late pre-pause page cannot repopulate a cleared cache", async () => {
+test("pause drops an accepted sweep at once and a late pre-pause page cannot repopulate a cleared cache", async () => {
     let pageRequested!: () => void;
     const pageStarted = new Promise<void>(resolve => {
         pageRequested = resolve;
@@ -1458,19 +1458,15 @@ test("pause waits for an accepted sweep and a late pre-pause page cannot repopul
         const tick = h.rec.tick();
         await pageStarted;
 
-        let pauseSettled = false;
-        const pausing = h.rec.pauseAndDrain(1_000).then(drained => {
-            pauseSettled = true;
-            return drained;
-        });
-        await Promise.resolve();
-        await Promise.resolve();
-        assert.equal(pauseSettled, false, "cleanup must wait for a sweep that was already accepted");
-
+        // Synchronous: the accepted pass's generation moves before its page arrives.
+        h.rec.pauseReconciliation();
         releasePage({ messages: [message("2", "held")] });
-        assert.equal(await pausing, true);
         await tick;
-        assert.equal(h.store.getMessage("2"), undefined, "the stale page must not write after the pause barrier");
+        assert.equal(h.store.getMessage("2"), undefined, "the stale page must not write after the pause");
+
+        const callsWhilePaused = h.calls.length;
+        await h.rec.tick();
+        assert.equal(h.calls.length, callsWhilePaused, "a paused reconciler starts no new pass");
 
         h.store.clearForUnpair();
         h.rec.resumeReconciliation();

@@ -26,7 +26,7 @@ function successfulFetch(calls: string[]): typeof fetch {
     }) as typeof fetch;
 }
 
-test("an admitted RCS send cannot migrate onto a later sender generation", async () => {
+test("an admitted RCS send cannot cross a sender stop and restart", async () => {
     const calls: string[] = [];
     let source: RcsSidecarSource = { baseUrl: () => "http://phone-a", secret: "secret-a" };
     const sender = new RcsSender({ source: () => source, logger, fetchImpl: successfulFetch(calls) });
@@ -45,16 +45,16 @@ test("an admitted RCS send cannot migrate onto a later sender generation", async
         text: "old"
     });
     assert.equal(oldAdmission.kind, "ready");
-    assert.equal(await sender.pauseAndDrain(), true);
+    await sender.stop();
 
     await assert.rejects(
         oldAdmission.kind === "ready" ? oldAdmission.dispatch() : Promise.resolve(),
         (error: unknown) => error instanceof RcsSendError && error.status === "sender_stopped_not_dispatched"
     );
-    assert.deepEqual(calls, [], "a paused generation must reject its previously issued closure");
+    assert.deepEqual(calls, [], "a stopped sender must reject its previously issued closure");
 
     source = { baseUrl: () => "http://phone-b", secret: "secret-b" };
-    await sender.resumeAfterPause();
+    sender.start();
 
     await assert.rejects(
         oldAdmission.kind === "ready" ? oldAdmission.dispatch() : Promise.resolve(),
@@ -204,7 +204,7 @@ test("an admitted RCS send cannot cross a replacement sidecar child", async () =
     assert.deepEqual(calls, ["http://phone-b/send"]);
 });
 
-test("verified replacement recovery clears only the dead child's unpair-safety poison", async () => {
+test("a send that lost its answer on the old child does not hold back the replacement", async () => {
     const calls: string[] = [];
     let childGeneration = 1;
     let rejectTransport = true;
@@ -235,11 +235,10 @@ test("verified replacement recovery clears only the dead child's unpair-safety p
     });
     assert.equal(oldAdmission.kind, "ready");
     await assert.rejects(oldAdmission.kind === "ready" ? oldAdmission.dispatch() : Promise.resolve());
-    assert.equal(await sender.pauseAndDrain(), false, "the ambiguous dead-child attempt blocks destructive cleanup");
 
+    // The next child starts: the sidecar's counter moves and nothing else needs resuming.
     childGeneration += 1;
     rejectTransport = false;
-    await sender.resumeAfterVerifiedReplacement();
     await assert.rejects(
         oldAdmission.kind === "ready" ? oldAdmission.dispatch() : Promise.resolve(),
         (error: unknown) => error instanceof RcsSendError && error.status === "sender_stopped_not_dispatched"
@@ -250,13 +249,13 @@ test("verified replacement recovery clears only the dead child's unpair-safety p
     });
     assert.equal(freshAdmission.kind, "ready");
     if (freshAdmission.kind === "ready") await freshAdmission.dispatch();
-    assert.equal(await sender.pauseAndDrain(), true, "verified replacement owns a clean unpair-safety generation");
     assert.equal(calls.length, 2, "one ambiguous A attempt and one successful B attempt were physically started");
 });
 
-test("verified replacement recovery is not wedged by a dead child's cancellation-ignoring request", async () => {
+test("a replacement child is not held back by a request the old child has not answered", async () => {
     let childGeneration = 1;
     let fetchCount = 0;
+    let answerOldChild!: () => void;
     const source: RcsSidecarSource = {
         baseUrl: () => "http://sidecar",
         secret: "secret",
@@ -264,26 +263,29 @@ test("verified replacement recovery is not wedged by a dead child's cancellation
     };
     const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
         fetchCount += 1;
-        if (fetchCount === 1) return await new Promise<Response>(() => undefined);
         const body = JSON.parse(String(init?.body)) as { tmpID: string };
-        return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }));
+        const success = new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }));
+        if (fetchCount === 1) {
+            return await new Promise<Response>(resolve => {
+                answerOldChild = () => resolve(success);
+            });
+        }
+        return success;
     }) as typeof fetch;
     const sender = new RcsSender({ source: () => source, logger, fetchImpl });
 
-    const deadChildSend = sender.sendText("conversation-a", "old", "tmp-old");
+    const oldChildSend = sender.sendText("conversation-a", "old", "tmp-old");
     await new Promise<void>(resolve => setImmediate(resolve));
-    const deadChildDrain = sender.pauseAndDrain();
     childGeneration += 1;
 
-    await sender.resumeAfterVerifiedReplacement();
-    assert.equal(await deadChildDrain, false, "the superseded generation releases its existing pause waiter");
-    await assert.rejects(
-        deadChildSend,
-        (error: unknown) => error instanceof RcsSendError && error.status === "sender_stopped_outcome_unknown"
-    );
     assert.equal(sender.captureAdmission() !== undefined, true);
     assert.equal((await sender.sendText("conversation-b", "new", "tmp-new")).tmpID, "tmp-new");
     assert.equal(fetchCount, 2);
+
+    // The old child's late answer is still the truth about the request it was sent, so its caller
+    // learns the outcome instead of an unknown one.
+    answerOldChild();
+    assert.equal((await oldChildSend).tmpID, "tmp-old");
 });
 
 test("new-chat cannot cache or send after its conversation lookup crosses a sidecar child", async () => {

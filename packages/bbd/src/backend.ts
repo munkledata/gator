@@ -616,7 +616,6 @@ async function composeAndStartBackend(
             rcsEnabled,
             rcsPhoneEpochGate,
             rcsCache,
-            rcsSender,
             rcsMedia,
             emitToAuthed: (event, data) => emitToDeviceScopes(["messages:read"], event, data),
             webhook: webhooks.subscriber,
@@ -764,9 +763,9 @@ async function composeAndStartBackend(
                 // false) are on, so starting it here costs nothing until the flag is flipped — which is
                 // what makes the flag a live on/off switch rather than a redeploy.
                 rcsControlRuntime.services.reconciler,
-                // Outbound action admission starts after its sidecar and read-side dependencies. The
-                // control plane starts after it so live unpair can pause and exactly drain this sender;
-                // reverse shutdown therefore finishes any such resume before stopping the sender.
+                // Outbound action admission starts after its sidecar and read-side dependencies.
+                // Each request carries the sidecar child generation it was issued for, so the
+                // control plane needs no pause or resume of the sender around unpair.
                 rcsSender,
                 // Pairing, unpairing, status, and Firefox refresh admission starts only after every
                 // borrowed RCS dependency. Reverse stop ends the scheduled refresh first, then

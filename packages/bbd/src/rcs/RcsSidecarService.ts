@@ -706,7 +706,11 @@ export class RcsSidecarService implements Service {
         return `http://127.0.0.1:${this.port}`;
     }
 
-    /** Monotonic child-process identity used to bind delayed outbound admissions to one run. */
+    /**
+     * The one request generation. It moves once each time a new child starts, and never on a port
+     * report or an exit. The sender and the control plane tag each request with it and drop the
+     * request if it has moved before the request is sent.
+     */
     admissionGeneration(): number {
         return this.#generation;
     }

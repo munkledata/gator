@@ -81,7 +81,7 @@ const CAPPED_RETRY_MS = 5 * 60_000;
  * has its reactions saved silently, so a first sweep or a long resync cannot replay old history.
  */
 const RECOVERED_REACTION_RELAY_WINDOW_MS = 24 * 60 * 60_000;
-const RCS_RECONCILE_PAUSE_TIMEOUT_MS = 5_000;
+const RCS_RECONCILE_STOP_TIMEOUT_MS = 5_000;
 const INITIAL_PHONE_IDENTITY_TIMEOUT_MS = 10_000;
 const INVALID_RECOVERY_REACTIONS_MESSAGE = "invalid RCS recovery reaction snapshot";
 const INVALID_RECOVERY_PAGE_MESSAGE = "invalid RCS recovery page";
@@ -486,15 +486,17 @@ export class RcsReconciler implements Service {
         this.#beginPause();
         if (this.#timer) clearInterval(this.#timer);
         this.#timer = null;
-        const drained = await settlesWithin(this.#activeTick ? [this.#activeTick] : [], RCS_RECONCILE_PAUSE_TIMEOUT_MS);
+        const drained = await settlesWithin(this.#activeTick ? [this.#activeTick] : [], RCS_RECONCILE_STOP_TIMEOUT_MS);
         if (!drained) throw new Error("RCS reconciler shutdown did not complete");
     }
 
-    /** Pause new sweeps, abort the current request, and finitely drain the accepted pass. */
-    async pauseAndDrain(timeoutMs = RCS_RECONCILE_PAUSE_TIMEOUT_MS): Promise<boolean> {
-        const boundedTimeout = positiveSafeInteger(timeoutMs, "RCS reconciler pause timeout");
+    /**
+     * Pause new passes and drop the current one at once: its generation moves and its request is
+     * aborted. Every write in a pass re-checks its generation right before it writes, so nothing
+     * from the dropped pass can reach the cache and there is nothing to wait for.
+     */
+    pauseReconciliation(): void {
         this.#beginPause();
-        return await settlesWithin(this.#activeTick ? [this.#activeTick] : [], boundedTimeout);
     }
 
     /**

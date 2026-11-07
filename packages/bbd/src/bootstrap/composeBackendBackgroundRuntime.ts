@@ -33,7 +33,6 @@ export interface BackendBackgroundRuntimeOptions {
     rcsEnabled: RcsControlRuntimeOptions["enabled"];
     rcsPhoneEpochGate: RcsControlRuntimeOptions["phoneEpochGate"];
     rcsCache: RcsControlRuntimeOptions["cache"];
-    rcsSender: RcsControlRuntimeOptions["sender"];
     rcsMedia: Pick<RcsMediaComposition, "mediaCache">;
     emitToAuthed: RcsControlRuntimeOptions["fanout"]["emit"];
     webhook: Pick<WebhookSubscriber, "onEvent">;
@@ -103,7 +102,6 @@ export function composeBackendBackgroundRuntime(
         configEvents: options.configBus,
         phoneEpochGate: options.rcsPhoneEpochGate,
         cache: options.rcsCache,
-        sender: options.rcsSender,
         media: options.rcsMedia.mediaCache,
         fanout: {
             emit: (event, data) => options.emitToAuthed(event, data),

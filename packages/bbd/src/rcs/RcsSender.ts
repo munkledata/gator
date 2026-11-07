@@ -15,7 +15,10 @@ import { classifyRcsSidecarConversation } from "./rcsConversationClassification"
 export interface RcsSidecarSource {
     baseUrl(): string;
     readonly secret: string;
-    /** Monotonic identity of the currently owned child process, when the source exposes one. */
+    /**
+     * The one request generation: incremented each time a new child starts. A request admitted for
+     * one child is dropped once it moves (see RcsRequestTicket in this file).
+     */
     admissionGeneration?(): number;
 }
 
@@ -29,7 +32,7 @@ export interface RcsSendOutcome {
     type: string;
 }
 
-/** One media request whose payload must be prepared inside the sender's lifecycle generation. */
+/** One media request whose payload is prepared after admission and before its sidecar POST. */
 export interface RcsPreparedMediaSendInput {
     conversationID: string;
     text: string;
@@ -302,16 +305,18 @@ export interface RcsSenderDeps {
     startClosed?: boolean;
 }
 
-interface RcsSenderGeneration {
-    readonly controller: AbortController;
-    /** Settles when this generation is superseded, even if its raw transport ignores abort. */
-    readonly retirement: Promise<void>;
-    retire(): void;
-    readonly physical: Set<Promise<unknown>>;
-    readonly pending: Set<Promise<unknown>>;
-    readonly forceLifecycleSettlement: Set<() => void>;
-    /** A prior possibly dispatched request lost its response before the sidecar proved completion. */
-    unpairUnsafe: boolean;
+/**
+ * What a request carries from admission to its response: the sidecar child generation it was
+ * issued for, and the stop signal of the sender run that admitted it. Each child start increments
+ * the sidecar's counter ({@link RcsSidecarSource.admissionGeneration}). A request whose generation
+ * moved before it was sent is dropped and never sent. Once sent, its answer can only come from the
+ * child it was sent to (each child has its own bearer), so it is kept unless the sender stopped.
+ */
+interface RcsRequestTicket {
+    /** The child generation at admission; undefined when the source does not number its children. */
+    readonly childGeneration: number | undefined;
+    /** Aborted when the sender stops. */
+    readonly signal: AbortSignal;
 }
 
 interface RcsDispatchState {
@@ -329,7 +334,7 @@ interface RcsOwnedAttempt<T> {
 
 interface TimedRcsResponse {
     response: Response;
-    /** Reject lifecycle loss or an abort-ignoring response that crossed its request deadline. */
+    /** Reject a dropped request or an abort-ignoring response that crossed its request deadline. */
     assertCurrent(): void;
     /** Cancel the request deadline after the caller has finished consuming the response body. */
     complete(): void;
@@ -362,12 +367,11 @@ export class RcsSender {
     readonly #logger: Logger;
     readonly #stopDrainMs: number;
     readonly #mediaPreparationTimeoutMs: number;
-    #generation: RcsSenderGeneration;
-    #phase: "open" | "stopping" | "stopped";
-    #admissionOpen: boolean;
-    #intent = 0;
-    #stopPromise: Promise<void> | null = null;
-    #exactPausePromise: Promise<boolean> | null = null;
+    #open: boolean;
+    /** Aborted by stop(); start() makes a fresh one, so a stopped run's requests stay dropped. */
+    #stopController = new AbortController();
+    /** The physical work of every admitted action, so stop() can wait for it. */
+    readonly #inFlight = new Set<Promise<unknown>>();
 
     constructor(deps: RcsSenderDeps) {
         this.#deps = deps;
@@ -389,181 +393,70 @@ export class RcsSender {
             );
         }
         this.#mediaPreparationTimeoutMs = mediaPreparationTimeoutMs;
-        this.#generation = this.#newGeneration();
-        this.#phase = deps.startClosed ? "stopped" : "open";
-        this.#admissionOpen = !deps.startClosed;
+        this.#open = !deps.startClosed;
     }
 
-    /** Capture the exact sender generation that authorized an outer gateway admission. */
+    /** Capture the request ticket that authorized an outer gateway admission. */
     captureAdmission(): RcsDispatchAdmission | undefined {
-        const generation = this.#generation;
-        if (!this.#admissionOpen || !this.#owns(generation)) return undefined;
-        let sourceGeneration: number | undefined;
-        try {
-            const source = this.#deps.source();
-            sourceGeneration = source.admissionGeneration?.();
-        } catch {
-            return undefined;
-        }
-        if (sourceGeneration !== undefined && (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0)) {
-            return undefined;
-        }
+        const ticket = this.#issueTicket();
+        if (!ticket) return undefined;
         return {
             assertReady: liveReady => {
-                if (!liveReady || !this.#admissionOpen) throw stoppedBeforeDispatch();
-                this.#assertBeforeDispatch(generation);
-                if (sourceGeneration !== undefined) {
-                    try {
-                        if (this.#deps.source().admissionGeneration?.() !== sourceGeneration) {
-                            throw stoppedBeforeDispatch();
-                        }
-                    } catch {
-                        throw stoppedBeforeDispatch();
-                    }
-                }
+                if (!liveReady) throw stoppedBeforeDispatch();
+                this.#assertBeforeDispatch(ticket);
             }
         };
     }
 
-    start(): Promise<void> {
-        // A live unpair pause deliberately keeps the lifecycle phase open. Only its dedicated
-        // resume may reopen admission; a redundant supervisor start must not cancel that intent.
-        if (this.#phase === "open") return Promise.resolve();
-        const intent = ++this.#intent;
-        return this.#startAfterStop(intent);
+    start(): void {
+        if (this.#open) return;
+        this.#stopController = new AbortController();
+        this.#open = true;
     }
 
+    /**
+     * Close admission, cancel every admitted request, and wait a finite time for their physical
+     * work to settle. A request the stop caught before dispatch fails as not dispatched; one already
+     * sent fails as outcome unknown.
+     */
     stop(): Promise<void> {
-        this.#intent += 1;
-        this.#admissionOpen = false;
-        if (this.#stopPromise) return this.#stopPromise;
-
-        const generation = this.#generation;
-        this.#phase = "stopping";
-        const stopping = Promise.resolve().then(() => this.#drainGeneration(generation));
-        this.#stopPromise = stopping;
-        void stopping.then(
-            () => this.#finishStop(generation),
-            () => this.#finishStop(generation)
-        );
-        generation.controller.abort();
-        generation.retire();
-        return stopping;
+        this.#open = false;
+        this.#stopController.abort();
+        return this.#drain();
     }
 
-    /**
-     * Close local admission without aborting work already dispatched, then exactly await the old
-     * generation's raw Node transport promises. `false` means an earlier possibly dispatched request
-     * lost its response before the sidecar could prove completion; destructive unpair must remain
-     * fail-closed until the supervised sender/sidecar lifecycle performs a full stop and restart.
-     */
-    pauseAndDrain(): Promise<boolean> {
-        if (this.#exactPausePromise) return this.#exactPausePromise;
-        const generation = this.#generation;
-        this.#admissionOpen = false;
-        const pausing = Promise.resolve().then(async () => {
-            const drained = await Promise.race([
-                Promise.allSettled([...generation.physical]).then(() => true),
-                generation.retirement.then(() => false)
-            ]);
-            if (!drained) return false;
-            return (
-                this.#phase === "open" &&
-                this.#generation === generation &&
-                !generation.controller.signal.aborted &&
-                !generation.unpairUnsafe
-            );
-        });
-        this.#exactPausePromise = pausing;
-        void pausing.then(
-            () => {
-                if (this.#exactPausePromise === pausing) this.#exactPausePromise = null;
-            },
-            () => {
-                if (this.#exactPausePromise === pausing) this.#exactPausePromise = null;
-            }
-        );
-        return pausing;
+    /** A new request's ticket; undefined while stopped or while the source cannot say which child it has. */
+    #issueTicket(): RcsRequestTicket | undefined {
+        if (!this.#open) return undefined;
+        const childGeneration = this.#childGeneration();
+        if (childGeneration === null) return undefined;
+        return { childGeneration, signal: this.#stopController.signal };
     }
 
-    /** Resume only a completed live-unpair pause; lifecycle start remains a clean restart boundary. */
-    resumeAfterPause(): Promise<void> {
-        return this.#resumeAfterPause(true);
-    }
-
-    /**
-     * Reopen after the sidecar process was replaced and its phone identity was freshly verified.
-     * The dead child's ambiguous-dispatch marker cannot represent live local work in this new run;
-     * its delivery uncertainty remains owned separately by the send's idempotency outcome. Retire
-     * the old generation immediately: a fetch implementation may ignore cancellation forever, but
-     * a request already bound to the dead child cannot migrate onto the verified replacement.
-     */
-    resumeAfterVerifiedReplacement(): Promise<void> {
-        if (this.#phase !== "open" || this.#admissionOpen) return Promise.resolve();
-
-        this.#intent += 1;
-        const retired = this.#generation;
-        // Detach an exact live-pause waiter before aborting. Its identity-guarded cleanup may still
-        // run if the raw transport eventually settles, but it cannot close or replace this generation.
-        this.#exactPausePromise = null;
-        retired.controller.abort();
-        for (const settle of [...retired.forceLifecycleSettlement]) settle();
-        retired.retire();
-        this.#generation = this.#newGeneration();
-        this.#admissionOpen = true;
-        return Promise.resolve();
-    }
-
-    #resumeAfterPause(preserveUnpairUnsafe: boolean): Promise<void> {
-        // Cleanup may unwind while a lifecycle stop/start already owns the sender. A resume that
-        // cannot act must not supersede that newer lifecycle intent.
-        if (this.#phase !== "open" || this.#admissionOpen) return Promise.resolve();
-        const intent = ++this.#intent;
-        const resume = (): void => {
-            if (this.#intent !== intent || this.#phase !== "open" || this.#admissionOpen) return;
-            const unpairUnsafe = preserveUnpairUnsafe && this.#generation.unpairUnsafe;
-            this.#generation = this.#newGeneration(unpairUnsafe);
-            this.#admissionOpen = true;
-        };
-        const exactPause = this.#exactPausePromise;
-        if (exactPause) {
-            return exactPause.then(resume, resume);
+    /** The sidecar's current child generation: undefined when it has none, null when it cannot say. */
+    #childGeneration(): number | undefined | null {
+        try {
+            const generation = this.#deps.source().admissionGeneration?.();
+            if (generation === undefined) return undefined;
+            return Number.isSafeInteger(generation) && generation >= 0 ? generation : null;
+        } catch {
+            return null;
         }
-        resume();
-        return Promise.resolve();
     }
 
-    #newGeneration(unpairUnsafe = false): RcsSenderGeneration {
-        let retired = false;
-        let resolveRetirement!: () => void;
-        const retirement = new Promise<void>(resolve => {
-            resolveRetirement = resolve;
-        });
-        return {
-            controller: new AbortController(),
-            retirement,
-            retire: () => {
-                if (retired) return;
-                retired = true;
-                resolveRetirement();
-            },
-            physical: new Set(),
-            pending: new Set(),
-            forceLifecycleSettlement: new Set(),
-            unpairUnsafe
-        };
+    /** False once the sender stopped or a new sidecar child started after the request was issued. */
+    #isCurrent(ticket: RcsRequestTicket): boolean {
+        if (ticket.signal.aborted) return false;
+        return ticket.childGeneration === undefined || this.#childGeneration() === ticket.childGeneration;
     }
 
-    #owns(generation: RcsSenderGeneration): boolean {
-        return this.#generation === generation && !generation.controller.signal.aborted;
+    #assertBeforeDispatch(ticket: RcsRequestTicket): void {
+        if (!this.#isCurrent(ticket)) throw stoppedBeforeDispatch();
     }
 
-    #assertBeforeDispatch(generation: RcsSenderGeneration): void {
-        if (!this.#owns(generation)) throw stoppedBeforeDispatch();
-    }
-
-    #assertAfterDispatch(generation: RcsSenderGeneration, response?: Response): void {
-        if (this.#owns(generation)) return;
+    /** After dispatch only a sender stop drops the answer; see {@link RcsRequestTicket}. */
+    #assertAfterDispatch(ticket: RcsRequestTicket, response?: Response): void {
+        if (!ticket.signal.aborted) return;
         if (response) discardRcsResponse(response);
         throw stoppedAfterDispatch();
     }
@@ -574,20 +467,20 @@ export class RcsSender {
             : stoppedAfterDispatch();
     }
 
-    #runOwned<T>(work: (generation: RcsSenderGeneration, dispatch: RcsDispatchState) => Promise<T>): Promise<T> {
+    #runOwned<T>(work: (ticket: RcsRequestTicket, dispatch: RcsDispatchState) => Promise<T>): Promise<T> {
         return this.#runOwnedAttempt(work).outcome;
     }
 
     #runOwnedAttempt<T>(
-        work: (generation: RcsSenderGeneration, dispatch: RcsDispatchState) => Promise<T>,
+        work: (ticket: RcsRequestTicket, dispatch: RcsDispatchState) => Promise<T>,
         onAdmissionRejected?: (error: RcsSendError) => void
     ): RcsOwnedAttempt<T> {
-        const generation = this.#generation;
-        if (!this.#admissionOpen || !this.#owns(generation)) {
+        const ticket = this.#issueTicket();
+        if (!ticket) {
             const error = stoppedBeforeDispatch();
             onAdmissionRejected?.(error);
             const rejected = Promise.reject<T>(error);
-            // Both barriers share the same already-observed rejection when no generation was joined.
+            // Both barriers share the same already-observed rejection when nothing was admitted.
             void rejected.catch(() => undefined);
             return { outcome: rejected, physical: rejected };
         }
@@ -601,89 +494,35 @@ export class RcsSender {
             responseReceived: false,
             forceOutcome
         };
-        const physical = Promise.resolve().then(() => work(generation, dispatch));
-        const forceLifecycleSettlement = (): void => forceOutcome(this.#lifecycleError(dispatch));
-        const operation = Promise.race([physical, forced]);
-        generation.physical.add(physical);
-        generation.pending.add(operation);
-        generation.forceLifecycleSettlement.add(forceLifecycleSettlement);
+        const physical = Promise.resolve().then(() => work(ticket, dispatch));
+        // A request deadline settles the caller's outcome even if the transport ignores its abort.
+        const outcome = Promise.race([physical, forced]);
+        this.#inFlight.add(physical);
         void physical.then(
-            () => generation.physical.delete(physical),
-            () => {
-                if (dispatch.fetchInvoked && !dispatch.provenNotDispatched && !dispatch.responseReceived) {
-                    generation.unpairUnsafe = true;
-                }
-                generation.physical.delete(physical);
-            }
+            () => this.#inFlight.delete(physical),
+            () => this.#inFlight.delete(physical)
         );
-        void operation.then(
-            () => {
-                generation.pending.delete(operation);
-                generation.forceLifecycleSettlement.delete(forceLifecycleSettlement);
-            },
-            () => {
-                generation.pending.delete(operation);
-                generation.forceLifecycleSettlement.delete(forceLifecycleSettlement);
-            }
-        );
-        return { outcome: operation, physical };
+        return { outcome, physical };
     }
 
-    #startIfCurrent(intent: number): void {
-        if (this.#intent !== intent || this.#phase !== "stopped") return;
-        this.#generation = this.#newGeneration();
-        this.#phase = "open";
-        this.#admissionOpen = true;
-        this.#stopPromise = null;
-        // A cancellation-ignoring old physical promise may keep a live-pause barrier pending after
-        // finite stop. The full lifecycle restart owns a fresh generation and must detach that stale
-        // barrier; its identity-guarded cleanup cannot erase a later generation's pause.
-        this.#exactPausePromise = null;
-    }
-
-    async #startAfterStop(intent: number): Promise<void> {
-        if (this.#intent !== intent) return;
-        const stopping = this.#phase === "stopping" ? this.#stopPromise : null;
-        if (stopping) {
-            await stopping.then(
-                () => undefined,
-                () => undefined
-            );
-        }
-        this.#startIfCurrent(intent);
-    }
-
-    #finishStop(generation: RcsSenderGeneration): void {
-        if (this.#generation === generation && this.#phase === "stopping") this.#phase = "stopped";
-    }
-
-    async #drainGeneration(generation: RcsSenderGeneration): Promise<void> {
-        const physical = [...generation.physical];
-        const logical = [...generation.pending];
-        if (physical.length === 0 && logical.length === 0) return;
+    async #drain(): Promise<void> {
+        const work = [...this.#inFlight];
+        if (work.length === 0) return;
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const drained =
-            physical.length === 0
-                ? true
-                : await Promise.race([
-                      Promise.allSettled(physical).then(() => true),
-                      new Promise<false>(resolve => {
-                          timer = setTimeout(() => resolve(false), this.#stopDrainMs);
-                      })
-                  ]);
+        const drained = await Promise.race([
+            Promise.allSettled(work).then(() => true),
+            new Promise<false>(resolve => {
+                timer = setTimeout(() => resolve(false), this.#stopDrainMs);
+            })
+        ]);
         if (timer) clearTimeout(timer);
-        if (!drained) {
-            for (const settle of [...generation.forceLifecycleSettlement]) settle();
+        if (drained) return;
+        try {
+            this.#logger.warn("rcs sender stop drain expired; outcome=incomplete");
+        } catch {
+            // A broken logger cannot change the fixed incomplete-shutdown result.
         }
-        await Promise.allSettled(logical);
-        if (!drained) {
-            try {
-                this.#logger.warn("rcs sender stop drain expired; outcome=incomplete");
-            } catch {
-                // A broken logger cannot change the fixed incomplete-shutdown result.
-            }
-            throw new Error("RCS sender shutdown did not complete");
-        }
+        throw new Error("RCS sender shutdown did not complete");
     }
 
     /**
@@ -696,7 +535,7 @@ export class RcsSender {
      * tell a bridge-side transport failure from a Google rejection.
      */
     async #post(
-        generation: RcsSenderGeneration,
+        ticket: RcsRequestTicket,
         dispatch: RcsDispatchState,
         path: string,
         body: unknown,
@@ -704,20 +543,25 @@ export class RcsSender {
         operation: RcsPostOperation,
         providerEpoch?: string
     ): Promise<TimedRcsResponse> {
-        this.#assertBeforeDispatch(generation);
+        this.#assertBeforeDispatch(ticket);
         let url: string;
         let authorization: string;
         let serializedBody: string;
+        let childListening: boolean;
         try {
             const src = this.#deps.source();
             url = `${src.baseUrl()}${path}`;
             authorization = `Bearer ${src.secret}`;
+            // The sidecar hands out a bearer only once its child has reported that it holds the
+            // port, so an empty one means no child may be sent anything yet.
+            childListening = src.secret !== "";
             serializedBody = JSON.stringify(body);
         } catch (error) {
-            if (!this.#owns(generation)) throw stoppedBeforeDispatch();
+            if (!this.#isCurrent(ticket)) throw stoppedBeforeDispatch();
             throw error;
         }
-        this.#assertBeforeDispatch(generation);
+        if (!childListening) throw stoppedBeforeDispatch();
+        this.#assertBeforeDispatch(ticket);
 
         const controller = new AbortController();
         let timeoutFired = false;
@@ -748,8 +592,8 @@ export class RcsSender {
         // body-consumption deadline waits for up to twelve minutes.
         timeout.unref?.();
         try {
-            const signal = AbortSignal.any([controller.signal, generation.controller.signal]);
-            this.#assertBeforeDispatch(generation);
+            const signal = AbortSignal.any([controller.signal, ticket.signal]);
+            this.#assertBeforeDispatch(ticket);
             dispatch.fetchInvoked = true;
             const response = await this.#fetch(url, {
                 method: "POST",
@@ -766,16 +610,16 @@ export class RcsSender {
             // From this point, a later body/lifecycle failure is not an unadmitted-request race;
             // the sidecar mutation gate still retains any timed-out libgm child work.
             dispatch.responseReceived = true;
-            this.#assertAfterDispatch(generation, response);
+            this.#assertAfterDispatch(ticket, response);
             let completed = false;
             const pending: TimedRcsResponse = {
                 response,
                 assertCurrent: () => {
-                    this.#assertAfterDispatch(generation, response);
+                    this.#assertAfterDispatch(ticket, response);
                     if (!timeoutFired) return;
                     discardRcsResponse(response);
                     reportTimeout();
-                    this.#assertAfterDispatch(generation, response);
+                    this.#assertAfterDispatch(ticket, response);
                     throw new RcsSendError("timeout", `RCS ${operation} timed out waiting for the bridge`);
                 },
                 complete: () => {
@@ -799,7 +643,7 @@ export class RcsSender {
             const causeCode = safeRejectionField(safeRejectionField(e, "cause"), "code");
             if (directCode === "ECONNREFUSED" || causeCode === "ECONNREFUSED") {
                 dispatch.provenNotDispatched = true;
-                if (this.#owns(generation)) {
+                if (this.#isCurrent(ticket)) {
                     try {
                         this.#logger.warn(
                             `rcs sender transport failed; operation=${operation} transport=connection_refused; ${formatSafeErrorMetadata(
@@ -812,11 +656,11 @@ export class RcsSender {
                 }
                 throw new RcsSendError("sidecar_connection_refused", "RCS bridge refused the connection (restarting?)");
             }
-            if (!this.#owns(generation)) throw this.#lifecycleError(dispatch);
+            if (ticket.signal.aborted) throw this.#lifecycleError(dispatch);
             const name = safeRejectionField(e, "name");
             if (timeoutFired || name === "TimeoutError" || name === "AbortError") {
                 reportTimeout(e);
-                this.#assertAfterDispatch(generation);
+                this.#assertAfterDispatch(ticket);
                 throw new RcsSendError("timeout", `RCS ${operation} timed out waiting for the bridge`);
             }
             try {
@@ -828,7 +672,7 @@ export class RcsSender {
             } catch {
                 // Diagnostics cannot replace the reviewed transport classification.
             }
-            this.#assertAfterDispatch(generation);
+            this.#assertAfterDispatch(ticket);
             throw new RcsSendError("sidecar_unreachable", "RCS bridge is unreachable (restarting?)");
         }
     }
@@ -858,11 +702,11 @@ export class RcsSender {
      * force-fail on the send-mode — only a non-SUCCESS status (or an HTTP/transport error) throws.
      */
     sendText(conversationID: string, text: string, tmpID?: string, providerEpoch?: string): Promise<RcsSendOutcome> {
-        return this.#runOwned(async (generation, dispatch) => {
-            this.#assertBeforeDispatch(generation);
+        return this.#runOwned(async (ticket, dispatch) => {
+            this.#assertBeforeDispatch(ticket);
             this.#logger.debug(`rcs sender request started; operation=send-text text_chars=${text.length}`);
             const pending = await this.#post(
-                generation,
+                ticket,
                 dispatch,
                 "/send",
                 { conversationID, text, tmpID },
@@ -909,13 +753,13 @@ export class RcsSender {
      * just reply. Returns the normalized conversation (the caller caches it + mints the guid).
      */
     getOrCreateConversation(address: string, providerEpoch?: string): Promise<RcsSidecarConversation> {
-        return this.#runOwned(async (generation, dispatch) => {
-            this.#assertBeforeDispatch(generation);
+        return this.#runOwned(async (ticket, dispatch) => {
+            this.#assertBeforeDispatch(ticket);
             this.#logger.debug(
                 `rcs sender request started; operation=create-conversation address_chars=${address.length}`
             );
             const pending = await this.#post(
-                generation,
+                ticket,
                 dispatch,
                 "/conversations",
                 { address },
@@ -960,9 +804,9 @@ export class RcsSender {
         tmpID?: string,
         providerEpoch?: string
     ): Promise<RcsSendOutcome> {
-        return this.#runOwned((generation, dispatch) =>
+        return this.#runOwned((ticket, dispatch) =>
             this.#sendMediaOwned(
-                generation,
+                ticket,
                 dispatch,
                 conversationID,
                 text,
@@ -978,9 +822,10 @@ export class RcsSender {
     /**
      * Capture sender ownership before a staged payload is read. `preparation` is deliberately
      * separate from the forceable caller outcome so the staging owner can wait until the raw loader
-     * has stopped touching its source. The generation owns a bounded mutation barrier so lifecycle
-     * drain cannot hang on a cancellation-ignoring loader; returned `physical` composes that barrier
-     * with truthful raw preparation so shared media capacity is not released prematurely.
+     * has stopped touching its source. The sender's stop drain waits only for the attempt's own
+     * work, which settles as soon as stop interrupts the preparation, so it cannot hang on a
+     * cancellation-ignoring loader; returned `physical` composes that work with truthful raw
+     * preparation so shared media capacity is not released prematurely.
      */
     sendPreparedMedia(input: RcsPreparedMediaSendInput): RcsPreparedMediaSendAttempt {
         let resolvePreparation!: () => void;
@@ -992,7 +837,7 @@ export class RcsSender {
         // The gateway observes this barrier, but contain a contract-violating ignored attempt too.
         void preparation.catch(() => undefined);
 
-        const attempt = this.#runOwnedAttempt(async (generation, dispatch) => {
+        const attempt = this.#runOwnedAttempt(async (ticket, dispatch) => {
             let dataBase64!: string;
             let rawPreparation: Promise<string> | undefined;
             let preparationDetached = false;
@@ -1010,8 +855,8 @@ export class RcsSender {
                 resolveInterruption(result);
             };
             const onLifecycleAbort = (): void => interrupt({ kind: "lifecycle" });
-            const preparationSignal = AbortSignal.any([generation.controller.signal, deadlineController.signal]);
-            generation.controller.signal.addEventListener("abort", onLifecycleAbort, { once: true });
+            const preparationSignal = AbortSignal.any([ticket.signal, deadlineController.signal]);
+            ticket.signal.addEventListener("abort", onLifecycleAbort, { once: true });
             const timeout = setTimeout(() => {
                 deadlineExpired = true;
                 // Establish the fixed logical result before best-effort cancellation can make an
@@ -1027,7 +872,7 @@ export class RcsSender {
 
             const assertPreparationCurrent = (): void => {
                 // Preserve lifecycle ownership precedence when both authorities are stale.
-                this.#assertBeforeDispatch(generation);
+                this.#assertBeforeDispatch(ticket);
                 if (deadlineExpired) throw timeoutError;
             };
             const settlePreparationAfterRaw = (failure: unknown): void => {
@@ -1059,7 +904,7 @@ export class RcsSender {
                 ]);
                 if (winner.kind === "deadline" || winner.kind === "lifecycle") {
                     const failure =
-                        winner.kind === "deadline" && this.#owns(generation)
+                        winner.kind === "deadline" && this.#isCurrent(ticket)
                             ? timeoutError
                             : this.#lifecycleError(dispatch);
                     preparationDetached = true;
@@ -1073,19 +918,19 @@ export class RcsSender {
                 dataBase64 = winner.dataBase64;
             } catch (error) {
                 if (preparationDetached) throw error;
-                const failure = this.#owns(generation) ? error : this.#lifecycleError(dispatch);
+                const failure = this.#isCurrent(ticket) ? error : this.#lifecycleError(dispatch);
                 rejectPreparation(failure);
                 throw failure;
             } finally {
                 clearTimeout(timeout);
-                generation.controller.signal.removeEventListener("abort", onLifecycleAbort);
+                ticket.signal.removeEventListener("abort", onLifecycleAbort);
             }
 
             // Promise reactions cannot interleave before #sendMediaOwned enters its own final
             // pre-dispatch fence, so a successful barrier means staged bytes may be unlinked.
             resolvePreparation();
             return this.#sendMediaOwned(
-                generation,
+                ticket,
                 dispatch,
                 input.conversationID,
                 input.text,
@@ -1106,7 +951,7 @@ export class RcsSender {
     }
 
     async #sendMediaOwned(
-        generation: RcsSenderGeneration,
+        ticket: RcsRequestTicket,
         dispatch: RcsDispatchState,
         conversationID: string,
         text: string,
@@ -1116,12 +961,12 @@ export class RcsSender {
         tmpID?: string,
         providerEpoch?: string
     ): Promise<RcsSendOutcome> {
-        this.#assertBeforeDispatch(generation);
+        this.#assertBeforeDispatch(ticket);
         this.#logger.debug(
             `rcs sender request started; operation=send-media caption_chars=${text.length} filename_chars=${fileName.length} media_base64_chars=${dataBase64.length}`
         );
         const pending = await this.#post(
-            generation,
+            ticket,
             dispatch,
             "/send-media",
             { conversationID, text, fileName, mimeType, dataBase64, tmpID },
@@ -1174,15 +1019,15 @@ export class RcsSender {
         action: RcsReactionAction,
         providerEpoch?: string
     ): Promise<RcsReactionOutcome> {
-        return this.#runOwned(async (generation, dispatch) => {
-            this.#assertBeforeDispatch(generation);
+        return this.#runOwned(async (ticket, dispatch) => {
+            this.#assertBeforeDispatch(ticket);
             this.#logger.debug(
                 `rcs sender request started; operation=send-reaction action=${safeReactionAction(action)} emoji_chars=${
                     emoji.length
                 }`
             );
             const pending = await this.#post(
-                generation,
+                ticket,
                 dispatch,
                 "/send-reaction",
                 { conversationID, messageID, emoji, action },
@@ -1225,13 +1070,13 @@ export class RcsSender {
      * `mark-chat-read` op wants). A non-2xx response throws (mapped to the failure envelope).
      */
     markRead(conversationID: string, messageID?: string, providerEpoch?: string): Promise<void> {
-        return this.#runOwned(async (generation, dispatch) => {
-            this.#assertBeforeDispatch(generation);
+        return this.#runOwned(async (ticket, dispatch) => {
+            this.#assertBeforeDispatch(ticket);
             this.#logger.debug(
                 `rcs sender request started; operation=mark-read message_target=${messageID ? "explicit" : "latest"}`
             );
             const pending = await this.#post(
-                generation,
+                ticket,
                 dispatch,
                 "/mark-read",
                 messageID ? { conversationID, messageID } : { conversationID },
@@ -1269,11 +1114,11 @@ export class RcsSender {
      * a single uniform path; the sidecar drops it. A non-2xx response throws.
      */
     setTyping(conversationID: string, on: boolean, providerEpoch?: string): Promise<void> {
-        return this.#runOwned(async (generation, dispatch) => {
-            this.#assertBeforeDispatch(generation);
+        return this.#runOwned(async (ticket, dispatch) => {
+            this.#assertBeforeDispatch(ticket);
             this.#logger.debug(`rcs sender request started; operation=typing state=${on ? "start" : "stop"}`);
             const pending = await this.#post(
-                generation,
+                ticket,
                 dispatch,
                 "/typing",
                 { conversationID, typing: on },

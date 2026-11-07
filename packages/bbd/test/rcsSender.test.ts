@@ -592,7 +592,8 @@ test(
         await new Promise<void>(resolve => setImmediate(resolve));
         assert.equal(preparationSettled, false, "cleanup still waits for the raw source-touching loader");
         assert.equal(resourcePhysicalSettled, false, "media capacity still waits for the raw loader");
-        assert.equal(await sender.pauseAndDrain(), true, "the bounded generation can drain independently");
+        // Stop's drain waits only for the attempt's own work, which the deadline already ended.
+        await assert.doesNotReject(sender.stop(), "stop does not wait for the detached raw loader");
 
         resolveRawPreparation("QUFB");
         await assert.rejects(
@@ -609,7 +610,7 @@ test(
         assert.equal(beforeDispatchCalls, 0, "late loader settlement cannot regain dispatch authority");
         assert.equal(calls.length, 0);
 
-        await sender.resumeAfterPause();
+        sender.start();
         let fastPreparationSignal: AbortSignal | undefined;
         const fast = sender.sendPreparedMedia({
             conversationID: "conv-fast",
@@ -631,6 +632,93 @@ test(
         assert.equal(calls.length, 1);
     }
 );
+
+test("a request issued for one sidecar child is never sent once the next child has started", async () => {
+    let childGeneration = 4;
+    const { calls, fetchImpl } = makeFetch(call => ({
+        json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], type: "RCS" }
+    }));
+    const sender = new RcsSender({
+        source: () => ({ ...source(), admissionGeneration: () => childGeneration }),
+        logger: silent,
+        fetchImpl
+    });
+    let releasePayload!: (dataBase64: string) => void;
+    const held = sender.sendPreparedMedia({
+        conversationID: "conv-held",
+        text: "",
+        fileName: "held.jpg",
+        mimeType: "image/jpeg",
+        tmpID: "tmp-held",
+        prepareDataBase64: () =>
+            new Promise<string>(resolve => {
+                releasePayload = resolve;
+            })
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    // The next child starts while the payload is still being read.
+    childGeneration += 1;
+    releasePayload("QUFB");
+    const error = await held.outcome.then(
+        () => assert.fail("a request issued for the previous child must not be sent"),
+        (rejection: unknown) => rejection
+    );
+    assert.ok(error instanceof RcsSendError);
+    assert.equal(error.status, "sender_stopped_not_dispatched");
+    assert.equal(isRetryableRcsSendError(error), true, "a dropped request was provably never sent");
+    assert.equal(calls.length, 0);
+
+    const fresh = await sender.sendText("conv-fresh", "hello", "tmp-fresh");
+    assert.equal(fresh.tmpID, "tmp-fresh", "a request issued for the new child goes out");
+    assert.equal(calls.length, 1);
+});
+
+test("nothing is sent while no sidecar child has reported its port", async () => {
+    let secret = "";
+    const { calls, fetchImpl } = makeFetch(call => ({
+        json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], type: "RCS" }
+    }));
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://127.0.0.1:0", secret }),
+        logger: silent,
+        fetchImpl
+    });
+
+    const error = await sender.sendText("conv1", "hello", "tmp-1").then(
+        () => assert.fail("no request may leave before a child holds the port"),
+        (rejection: unknown) => rejection
+    );
+    assert.ok(error instanceof RcsSendError);
+    assert.equal(error.status, "sender_stopped_not_dispatched");
+    assert.equal(isRetryableRcsSendError(error), true);
+    assert.equal(calls.length, 0, "no bearer-less request reaches the network");
+
+    secret = "SECRET-2";
+    assert.equal((await sender.sendText("conv1", "hello", "tmp-2")).tmpID, "tmp-2");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.auth, "Bearer SECRET-2");
+});
+
+test("stop cancels an admitted request and stays finite when the transport ignores its abort", async () => {
+    let signal: AbortSignal | undefined;
+    const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+        signal = init?.signal ?? undefined;
+        return await new Promise<Response>(() => undefined);
+    }) as unknown as typeof fetch;
+    const sender = new RcsSender({ source, logger: silent, fetchImpl, stopDrainMs: 20 });
+
+    void sender.sendText("conv1", "hello", "tmp-1").catch(() => undefined);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(signal?.aborted, false);
+
+    await assert.rejects(sender.stop(), /RCS sender shutdown did not complete/);
+    assert.equal(signal?.aborted, true, "stop aborts the request it admitted");
+    await assert.rejects(
+        sender.sendText("conv1", "after stop", "tmp-2"),
+        (error: unknown) => error instanceof RcsSendError && error.status === "sender_stopped_not_dispatched"
+    );
+});
 
 test("send-message on an RCS guid sends one attempt envelope and keeps the app tempGuid", async () => {
     const { calls, fetchImpl } = makeFetch(call => ({

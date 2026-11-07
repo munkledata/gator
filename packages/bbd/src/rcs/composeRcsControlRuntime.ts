@@ -3,7 +3,6 @@ import type { ConfigEvents } from "../config/ConfigService";
 import type { EventBus } from "../core/bus";
 import { createRcsControlPlane, type RcsRefreshOutcome, type RcsSidecarHandle } from "../api/operations/rcsOperations";
 import type { Logger } from "../core/logger";
-import { formatSafeErrorMetadata } from "../core/safeError";
 import type { Service } from "../core/lifecycle";
 import { OsascriptRunner } from "../messaging/OsascriptRunner";
 import { reportSkippedClearTables, type RcsCacheStore } from "./RcsCacheStore";
@@ -11,7 +10,6 @@ import { RcsListener, type RcsEventSource, type RcsFanoutSinks, type RcsListener
 import type { RcsMediaCache } from "./RcsMediaCache";
 import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import { RcsReconciler, type RcsReconcilerSource } from "./RcsReconciler";
-import type { RcsSender } from "./RcsSender";
 import type { RcsSidecarStatus } from "./RcsSidecarService";
 import { readFirefoxGoogleCookies, sweepOrphanedFirefoxCookieSnapshots } from "./firefoxCookies";
 
@@ -27,7 +25,6 @@ export interface RcsControlRuntimeOptions {
     cache: RcsCacheStore;
     phoneEpochGate: RcsPhoneEpochGate;
     media: Pick<RcsMediaCache, "prefetch" | "revoke" | "clear">;
-    sender: Pick<RcsSender, "pauseAndDrain" | "resumeAfterPause" | "resumeAfterVerifiedReplacement">;
     fanout: RcsFanoutSinks;
     notifyBridgeDown: NonNullable<RcsListenerDeps["notifyBridgeDown"]>;
     reconcileEnabled: () => boolean;
@@ -216,34 +213,20 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
             close: closePhoneEpoch,
             open: (phoneId, providerEpoch) => options.phoneEpochGate.open(phoneId, providerEpoch)
         },
-        onPhoneEpochReady: () => {
-            listener.phoneEpochReady();
-            void options.sender
-                .resumeAfterVerifiedReplacement()
-                .catch(error =>
-                    options.logger.error(
-                        `rcs sender resume after phone verification failed; ${formatSafeErrorMetadata(error)}`
-                    )
-                );
-        },
+        // Sends need no resume here: each one carries the sidecar child generation it was issued
+        // for, and the gateway admits RCS work only while the verified phone gate is open.
+        onPhoneEpochReady: () => listener.phoneEpochReady(),
         resetPhoneEpoch: (phoneId, providerEpoch) =>
             controlPlane.tryRunMaintenance(async () => {
-                const [senderResult, listenerResult] = await Promise.allSettled([
-                    options.sender.pauseAndDrain(),
-                    listener.pauseIngestion()
-                ]);
-                if (
-                    senderResult.status !== "fulfilled" ||
-                    senderResult.value !== true ||
-                    listenerResult.status !== "fulfilled" ||
-                    listenerResult.value !== true
-                ) {
-                    // No destructive work began, so undo any half-completed pause. A later status
+                // The phone gate is closed for the whole cleanup, so no send can be admitted, and an
+                // admitted one fails its last readiness check. Only ingestion needs a drained pause.
+                const listenerPaused = await listener.pauseIngestion().catch(() => false);
+                if (!listenerPaused) {
+                    // No destructive work began, so undo a half-completed pause. A later status
                     // tick can make a clean attempt without leaving healthy writers wedged.
-                    await Promise.allSettled([
-                        Promise.resolve().then(() => listener.resumeIngestion()),
-                        Promise.resolve().then(() => options.sender.resumeAfterPause())
-                    ]);
+                    await Promise.resolve()
+                        .then(() => listener.resumeIngestion())
+                        .catch(() => undefined);
                     throw new Error("Local RCS writers could not pause for phone-epoch cleanup");
                 }
 
@@ -258,16 +241,10 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                 } catch {
                     cacheResumed = false;
                 }
-                const [listenerResume, senderResume] = await Promise.allSettled([
-                    Promise.resolve().then(() => listener.resumeIngestion()),
-                    Promise.resolve().then(() => options.sender.resumeAfterPause())
-                ]);
-                if (
-                    !cacheResumed ||
-                    listenerResume.status !== "fulfilled" ||
-                    listenerResume.value !== true ||
-                    senderResume.status !== "fulfilled"
-                ) {
+                const listenerResumed = await Promise.resolve()
+                    .then(() => listener.resumeIngestion())
+                    .catch(() => false);
+                if (!cacheResumed || !listenerResumed) {
                     throw new Error("Local RCS writers did not resume after phone-epoch cleanup");
                 }
             }),
@@ -291,19 +268,12 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         void reconciler.wake();
     });
 
+    // The sender needs nothing here: a request issued for the lost child is dropped once the next
+    // child starts, and none is sent while no child holds the port.
     options.sidecar.onRequestAuthorityInvalidated(() => {
         reconciler.invalidateInFlight();
         closePhoneEpoch();
         listener.invalidateInFlight();
-        // pauseAndDrain closes sender admission before returning its Promise. Reopening is owned by
-        // the next verified phone epoch, so neither old nor newly admitted work can cross a child.
-        void options.sender
-            .pauseAndDrain()
-            .catch(error =>
-                options.logger.error(
-                    `rcs sender pause after sidecar invalidation failed; ${formatSafeErrorMetadata(error)}`
-                )
-            );
     });
 
     const identityBootstrap: Service = {
@@ -335,28 +305,17 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         startClosed: true,
         localCleanup: {
             quiesce: async () => {
+                // Closing the phone gate stops new sends and fails an admitted one at its last
+                // readiness check. The later sidecar /unpair call owns the Go side's own wait for
+                // Google calls already under way.
                 closePhoneEpoch();
-                // Sender pause closes local outbound admission synchronously before either
-                // ingestion drain can yield, then settles local continuations. The later sidecar
-                // /unpair call owns the separate Go mutation gate and exact pre-deletion drain.
-                const [senderResult, listenerResult, reconcilerResult] = await Promise.allSettled([
-                    options.sender.pauseAndDrain(),
-                    listener.pauseIngestion(),
-                    reconciler.pauseAndDrain()
-                ]);
-                if (
-                    senderResult.status !== "fulfilled" ||
-                    senderResult.value !== true ||
-                    listenerResult.status !== "fulfilled" ||
-                    listenerResult.value !== true ||
-                    reconcilerResult.status !== "fulfilled" ||
-                    reconcilerResult.value !== true
-                ) {
-                    return false;
-                }
-                // Both asynchronous writers are now drained. Close the store's synchronous final
-                // publication gate so an already-admitted outbound new-chat continuation cannot
-                // repopulate the database after the destructive clear.
+                // Synchronous: the dropped pass cannot write, because every write re-checks its
+                // generation first.
+                reconciler.pauseReconciliation();
+                const listenerPaused = await listener.pauseIngestion().catch(() => false);
+                if (!listenerPaused) return false;
+                // Close the store's synchronous final publication gate so an already-admitted
+                // outbound new-chat continuation cannot repopulate the database after the clear.
                 options.cache.pauseConversationWrites();
                 return true;
             },
@@ -370,18 +329,16 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                 } catch {
                     cacheResumed = false;
                 }
-                const [listenerResult, reconcilerResult, senderResult] = await Promise.allSettled([
+                const [listenerResult, reconcilerResult] = await Promise.allSettled([
                     Promise.resolve().then(() => listener.resumeIngestion()),
-                    Promise.resolve().then(() => reconciler.resumeReconciliation()),
-                    Promise.resolve().then(() => options.sender.resumeAfterPause())
+                    Promise.resolve().then(() => reconciler.resumeReconciliation())
                 ]);
                 return (
                     cacheResumed &&
                     listenerResult.status === "fulfilled" &&
                     listenerResult.value === true &&
                     reconcilerResult.status === "fulfilled" &&
-                    reconcilerResult.value === true &&
-                    senderResult.status === "fulfilled"
+                    reconcilerResult.value === true
                 );
             },
             clearDatabase: () => {
