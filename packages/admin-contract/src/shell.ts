@@ -32,9 +32,17 @@ export interface BridgeHttpResponse {
  * asks for a native confirmation where one applies and adds the per-boot local-admin token. Electron
  * main refuses every other route on that bridge (packages/server/src/rendererBridgePolicy.ts), and
  * the dashboard sends exactly these through it instead of ordinary fetch
- * (packages/ui/src/lib/apiClient.ts). `:id` is one bounded webhook ID path segment.
+ * (packages/ui/src/lib/apiClient.ts). `:id` is one bounded item ID path segment (a webhook or a
+ * scheduled message).
+ *
+ * Every entry is local-admin-only except the two scheduled-message writes. Phones create and change
+ * scheduled messages on the daemon directly, with their own credentials, so the daemon cannot
+ * reserve those routes for local admin. The dashboard sends them here so that the Mac asks first:
+ * the daemon sends a scheduled message later without asking again, and the dashboard's own session
+ * may not call them (packages/bbd/src/api/uiSessionAllowlist.ts).
  * packages/bbd/test/adminBridgeRoutes.test.ts checks the list against a real daemon: every entry
- * is local-admin-only, and every adminOnly operation is here except one named operator call.
+ * is local-admin-only apart from those two, and every adminOnly operation is here except one named
+ * operator call.
  */
 export const ADMIN_BRIDGE_ROUTE_PATTERNS = Object.freeze([
     "GET /api/v1/cache/attachments",
@@ -75,6 +83,8 @@ export const ADMIN_BRIDGE_ROUTE_PATTERNS = Object.freeze([
     "POST /api/v1/webhook",
     "PUT /api/v1/webhook/:id",
     "DELETE /api/v1/webhook/:id",
+    "POST /api/v1/scheduled-message",
+    "PUT /api/v1/scheduled-message/:id",
     "GET /api/v1/openapi.json"
 ] as const);
 

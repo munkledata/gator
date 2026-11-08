@@ -1,11 +1,21 @@
 import {
     expect,
+    recordedAdminRoutes,
     test,
     type APIRequestContext,
     type Locator,
     type Page,
     E2E_LOCAL_AUTH_HEADERS
 } from "./renderer-bridge-fixture.mts";
+
+/**
+ * The scheduled-message calls this page load sent through the desktop shell's bridge. In the app,
+ * Electron main asks on the Mac before it creates or changes a scheduled message, and the daemon
+ * refuses both to the dashboard's own session; listing and deleting stay ordinary requests.
+ */
+async function bridgedScheduledMessageRoutes(page: Page): Promise<string[]> {
+    return (await recordedAdminRoutes(page)).filter(route => route.includes("/api/v1/scheduled-message"));
+}
 
 async function setScheduledMessageTestConfig(request: APIRequestContext, enabled: boolean): Promise<void> {
     const response = await request.post("/api/v1/admin/config", {
@@ -150,6 +160,7 @@ test("scheduled message can be created, refreshed, reloaded, edited, and deleted
     await expect(page.getByText("Scheduled Messages (1)")).toBeVisible();
     await expect(page.getByText(message)).toBeVisible();
     await expect(manage).toBeFocused();
+    expect(await bridgedScheduledMessageRoutes(page)).toEqual(["POST /api/v1/scheduled-message"]);
 
     await manage.press("Enter");
     const refreshed = page.waitForResponse(
@@ -183,6 +194,7 @@ test("scheduled message can be created, refreshed, reloaded, edited, and deleted
     expect(updatePath).toMatch(
         /^\/api\/v1\/scheduled-message\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
     );
+    expect(await bridgedScheduledMessageRoutes(page)).toEqual([`PUT ${updatePath}`]);
 
     await page.reload();
     await expect(page.getByText("Scheduled Messages (1)")).toBeVisible();
@@ -203,6 +215,8 @@ test("scheduled message can be created, refreshed, reloaded, edited, and deleted
         /^\/api\/v1\/scheduled-message\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
     );
     expect(deletePath).toBe(updatePath);
+    // The delete went over the dashboard's ordinary session, not through the bridge.
+    expect(await bridgedScheduledMessageRoutes(page)).toEqual([]);
 
     for (const suffix of ["one", "two"] as const) {
         const seeded = await request.post("/api/v1/scheduled-message", {
@@ -244,6 +258,7 @@ test("scheduled message can be created, refreshed, reloaded, edited, and deleted
     await expect(page.getByText("Scheduled Messages (0)")).toBeVisible();
     await expect(page.getByText("Successfully deleted all Scheduled messages!", { exact: true })).toBeVisible();
     await expect(manage).toBeFocused();
+    expect(await bridgedScheduledMessageRoutes(page)).toEqual([]);
 });
 
 test("scheduled dialog creates a recurring group message through its conditional keyboard controls", async ({
@@ -343,6 +358,7 @@ test("scheduled dialog creates a recurring group message through its conditional
     expect(body.scheduledFor).toEqual(expect.any(Number));
     await expect(dialog).toBeHidden();
     await expect(manage).toBeFocused();
+    expect(await bridgedScheduledMessageRoutes(page)).toEqual(["POST /api/v1/scheduled-message"]);
     await expect(page.getByText("Scheduled Messages (1)")).toBeVisible();
     await expect(page.getByText(message, { exact: true })).toBeVisible();
     await expect(page.getByText(`To: ${groupGuid}`, { exact: true })).toBeVisible();

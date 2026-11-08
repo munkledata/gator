@@ -105,13 +105,13 @@ afterEach(() => {
 });
 
 describe("closed privilege inventories", () => {
-    it("contains the reviewed 14 shell channels and the shared 39-entry privileged route list", () => {
+    it("contains the reviewed 14 shell channels and the shared 41-entry privileged route list", () => {
         expect(SHELL_CHANNEL_VALUES).toHaveLength(14);
         expect(new Set(SHELL_CHANNEL_VALUES).size).toBe(14);
         // The one list Electron main also enforces (admin-contract/src/shell.ts); every entry is
         // sent through the bridge by the "routes reviewed local-admin endpoint" cases below.
-        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toHaveLength(39);
-        expect(new Set(ADMIN_BRIDGE_ROUTE_PATTERNS).size).toBe(39);
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toHaveLength(41);
+        expect(new Set(ADMIN_BRIDGE_ROUTE_PATTERNS).size).toBe(41);
         expect(Object.isFrozen(ADMIN_BRIDGE_ROUTE_PATTERNS)).toBe(true);
         expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/tls/letsencrypt/issue");
         expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/findmy/keys/import");
@@ -119,6 +119,8 @@ describe("closed privilege inventories", () => {
         expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/auto-start/reconcile");
         expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/keep-awake/reconcile");
         expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/admin/network/zrok/start");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("POST /api/v1/scheduled-message");
+        expect(ADMIN_BRIDGE_ROUTE_PATTERNS).toContain("PUT /api/v1/scheduled-message/:id");
     });
 
     it("reports admin bridge availability without treating a plain browser as capable", () => {
@@ -380,13 +382,43 @@ describe("REST transport", () => {
     it("serializes an ordinary POST body without adding a credential", async () => {
         const fetchMock = vi
             .fn()
-            .mockResolvedValue(envelopeResponse({ status: 200, message: "OK", data: { scheduled: true } }));
+            .mockResolvedValue(envelopeResponse({ status: 200, message: "OK", data: { updated: 1 } }));
         vi.stubGlobal("fetch", fetchMock);
 
-        await apiClient.request("POST", "/api/v1/scheduled-message", { text: "hello" });
+        await apiClient.request("POST", "/api/v1/alerts/read", { ids: ["alert-1"] });
         const init = fetchMock.mock.calls[0][1];
         expect(init.headers).toEqual({ "Content-Type": "application/json" });
-        expect(JSON.parse(init.body)).toEqual({ text: "hello" });
+        expect(JSON.parse(init.body)).toEqual({ ids: ["alert-1"] });
+    });
+
+    it("schedules and changes a message through the bridge, and lists and deletes over fetch", async () => {
+        const bridge = installBridge();
+        const fetchMock = vi
+            .fn()
+            .mockImplementation(async () => envelopeResponse({ status: 200, message: "OK", data: { ordinary: true } }));
+        vi.stubGlobal("fetch", fetchMock);
+        const id = "842b9cf8-4278-4ed1-98d8-c085bdb7874e";
+        const body = { chatGuid: "iMessage;-;+15555550123", text: "hello", scheduledFor: 4_086_144_000_000 };
+
+        await expect(apiClient.request("POST", "/api/v1/scheduled-message", body)).resolves.toEqual({ allowed: true });
+        await expect(apiClient.request("PUT", `/api/v1/scheduled-message/${id}`, body)).resolves.toEqual({
+            allowed: true
+        });
+        expect(bridge.adminRoute.mock.calls).toEqual([
+            ["POST", "/api/v1/scheduled-message", body],
+            ["PUT", `/api/v1/scheduled-message/${id}`, body]
+        ]);
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        await apiClient.request("GET", "/api/v1/scheduled-message");
+        await apiClient.request("DELETE", `/api/v1/scheduled-message/${id}`);
+        await apiClient.request("DELETE", "/api/v1/scheduled-message");
+        expect(bridge.adminRoute).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls.map(([url, init]) => `${init.method} ${new URL(url).pathname}`)).toEqual([
+            "GET /api/v1/scheduled-message",
+            `DELETE /api/v1/scheduled-message/${id}`,
+            "DELETE /api/v1/scheduled-message"
+        ]);
     });
 
     it.each(

@@ -103,6 +103,8 @@ const expectedRoutes = [
     "POST /api/v1/webhook",
     "PUT /api/v1/webhook/:id",
     "DELETE /api/v1/webhook/:id",
+    "POST /api/v1/scheduled-message",
+    "PUT /api/v1/scheduled-message/:id",
     "GET /api/v1/openapi.json"
 ];
 
@@ -122,7 +124,7 @@ test("the pure policy exposes exactly the reviewed closed bridge inventories", (
     assert.equal(new Set(policy.PRIVILEGED_ROUTE_PATTERNS).size, expectedRoutes.length);
 });
 
-test("only exact reviewed routes and bounded one-segment webhook IDs pass", () => {
+test("only exact reviewed routes and bounded one-segment item IDs pass", () => {
     for (const pattern of expectedRoutes) {
         const split = pattern.indexOf(" ");
         const method = pattern.slice(0, split);
@@ -153,7 +155,20 @@ test("only exact reviewed routes and bounded one-segment webhook IDs pass", () =
         ["PUT", "/api/v1/webhook/%E2%80%AEtxt.exe"],
         ["DELETE", "/api/v1/webhook/../diagnostics/logs"],
         ["PATCH", "/api/v1/webhook/id"],
-        ["GET", "https://attacker.example/api/v1/openapi.json"]
+        ["GET", "https://attacker.example/api/v1/openapi.json"],
+        // Only creating and changing a scheduled message use the bridge. The dashboard lists and
+        // deletes them over ordinary fetch with its own session.
+        ["GET", "/api/v1/scheduled-message"],
+        ["DELETE", "/api/v1/scheduled-message"],
+        ["DELETE", "/api/v1/scheduled-message/842b9cf8-4278-4ed1-98d8-c085bdb7874e"],
+        ["PUT", "/api/v1/scheduled-message"],
+        ["POST", "/api/v1/scheduled-message/842b9cf8-4278-4ed1-98d8-c085bdb7874e"],
+        ["POST", "/api/v1/scheduled-message?force=true"],
+        ["PUT", "/api/v1/scheduled-message/842b9cf8-4278-4ed1-98d8-c085bdb7874e/send"],
+        ["PUT", "/api/v1/scheduled-message/one%2Ftwo"],
+        ["PUT", "/api/v1/scheduled-message/"],
+        ["PUT", "/api/v1/webhook/"],
+        ["PUT", "/api/v1/scheduled-messages/842b9cf8-4278-4ed1-98d8-c085bdb7874e"]
     ]) {
         assert.equal(policy.isPrivilegedRoute(method, path), false, `${method} ${path}`);
     }
@@ -646,6 +661,171 @@ test("Auto Start reconciliation uses a static next-login outcome warning", () =>
     assert.doesNotMatch(JSON.stringify(confirmation), /PRIVATE_AUTO_START_CONFIRMATION_CANARY/);
 });
 
+// A fixed instant; the prompt shows it in the Mac's own language and time zone.
+const SCHEDULED_TIME = Date.UTC(2026, 10, 8, 22, 4);
+const scheduledTimeText = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" }).format(
+    new Date(SCHEDULED_TIME)
+);
+const SCHEDULED_ID = "842b9cf8-4278-4ed1-98d8-c085bdb7874e";
+const scheduledCreate = data => ({ kind: "admin-route", method: "POST", path: "/api/v1/scheduled-message", data });
+const scheduledUpdate = data => ({
+    kind: "admin-route",
+    method: "PUT",
+    path: `/api/v1/scheduled-message/${SCHEDULED_ID}`,
+    data
+});
+// The bodies the dashboard's dialog sends (packages/ui/src/app/components/modals/ScheduledMessageDialog.tsx).
+const dialogCreate = {
+    chatGuid: "iMessage;-;+15555550123",
+    text: "PRIVATE_SCHEDULED_TEXT_CANARY",
+    method: "apple-script",
+    scheduledFor: SCHEDULED_TIME
+};
+const dialogUpdate = {
+    chatGuid: "iMessage;+;chat123456789",
+    text: "PRIVATE_SCHEDULED_TEXT_CANARY",
+    scheduledFor: SCHEDULED_TIME,
+    schedule: { type: "recurring", interval: 3, intervalType: "weekly" }
+};
+const SCHEDULED_CLOSING_TEXT =
+    "At that time Gator sends it through Messages on this Mac, without asking again. Continue only if you ";
+
+test("scheduling or changing a message names the chat, the time and the repeat, never the text", () => {
+    assert.deepEqual(policy.nativeConfirmationFor(scheduledCreate(dialogCreate)), {
+        title: "Schedule a message?",
+        message: "Schedule a message for Gator to send later?",
+        detail:
+            "Chat: iMessage;-;+15555550123\n" +
+            `Time: ${scheduledTimeText}\n` +
+            "Repeats: no\n" +
+            "\n" +
+            SCHEDULED_CLOSING_TEXT +
+            "scheduled this message in the Gator dashboard just now.",
+        confirmLabel: "Schedule message"
+    });
+    assert.deepEqual(
+        policy.nativeConfirmationFor(
+            scheduledUpdate({ ...dialogUpdate, method: "apple-script", attachmentName: null, attachmentData: null })
+        ),
+        {
+            title: "Change a scheduled message?",
+            message: "Save the changes to this scheduled message?",
+            detail:
+                "Chat: iMessage;+;chat123456789\n" +
+                `Time: ${scheduledTimeText}\n` +
+                "Repeats: every 3 weeks\n" +
+                "Its attachment is removed.\n" +
+                "\n" +
+                SCHEDULED_CLOSING_TEXT +
+                "changed this message in the Gator dashboard just now.",
+            confirmLabel: "Save changes"
+        }
+    );
+    for (const [schedule, repeats] of [
+        [{ type: "once" }, "no"],
+        [{ type: "recurring", interval: 1, intervalType: "hourly" }, "every hour"],
+        [{ type: "recurring", interval: 2, intervalType: "daily" }, "every 2 days"],
+        [{ type: "recurring", interval: 1, intervalType: "weekly" }, "every week"],
+        [{ type: "recurring", interval: 1, intervalType: "monthly" }, "every month"],
+        [{ type: "recurring", interval: 10, intervalType: "yearly" }, "every 10 years"]
+    ]) {
+        const detail = policy.nativeConfirmationFor(scheduledCreate({ ...dialogCreate, schedule })).detail;
+        assert.equal(detail.split("\n")[2], `Repeats: ${repeats}`, repeats);
+    }
+    // A chat ID with any other character (a space, a line break, a direction override, or one too
+    // long) is not printed, so a page script cannot write its own lines into the prompt.
+    for (const chatGuid of [
+        "iMessage;-;+1 555 555 0123",
+        "iMessage;-;+15555550123\nRepeats: no",
+        `iMessage;-;${String.fromCodePoint(0x202e)}moc.elpmaxe@em`,
+        `iMessage;-;${"9".repeat(250)}`
+    ]) {
+        const detail = policy.nativeConfirmationFor(scheduledCreate({ ...dialogCreate, chatGuid })).detail;
+        assert.equal(detail.split("\n")[0], "Chat: not shown here (its ID has unusual characters)", chatGuid);
+        assert.equal(detail.includes(chatGuid), false);
+    }
+    for (const call of [scheduledCreate(dialogCreate), scheduledUpdate(dialogUpdate)]) {
+        assert.doesNotMatch(JSON.stringify(policy.nativeConfirmationFor(call)), /PRIVATE_SCHEDULED_TEXT_CANARY/);
+    }
+});
+
+test("a scheduled-message write is read only from exactly the dashboard dialog's body", () => {
+    assert.deepEqual(policy.scheduledMessageWriteFor(scheduledCreate(dialogCreate)), {
+        change: "create",
+        chatGuid: "iMessage;-;+15555550123",
+        scheduledFor: SCHEDULED_TIME,
+        repeat: null,
+        removesAttachment: false
+    });
+    assert.deepEqual(policy.scheduledMessageWriteFor(scheduledUpdate(dialogUpdate)), {
+        change: "update",
+        chatGuid: "iMessage;+;chat123456789",
+        scheduledFor: SCHEDULED_TIME,
+        repeat: { interval: 3, intervalType: "weekly" },
+        removesAttachment: false
+    });
+    const create = changes => scheduledCreate({ ...dialogCreate, ...changes });
+    const update = changes => scheduledUpdate({ ...dialogUpdate, ...changes });
+    const repeating = (interval, intervalType) => ({ type: "recurring", interval, intervalType });
+    const updateWithoutSchedule = {
+        chatGuid: dialogUpdate.chatGuid,
+        text: dialogUpdate.text,
+        scheduledFor: dialogUpdate.scheduledFor
+    };
+    for (const [label, call] of [
+        ["no body", scheduledCreate(undefined)],
+        ["a null body", scheduledCreate(null)],
+        ["an array body", scheduledCreate([dialogCreate])],
+        ["a body without a prototype", scheduledCreate(Object.assign(Object.create(null), dialogCreate))],
+        // The daemon prefers a nested payload's chat, which the prompt would not show.
+        ["a nested payload", create({ payload: { chatGuid: "iMessage;-;+15550000000" } })],
+        ["the legacy message key", create({ message: "legacy text" })],
+        ["an attachment", create({ method: "narrow-attachment", attachmentName: "a.png", attachmentData: "AAAA" })],
+        ["another send method", create({ method: "private-api" })],
+        ["an attachment removal on create", create({ attachmentName: null, attachmentData: null })],
+        ["a retired field", create({ subject: "retired" })],
+        ["an empty chat", create({ chatGuid: "" })],
+        ["a chat that is not text", create({ chatGuid: 7 })],
+        ["no text", scheduledCreate({ chatGuid: dialogCreate.chatGuid, scheduledFor: SCHEDULED_TIME })],
+        // The daemon would read this string as a time too, but the prompt shows only a number it checked.
+        ["a time written as text", create({ scheduledFor: String(SCHEDULED_TIME) })],
+        ["time zero", create({ scheduledFor: 0 })],
+        ["a fractional time", create({ scheduledFor: SCHEDULED_TIME + 0.5 })],
+        ["a time past the last date", create({ scheduledFor: 8_640_000_000_000_001 })],
+        ["a zero interval", create({ schedule: repeating(0, "weekly") })],
+        ["an interval as text", create({ schedule: repeating("3", "weekly") })],
+        ["an unknown unit", create({ schedule: repeating(3, "fortnightly") })],
+        ["a repeat without a unit", create({ schedule: { type: "recurring", interval: 3 } })],
+        ["a once schedule with extra fields", create({ schedule: { type: "once", interval: 3 } })],
+        ["a repeat with extra fields", create({ schedule: { ...repeating(3, "weekly"), extra: true } })],
+        ["a null schedule", create({ schedule: null })],
+        ["a change that does not say how it repeats", scheduledUpdate(updateWithoutSchedule)],
+        ["half an attachment removal", update({ attachmentName: null })],
+        ["a new attachment", update({ attachmentName: "a.png", attachmentData: "AAAA" })],
+        ["an id in the body", update({ id: SCHEDULED_ID })],
+        ["a nested payload on a change", update({ payload: {} })]
+    ]) {
+        assert.equal(policy.scheduledMessageWriteFor(call), null, label);
+        // Should one ever get this far, it still prompts; Electron main refuses it before asking.
+        assert.equal(policy.nativeConfirmationFor(call)?.title, "Confirm local administrator action", label);
+    }
+
+    assert.equal(policy.isScheduledMessageWriteRoute("POST", "/api/v1/scheduled-message"), true);
+    assert.equal(policy.isScheduledMessageWriteRoute("PUT", `/api/v1/scheduled-message/${SCHEDULED_ID}`), true);
+    for (const [method, path] of [
+        ["GET", "/api/v1/scheduled-message"],
+        ["DELETE", "/api/v1/scheduled-message"],
+        ["DELETE", `/api/v1/scheduled-message/${SCHEDULED_ID}`],
+        ["POST", "/api/v1/webhook"],
+        ["PUT", `/api/v1/webhook/${SCHEDULED_ID}`]
+    ]) {
+        assert.equal(policy.isScheduledMessageWriteRoute(method, path), false, `${method} ${path}`);
+    }
+    const webhookCreate = { kind: "admin-route", method: "POST", path: "/api/v1/webhook", data: dialogCreate };
+    assert.equal(policy.scheduledMessageWriteFor(webhookCreate), null);
+    assert.equal(policy.scheduledMessageWriteFor({ kind: "shell", channel: "full-restart" }), null);
+});
+
 test("retired Private API enable attempts stay behind the generic fail-safe confirmation", () => {
     const expected = {
         title: "Confirm local administrator action",
@@ -1016,6 +1196,14 @@ test("main captures the backend authority once per admin call and sends the requ
     assert.ok(
         exactPayloadCheck >= 0 && authorityCapture > exactPayloadCheck,
         "malformed no-input calls must fail before confirmation"
+    );
+    const scheduledBodyCheck = handler.indexOf(
+        "if (isScheduledMessageWriteRoute(method, pathValue) && scheduledMessageWriteFor(call) === null) {\n" +
+            '            throw new Error("admin route payload denied");'
+    );
+    assert.ok(
+        scheduledBodyCheck >= 0 && authorityCapture > scheduledBodyCheck,
+        "a scheduled-message write with any body but the dashboard dialog's must fail before confirmation"
     );
     assert.match(
         handler,

@@ -17,15 +17,14 @@ export type ScheduledMessage = ScheduledMessageResult;
 export type ScheduledMessageSchedule = NonNullable<ScheduledMessage['schedule']>;
 export type ScheduledMessageSendMethod = NonNullable<CreateScheduledMessageInput['method']>;
 
-/** Match the dashboard's existing bounded visible wait for local status/action requests. */
+/** Match the dashboard's existing bounded visible wait for local status reads. */
 export const SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS = 4_000;
 export const SCHEDULED_MESSAGE_TIMEOUT_MESSAGE =
     'The scheduled-message request timed out; its outcome could not be confirmed.';
 
 /**
  * Release visible UI ownership without abandoning the already-admitted physical request. withTimeout
- * keeps that promise observed after timeout; create callers reconcile server truth and block a
- * duplicate attempt because cancellation cannot prove whether persistence already completed.
+ * keeps that promise observed after timeout. Only the list read uses it.
  */
 function withScheduledMessageVisibleTimeout<T>(start: () => Promise<T>): Promise<T> {
     return withTimeout(
@@ -53,8 +52,13 @@ export async function listScheduledMessages(): Promise<ScheduledMessage[]> {
         .scheduledMessages;
 }
 
+/**
+ * Create and change go through the desktop shell, which asks on the Mac first (the daemon sends a
+ * scheduled message later without asking again). Both wait for the answer however long the owner
+ * takes: the request cannot be cancelled once the shell has it.
+ */
 export async function createScheduledMessage(input: CreateScheduledMessageInput): Promise<ScheduledMessage> {
-    return await withScheduledMessageVisibleTimeout(() => adminContractClient.createScheduledMessage(input));
+    return await adminContractClient.createScheduledMessage(input);
 }
 
 export async function updateScheduledMessage(

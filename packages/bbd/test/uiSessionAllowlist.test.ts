@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { io, type Socket } from "socket.io-client";
-import { AdminDashboardOperations } from "@bluebubbles/admin-contract";
+import { ADMIN_BRIDGE_ROUTE_PATTERNS, AdminDashboardOperations } from "@bluebubbles/admin-contract";
 import type { Operation } from "../src/api/Operation";
 import { DASHBOARD_SESSION_ALLOWLIST } from "../src/api/uiSessionAllowlist";
 import { TestBackendHost } from "./support/TestBackendHost";
@@ -32,7 +32,6 @@ const EXPECTED_OPERATIONS = [
     "admin-get-vapid-status",
     "clear-alerts",
     "contact-permission-status",
-    "create-scheduled-message",
     "delete-scheduled-message",
     "delete-scheduled-messages",
     "get-alerts",
@@ -42,14 +41,23 @@ const EXPECTED_OPERATIONS = [
     "get-statistics-snapshot",
     "list-devices",
     "list-scheduled-messages",
-    "mark-alerts-as-read",
-    "update-scheduled-message"
+    "mark-alerts-as-read"
 ];
 
 /** Dashboard contract routes that are not adminOnly but that the dashboard never calls, with why. */
 const UNUSED_DASHBOARD_ROUTES = new Map([
     ["get-config", "the dashboard reads the config snapshot (get-config-snapshot) instead"],
     ["query-contacts", "the Contacts page lists every contact with get-contacts"]
+]);
+
+/**
+ * Dashboard contract routes that are not adminOnly (phones call them too, with their own
+ * credentials) but that the dashboard sends through Electron's confirmed bridge, which asks on the
+ * Mac first. They are on the shared privileged-route list (admin-contract/src/shell.ts), with why.
+ */
+const BRIDGED_DASHBOARD_ROUTES = new Map([
+    ["create-scheduled-message", "the daemon sends a scheduled message later without asking again"],
+    ["update-scheduled-message", "a change can name another chat or time, also sent without asking again"]
 ]);
 
 const UI_SESSION_FORBIDDEN_ENVELOPE = {
@@ -127,22 +135,33 @@ function isRefusal(response: { status: number; body: unknown }): boolean {
     );
 }
 
-test("the dashboard session's list is pinned: 28 operations and the contact-photo route", () => {
+test("the dashboard session's list is pinned: 26 operations and the contact-photo route", () => {
     assert.deepEqual([...DASHBOARD_SESSION_ALLOWLIST.operations].sort(), EXPECTED_OPERATIONS);
     assert.deepEqual([...DASHBOARD_SESSION_ALLOWLIST.manualRoutes], ["GET /api/v1/contact/:id/avatar"]);
 });
 
-test("the list is every non-admin dashboard contract route the dashboard calls, and no adminOnly operation", () => {
+test("the list is every non-admin dashboard route the dashboard calls over fetch, and no adminOnly one", () => {
     const nonAdmin: string[] = Object.values(AdminDashboardOperations)
         .map(contract => contract.name)
         .filter(name => liveOperation(name).adminOnly !== true);
     for (const name of UNUSED_DASHBOARD_ROUTES.keys()) {
         assert.ok(nonAdmin.includes(name), `${name} is no longer a non-admin dashboard route; update this test`);
     }
+    const bridged = new Set<string>(ADMIN_BRIDGE_ROUTE_PATTERNS);
+    assert.deepEqual(
+        nonAdmin
+            .filter(name => {
+                const operation = liveOperation(name);
+                return bridged.has(`${operation.method} ${operation.path}`);
+            })
+            .sort(),
+        [...BRIDGED_DASHBOARD_ROUTES.keys()].sort(),
+        "the non-admin dashboard routes on the privileged-route list are exactly the named ones"
+    );
     assert.deepEqual(
         [...DASHBOARD_SESSION_ALLOWLIST.operations].sort(),
-        nonAdmin.filter(name => !UNUSED_DASHBOARD_ROUTES.has(name)).sort(),
-        "a new non-admin dashboard route must be added to the list (or named here as unused)"
+        nonAdmin.filter(name => !UNUSED_DASHBOARD_ROUTES.has(name) && !BRIDGED_DASHBOARD_ROUTES.has(name)).sort(),
+        "a new non-admin dashboard route must be added to the list (or named here as unused or bridged)"
     );
     for (const name of DASHBOARD_SESSION_ALLOWLIST.operations) {
         assert.notEqual(liveOperation(name).adminOnly, true, `${name} is adminOnly and must use the bridge`);
@@ -158,9 +177,11 @@ test("over HTTP the daemon admits the session to every listed dashboard route an
     }
 });
 
-test("over HTTP the session cannot send, change or delete messages, read history or move files", async () => {
+test("over HTTP the session cannot send, schedule, change or delete messages, read history or move files", async () => {
     const operations = [
         "send-message",
+        "create-scheduled-message",
+        "update-scheduled-message",
         "edit-message",
         "unsend-message",
         "remote-delete-message",

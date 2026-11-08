@@ -80,11 +80,13 @@ import {
     isExactEmptyBridgeRecord,
     isPrivilegedRoute,
     isSafeRendererUrl,
+    isScheduledMessageWriteRoute,
     isShellChannel,
     isTrustedRendererSender,
     nativeConfirmationFor,
     parseDaemonLogMessage,
     readBoundedResponseBytes,
+    scheduledMessageWriteFor,
     stripRendererSessionHeader,
     type BridgeHttpResponse,
     type PrivilegedCall,
@@ -1331,6 +1333,11 @@ function registerRendererBridgeHandlers(): void {
         const isKeepAwakeReconcile = method === "POST" && pathValue === "/api/v1/admin/system/keep-awake/reconcile";
         const isAutoStartReconcile = method === "POST" && pathValue === "/api/v1/admin/system/auto-start/reconcile";
         if ((isKeepAwakeReconcile || isAutoStartReconcile) && !isExactEmptyBridgeRecord(request.data)) {
+            throw new Error("admin route payload denied");
+        }
+        // A scheduled-message write must carry exactly the dashboard dialog's body, so that its
+        // prompt names the chat and the time the daemon will really use.
+        if (isScheduledMessageWriteRoute(method, pathValue) && scheduledMessageWriteFor(call) === null) {
             throw new Error("admin route payload denied");
         }
         // Capture the daemon's origin and token once, before the dialog. A call that spans a daemon

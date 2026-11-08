@@ -60,6 +60,13 @@ const STATIC_PRIVILEGED_ROUTES: ReadonlySet<string> = new Set(
     ADMIN_BRIDGE_ROUTE_PATTERNS.filter(pattern => !pattern.endsWith('/:id'))
 );
 
+/** The list's `/:id` entries as `METHOD /prefix/`: the last path segment names one item. */
+const ITEM_PRIVILEGED_ROUTE_PREFIXES: ReadonlySet<string> = new Set(
+    ADMIN_BRIDGE_ROUTE_PATTERNS.filter(pattern => pattern.endsWith('/:id')).map(pattern =>
+        pattern.slice(0, -':id'.length)
+    )
+);
+
 interface BbShell {
     shell<Channel extends ShellChannel>(
         channel: Channel,
@@ -86,11 +93,11 @@ export const isAdminRouteBridgeAvailable = (): boolean =>
 
 function isPrivilegedRoute(method: ApiMethod, url: URL): boolean {
     if (STATIC_PRIVILEGED_ROUTES.has(`${method} ${url.pathname}`)) return true;
-    // The list's only dynamic entries are `PUT|DELETE /api/v1/webhook/:id`: one bounded ID segment.
-    const webhookPrefix = '/api/v1/webhook/';
-    if ((method !== 'PUT' && method !== 'DELETE') || !url.pathname.startsWith(webhookPrefix)) return false;
-    const encodedId = url.pathname.slice(webhookPrefix.length);
-    if (!encodedId || encodedId.includes('/')) return false;
+    // The list's dynamic entries end in `/:id` (webhooks, scheduled-message changes): one bounded ID segment.
+    const idStart = url.pathname.lastIndexOf('/') + 1;
+    if (!ITEM_PRIVILEGED_ROUTE_PREFIXES.has(`${method} ${url.pathname.slice(0, idStart)}`)) return false;
+    const encodedId = url.pathname.slice(idStart);
+    if (!encodedId) return false;
     try {
         const id = decodeURIComponent(encodedId);
         // The accepted alphabet is ASCII-only, so character length and UTF-8 byte length are equal.

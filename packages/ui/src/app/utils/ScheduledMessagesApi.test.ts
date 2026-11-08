@@ -40,6 +40,7 @@ import {
     SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS,
     updateScheduledMessage,
     type CreateScheduledMessageInput,
+    type ScheduledMessage,
     type UpdateScheduledMessageInput
 } from "./ScheduledMessagesApi";
 
@@ -129,13 +130,37 @@ describe("ScheduledMessagesApi", () => {
         expect(requestMock).not.toHaveBeenCalled();
     });
 
-    it("bounds a never-settling create while keeping its late physical result observed", async () => {
+    it("bounds a never-settling list read while keeping its late physical result observed", async () => {
+        vi.useFakeTimers();
+        let resolveList!: (value: { scheduledMessages: ScheduledMessage[] }) => void;
+        listScheduledMessagesMock.mockReturnValue(
+            new Promise(resolve => {
+                resolveList = resolve;
+            })
+        );
+
+        try {
+            const request = listScheduledMessages();
+            const rejection = expect(request).rejects.toThrow(SCHEDULED_MESSAGE_TIMEOUT_MESSAGE);
+            await vi.advanceTimersByTimeAsync(SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS);
+            await rejection;
+
+            resolveList({ scheduledMessages: [message()] as ScheduledMessage[] });
+            await Promise.resolve();
+            expect(listScheduledMessagesMock).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("waits for a create however long the Mac's confirmation prompt stays open", async () => {
         vi.useFakeTimers();
         let resolveCreate!: (value: ReturnType<typeof message>) => void;
-        const physical = new Promise<ReturnType<typeof message>>(resolve => {
-            resolveCreate = resolve;
-        });
-        createScheduledMessageMock.mockReturnValue(physical);
+        createScheduledMessageMock.mockReturnValue(
+            new Promise<ReturnType<typeof message>>(resolve => {
+                resolveCreate = resolve;
+            })
+        );
         const input: CreateScheduledMessageInput = {
             chatGuid: "iMessage;-;+15551234567",
             text: "Hello later",
@@ -143,13 +168,17 @@ describe("ScheduledMessagesApi", () => {
         };
 
         try {
-            const request = createScheduledMessage(input);
-            const rejection = expect(request).rejects.toThrow(SCHEDULED_MESSAGE_TIMEOUT_MESSAGE);
-            await vi.advanceTimersByTimeAsync(SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS);
-            await rejection;
+            let settled = false;
+            const request = createScheduledMessage(input).finally(() => {
+                settled = true;
+            });
+            // The desktop shell may keep the native prompt open for minutes; nothing gives up meanwhile.
+            await vi.advanceTimersByTimeAsync(10 * 60_000);
+            expect(settled).toBe(false);
 
-            resolveCreate(message());
-            await Promise.resolve();
+            const created = message();
+            resolveCreate(created);
+            await expect(request).resolves.toBe(created);
             expect(createScheduledMessageMock).toHaveBeenCalledTimes(1);
         } finally {
             vi.useRealTimers();

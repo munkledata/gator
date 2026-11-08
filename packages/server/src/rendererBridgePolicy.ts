@@ -54,6 +54,13 @@ const STATIC_PRIVILEGED_ROUTES = new Set<string>(
     PRIVILEGED_ROUTE_PATTERNS.filter(pattern => !pattern.endsWith("/:id"))
 );
 
+/** The list's `/:id` entries as `METHOD /prefix/`: the last path segment names one item. */
+const ITEM_PRIVILEGED_ROUTE_PREFIXES = new Set<string>(
+    PRIVILEGED_ROUTE_PATTERNS.filter(pattern => pattern.endsWith("/:id")).map(pattern =>
+        pattern.slice(0, -":id".length)
+    )
+);
+
 const SHELL_CHANNEL_SET: ReadonlySet<string> = new Set(SHELL_CHANNELS);
 const HTTP_METHOD_SET: ReadonlySet<string> = new Set(["GET", "POST", "PUT", "DELETE"]);
 
@@ -69,8 +76,8 @@ export function isShellChannel(value: unknown): value is ShellChannel {
 
 /**
  * Match only the reviewed local-admin routes. Queries, fragments, dot-segments,
- * credentials, and extra path components are rejected. The sole dynamic value is a
- * bounded webhook identifier kept inside one encoded path segment.
+ * credentials, and extra path components are rejected. The sole dynamic value is one
+ * bounded item ID (a webhook or a scheduled message) kept inside one encoded path segment.
  */
 export function isPrivilegedRoute(method: unknown, pathValue: unknown): method is PrivilegedRouteMethod {
     if (typeof method !== "string" || !HTTP_METHOD_SET.has(method)) return false;
@@ -86,11 +93,10 @@ export function isPrivilegedRoute(method: unknown, pathValue: unknown): method i
     if (parsed.origin !== "http://renderer-bridge.invalid" || parsed.pathname !== pathValue) return false;
     if (STATIC_PRIVILEGED_ROUTES.has(`${method} ${parsed.pathname}`)) return true;
 
-    if (method !== "PUT" && method !== "DELETE") return false;
-    const prefix = "/api/v1/webhook/";
-    if (!parsed.pathname.startsWith(prefix)) return false;
-    const encodedId = parsed.pathname.slice(prefix.length);
-    if (!encodedId || encodedId.includes("/")) return false;
+    const idStart = parsed.pathname.lastIndexOf("/") + 1;
+    if (!ITEM_PRIVILEGED_ROUTE_PREFIXES.has(`${method} ${parsed.pathname.slice(0, idStart)}`)) return false;
+    const encodedId = parsed.pathname.slice(idStart);
+    if (!encodedId) return false;
 
     try {
         const id = decodeURIComponent(encodedId);
@@ -469,6 +475,146 @@ const AUTO_START_RECONCILE_CONFIRMATION: NativeConfirmation = {
     confirmLabel: "Apply preference"
 };
 
+const SCHEDULED_MESSAGE_ROUTE = "/api/v1/scheduled-message";
+
+/**
+ * The dashboard creates and changes scheduled messages through this bridge so that the Mac asks
+ * first: the daemon sends a scheduled message later without asking again. Phones call the same two
+ * routes on the daemon directly, with their own credentials, and never come here.
+ */
+export function isScheduledMessageWriteRoute(method: unknown, pathValue: unknown): boolean {
+    if (typeof pathValue !== "string") return false;
+    return (
+        (method === "POST" && pathValue === SCHEDULED_MESSAGE_ROUTE) ||
+        (method === "PUT" && pathValue.startsWith(`${SCHEDULED_MESSAGE_ROUTE}/`))
+    );
+}
+
+type ScheduledRepeatType = "hourly" | "daily" | "weekly" | "monthly" | "yearly";
+
+/** A scheduled-message write as its native prompt shows it. The message text is never shown. */
+export interface ScheduledMessageWrite {
+    change: "create" | "update";
+    chatGuid: string;
+    scheduledFor: number;
+    /** Null for a message sent once. */
+    repeat: { interval: number; intervalType: ScheduledRepeatType } | null;
+    removesAttachment: boolean;
+}
+
+const SCHEDULED_REPEAT_UNITS: Readonly<Record<ScheduledRepeatType, string>> = {
+    hourly: "hour",
+    daily: "day",
+    weekly: "week",
+    monthly: "month",
+    yearly: "year"
+};
+
+/** The keys the dashboard's dialog sends (packages/ui/src/app/components/modals/ScheduledMessageDialog.tsx). */
+const SCHEDULED_CREATE_KEYS: ReadonlySet<string> = new Set(["chatGuid", "text", "method", "scheduledFor", "schedule"]);
+const SCHEDULED_UPDATE_KEYS: ReadonlySet<string> = new Set([
+    ...SCHEDULED_CREATE_KEYS,
+    "attachmentName",
+    "attachmentData"
+]);
+
+/** The latest time a JavaScript Date can hold. */
+const MAX_DATE_MILLISECONDS = 8_640_000_000_000_000;
+
+/** Chat IDs made only of these characters are shown in the prompt; no others are printed there. */
+const SHOWABLE_CHAT_GUID = /^[A-Za-z0-9;:@._+-]{1,256}$/u;
+
+function isPlainBridgeRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(
+        value && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
+    );
+}
+
+/** The dialog's `schedule`: undefined when it is not one the dialog sends. */
+function scheduledRepeatFrom(schedule: unknown): ScheduledMessageWrite["repeat"] | undefined {
+    if (!isPlainBridgeRecord(schedule)) return undefined;
+    const keyCount = Object.keys(schedule).length;
+    if (schedule.type === "once" && keyCount === 1) return null;
+    const { interval, intervalType } = schedule;
+    if (
+        schedule.type === "recurring" &&
+        keyCount === 3 &&
+        typeof interval === "number" &&
+        Number.isSafeInteger(interval) &&
+        interval >= 1 &&
+        typeof intervalType === "string" &&
+        Object.hasOwn(SCHEDULED_REPEAT_UNITS, intervalType)
+    ) {
+        return { interval, intervalType: intervalType as ScheduledRepeatType };
+    }
+    return undefined;
+}
+
+/**
+ * The scheduled-message write in `call`, or null when `call` is not one or its body is not exactly
+ * what the dashboard's dialog sends. Electron main refuses such a body before any prompt, so the
+ * prompt names the chat and the time the daemon will really use: a nested `payload` that could name
+ * another chat, an attachment, or another send method never gets through.
+ */
+export function scheduledMessageWriteFor(call: PrivilegedCall): ScheduledMessageWrite | null {
+    if (call.kind !== "admin-route" || !isScheduledMessageWriteRoute(call.method, call.path)) return null;
+    const change = call.method === "POST" ? "create" : "update";
+    const body = call.data;
+    if (!isPlainBridgeRecord(body)) return null;
+    const keys = change === "create" ? SCHEDULED_CREATE_KEYS : SCHEDULED_UPDATE_KEYS;
+    if (Object.keys(body).some(key => !keys.has(key))) return null;
+    const { chatGuid, text, method, scheduledFor, schedule } = body;
+    if (typeof chatGuid !== "string" || chatGuid.length === 0 || typeof text !== "string") return null;
+    if (method !== undefined && method !== "apple-script") return null;
+    if (
+        typeof scheduledFor !== "number" ||
+        !Number.isSafeInteger(scheduledFor) ||
+        scheduledFor < 1 ||
+        scheduledFor > MAX_DATE_MILLISECONDS
+    ) {
+        return null;
+    }
+    // A new message without a schedule is sent once; a change always says how it repeats.
+    const repeat = change === "create" && schedule === undefined ? null : scheduledRepeatFrom(schedule);
+    if (repeat === undefined) return null;
+    // A change may remove the message's attachment (both fields null). Nothing may add one.
+    const removesAttachment = body.attachmentName === null && body.attachmentData === null;
+    if (!removesAttachment && (Object.hasOwn(body, "attachmentName") || Object.hasOwn(body, "attachmentData"))) {
+        return null;
+    }
+    return { change, chatGuid, scheduledFor, repeat, removesAttachment };
+}
+
+/** The prompt names the chat, the time and the repeat in the Mac's own language and time zone. */
+function scheduledMessageConfirmation(write: ScheduledMessageWrite): NativeConfirmation {
+    const create = write.change === "create";
+    const chat = SHOWABLE_CHAT_GUID.test(write.chatGuid)
+        ? write.chatGuid
+        : "not shown here (its ID has unusual characters)";
+    const time = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" }).format(
+        new Date(write.scheduledFor)
+    );
+    let repeats = "no";
+    if (write.repeat) {
+        const unit = SCHEDULED_REPEAT_UNITS[write.repeat.intervalType];
+        repeats = write.repeat.interval === 1 ? `every ${unit}` : `every ${write.repeat.interval} ${unit}s`;
+    }
+    return {
+        title: create ? "Schedule a message?" : "Change a scheduled message?",
+        message: create ? "Schedule a message for Gator to send later?" : "Save the changes to this scheduled message?",
+        detail: [
+            `Chat: ${chat}`,
+            `Time: ${time}`,
+            `Repeats: ${repeats}`,
+            ...(write.removesAttachment ? ["Its attachment is removed."] : []),
+            "",
+            "At that time Gator sends it through Messages on this Mac, without asking again. Continue only if " +
+                `you ${create ? "scheduled" : "changed"} this message in the Gator dashboard just now.`
+        ].join("\n"),
+        confirmLabel: create ? "Schedule message" : "Save changes"
+    };
+}
+
 /** Identify reviewed destructive/high-impact calls; harmless reads never prompt. */
 export function nativeConfirmationFor(call: PrivilegedCall): NativeConfirmation | null {
     if (call.kind === "shell" && call.channel === "reset-app") {
@@ -522,6 +668,10 @@ export function nativeConfirmationFor(call: PrivilegedCall): NativeConfirmation 
     ) {
         return AUTO_START_RECONCILE_CONFIRMATION;
     }
+    // A scheduled-message write with any other body gets the generic prompt below; Electron main
+    // refuses it before asking at all.
+    const scheduledWrite = scheduledMessageWriteFor(call);
+    if (scheduledWrite) return scheduledMessageConfirmation(scheduledWrite);
 
     let action: string | null = null;
     if (call.kind === "shell" && CONFIRM_SHELL.has(call.channel)) action = call.channel;

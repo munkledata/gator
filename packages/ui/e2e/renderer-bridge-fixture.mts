@@ -33,6 +33,22 @@ export async function recordedShellChannels(page: Page): Promise<string[]> {
     });
 }
 
+/**
+ * `METHOD /path` of each call the page made through the emulated preload bridge's `adminRoute`
+ * since the page last loaded, in order. In the app, Electron main asks on the Mac before each
+ * call it confirms (packages/server/src/rendererBridgePolicy.ts).
+ */
+export async function recordedAdminRoutes(page: Page): Promise<string[]> {
+    return page.evaluate(() => {
+        const fixture = (
+            window as unknown as {
+                __gatorE2eAdminRouteCalls?: { read(): readonly string[] };
+            }
+        ).__gatorE2eAdminRouteCalls;
+        return fixture ? [...fixture.read()] : [];
+    });
+}
+
 // Test-only provenance marker: it lets the Node route distinguish a call made through the
 // emulated preload method from an ordinary page fetch. It is removed before the request leaves
 // Playwright and grants no route beyond the same production allowlist enforced below.
@@ -106,6 +122,7 @@ async function installRendererBoundary(page: Page, expectedOrigin: string): Prom
         };
         const logListeners = new Set<(data: { message: string; type: string }) => void>();
         const shellCalls: string[] = [];
+        const adminRouteCalls: string[] = [];
         const bridge = Object.freeze({
             shell: async (channel: string, data?: unknown): Promise<unknown> => {
                 // Keep a concrete object boundary in the browser fixture. The Node-side route and
@@ -123,6 +140,7 @@ async function installRendererBoundary(page: Page, expectedOrigin: string): Prom
                 return undefined;
             },
             adminRoute: async (method: string, path: string, data?: unknown) => {
+                adminRouteCalls.push(`${method} ${path}`);
                 const hasBody = method === "POST" || method === "PUT";
                 return bridgeResponse(
                     await fetch(path, {
@@ -155,6 +173,14 @@ async function installRendererBoundary(page: Page, expectedOrigin: string): Prom
             writable: false,
             value: Object.freeze({
                 read: (): readonly string[] => Object.freeze([...shellCalls])
+            })
+        });
+        Object.defineProperty(window, "__gatorE2eAdminRouteCalls", {
+            configurable: false,
+            enumerable: false,
+            writable: false,
+            value: Object.freeze({
+                read: (): readonly string[] => Object.freeze([...adminRouteCalls])
             })
         });
     });

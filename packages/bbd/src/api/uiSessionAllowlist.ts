@@ -17,10 +17,12 @@ export interface UiSessionAllowlist {
 }
 
 /**
- * The dashboard's reads, and the writes it makes over ordinary fetch: scheduled messages (the
- * daemon sends them later) and its alert list. Everything the dashboard changes through Electron's
- * confirmed bridge arrives as `local-admin` instead, so no adminOnly operation is listed. Nothing
- * here sends, edits, unsends or deletes a message, or reads message history.
+ * The dashboard's reads, and the writes it makes over ordinary fetch: deleting scheduled messages
+ * and its alert list. Everything the dashboard changes through Electron's confirmed bridge arrives
+ * as `local-admin` instead, so no adminOnly operation is listed. Nor are creating and changing a
+ * scheduled message: the daemon sends one later without asking again, so the dashboard sends those
+ * two through the bridge, which asks on the Mac first. Nothing here sends, edits, unsends or deletes
+ * a message, or reads message history.
  * packages/bbd/test/uiSessionAllowlist.test.ts pins this list against the dashboard's contract map.
  */
 const DASHBOARD_SESSION_OPERATIONS = [
@@ -44,8 +46,6 @@ const DASHBOARD_SESSION_OPERATIONS = [
     Dashboard.getFindMyKeyStatus,
     Dashboard.queryChats,
     Dashboard.listScheduledMessages,
-    Dashboard.createScheduledMessage,
-    Dashboard.updateScheduledMessage,
     Dashboard.deleteScheduledMessage,
     Dashboard.deleteAllScheduledMessages,
     Dashboard.getStatisticsSnapshot,
