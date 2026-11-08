@@ -135,8 +135,10 @@ function isRefusal(response: { status: number; body: unknown }): boolean {
     );
 }
 
-test("the dashboard session's list is pinned: 26 operations and the contact-photo route", () => {
+test("the dashboard session's list is pinned: 26 operations, one input rule and the contact-photo route", () => {
     assert.deepEqual([...DASHBOARD_SESSION_ALLOWLIST.operations].sort(), EXPECTED_OPERATIONS);
+    // get-chats only with participants; a test below shows it on a real daemon.
+    assert.deepEqual([...(DASHBOARD_SESSION_ALLOWLIST.inputChecks?.keys() ?? [])], ["get-chats"]);
     assert.deepEqual([...DASHBOARD_SESSION_ALLOWLIST.manualRoutes], ["GET /api/v1/contact/:id/avatar"]);
 });
 
@@ -209,6 +211,56 @@ test("over HTTP the session cannot send, schedule, change or delete messages, re
     const malformed = await send(sendMessage.method, sendMessage.path, "ui-session", "{not json");
     assert.deepEqual(malformed, { status: 403, body: UI_SESSION_FORBIDDEN_ENVELOPE });
     assert.equal((await send(sendMessage.method, sendMessage.path, "password", "{not json")).status, 400);
+});
+
+test("the session's chat list carries participants only; a phone still gets every hydration", async () => {
+    // One synthetic chat whose newest message reads "synthetic message".
+    const chatHost = await TestBackendHost.create({
+        uiSessionToken: `test-ui-session-${randomBytes(16).toString("hex")}`,
+        messageBackupFixture: true
+    });
+    const queryChats = async (auth: "ui-session" | "password", input: unknown) => {
+        const response = await chatHost.fetch(
+            AdminDashboardOperations.queryChats.path,
+            {
+                method: AdminDashboardOperations.queryChats.method,
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(input)
+            },
+            auth
+        );
+        return { status: response.status, body: (await response.json()) as { data?: { chats: object[] } } };
+    };
+    try {
+        // What the dashboard's scheduled-message picker sends (admin-contract client.ts), or no hydration.
+        for (const input of [{ with: ["participants"] }, {}, { with: [] }, { with: ["participants"], limit: 5 }]) {
+            const answered = await queryChats("ui-session", input);
+            assert.equal(answered.status, 200, JSON.stringify(input));
+            assert.equal(answered.body.data?.chats.length, 1, JSON.stringify(input));
+            assert.equal(Object.hasOwn(answered.body.data!.chats[0]!, "lastMessage"), false, JSON.stringify(input));
+        }
+        for (const input of [
+            { with: ["lastMessage"] },
+            { with: ["participants", "lastMessage"] },
+            { with: ["lastmessage"] },
+            { with: ["messages"] }
+        ]) {
+            assert.deepEqual(
+                await queryChats("ui-session", input),
+                { status: 403, body: UI_SESSION_FORBIDDEN_ENVELOPE },
+                JSON.stringify(input)
+            );
+        }
+        // The shared password (a phone) still gets each chat's newest message.
+        const phone = await queryChats("password", { with: ["participants", "lastMessage"] });
+        assert.equal(phone.status, 200);
+        assert.equal(
+            (phone.body.data?.chats[0] as { lastMessage?: { text?: string } } | undefined)?.lastMessage?.text,
+            "synthetic message"
+        );
+    } finally {
+        await chatHost.close();
+    }
 });
 
 test("the session may load contact photos, its one listed route that is not an operation", async () => {

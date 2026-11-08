@@ -10,6 +10,11 @@ export interface UiSessionAllowlist {
     /** Operation names. executeOperation refuses every other operation for this session. */
     readonly operations: ReadonlySet<string>;
     /**
+     * Listed operations this session may call only with the dashboard's own input, by name. Each
+     * check gets the validated input; executeOperation refuses the call when it returns false.
+     */
+    readonly inputChecks?: ReadonlyMap<string, (input: unknown) => boolean>;
+    /**
      * `METHOD /route` keys of routes that are not operations (binary routes). The HTTP adapter admits
      * this session only to these and to the listed operations' routes, before the body is read.
      */
@@ -54,8 +59,19 @@ const DASHBOARD_SESSION_OPERATIONS = [
     Dashboard.markAlertsAsRead
 ];
 
+/**
+ * get-chats' validated input asks for no hydration other than participants, as the scheduled-message
+ * picker's request does (admin-contract client.ts queryChats). `lastMessage` would return the newest
+ * message of every iMessage and RCS chat.
+ */
+function asksForParticipantsOnly(input: unknown): boolean {
+    const hydration = (input as { with?: readonly string[] }).with;
+    return hydration === undefined || hydration.every(token => token === "participants");
+}
+
 export const DASHBOARD_SESSION_ALLOWLIST: UiSessionAllowlist = {
     operations: new Set(DASHBOARD_SESSION_OPERATIONS.map(operation => operation.name)),
+    inputChecks: new Map([[Dashboard.queryChats.name, asksForParticipantsOnly]]),
     // The contact photos in the Contacts table (packages/ui/src/app/components/tables/ContactsTable.tsx).
     manualRoutes: new Set(["GET /api/v1/contact/:id/avatar"])
 };

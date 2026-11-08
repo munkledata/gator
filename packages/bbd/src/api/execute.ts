@@ -467,6 +467,13 @@ export async function executeOperation<I, O>(
         });
     }
 
+    // 2a. Some listed operations the dashboard's session may call only with the dashboard's own
+    // input: get-chats asks for participants and nothing else (see uiSessionAllowlist.ts).
+    if (principal?.kind === "ui-session") {
+        const inputCheck = (auth.uiSessionAllowlist ?? DASHBOARD_SESSION_ALLOWLIST).inputChecks?.get(op.name);
+        if (inputCheck && !inputCheck(parsed.data)) return uiSessionForbidden();
+    }
+
     // 3. Handle. Forward the authenticated trust bit and adapter-computed source key so handlers
     // can apply their reviewed policy without trusting request payload data.
     try {
