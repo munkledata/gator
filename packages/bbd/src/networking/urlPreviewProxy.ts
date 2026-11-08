@@ -45,6 +45,13 @@ const URL_PREVIEW_MAX_ATTRIBUTES_PER_TAG = 64;
 const URL_PREVIEW_MAX_RESPONSE_CHUNKS = 4_096;
 const URL_PREVIEW_MAX_IMAGE_PIXELS = 4_000_000;
 const URL_PREVIEW_MAX_IMAGE_DIMENSION = 4_096;
+/**
+ * Preview pictures are fetched automatically for messages, so a hostile one should cost as little
+ * memory as possible before it is refused. Keep jpeg-js's limit at 64 MiB here instead of the
+ * larger limit worked out from the pixel cap: a few rare 3-4 MP 4:4:4 or CMYK pictures show no
+ * preview image, as before.
+ */
+const URL_PREVIEW_JPEG_MEMORY_LIMIT_MB = 64;
 
 const HTML_HEADERS = Object.freeze({
     Accept: "text/html, application/xhtml+xml;q=0.9",
@@ -327,7 +334,8 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
             new DecodingGroupIconImageValidator({
                 maxInputBytes: URL_PREVIEW_MAX_IMAGE_BYTES,
                 maxPixels: URL_PREVIEW_MAX_IMAGE_PIXELS,
-                maxDimension: URL_PREVIEW_MAX_IMAGE_DIMENSION
+                maxDimension: URL_PREVIEW_MAX_IMAGE_DIMENSION,
+                jpegMemoryLimitMb: URL_PREVIEW_JPEG_MEMORY_LIMIT_MB
             });
         this.#gate = options.gate ?? new OutboundConcurrencyGate(3, 12);
         this.#createCircuitBreaker =

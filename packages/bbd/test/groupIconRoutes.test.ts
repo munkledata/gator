@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyMultipart from "@fastify/multipart";
@@ -10,6 +10,7 @@ import path from "node:path";
 import { GROUP_ICON_MAX_BYTES, mountGroupIconRoute, type GroupIconRoutesDeps } from "../src/api/groupIconRoutes";
 import {
     DecodingGroupIconImageValidator,
+    GroupIconImageError,
     type GroupIconImageValidator,
     type ValidatedGroupIcon
 } from "../src/api/groupIconImageValidator";
@@ -1013,6 +1014,71 @@ test("SET group icon rejects excessive dimensions before decompression and relea
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
+});
+
+/** SOI, a baseline frame of `width` x `height` claiming `channels` full-size channels, one empty scan, EOI. */
+function jpegClaimingChannels(width: number, height: number, channels: number): Buffer {
+    const frame = Buffer.alloc(10 + 3 * channels);
+    frame.writeUInt16BE(0xffc0, 0);
+    frame.writeUInt16BE(8 + 3 * channels, 2);
+    frame[4] = 8;
+    frame.writeUInt16BE(height, 5);
+    frame.writeUInt16BE(width, 7);
+    frame[9] = channels;
+    for (let channel = 0; channel < channels; channel += 1) {
+        frame[10 + 3 * channel] = channel;
+        frame[11 + 3 * channel] = 0x11;
+    }
+    const scan = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00]);
+    return Buffer.concat([Buffer.from([0xff, 0xd8]), frame, scan, Buffer.from([0xff, 0xd9])]);
+}
+
+test("a JPEG claiming a channel count jpeg-js cannot draw is refused before the decoder runs", async () => {
+    // A 790-byte file claiming 255 full-size channels once made jpeg-js set aside over 1 GiB first.
+    const decode = mock.method(jpeg, "decode");
+    const corrupt = (error: unknown) => error instanceof GroupIconImageError && error.type === "invalid_group_icon";
+    try {
+        const validator = new DecodingGroupIconImageValidator();
+        for (const channels of [0, 2, 5, 255]) {
+            await assert.rejects(validator.validate(jpegClaimingChannels(4_000, 4_000, channels)), corrupt);
+        }
+        // The size check still answers first, as before.
+        await assert.rejects(
+            validator.validate(jpegClaimingChannels(4_001, 4_000, 255)),
+            (error: unknown) => error instanceof GroupIconImageError && error.type === "group_icon_dimensions_too_large"
+        );
+        assert.equal(decode.mock.callCount(), 0);
+
+        // The same file claiming three channels does reach the decoder, which refuses its empty scan.
+        await assert.rejects(validator.validate(jpegClaimingChannels(16, 16, 3)), corrupt);
+        assert.equal(decode.mock.callCount(), 1);
+    } finally {
+        decode.mock.restore();
+    }
+});
+
+test("an explicit JPEG memory limit wins over the one worked out from the pixel cap (link previews keep 64 MiB)", async () => {
+    // jpeg-js writes 4:4:4, so this 2,000 x 2,000 picture (4 MP, the preview pixel cap) needs about
+    // 80 MiB of the decoder's memory limit: inside the 4 MP default, over the previews' 64 MiB.
+    const width = 2_000;
+    const height = 2_000;
+    const rgba = Buffer.alloc(width * height * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+        rgba[i] = i & 0xff;
+        rgba[i + 1] = (i >> 8) & 0xff;
+        rgba[i + 2] = (i >> 16) & 0xff;
+        rgba[i + 3] = 0xff;
+    }
+    const picture = jpeg.encode({ data: rgba, width, height }, 50).data;
+    const limits = { maxInputBytes: 20 * 1024 * 1024, maxPixels: 4_000_000, maxDimension: 4_096 };
+
+    const derived = await new DecodingGroupIconImageValidator(limits).validate(picture);
+    assert.equal(derived.type, "jpeg");
+    await assert.rejects(
+        new DecodingGroupIconImageValidator({ ...limits, jpegMemoryLimitMb: 64 }).validate(picture),
+        (error: unknown) => error instanceof GroupIconImageError && error.type === "invalid_group_icon"
+    );
+    assert.throws(() => new DecodingGroupIconImageValidator({ jpegMemoryLimitMb: 0 }), RangeError);
 });
 
 test("SET group icon accepts a 16-megapixel JPEG and refuses one just over the pixel cap", async () => {

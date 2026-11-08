@@ -53,15 +53,22 @@ export interface DecodingGroupIconImageValidatorOptions {
     maxInputBytes?: number;
     maxPixels?: number;
     maxDimension?: number;
+    /**
+     * A lower jpeg-js memory limit (MiB) for images that arrive without anyone choosing them, such as
+     * link-preview pictures fetched automatically for messages. Omitted, it is worked out from
+     * maxPixels so every valid JPEG within the cap decodes (see jpegMemoryLimitMb).
+     */
+    jpegMemoryLimitMb?: number;
 }
 
 /**
  * Strict, cross-platform group-icon validation.
  *
- * Only JPEG and 8-bit, non-interlaced PNG bytes are accepted. Dimensions are read and bounded before
- * a full decode, then the pure-JavaScript decoders prove that the complete image is readable. PNG
- * CRCs are checked and JPEG's tolerant/truncated mode is disabled. Other formats (including active
- * SVG/XML and animated GIF/APNG) never reach the Messages helper.
+ * Only JPEG and 8-bit, non-interlaced PNG bytes are accepted. Dimensions (and a JPEG's channel
+ * count) are read and bounded before a full decode, then the pure-JavaScript decoders prove that
+ * the complete image is readable. PNG CRCs are checked and JPEG's tolerant/truncated mode is
+ * disabled. Other formats (including active SVG/XML and animated GIF/APNG) never reach the
+ * Messages helper.
  */
 export class DecodingGroupIconImageValidator implements GroupIconImageValidator {
     readonly #maxInputBytes: number;
@@ -79,7 +86,10 @@ export class DecodingGroupIconImageValidator implements GroupIconImageValidator 
             options.maxDimension ?? GROUP_ICON_MAX_DIMENSION,
             "maxDimension"
         );
-        this.#jpegMemoryLimitMb = jpegMemoryLimitMb(this.#maxPixels);
+        this.#jpegMemoryLimitMb =
+            options.jpegMemoryLimitMb === undefined
+                ? jpegMemoryLimitMb(this.#maxPixels)
+                : positiveSafeInteger(options.jpegMemoryLimitMb, "jpegMemoryLimitMb");
     }
 
     async validate(bytes: Buffer): Promise<ValidatedGroupIcon> {
@@ -127,6 +137,13 @@ export class DecodingGroupIconImageValidator implements GroupIconImageValidator 
     #validateJpeg(bytes: Buffer): ValidatedGroupIcon {
         const dimensions = jpegDimensions(bytes);
         this.#assertDimensions(dimensions.width, dimensions.height);
+        // jpeg-js turns only 1 (grey), 3 (colour) or 4 (CMYK) channels into a picture, but it sets
+        // aside memory for every channel a file claims before it finds that out: a 790-byte file
+        // claiming 255 channels cost over 1 GiB. Any other count gets jpeg-js's answer (corrupt)
+        // here, after the size check as before, without running the decoder.
+        if (dimensions.channels !== 1 && dimensions.channels !== 3 && dimensions.channels !== 4) {
+            throw invalidImage();
+        }
 
         try {
             const decoded = jpeg.decode(bytes, {
@@ -184,9 +201,9 @@ function positiveSafeInteger(value: number, name: string): number {
 
 /**
  * The jpeg-js memory limit, in its MB (really MiB), that every supported JPEG within `maxPixels`
- * fits: 428 for the 16 MP group-photo cap, 119 for the 4 MP link-preview cap. A file that asks for
- * more, such as one that claims hundreds of channels, is still refused, and jpeg-js checks before
- * each allocation, not after.
+ * fits: 428 for the 16 MP group-photo cap. Link previews pass their own lower limit instead (see
+ * urlPreviewProxy.ts). A file that asks for more is still refused, and jpeg-js checks before each
+ * allocation, not after.
  */
 function jpegMemoryLimitMb(maxPixels: number): number {
     return Math.ceil((maxPixels * JPEG_DECODE_BYTES_PER_PIXEL) / (1024 * 1024)) + JPEG_DECODE_EXTRA_MIB;
@@ -257,11 +274,12 @@ const JPEG_START_OF_FRAME_MARKERS = new Set([
 /**
  * Parse the bounded JPEG container through its exact EOI marker. Entropy bytes remain opaque here
  * (jpeg-js decodes them later), but byte stuffing/restart markers are followed so trailing polyglot
- * content cannot hide behind an earlier EOI or a second fake terminator.
+ * content cannot hide behind an earlier EOI or a second fake terminator. Returns the frame's size and
+ * channel count.
  */
-function jpegDimensions(bytes: Buffer): { width: number; height: number } {
+function jpegDimensions(bytes: Buffer): { width: number; height: number; channels: number } {
     let offset = 2; // skip SOI
-    let dimensions: { width: number; height: number } | undefined;
+    let dimensions: { width: number; height: number; channels: number } | undefined;
     while (offset < bytes.length) {
         if (bytes[offset] !== 0xff) throw invalidImage();
         while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
@@ -286,7 +304,8 @@ function jpegDimensions(bytes: Buffer): { width: number; height: number } {
             if (segmentLength < 8 || dimensions) throw invalidImage();
             dimensions = {
                 height: bytes.readUInt16BE(offset + 3),
-                width: bytes.readUInt16BE(offset + 5)
+                width: bytes.readUInt16BE(offset + 5),
+                channels: bytes[offset + 7]!
             };
         }
         if (marker === 0xda) {
