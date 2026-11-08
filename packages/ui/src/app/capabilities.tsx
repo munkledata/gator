@@ -7,6 +7,7 @@ import type {
 import { adminContractClient } from 'lib/adminContractClient';
 import { AdminDashboardEvents } from '@bluebubbles/admin-contract';
 import { offEvent, onEvent } from 'lib/apiClient';
+import { onDaemonReconnect } from 'lib/daemonConnection';
 
 type CapabilityMatrixLoadStatus = 'loading' | 'ready' | 'error';
 
@@ -54,7 +55,10 @@ export const CapabilityMatrixProvider = ({ children }: React.PropsWithChildren):
         load();
         const refreshAfterConfigChange = (): void => load();
         onEvent(AdminDashboardEvents.configSnapshot.name, refreshAfterConfigChange);
+        // After a reconnect the daemon may have restarted, and it need not send a config event.
+        const stopReconnectRefresh = onDaemonReconnect(load);
         return () => {
+            stopReconnectRefresh();
             offEvent(AdminDashboardEvents.configSnapshot.name, refreshAfterConfigChange);
             mountedRef.current = false;
             generationRef.current += 1;

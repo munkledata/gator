@@ -721,6 +721,14 @@ describe("shell bridge", () => {
 });
 
 describe("Socket.IO and dedicated log subscription", () => {
+    // The fake socket's side of an event: call every handler registered for it.
+    const socketFires = (event: string): void => {
+        for (const [name, handler] of fakeSocket.on.mock.calls as Array<[string, () => void]>) {
+            if (name === event) handler();
+        }
+    };
+    const registrations = (event: string) => fakeSocket.on.mock.calls.filter(([name]) => name === event);
+
     beforeEach(() => {
         vi.resetModules();
         ioMock.mockReset();
@@ -805,10 +813,44 @@ describe("Socket.IO and dedicated log subscription", () => {
         mod.onEvent("config-snapshot", first);
         mod.onEvent("config-snapshot", second);
 
-        await vi.waitFor(() => expect(fakeSocket.on).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect(registrations("config-snapshot")).toHaveLength(2));
         expect(ioMock).toHaveBeenCalledOnce();
 
         mod.offEvent("config-snapshot");
         expect(fakeSocket.off).toHaveBeenCalledWith("config-snapshot");
+    });
+
+    it("reports the socket's connects and disconnects, and calls the reconnect listeners only after a disconnect", async () => {
+        const mod = await import("./apiClient");
+        const connection = await import("./daemonConnection");
+        const states: string[] = [];
+        connection.subscribeDaemonConnection(() => states.push(connection.getDaemonConnectionState()));
+        const reconnected = vi.fn();
+        connection.onDaemonReconnect(reconnected);
+
+        mod.onEvent("config-snapshot", vi.fn());
+        await vi.waitFor(() => expect(ioMock).toHaveBeenCalledOnce());
+        expect(registrations("connect")).toHaveLength(1);
+        expect(registrations("disconnect")).toHaveLength(1);
+        expect(connection.getDaemonConnectionState()).toBe("connecting");
+
+        // The first connect is not a reconnect: the startup reads are already under way.
+        socketFires("connect");
+        expect(connection.getDaemonConnectionState()).toBe("connected");
+        expect(reconnected).not.toHaveBeenCalled();
+
+        socketFires("disconnect");
+        expect(connection.getDaemonConnectionState()).toBe("reconnecting");
+        expect(reconnected).not.toHaveBeenCalled();
+
+        socketFires("connect");
+        expect(connection.getDaemonConnectionState()).toBe("connected");
+        expect(reconnected).toHaveBeenCalledOnce();
+        expect(states).toEqual(["connected", "reconnecting", "connected"]);
+
+        // A second subscription opens no second socket and no second set of connection handlers.
+        mod.onEvent("new-alert", vi.fn());
+        expect(ioMock).toHaveBeenCalledOnce();
+        expect(registrations("connect")).toHaveLength(1);
     });
 });

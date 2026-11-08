@@ -12,6 +12,11 @@ import {
     Button
 } from '@mantine/core';
 import { FaGoogle } from 'app/components/UiIcon';
+import {
+    getDaemonConnectionState,
+    subscribeDaemonConnection,
+    type DaemonConnectionState
+} from 'lib/daemonConnection';
 
 import logo from '../../../images/logo/icon-64.png';
 import './styles.css';
@@ -157,6 +162,7 @@ export const Navigation = ({ onRouteRetry = reloadPage }: NavigationProps): Reac
                         <Flex align="center" gap={10}>
                             <img src={logo} className="logo" alt="" height={40} />
                             <Text fz="xl" fw={700}>Gator</Text>
+                            <ConnectionBadge />
                         </Flex>
                         <Burger
                             type="button"
@@ -268,8 +274,35 @@ const NavigationBrand = (): React.JSX.Element => (
     <Flex h={64} align="center" px="md" gap={10} justify="flex-start">
         <img src={logo} className="logo" alt="" height={40} />
         <Text fz="xl" fw={700}>Gator</Text>
+        <ConnectionBadge />
     </Flex>
 );
+
+const CONNECTION_LABELS = {
+    connecting: 'Connecting…',
+    connected: 'Connected',
+    reconnecting: 'Reconnecting…'
+} as const satisfies Record<DaemonConnectionState, string>;
+
+/**
+ * Whether the dashboard's live connection to the server is up. A status region, so a screen reader
+ * reads its text and announces a change politely, without interrupting.
+ */
+const ConnectionBadge = (): React.JSX.Element => {
+    const state = React.useSyncExternalStore(subscribeDaemonConnection, getDaemonConnectionState);
+    return (
+        <Badge
+            role="status"
+            aria-live="polite"
+            size="sm"
+            tt="none"
+            variant="light"
+            color={state === 'connected' ? 'green' : 'yellow'}
+        >
+            {CONNECTION_LABELS[state]}
+        </Badge>
+    );
+};
 
 const NavigationLinks = ({ onNavigate }: { onNavigate?: () => void }): React.JSX.Element => {
     const notifications: Array<NotificationItem> = useAppSelector(state => state.notificationStore.notifications);

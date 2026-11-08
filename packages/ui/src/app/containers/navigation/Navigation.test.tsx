@@ -18,6 +18,7 @@ vi.mock("../../layouts/logs/LogsLayout", () => {
 });
 vi.mock("../../layouts/walkthrough/WalkthroughLayout", () => ({ WalkthroughLayout: () => null }));
 
+import { daemonConnected, daemonDisconnected } from "lib/daemonConnection";
 import { Navigation, RouteLoadingFallback } from "./Navigation";
 import { Setup } from "../setup/Setup";
 
@@ -246,6 +247,34 @@ test("navigation hides redundant logos from the accessibility tree while retaini
     logos.forEach(renderedLogo => expect(renderedLogo).toHaveAttribute("alt", ""));
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
     expect(screen.getAllByText("Gator")).toHaveLength(2);
+});
+
+test("a badge beside Gator, in the sidebar and the phone-width header, shows the connection and announces changes politely", () => {
+    renderWithProviders(<Navigation />);
+
+    // Both copies are in the document; CSS shows the sidebar's on a wide window and the header's on a phone.
+    const badges = [
+        within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("status"),
+        within(screen.getByRole("banner")).getByRole("status")
+    ];
+    const expectBadges = (text: string): void => {
+        for (const badge of badges) {
+            expect(badge.textContent).toBe(text);
+            expect(badge).toHaveAttribute("aria-live", "polite");
+            expect(badge).not.toHaveAttribute("aria-hidden");
+        }
+    };
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // This module's connection starts as never connected.
+    expectBadges("Connecting…");
+    act(() => daemonConnected());
+    expectBadges("Connected");
+    act(() => daemonDisconnected());
+    expectBadges("Reconnecting…");
+    act(() => daemonConnected());
+    expectBadges("Connected");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
 test("navigation exposes named primary navigation and main landmarks", () => {

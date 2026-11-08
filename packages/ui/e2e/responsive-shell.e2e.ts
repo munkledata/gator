@@ -99,6 +99,9 @@ for (const width of SHELL_WIDTHS) {
 
         const burger = page.getByRole("button", { name: "Open primary navigation" });
         const desktopNavigation = page.getByRole("navigation", { name: "Primary navigation" });
+        // The connection badge beside "Gator": in the phone-width header, or in the sidebar.
+        const connectionBadge = (width < MOBILE_NAVIGATION_BREAKPOINT ? page.getByRole("banner") : desktopNavigation)
+            .getByRole("status");
         if (width < MOBILE_NAVIGATION_BREAKPOINT) {
             await expect(burger).toBeVisible();
             await expect(desktopNavigation).toBeHidden();
@@ -106,6 +109,9 @@ for (const width of SHELL_WIDTHS) {
             await expect(burger).toBeHidden();
             await expect(desktopNavigation).toBeVisible();
         }
+        await expect(connectionBadge).toHaveText("Connected");
+        await expect(connectionBadge).toBeInViewport({ ratio: 1 });
+        await expectNoDocumentOverflow(page, width);
 
         const returnHome = page.getByRole("link", { name: "Return to Home" });
         await expect(returnHome).toBeVisible();

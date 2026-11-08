@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { daemonConnected, daemonDisconnected } from 'lib/daemonConnection';
 import { useBoundedRead } from './UseBoundedRead';
 
 const deferred = <T,>() => {
@@ -167,6 +168,39 @@ describe('useBoundedRead automatic refresh', () => {
         expect(read).toHaveBeenCalledTimes(1);
         expect(result.current[0]).toBeUndefined();
         expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('a reconnect reads again like a refresh, but not while disabled or after unmounting', async () => {
+        const reconnect = (): void => act(() => {
+            daemonDisconnected();
+            daemonConnected();
+        });
+        // The first connect; the reconnects below come after it.
+        daemonConnected();
+        const read = vi.fn<() => Promise<string>>()
+            .mockResolvedValueOnce('before the restart')
+            .mockResolvedValueOnce('after the restart');
+        const { result, rerender, unmount } = renderHook(
+            ({ enabled }: { enabled: boolean }) => useBoundedRead(read, enabled),
+            { initialProps: { enabled: true } }
+        );
+        await advance(0);
+        expect(result.current[0]).toBe('before the restart');
+
+        reconnect();
+        // Like a refresh, the answer from before the restart is no longer shown while the new read runs.
+        expect(result.current[0]).toBeUndefined();
+        await advance(0);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(result.current[0]).toBe('after the restart');
+
+        rerender({ enabled: false });
+        reconnect();
+        await advance(0);
+        unmount();
+        reconnect();
+        await advance(0);
+        expect(read).toHaveBeenCalledTimes(2);
     });
 
     test('StrictMode effect replay shares the pending read and leaves one polling lifetime', async () => {

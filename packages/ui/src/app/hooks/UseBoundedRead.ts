@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { onDaemonReconnect } from 'lib/daemonConnection';
 
 const READ_TIMEOUT_MS = 4000;
 const AUTO_REFRESH_MS = 10_000;
@@ -79,6 +80,9 @@ export const useBoundedRead = <T>(
             document.removeEventListener('visibilitychange', refreshVisible);
         };
     }, [autoRefresh, enabled, refresh, startRead]);
+
+    // After a reconnect the daemon may have restarted: read again, like a refresh.
+    useEffect(() => onDaemonReconnect(refresh), [refresh]);
 
     return [value, refresh];
 };

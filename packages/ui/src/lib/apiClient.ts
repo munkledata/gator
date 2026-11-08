@@ -25,6 +25,7 @@ import {
     type AdminShellVoidResultChannel
 } from '@bluebubbles/admin-contract';
 import type { ResponseFormat, ValidStatus } from '@bluebubbles/protocol';
+import { daemonConnected, daemonDisconnected } from './daemonConnection';
 
 /** Preserve the transport's public names while deriving their shapes from shared wire contracts. */
 export type Envelope<T> = ResponseFormat<T>;
@@ -266,6 +267,9 @@ class ApiClient {
                 autoConnect: true
             });
             this.#socket = socket;
+            // For the connection badge, and the re-reads after a reconnect (daemonConnection.ts).
+            socket.on('connect', daemonConnected);
+            socket.on('disconnect', daemonDisconnected);
             for (const [event, listeners] of this.#socketListeners) {
                 for (const listener of listeners) socket.on(event, listener);
             }

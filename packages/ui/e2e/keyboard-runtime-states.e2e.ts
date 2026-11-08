@@ -428,7 +428,8 @@ test("a populated Alerts page marks and clears the known row through keyboard me
 
     await expect(dialog).toBeHidden();
     await expect(row).toHaveCount(0);
-    await expect(page.getByRole("status")).toContainText("No alerts.");
+    // In main: the connection badge beside "Gator" is a status too.
+    await expect(page.getByRole("main").getByRole("status")).toContainText("No alerts.");
     await expect(page.getByText("Successfully cleared Alerts!", { exact: true })).toBeVisible();
     expect(alertCalls).toEqual([
         { method: "GET", path: ALERTS_PATH, body: null },

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { onDaemonReconnect } from 'lib/daemonConnection';
 import { withTimeout } from '../utils/TimeoutUtils';
 
 /**
@@ -19,6 +20,8 @@ import { withTimeout } from '../utils/TimeoutUtils';
  *   unmounted, is not used.
  * - With `pollMs` it reads again, quietly, every `pollMs`, unless `paused`, a read is running or the
  *   last read ran out of time.
+ * - After the dashboard reconnects to the daemon (it may have restarted) it reads again, quietly,
+ *   unless `paused`.
  */
 
 export interface StatusReadOptions {
@@ -134,6 +137,10 @@ export const useStatusRead = <T>(read: () => Promise<T>, options: StatusReadOpti
                   }, pollMs);
         return () => clearInterval(poll);
     }, [pollMs, startRead]);
+
+    useEffect(() => onDaemonReconnect(() => {
+        if (!pausedRef.current) startRead('quiet');
+    }), [startRead]);
 
     return { ...state, refresh, invalidate, accept };
 };

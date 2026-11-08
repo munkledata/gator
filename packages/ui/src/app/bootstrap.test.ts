@@ -42,6 +42,7 @@ import BootstrapReducer, {
     acceptLiveVersionedConfigSnapshot,
     bootstrapApplication,
     BOOTSTRAP_RESOURCE_TIMEOUT_MS,
+    refreshAfterReconnect,
     refreshAlertsFromEvent,
     resourceFailed,
     resourceSucceeded,
@@ -1077,6 +1078,24 @@ describe("versioned config authority (the path production uses)", () => {
 
         expect(store.getState().config.socketPort).toBe(3579);
         expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+    });
+
+    it("after a reconnect reads the config and the alerts again, also when the restarted daemon sent no event", async () => {
+        mockGetAlerts.mockResolvedValueOnce([alertSnapshot("old-boot-alert", "Before the restart", 1_800_000_000_000)]);
+        const store = await bootstrapVersioned();
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["old-boot-alert"]);
+
+        // The restarted daemon: a new boot whose revisions start again, and alerts kept in memory start empty.
+        mockGetConfigSnapshot.mockResolvedValueOnce(versionedSnapshot(GEN_B, 1, { socketPort: 3579 }));
+        mockGetAlerts.mockResolvedValueOnce([]);
+        await store.dispatch(refreshAfterReconnect());
+
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+        expect(mockGetAlerts).toHaveBeenCalledTimes(2);
+        expect(store.getState().bootstrap.configAuthority).toEqual({ generation: GEN_B, revision: 1 });
+        expect(store.getState().config.socketPort).toBe(3579);
+        expect(store.getState().notificationStore.notifications).toEqual([]);
+        expect(selectBootstrapPhase(store.getState())).toBe("ready");
     });
 
     it("reports a versioned event whose config is not an object and keeps the current authority", async () => {

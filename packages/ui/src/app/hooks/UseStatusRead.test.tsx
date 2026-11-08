@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { daemonConnected, daemonDisconnected } from 'lib/daemonConnection';
 import { useStatusRead, type StatusReadOptions } from './UseStatusRead';
 
 const deferred = <T,>() => {
@@ -208,6 +209,44 @@ describe('useStatusRead', () => {
 
         await act(async () => { asked.reject(new Error('down')); });
         expect(result.current).toMatchObject({ failed: true, alert: true });
+    });
+
+    test('after a reconnect it reads again, quietly, unless paused, and not after unmounting', async () => {
+        const reconnect = (): void => act(() => {
+            daemonDisconnected();
+            daemonConnected();
+        });
+        // The first connect; the reconnects below come after it.
+        daemonConnected();
+        const read = vi.fn<() => Promise<string>>()
+            .mockResolvedValueOnce('before the restart')
+            .mockRejectedValueOnce(new Error('the daemon is still starting'))
+            .mockResolvedValueOnce('after the restart');
+        const { result, rerender, unmount } = mountRead(read);
+        await advance(0);
+        expect(result.current).toMatchObject({ value: 'before the restart', fresh: true });
+
+        // Paused: a save or an action will bring the news.
+        rerender({ paused: true });
+        reconnect();
+        await advance(0);
+        expect(read).toHaveBeenCalledTimes(1);
+
+        rerender({ paused: false });
+        reconnect();
+        await advance(0);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(result.current).toMatchObject({ value: 'before the restart', fresh: false, failed: true, alert: false });
+
+        reconnect();
+        await advance(0);
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(result.current).toMatchObject({ value: 'after the restart', fresh: true, failed: false });
+
+        unmount();
+        reconnect();
+        await advance(0);
+        expect(read).toHaveBeenCalledTimes(3);
     });
 
     test('unmounting stops polling and a late answer changes nothing', async () => {

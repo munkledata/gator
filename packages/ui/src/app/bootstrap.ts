@@ -369,9 +369,7 @@ const applyAlerts = (
 
 /**
  * Re-read the alert list without letting an older startup read later replace its data or status;
- * authority advances only after the GET validates. Its only caller was the refresh-alerts event,
- * which the daemon never sent and which is gone; the reconnect re-read planned for round 8 step 10
- * is meant to reuse it.
+ * authority advances only after the GET validates. `refreshAfterReconnect` calls it.
  */
 export const refreshAlertsFromEvent =
     (): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> => async (dispatch, getState) => {
@@ -408,6 +406,17 @@ export const refreshAlertsFromEvent =
             dispatch(alertsRefreshTrackingStopped());
             dispatch(resourceFailed({ resource: 'alerts', error: RESOURCE_ERRORS.alerts }));
         }
+    };
+
+/**
+ * After the dashboard's socket reconnects, the daemon may have restarted: read the config snapshot
+ * and the alerts again. A restarted daemon need not send a config event, and it keeps its alerts in
+ * memory only, so its list starts empty. (The status panels read again on their own: UseStatusRead.ts
+ * and UseBoundedRead.ts.)
+ */
+export const refreshAfterReconnect =
+    (): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> => async (dispatch, getState) => {
+        await Promise.all([rereadConfig(dispatch, getState), dispatch(refreshAlertsFromEvent())]);
     };
 
 type BootstrapLoader = (

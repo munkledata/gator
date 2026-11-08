@@ -6,6 +6,7 @@ import {
     type RendererLogEntry
 } from '@bluebubbles/admin-contract';
 import { onEvent } from 'lib/apiClient';
+import { onDaemonReconnect } from 'lib/daemonConnection';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 
@@ -20,6 +21,7 @@ import { add as addAlert } from './app/slices/NotificationsSlice';
 import { getRandomInt } from './app/utils/GenericUtils';
 import {
     acceptLiveVersionedConfigSnapshot,
+    refreshAfterReconnect,
     resourceDiagnosticReported
 } from './app/bootstrap';
 
@@ -73,6 +75,11 @@ onEvent(AdminDashboardEvents.newAlert.name, (alert: unknown) => {
         timestamp: typeof alert.created === 'number' ? new Date(alert.created) : new Date(),
         read: alert.isRead === true
     }));
+});
+
+// The daemon may have restarted while the socket was away: read the settings and alerts again.
+onDaemonReconnect(() => {
+    void store.dispatch(refreshAfterReconnect());
 });
 
 const domNode = document.getElementById('root')!;
