@@ -1,10 +1,9 @@
 /**
- * launchd LaunchAgent management — how `bbd` runs after Electron is gone.
+ * The launchd plist behind the dashboard's "Auto Start Method" setting: host-platform/autoStart.ts
+ * writes it so Gator.app starts at login, with KeepAlive false (quitting the app really quits it).
  *
- * Critically a **LaunchAgent** (per-user, `gui/<uid>` domain), NOT a system
- * `LaunchDaemon`: TCC grants (Full-Disk-Access, Automation) and the keychain only
- * resolve for an agent in the user's Aqua GUI session. `KeepAlive` lets launchd
- * supervise the daemon, decoupling bridge uptime from any GUI window.
+ * It is a per-user **LaunchAgent** (`gui/<uid>` domain), not a system `LaunchDaemon`: TCC grants
+ * (Full Disk Access, Automation) and the keychain only work for a program in the user's GUI session.
  */
 
 export interface LaunchAgentConfig {
