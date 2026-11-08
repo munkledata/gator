@@ -24,6 +24,8 @@ const paths = await import("../src/findmy/paths");
 const { readFmfContacts } = await import("../src/findmy/decrypt/fmfReader");
 // localStorageReader statically imports paths, so it must load after HOME is faked too.
 const { readFriendLocations, dumpLocalStorageSchema } = await import("../src/findmy/decrypt/localStorageReader");
+// cacheReader imports FindMyKeyManager, which imports paths as well.
+const { readFindMyCache } = await import("../src/findmy/cacheReader");
 
 const requireCjs = createRequire(import.meta.url);
 
@@ -191,6 +193,22 @@ test("parsePlistBuffer: parses a binary (bplist) plist minted by plutil", async 
     assertRecord(obj);
     assert.equal(obj.hello, "world");
     assert.equal(obj.n, 7);
+});
+
+test("parsePlistBuffer: reads 4- and 8-byte integers exactly, and one beyond 2^53 as a bigint", async () => {
+    const obj = await parsePlistBuffer(
+        binaryPlist(
+            `<key>ms</key><integer>1700000000000</integer>` +
+                `<key>u32max</key><integer>4294967295</integer>` +
+                `<key>over31</key><integer>2147483648</integer>` +
+                `<key>past53</key><integer>9007199254740993</integer>`
+        )
+    );
+    assertRecord(obj);
+    assert.equal(obj.ms, 1_700_000_000_000); // bplist-parser 0.3.2 read -807,049,216
+    assert.equal(obj.u32max, 4_294_967_295); // 0.3.2: -1
+    assert.equal(obj.over31, 2_147_483_648); // 0.3.2: -2,147,483,648
+    assert.equal(obj.past53, 9_007_199_254_740_993n); // 0.3.2: 1
 });
 
 test("parsePlistBuffer: parses an XML plist (the non-binary branch)", async () => {
@@ -400,6 +418,41 @@ test("decryptCacheBuffer: decrypts a binary-plist payload", async () => {
     const parsed = await decryptCacheBuffer(file, key);
     assertRecord(parsed);
     assert.equal(parsed.displayName, "Alice");
+});
+
+test("decryptCacheBuffer: a cache holding an integer beyond 2^53 still loads, with that value as exact text", async () => {
+    const key = crypto.randomBytes(32);
+    const innerBplist = binaryPlist(
+        `<key>devices</key><array><dict>` +
+            `<key>name</key><string>iPhone</string>` +
+            `<key>largeId</key><integer>9007199254740993</integer>` +
+            `<key>location</key><dict>` +
+            `<key>latitude</key><real>1.5</real><key>longitude</key><real>2.5</real>` +
+            `<key>timeStamp</key><integer>1700000000000</integer>` +
+            `</dict></dict></array>`
+    );
+    const file = cacheFileFromSealed(await sealChaCha(key, crypto.randomBytes(12), innerBplist));
+
+    const parsed = await decryptCacheBuffer(file, key);
+    assertRecord(parsed);
+    assertUnknownArray(parsed.devices);
+    const device = parsed.devices[0];
+    assertRecord(device);
+    assert.equal(device.name, "iPhone");
+    assert.equal(device.largeId, "9007199254740993", "kept exactly, as decimal text");
+    assert.doesNotThrow(() => JSON.stringify(parsed), "the snapshot holds no bigint");
+
+    // The device reader maps the same file with the exact fix time (0.3.2 read -807,049,216).
+    const cachePath = path.join(privateTemporaryDirectory, `bigint-${process.pid}.data`);
+    fs.writeFileSync(cachePath, file);
+    try {
+        const [mapped] = await readFindMyCache(cachePath, true, { loadCacheKey: async () => Buffer.from(key) });
+        assert.equal(mapped?.name, "iPhone");
+        assert.deepEqual(mapped?.coordinates, [1.5, 2.5]);
+        assert.equal(mapped?.locationTimestamp, 1_700_000_000_000);
+    } finally {
+        fs.rmSync(cachePath, { force: true });
+    }
 });
 
 test("decryptCacheBuffer: decrypts a local cache carried by an XML plist wrapper", async () => {

@@ -186,6 +186,7 @@ function readImportSource(filePath: string): Buffer | null {
  */
 export class FindMyKeyManager {
     readonly #directoryPath: string;
+    readonly #parsePlist: (buffer: Buffer) => Promise<unknown>;
     /**
      * Loaded buffers are trusted snapshots. Cache hits deliberately do not reopen disk; import
      * invalidates the cache before committing, and out-of-band file changes require clearCache().
@@ -194,8 +195,13 @@ export class FindMyKeyManager {
     #cacheGeneration = 0;
     static readonly #defaultInstance = new FindMyKeyManager(FIND_MY_KEYS_DIR);
 
-    constructor(directoryPath = FIND_MY_KEYS_DIR) {
+    /** `parsePlist` is injectable so a test can hold one parse open. */
+    constructor(
+        directoryPath = FIND_MY_KEYS_DIR,
+        parsePlist: (buffer: Buffer) => Promise<unknown> = parsePlistBuffer
+    ) {
         this.#directoryPath = path.resolve(directoryPath);
+        this.#parsePlist = parsePlist;
     }
 
     private directory(): OwnerOnlyDirectory {
@@ -262,7 +268,7 @@ export class FindMyKeyManager {
         if (contents === null) return null;
 
         try {
-            const plistData = await parsePlistBuffer(contents);
+            const plistData = await this.#parsePlist(contents);
             const key = extractSymmetricKey(plistData);
             if (!key) return null;
             if (this.#cacheGeneration !== admittedGeneration) {
@@ -300,7 +306,7 @@ export class FindMyKeyManager {
             let valid = false;
             if (contents) {
                 try {
-                    valid = extractSymmetricKey(await parsePlistBuffer(contents)) !== null;
+                    valid = extractSymmetricKey(await this.#parsePlist(contents)) !== null;
                 } catch {
                     valid = false;
                 }
@@ -314,7 +320,7 @@ export class FindMyKeyManager {
     private async isValidKeyContents(type: FindMyKeyType, contents: Buffer): Promise<boolean> {
         if (type === "LocalStorage") return contents.length === 32;
         try {
-            return extractSymmetricKey(await parsePlistBuffer(contents)) != null;
+            return extractSymmetricKey(await this.#parsePlist(contents)) != null;
         } catch {
             return false;
         }

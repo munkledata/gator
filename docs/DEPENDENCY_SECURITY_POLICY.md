@@ -565,6 +565,32 @@ the packaging commands (`package:local-signed`, `package:smoke`, `dist`), so the
 script now runs that typecheck first: a type error in the shell still stops every production build,
 including the signed release build.
 
+### bplist-parser 0.5.0 (2026-11-08)
+
+The owner chose this move in round 9 of the Nov 5 architecture plan. bplist-parser 0.3.2 read
+integers with 32-bit operations: a 4-byte value of 2^31 or more came out negative, and an 8-byte value
+kept only its low 32 bits, so 1,700,000,000,000 (a time in milliseconds) read as -807,049,216. 0.5.0
+(published 2026-09-05) reads every integer exactly: a number within ±2^53, a `bigint` beyond that. It
+has no dependencies, so the lockfile drops `big-integer` 1.6.52, changes bplist-parser's own entry and
+bbd's spec (now exact), and nothing else. The daemon bundles the parser, so the only change to the
+packaged app is the new parser code inside that bundle.
+
+Every caller handles a `bigint` on purpose. The Find My cache snapshot (`findmy/decrypt/cache.ts`)
+keeps it as exact decimal text; without that, one such value would have hidden the whole file. The four
+chat.db readers and the Find My key and friend-location readers accept only checked numbers, strings or
+data, so they skip a `bigint` like any other value they cannot use. The in-repo declaration
+`src/types/bplist-parser.d.ts` keeps parse results `unknown`; TypeScript uses it instead of the
+package's own `any` types.
+
+0.5.0 still has no loop or repeated-reference limits, so chat.db plists keep going through the pre-walk
+in `packages/bbd/src/data/imessage/boundedBplist.ts`. Two of its rules changed with the parser. It
+requires the exact `bplist00` header and refuses a trailer number that needs more than 32 bits, because
+0.5.0 reads all 64. And it refuses integers longer than 16 bytes, which Apple never writes: 0.5.0 builds
+them one byte at a time as a `bigint`, so 250 references to one 32 KiB integer took 15 s on the
+development Mac (52 ms with 0.3.2) while staying under the walk's copy limit. The 0.5.0 CommonJS build
+also has read-only exports, so the Find My key test passes its parser to `FindMyKeyManager` instead of
+patching the package.
+
 ## Direct dependency review — 2026-08-30
 
 This is the historical August direct-dependency decision record, not an `npm outdated` transcript. Registry
@@ -605,7 +631,7 @@ and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
 | `@noble/ciphers`                             | 2.4.0               | Current supported release; keep exact because it decrypts version-sensitive Find My cache material.                                                                                                                                                                                                                                                                            |
 | `better-sqlite3` + Drizzle                   | 13.0.3 / 0.45.2     | Current stable lines. Keep SQLite exact because native rebuild, load, architecture, signing, and packaging are one reviewed set; do not adopt Drizzle 1.0 release candidates.                                                                                                                                                                                                  |
 | `node-mac-contacts` + `node-mac-permissions` | 1.7.2 / 2.5.0       | Latest releases and exact-pinned. They are Darwin native wrappers; retain target-Mac load, entitlement, usage-description, signature, and packaging evidence.                                                                                                                                                                                                                  |
-| `bplist-parser`                              | 0.3.2               | Latest published package but an old, small-maintainer parser. Keep until plist 5 can prove binary-plist fixture equivalence.                                                                                                                                                                                                                                                   |
+| `bplist-parser`                              | 0.5.0               | Exact pin, moved from 0.3.2 on 2026-11-08 (see the section above). It reads integers exactly and returns a `bigint` beyond ±2^53, which every caller handles. It still has no loop or repeated-reference limits, so chat.db plists keep going through the pre-walk in `boundedBplist.ts`.                                                                                         |
 | `jpeg-js` + `pngjs`                          | 0.4.4 / 7.0.0       | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits.                                                                                                                                                                                                                                                                   |
 | `plist`                                      | 5.0.0               | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
 | Socket.IO server + client                    | 4.8.3 / 4.8.3       | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions.                                                                                                                                                                                                                                                                          |

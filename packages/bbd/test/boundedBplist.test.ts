@@ -107,16 +107,24 @@ test("a summary that hides a costly chain is refused, while a cheap one still de
     assert.deepEqual(parseMessageSummaryMetadata(summaryWithChain(2))?.messageSummaryInfo, { retractedParts: [0] });
 });
 
-test("many references to one long string or one wide integer are refused", () => {
+test("many references to one long string are refused", () => {
     const longString = [...marker(0x5, 4000), ...Array<number>(4000).fill(0x61)];
     // 2,500 x 4,000 bytes = 10,000,000 copied bytes, over the 8 MiB limit.
     assert.throws(() => parseBoundedBplist(plist([longString, arrayOf(2500, 0)], 1)), /too costly to parse/);
     // 2,000 x 4,000 bytes = 8,000,000 copied bytes is still allowed.
     assert.equal((parseBoundedBplist(plist([longString, arrayOf(2000, 0)], 1))[0] as string[]).length, 2000);
+});
 
-    // An integer marker with low nibble 0xF means 32,768 data bytes, read again on every reference.
+test("an integer longer than 16 bytes is refused, even once", () => {
+    // An integer marker with low nibble 0xF means 32,768 data bytes. Apple never writes an integer
+    // longer than 16 bytes, and bplist-parser builds one as a bigint a byte at a time, which costs
+    // the square of its length. 250 references stay under the copied-bytes limit (8,192,000 bytes),
+    // yet would take the parser seconds.
     const wideInteger = [0x1f, ...Array<number>(32_768).fill(0)];
-    assert.throws(() => parseBoundedBplist(plist([wideInteger, arrayOf(300, 0)], 1)), /too costly to parse/);
+    assert.throws(() => countBplistWork(plist([wideInteger], 0)), /malformed/);
+    const blob = plist([wideInteger, arrayOf(250, 0)], 1);
+    assert.throws(() => countBplistWork(blob), /malformed/);
+    assertReadersReturnNullQuickly(blob);
 });
 
 test("a data object whose length field is longer than 4 bytes is refused", () => {
@@ -140,15 +148,61 @@ test("a date whose marker is not 0x33 is refused, so bplist-parser never prints 
 });
 
 test("many references to one 16-byte integer are refused, while a single one still parses", () => {
-    // bplist-parser turns a 16-byte integer into a big-integer object on every visit, about 25 times
-    // the cost of any other type. Three nested arrays of 46 references visit it 97,336 times, under
-    // the visit limit; that used to take about 0.4 s in each reader.
+    // Each visit to a 16-byte integer is charged as 4 KiB of copying, a deliberately high price
+    // (bplist-parser 0.3.2 built a big-integer object per visit, which took about 0.4 s here).
+    // Three nested arrays of 46 references visit it 97,336 times, under the visit limit.
     const wideInteger = [0x14, ...Array<number>(16).fill(0x7f)];
     const blob = plist([wideInteger, arrayOf(46, 0), arrayOf(46, 1), arrayOf(46, 2)], 3);
     assert.throws(() => countBplistWork(blob), /too costly to parse/);
     assertReadersReturnNullQuickly(blob);
 
-    assert.doesNotThrow(() => parseBoundedBplist(plist([wideInteger, arrayOf(3, 0)], 1)));
+    const [single] = parseBoundedBplist(plist([wideInteger, arrayOf(3, 0)], 1)) as [unknown[]];
+    assert.deepEqual(single, Array(3).fill(BigInt(`0x${"7f".repeat(16)}`)));
+});
+
+test("the walk reads the whole 64-bit trailer and needs the exact bplist00 header, as the parser does", () => {
+    const valid = plist([[0x51, 0x78]], 0);
+    assert.deepEqual(countBplistWork(valid), { visits: 1, copiedBytes: 1 });
+    // A non-zero high half in the object count, the top object or the offset-table position: the
+    // parser reads all 64 bits, so the walk must not look at the low 32 bits alone.
+    for (const field of [8, 16, 24]) {
+        const blob = Buffer.from(valid);
+        blob[blob.length - 32 + field] = 1;
+        assert.throws(() => countBplistWork(blob), /malformed/, `trailer field at byte ${field}`);
+    }
+    const otherVersion = Buffer.from(valid);
+    otherVersion.write("bplist15", 0, "latin1");
+    assert.throws(() => countBplistWork(otherVersion), /malformed/);
+});
+
+/** One binary plist made by plutil from a <dict> body. */
+function plutilDict(body: string): Buffer {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>${body}</dict></plist>`;
+    return execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], { input: xml });
+}
+
+test("4- and 8-byte integers read exactly, and one beyond 2^53 comes back as a bigint", () => {
+    const blob = plutilDict(
+        `<key>ms</key><integer>1700000000000</integer>` +
+            `<key>u32max</key><integer>4294967295</integer>` +
+            `<key>over31</key><integer>2147483648</integer>` +
+            `<key>past53</key><integer>9007199254740993</integer>` +
+            `<key>negative</key><integer>-5</integer>`
+    );
+    const [root] = parseBoundedBplist(blob) as [Record<string, unknown>];
+    assert.equal(root["ms"], 1_700_000_000_000); // bplist-parser 0.3.2 read -807,049,216
+    assert.equal(root["u32max"], 4_294_967_295); // 0.3.2: -1
+    assert.equal(root["over31"], 2_147_483_648); // 0.3.2: -2,147,483,648
+    assert.equal(root["past53"], 9_007_199_254_740_993n); // 0.3.2: 1
+    assert.equal(root["negative"], -5);
+});
+
+test("the chat.db readers treat a bigint like any other number they cannot use", () => {
+    // A retracted part index beyond 2^53 is skipped (and marks the summary incomplete); the
+    // usable index next to it still decodes, and nothing throws. bplist-parser 0.3.2 read
+    // 2^53 + 2 as 2, so it reported a part as retracted that never was.
+    const blob = plutilDict(`<key>rp</key><array><integer>9007199254740994</integer><integer>1</integer></array>`);
+    assert.deepEqual(parseMessageSummaryMetadata(blob)?.messageSummaryInfo, { retractedParts: [1] });
 });
 
 test("a dictionary key that is not a string is refused before bplist-parser turns it into text", () => {

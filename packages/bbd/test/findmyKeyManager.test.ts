@@ -5,22 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { createRequire } from "node:module";
 
 // FindMyKeyManager imports paths.ts, whose FIND_MY_KEYS_DIR is derived from os.homedir() at load
 // time. os.homedir() honours $HOME on POSIX, so redirect HOME to a temp config dir and import the
 // module AFTER, so imports write under the fake home and never touch the real ~/Library.
 const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-findmykeys-home-"));
 process.env.HOME = fakeHome;
-const require = createRequire(import.meta.url);
-const bplistModule = require("bplist-parser") as {
-    parseBuffer(buffer: Buffer): unknown;
-};
-const nativeParseBuffer = bplistModule.parseBuffer;
-let parseBufferOverride: ((buffer: Buffer) => unknown) | undefined;
-bplistModule.parseBuffer = (buffer: Buffer) =>
-    parseBufferOverride === undefined ? nativeParseBuffer(buffer) : parseBufferOverride(buffer);
 const { FindMyKeyManager, FIND_MY_KEY_FILES } = await import("../src/findmy/FindMyKeyManager");
+const { parsePlistBuffer } = await import("../src/findmy/decrypt/plistUtils");
 const { FIND_MY_KEYS_DIR } = await import("../src/findmy/paths");
 const { OwnerOnlyCommitOutcomeUnknownError } = await import("../src/core/ownerOnlyFs");
 
@@ -718,25 +710,29 @@ test("an old in-flight plist parse cannot repopulate cache after an atomic impor
     const oldParseGate = new Promise<void>(resolve => {
         releaseOldParse = resolve;
     });
-    try {
-        await FindMyKeyManager.importFromDir(initialSource);
-        FindMyKeyManager.clearCache();
-        parseBufferOverride = (buffer: Buffer) => {
-            if (!buffer.equals(oldContents)) return nativeParseBuffer(buffer);
+    // Once armed, this manager's parser holds the parse of the old key file open until released.
+    let holdOldParse = false;
+    const manager = new FindMyKeyManager(FIND_MY_KEYS_DIR, async buffer => {
+        if (holdOldParse && buffer.equals(oldContents)) {
             markOldParseStarted?.();
-            return oldParseGate.then(() => nativeParseBuffer(buffer));
-        };
+            await oldParseGate;
+        }
+        return parsePlistBuffer(buffer);
+    });
+    try {
+        await manager.importFromDir(initialSource);
+        manager.clearCache();
+        holdOldParse = true;
 
-        const staleLoad = FindMyKeyManager.loadCacheKey("FMIP");
+        const staleLoad = manager.loadCacheKey("FMIP");
         await oldParseStarted;
-        await FindMyKeyManager.importFromDir(replacementSource);
+        await manager.importFromDir(replacementSource);
         releaseOldParse?.();
 
         assert.equal(await staleLoad, null, "a parse admitted by the old cache generation fails closed");
-        assert.ok((await FindMyKeyManager.loadCacheKey("FMIP"))!.equals(newKey));
+        assert.ok((await manager.loadCacheKey("FMIP"))!.equals(newKey));
     } finally {
         releaseOldParse?.();
-        parseBufferOverride = undefined;
         fs.rmSync(initialSource, { recursive: true, force: true });
         fs.rmSync(replacementSource, { recursive: true, force: true });
         reset();

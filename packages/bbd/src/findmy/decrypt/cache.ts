@@ -100,6 +100,10 @@ const prepareSnapshotValue = (
         typeof value === "number" ||
         typeof value === "boolean"
     ) return { value };
+    // bplist-parser returns an integer beyond ±2^53 as a bigint. Keep it exactly, as decimal text:
+    // one such value must not hide the whole file, and JSON cannot carry a bigint. The readers
+    // already accept numbers stored as text (cacheReader.ts `num`).
+    if (typeof value === "bigint") return { value: value.toString() };
     if (typeof value !== "object" || utilTypes.isProxy(value)) {
         throw new Error("unsupported decrypted Find My cache value");
     }

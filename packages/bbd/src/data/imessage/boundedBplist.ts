@@ -3,16 +3,21 @@ import * as bplist from "bplist-parser";
 /**
  * A safe front door for bplist-parser, used for binary plists from chat.db.
  *
- * bplist-parser 0.3.2 parses an object again every time something refers to it, and remembers
- * nothing. So a few hundred bytes whose arrays point at the same child twice cost 2^depth work,
- * and a small array of references to one long string or wide integer copies it again for every
- * reference. This file walks the plist once, remembers each object's totals, and counts what the
- * parser would do; anything over the limits is refused before the parser runs.
+ * bplist-parser (0.5.0) parses an object again every time something refers to it, remembers
+ * nothing, and has no limit on loops or repeated references. So a few hundred bytes whose arrays
+ * point at the same child twice cost 2^depth work, and a small array of references to one long
+ * string copies it again for every reference. This file walks the plist once, remembers each
+ * object's totals, and counts what the parser would do; anything over the limits is refused before
+ * the parser runs.
  *
- * The walk mirrors node_modules/bplist-parser/bplistParser.js. It is stricter than the library
+ * The walk mirrors node_modules/bplist-parser/dist/index.mjs. It is stricter than the library
  * about broken files: a loop, a reference to a missing object, nesting deeper than 256 levels, an
- * unknown object type, a date or data marker Apple never writes, or a dictionary key that is not a
- * string is refused too. Callers already turn any throw into "no data".
+ * unknown object type, an integer, date or data marker Apple never writes, a trailer number that
+ * needs more than 32 bits, or a dictionary key that is not a string is refused too. Callers
+ * already turn any throw into "no data".
+ *
+ * Integers come back exactly: a number within ±2^53, otherwise a bigint. Every caller checks the
+ * type of what it reads, so a bigint is skipped like any other value it cannot use.
  */
 
 /** Most objects the parser may visit, counting repeats. Real Messages plists visit a few thousand. */
@@ -38,13 +43,17 @@ export interface BplistWork {
  * walk itself stays small too. Throws a different fixed error when the file is broken.
  */
 export function countBplistWork(buffer: Buffer): BplistWork {
-    if (buffer.length < 40 || buffer.toString("utf8", 0, 6) !== "bplist") throw malformed();
+    if (buffer.length < 40 || buffer.toString("utf8", 0, 8) !== "bplist00") throw malformed();
 
-    // The last 32 bytes are the trailer. Like the library, read only the low 32 bits of the
-    // 64-bit object count, top object and offset-table position.
+    // The last 32 bytes are the trailer. The object count, top object and offset-table position
+    // are 64-bit numbers, and the library reads all 64 bits. Real files need far fewer than 32, so
+    // a non-zero high half is refused, and this walk always sees the same file as the library.
     const trailerStart = buffer.length - 32;
     const offsetSize = buffer[trailerStart + 6]!;
     const refSize = buffer[trailerStart + 7]!;
+    for (const highHalf of [8, 16, 24]) {
+        if (buffer.readUInt32BE(trailerStart + highHalf) !== 0) throw malformed();
+    }
     const objectCount = buffer.readUInt32BE(trailerStart + 12);
     const topObject = buffer.readUInt32BE(trailerStart + 20);
     const tableOffset = buffer.readUInt32BE(trailerStart + 28);
@@ -131,8 +140,12 @@ export function countBplistWork(buffer: Buffer): BplistWork {
                 add(1, 0);
                 break;
             case 0x1: // integer of 2^n bytes, read byte by byte on every visit
-                // A 16-byte integer becomes a big-integer object on every visit, which costs about as
-                // much as copying 4 KiB, so it is charged that way. One such integer still parses.
+                // Apple writes 1, 2, 4, 8 or 16 bytes. The library builds a longer one as a bigint,
+                // one byte at a time, which costs the square of its length: 250 references to one
+                // 32 KiB integer took 15 s. So a longer one is refused, even once.
+                if (lowNibble > 4) throw malformed();
+                // A 16-byte visit is charged as 4 KiB of copying, a deliberately high price kept from
+                // bplist-parser 0.3.2, which built a big-integer object per visit. One still parses.
                 add(1, lowNibble === 4 ? 4096 : 2 ** lowNibble);
                 break;
             case 0x5: // ASCII string: one byte per character
