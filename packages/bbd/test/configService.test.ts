@@ -103,6 +103,8 @@ test("direct updates accept each setting's valid values and reject malformed one
         ["enableFtPrivateApi", true, ["true", 1, null, { enabled: true }]],
         ["tlsEnabled", true, ["true", 1, null, { enabled: true }]],
         ["tlsPort", 10443, [0, 65536, 9443.5, "9443", null, { port: 9443 }]],
+        // A new local port must be 1024 or higher; the HTTPS port above may still be lower (443).
+        ["socketPort", 1024, [80, 1023, 0, 65536, 4321.5, "4321", null, { port: 4321 }]],
         ["tlsMode", "letsencrypt", ["unsupported", "", true, 1, null, { mode: "custom" }]],
         ["tlsCertPath", "  ./current/Certificate File.pem  ", [false, 1, null, { path: "/cert.pem" }]],
         ["tlsKeyPath", "./current/Private Key.pem\n", [true, 2, null, ["/key.pem"]]],

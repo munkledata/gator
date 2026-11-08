@@ -383,6 +383,8 @@ describe("dashboard config boundary", () => {
         expect(() => parseFields({ configSchemaVersion: 2 })).toThrow(/configSchemaVersion/);
         expect(() => parseFields({ setupState: "done" })).toThrow(/setupState/);
         expect(parseFields({ socketPort: 4321 }).values).toEqual({ socketPort: 4321 });
+        // A port below 1024 that an older build stored still loads; only a new save needs 1024 or higher.
+        expect(parseFields({ socketPort: 80 }).values).toEqual({ socketPort: 80 });
         expect(() => parseFields({ socketPort: 70_000 })).toThrow(/socketPort/);
         expect(isConfigKey("socketPort")).toBe(true);
         expect(isConfigKey("arbitrary_plugin_key")).toBe(false);

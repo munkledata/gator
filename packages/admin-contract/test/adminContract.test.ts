@@ -157,6 +157,7 @@ import {
     SEND_TEST_NOTIFICATION_UNCONFIGURED_FIXTURE,
     SET_FCM_OAUTH_CLIENT_SUCCESS_FIXTURE,
     SET_FCM_SERVICE_ACCOUNT_SUCCESS_FIXTURE,
+    SOCKET_PORT_MIN,
     START_FIREBASE_SETUP_SUCCESS_FIXTURE,
     START_ZROK_READY_FIXTURE,
     STATISTICS_SNAPSHOT_FIXTURE,
@@ -1198,6 +1199,11 @@ test("config schemas expose the exact finite update surface while keeping legacy
     }
     assert.deepEqual(SanitizedConfigResultSchema.parse(SANITIZED_CONFIG_FIXTURE), SANITIZED_CONFIG_FIXTURE);
     assert.equal(SanitizedConfigResultSchema.safeParse({ ...SANITIZED_CONFIG_FIXTURE, socketPort: 0 }).success, false);
+    // A local port below SOCKET_PORT_MIN that an older build stored still reads, and the input schema
+    // (so the OpenAPI document) keeps CONFIG_PORT_MIN: only the daemon's ConfigService refuses a new one.
+    assert.equal(SOCKET_PORT_MIN, 1024);
+    assert.equal(SanitizedConfigResultSchema.safeParse({ ...SANITIZED_CONFIG_FIXTURE, socketPort: 80 }).success, true);
+    assert.equal(UpdateConfigInputSchema.safeParse({ socketPort: 80 }).success, true);
     assert.equal(
         SanitizedConfigResultSchema.safeParse({ ...SANITIZED_CONFIG_FIXTURE, unexpected: true }).success,
         false

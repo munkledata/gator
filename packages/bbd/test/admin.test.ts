@@ -2209,6 +2209,53 @@ test("admin-update-config still works over the trusted local channel", async () 
     assert.equal(svc.get().socketPort, 4321);
 });
 
+test("admin-update-config refuses a new local port below 1024 with the fixed 400, while a stored one still loads", async () => {
+    for (const socketPort of [80, 1023]) {
+        const { svc, emitted, byName } = setup();
+        const before = structuredClone(svc.get());
+        const response = await executeOperation(
+            byName("admin-update-config"),
+            { input: { socketPort }, credential: "pw", trusted: true },
+            ctx,
+            auth
+        );
+
+        assert.equal(response.status, 400, `${socketPort}: refused`);
+        assert.deepEqual(response.error, {
+            message: "configuration patch validation failed",
+            type: "validation",
+            retryable: false
+        });
+        assert.deepEqual(svc.get(), before, `${socketPort}: nothing saved`);
+        assert.deepEqual(emitted, [], `${socketPort}: no config event`);
+    }
+
+    const lowest = setup();
+    const saved = await executeOperation(
+        lowest.byName("admin-update-config"),
+        { input: { socketPort: 1024 }, credential: "pw", trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(saved.status, 200, "1024 is the lowest port a new save may choose");
+    assert.equal(lowest.svc.get().socketPort, 1024);
+
+    // An older build may have stored port 80: it still loads, other settings still save around it,
+    // and the answer (which the output schema checks) still carries it.
+    const stored = setup({ socketPort: 80 });
+    assert.equal(stored.svc.get().socketPort, 80);
+    const unrelated = await executeOperation(
+        stored.byName("admin-update-config"),
+        { input: { autoCaffeinate: true }, credential: "pw", trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(unrelated.status, 200);
+    assert.equal((unrelated.data as Record<string, unknown>).socketPort, 80);
+    assert.equal(stored.svc.get().socketPort, 80);
+    assert.equal(stored.svc.get().autoCaffeinate, true);
+});
+
 test("admin-update-config maps tutorialIsDone writes to authoritative setupState", async () => {
     const { svc, byName } = setup();
 

@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Box, Input, ActionIcon, Flex } from '@mantine/core';
+import { CONFIG_PORT_MAX, SOCKET_PORT_MIN } from '@bluebubbles/admin-contract';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { showSuccessToast } from '../../utils/ToastUtils';
 import { setConfig } from '../../slices/ConfigSlice';
 import { AiOutlineSave } from 'app/components/UiIcon';
+
+const PORT_RANGE_ERROR =
+    `Port must be between ${SOCKET_PORT_MIN.toLocaleString('en-US')} and ${CONFIG_PORT_MAX.toLocaleString('en-US')}`;
 
 export interface LocalPortFieldProps {
     helpText?: string;
@@ -62,8 +66,8 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
         if (activeSavePortRef.current !== null || saving) return;
 
         // Validate the port
-        if (Number.isNaN(theNewPort) || theNewPort < 1024 || theNewPort > 65535) {
-            showPortError('Port must be between 1,024 and 65,535');
+        if (Number.isNaN(theNewPort) || theNewPort < SOCKET_PORT_MIN || theNewPort > CONFIG_PORT_MAX) {
+            showPortError(PORT_RANGE_ERROR);
             return;
         } else if (theNewPort === port) {
             showPortError('You have not changed the port since your last save!');

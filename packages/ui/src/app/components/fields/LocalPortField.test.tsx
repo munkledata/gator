@@ -246,6 +246,35 @@ describe("LocalPortField", () => {
         expect(showSuccessToast).not.toHaveBeenCalled();
     });
 
+    test("refuses 1023 and saves 1024, the lowest local port a normal user may listen on", async () => {
+        mockRequest.mockResolvedValueOnce(confirmedPort(1024));
+        renderWithProviders(<LocalPortField />, {
+            preloadedState: { config: { socketPort: 1234 } }
+        });
+
+        const input = screen.getByRole("spinbutton");
+        await userEvent.clear(input);
+        await userEvent.type(input, "1023");
+        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
+        expect(screen.getByRole("alert")).toHaveTextContent("Port must be between 1,024 and 65,535");
+        expect(apiClient.request).not.toHaveBeenCalled();
+
+        await userEvent.clear(input);
+        await userEvent.type(input, "1024");
+        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { socketPort: 1024 });
+        await waitFor(() => expect(showSuccessToast).toHaveBeenCalledTimes(1));
+    });
+
+    test("shows a lower port that an older build stored", () => {
+        renderWithProviders(<LocalPortField />, {
+            preloadedState: { config: { socketPort: 80 } }
+        });
+
+        expect(screen.getByRole("spinbutton", { name: "Local Port" })).toHaveValue(80);
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
     test("rejects a port above the allowed range with a validation error", async () => {
         renderWithProviders(<LocalPortField />, {
             preloadedState: { config: { socketPort: 1234 } }

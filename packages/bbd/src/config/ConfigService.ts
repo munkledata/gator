@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
+    CONFIG_PORT_MAX,
     hasOnlyAcceptedConfigPatchKeys,
     isDeviceCredentialToken,
     SERVER_PASSWORD_MINIMUM_MESSAGE,
     SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE,
     serverPasswordMeetsMinimum,
+    SOCKET_PORT_MIN,
     type ConfigAuthority
 } from "@bluebubbles/admin-contract";
 import {
@@ -23,6 +25,7 @@ const SMB_URL_PATCH_KEY = "messageBackupSmbUrl" as const;
 const PROXY_SERVICE_PATCH_KEY = "proxyService" as const;
 const SERVER_ADDRESS_PATCH_KEY = "serverAddress" as const;
 const SERVER_PASSWORD_PATCH_KEY = "password" as const;
+const SOCKET_PORT_PATCH_KEY = "socketPort" as const;
 const CredentialFreeSmbUrlSchema = z.unknown().refine(
     value => normalizeCredentialFreeSmbUrl(value) !== null,
     "configured SMB share address is invalid"
@@ -39,6 +42,8 @@ const ServerPasswordPatchValueSchema = z.unknown().refine(
     value => !isDeviceCredentialToken(value),
     SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE
 );
+// undefined, the deletion marker of an internal patch, still resets the port to its default.
+const SocketPortPatchValueSchema = z.number().int().min(SOCKET_PORT_MIN).max(CONFIG_PORT_MAX).optional();
 const UNSUPPORTED_CONFIG_PATCH_MESSAGE = "Unsupported fields cannot be updated through configuration";
 const CONFIG_REVISION_EXHAUSTED_MESSAGE = "Configuration revision space is exhausted";
 
@@ -169,6 +174,13 @@ export class ConfigService {
             // Validate only a new write. Older installations with a shorter stored password remain
             // bootable and can update unrelated settings, but cannot save another weak password.
             ServerPasswordPatchValueSchema.parse(patchRecord[SERVER_PASSWORD_PATCH_KEY]);
+        }
+        if (Object.prototype.hasOwnProperty.call(patchRecord, SOCKET_PORT_PATCH_KEY)) {
+            // The same for the local port: a new one must be 1024 or higher (macOS lets only root
+            // listen on a lower loopback port), while a lower one stored by an older build still loads
+            // (configSchema.ts keeps CONFIG_PORT_MIN) and other settings still save. The ZodError
+            // becomes the usual fixed 400.
+            SocketPortPatchValueSchema.parse(patchRecord[SOCKET_PORT_PATCH_KEY]);
         }
         if (Object.prototype.hasOwnProperty.call(patchRecord, SERVER_ADDRESS_PATCH_KEY)) {
             // Keep URL policy at the persistence boundary. A ZodError is intentional: admin

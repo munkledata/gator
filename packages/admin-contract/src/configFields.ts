@@ -9,6 +9,14 @@
 // dashboard bundles it.
 export const CONFIG_PORT_MIN = 1;
 export const CONFIG_PORT_MAX = 65_535;
+/**
+ * The lowest local port (socketPort) a new save may choose: macOS lets only root listen on a
+ * loopback port below 1024. Only new saves are checked (the dashboard's Local Port field and the
+ * daemon's ConfigService), so a lower port stored by an older build still loads, and stored values,
+ * read guards and output schemas keep CONFIG_PORT_MIN. The HTTPS port keeps CONFIG_PORT_MIN too: its
+ * listener binds all interfaces, where macOS lets a normal user listen on 443.
+ */
+export const SOCKET_PORT_MIN = 1024;
 /** libgm accepts whole-minute liveness pings below 4 hours, so the setting stops at 239 minutes. */
 export const RCS_PING_MINUTES_MAX = 239;
 export const CLOUDFLARE_DDNS_MIN_INTERVAL_SECONDS = 60;
