@@ -162,6 +162,8 @@ vi.mock("../../utils/ToastUtils", () => ({
 import { ApiError, apiClient, invoke, onEvent } from "lib/apiClient";
 import { adminContractClient } from "lib/adminContractClient";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
+import { configItem } from "../../configContract";
+import { setConfig } from "../../slices/ConfigSlice";
 import { MessageBackupField } from "./MessageBackupField";
 
 const runMessageBackupNowSpy = vi.spyOn(adminContractClient, "runMessageBackupNow");
@@ -1151,7 +1153,7 @@ describe("MessageBackupField", () => {
         }
     );
 
-    test("clears the action watchdog and ignores late settlement after unmount", async () => {
+    test("clears the status timers on unmount, ignores a late settlement meanwhile, and reports it once on return", async () => {
         vi.useFakeTimers();
         const pendingRun = deferred<any>();
         runNowPromise = pendingRun.promise;
@@ -1178,6 +1180,75 @@ describe("MessageBackupField", () => {
         expect(showErrorToast).not.toHaveBeenCalled();
         expect(JSON.stringify(vi.mocked(showErrorToast).mock.calls)).not.toContain(lateDetail);
         expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(1);
+
+        // The answer waits for the page: shown again, the field reports the failed start once, with fixed
+        // text, and reads the status only for its mount.
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(showErrorToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ description: START_BACKUP_ERROR })
+        );
+        expect(JSON.stringify(vi.mocked(showErrorToast).mock.calls)).not.toContain(lateDetail);
+        expect(showSuccessToast).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
+        expect(screen.getByText("No backups yet.")).toBeInTheDocument();
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "GET")).toHaveLength(2);
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+    });
+
+    test("a backup run still waiting for its answer stays busy after leaving the page and coming back", async () => {
+        const pendingRun = deferred<any>();
+        runNowPromise = pendingRun.promise;
+        const first = renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        await screen.findByText("No backups yet.");
+        await userEvent.click(screen.getByRole("button", { name: "Back up now" }));
+        first.unmount();
+
+        renderWithProviders(<MessageBackupField />, { store: first.store });
+        const backupButton = screen.getByRole("button", { name: "Back up now" });
+        const testButton = screen.getByRole("button", { name: "Test connection" });
+        expect(backupButton).toBeDisabled();
+        expect(testButton).toBeDisabled();
+        // The server's idle status cannot decide a click that has not answered yet.
+        expect(await screen.findByText("No backups yet.")).toBeInTheDocument();
+        expect(backupButton).toBeDisabled();
+        act(() => {
+            backupButton.click();
+            testButton.click();
+        });
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toEqual([
+            ["POST", "/api/v1/message-backup/run"]
+        ]);
+
+        runNowPromise = null;
+        statusResult = { running: true, testing: false, runId: "run-after-return", nextDueAt: null, runs: [] };
+        await act(async () => {
+            pendingRun.resolve({ started: true, alreadyRunning: false, runId: "run-after-return" });
+        });
+        expect(await screen.findByText(/Backing up…/)).toBeInTheDocument();
+        expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ description: "Backup started" })
+        );
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+    });
+
+    test("a setting saved in the same event as Back up now starts no backup", async () => {
+        const { store } = renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+        await screen.findByText("No backups yet.");
+        const backupButton = screen.getByRole("button", { name: "Back up now" });
+
+        // One event, no render in between: the click handler still sees the field as before the save.
+        act(() => {
+            store.dispatch(setConfig(configItem("messageBackupInterval", "weekly")));
+            backupButton.click();
+        });
+        expect(runMessageBackupNowSpy).not.toHaveBeenCalled();
+        await waitFor(() => expect(screen.getByRole("combobox", { name: "Back up every" })).toBeEnabled());
+        expect(configWritePatches()).toEqual([{ messageBackupInterval: "weekly" }]);
+        expect(runMessageBackupNowSpy).not.toHaveBeenCalled();
+        expect(vi.mocked(apiClient.request).mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
     });
 
     test("server-reported connection testing disables both actions", async () => {
