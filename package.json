@@ -1,6 +1,6 @@
 {
   "name": "gator",
-  "version": "2.0.63",
+  "version": "2.0.64",
   "description": "Gator is a fork of BlueBubbles Server \u2014 the macOS backend that powers the Gator app ecosystem",
   "private": true,
   "packageManager": "npm@11.19.0",
