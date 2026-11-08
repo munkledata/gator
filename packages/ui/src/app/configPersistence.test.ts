@@ -349,6 +349,42 @@ describe("how a save ends", () => {
         expect(store.getState().config.startMinimized).toBe(true);
     });
 
+    // Round 8 review: a TLS field whose last save failed saves again when it is left, even unchanged
+    // (TlsField.tsx). Declining the Mac's prompt for that re-save once showed "saved".
+    it("is not saved when the owner declines the prompt for a re-save of the value already shown", async () => {
+        const store = runningStore({ acmeEmail: "owner@example.test" });
+        const declined = (): Error => new Error("administrator action cancelled");
+        // The owner changes the address and declines the prompt: the server's address is shown again.
+        mockUpdateConfig.mockRejectedValueOnce(declined());
+        mockGetConfigSnapshot.mockResolvedValueOnce(snapshot(GEN_A, 1, { acmeEmail: "owner@example.test" }));
+        store.dispatch(setConfig({ name: "acmeEmail", value: "new@example.test" }));
+        await settle();
+        expect(status(store, "acmeEmail")).toBe("failed");
+        expect(store.getState().config.acmeEmail).toBe("owner@example.test");
+
+        // Leaving the field saves the address it shows again, and the owner declines again. The
+        // re-read shows that same address, but nothing was saved.
+        mockUpdateConfig.mockRejectedValueOnce(declined());
+        mockGetConfigSnapshot.mockResolvedValueOnce(snapshot(GEN_A, 1, { acmeEmail: "owner@example.test" }));
+        store.dispatch(setConfig({ name: "acmeEmail", value: "owner@example.test" }));
+        await settle();
+        expect(mockUpdateConfig).toHaveBeenLastCalledWith({ acmeEmail: "owner@example.test" });
+        expect(mockGetConfigSnapshot).toHaveBeenCalledTimes(2);
+        expect(status(store, "acmeEmail")).toBe("failed");
+        expect(store.getState().config.acmeEmail).toBe("owner@example.test");
+    });
+
+    it("is saved when the server says yes to a re-save of the value already shown", async () => {
+        const store = runningStore({ acmeEmail: "owner@example.test" });
+        mockGetConfigSnapshot.mockResolvedValueOnce(snapshot(GEN_A, 2, { acmeEmail: "owner@example.test" }));
+
+        store.dispatch(setConfig({ name: "acmeEmail", value: "owner@example.test" }));
+        await settle();
+
+        expect(status(store, "acmeEmail")).toBe("confirmed");
+        expect(store.getState().config.acmeEmail).toBe("owner@example.test");
+    });
+
     it("keeps an accepted value and reports the Configuration check when the re-read fails", async () => {
         const store = runningStore({ startMinimized: false });
         mockGetConfigSnapshot.mockRejectedValueOnce(new Error("snapshot read failed"));

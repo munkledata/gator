@@ -153,10 +153,13 @@ export async function confirmConfigCommit(
 }
 
 /**
- * Show how a save ended. It is saved when the server said yes, or when the re-read shows the chosen
- * value (the server never shows a secret, so for a secret only its yes counts). The setting then shows
- * the server's value, except that a save the server accepted keeps the chosen value when the re-read
- * failed. A staged secret is forgotten either way.
+ * Show how a save ended. It is saved when the server said yes. Without a yes it is saved only when the
+ * re-read shows the chosen value and that value differs from the one shown before this save: then the
+ * save went through and only its answer was lost. A refused re-save of the value already shown (a
+ * field whose last save failed saves again when it is left, and the owner declines the Mac's prompt)
+ * is not saved. The server never shows a secret, so for a secret only its yes counts. The setting then
+ * shows the server's value, except that a save the server accepted keeps the chosen value when the
+ * re-read failed. A staged secret is forgotten either way.
  */
 function settleConfigWrite(
     dispatch: Dispatch,
@@ -177,7 +180,10 @@ function settleConfigWrite(
     const serverValue: ConfigRestoreItem = server
         ? { name: key, value: server[key], existed: Object.hasOwn(server, key) }
         : shownBefore;
-    const landed = saved || (reread && serverValue.existed && Object.is(serverValue.value, item.value));
+    const changedByThisSave = !(shownBefore.existed && Object.is(shownBefore.value, item.value));
+    const landed =
+        saved ||
+        (reread && changedByThisSave && serverValue.existed && Object.is(serverValue.value, item.value));
     if (!landed || (reread && server)) dispatch(showConfigValues([serverValue]));
     dispatch(landed ? configWriteConfirmed([key]) : configWriteFailed([key]));
 }
