@@ -36,7 +36,7 @@ export interface BackendDomainWorkflowsOptions {
     isExistingOneToOneIMessageChat: NonNullable<ScheduledMessagesCompositionDeps["isExistingOneToOneIMessageChat"]>;
     supportsNarrowPdf: NonNullable<ScheduledMessagesCompositionDeps["supportsNarrowPdf"]>;
     supportsNarrowCaption: NonNullable<ScheduledMessagesCompositionDeps["supportsNarrowCaption"]>;
-    /** Message Backup status; production sends it only to the dashboard's socket. */
+    /** Message Backup status and scheduled-message changes for the dashboard's socket. */
     emitToDashboard: AuthenticatedSocketHub["emitToDashboard"];
     emitToDeviceScopes: AuthenticatedSocketHub["emitToDeviceScopes"];
     schedulerIntervalMs?: number;
@@ -80,11 +80,13 @@ export function composeBackendDomainWorkflows(
         options.emitToDeviceScopes(["client-state:read-write"], event, data);
     const captureScheduledMessageTick = options.captureScheduledMessageTick;
     const scheduledMessageNow = options.scheduledMessageNow ?? Date.now;
-    const emitScheduledMessageUpdate = (): void =>
-        emitMessagesWrite(
-            AdminDashboardEvents.scheduledMessageUpdate.name,
-            AdminDashboardEvents.scheduledMessageUpdate.payload
-        );
+    // Phones with messages:write and the dashboard both reload their scheduled-message list on it.
+    // The dashboard's socket is not in the phones' rooms, so it gets its own copy.
+    const emitScheduledMessageUpdate = (): void => {
+        const { name, payload } = AdminDashboardEvents.scheduledMessageUpdate;
+        emitMessagesWrite(name, payload);
+        options.emitToDashboard(name, payload);
+    };
     const scheduledMessages = composeScheduledMessages({
         connection: options.connection,
         sender: options.sender,

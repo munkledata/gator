@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { io, type Socket } from "socket.io-client";
-import { ADMIN_BRIDGE_ROUTE_PATTERNS, AdminDashboardOperations } from "@bluebubbles/admin-contract";
+import {
+    ADMIN_BRIDGE_ROUTE_PATTERNS,
+    AdminDashboardEvents,
+    AdminDashboardOperations
+} from "@bluebubbles/admin-contract";
 import type { Operation } from "../src/api/Operation";
 import { DASHBOARD_SESSION_ALLOWLIST } from "../src/api/uiSessionAllowlist";
 import { TestBackendHost } from "./support/TestBackendHost";
@@ -315,5 +319,141 @@ test("over the socket the session has no operation to call, not even one on its 
     } finally {
         dashboard.disconnect();
         password.disconnect();
+    }
+});
+
+/** The next `event` on `socket`, or a failure after 5 s. */
+function nextEvent(socket: Socket, event: string): Promise<unknown> {
+    const received = new Promise<unknown>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+            socket.off(event, onEvent);
+            reject(new Error(`${event} did not arrive`));
+        }, 5_000);
+        const onEvent = (data: unknown): void => {
+            clearTimeout(timeout);
+            resolve(data);
+        };
+        socket.once(event, onEvent);
+    });
+    // Awaited later; keep a failure from being reported as unhandled meanwhile.
+    void received.catch(() => undefined);
+    return received;
+}
+
+/** One JSON call to the shared test daemon as `auth`; fails the test unless it answers 200. */
+async function ok(auth: "local-admin" | "password", method: string, path: string, body?: unknown): Promise<void> {
+    const response = await liveHost().fetch(
+        path,
+        body === undefined
+            ? { method }
+            : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+        auth
+    );
+    assert.equal(response.status, 200, `${method} ${path}`);
+    await response.body?.cancel();
+}
+
+test("the dashboard's socket gets every event the dashboard listens to and no phone event", async () => {
+    const live = liveHost();
+    assert.ok(live.uiSessionToken);
+    const dashboard = await connect({}, { "x-bbd-ui-session": live.uiSessionToken });
+    const phone = await connect({ password: live.password });
+    const dashboardSaw: string[] = [];
+    const phoneSaw: string[] = [];
+    dashboard.onAny(event => dashboardSaw.push(event));
+    phone.onAny(event => phoneSaw.push(event));
+    const themeBackups = "/api/v1/backup/theme";
+    try {
+        // A phone event: a client saves a theme backup. The phone gets it.
+        const themeSaved = nextEvent(phone, "theme-backup-created");
+        await ok("password", "POST", themeBackups, { name: "Socket rooms", data: { appearance: "dark" } });
+        assert.deepEqual(await themeSaved, { name: "Socket rooms" });
+
+        // Each event the dashboard listens to (packages/ui/src), started the way the dashboard
+        // (through Electron's bridge, as local admin) or the daemon starts it.
+        const triggers = new Map<string, () => Promise<void>>([
+            [
+                AdminDashboardEvents.configSnapshot.name,
+                () => ok("local-admin", "POST", "/api/v1/admin/config", { startMinimized: true })
+            ],
+            [
+                AdminDashboardEvents.scheduledMessageUpdate.name,
+                () =>
+                    ok("local-admin", "POST", "/api/v1/scheduled-message", {
+                        chatGuid: "iMessage;-;+15555550123",
+                        text: "socket rooms",
+                        scheduledFor: Date.now() + 24 * 60 * 60 * 1_000,
+                        method: "apple-script"
+                    })
+            ],
+            [
+                AdminDashboardEvents.firebaseSetupStatus.name,
+                async () => {
+                    // With a saved OAuth client, starting setup reports "awaiting-consent" without any network call.
+                    await ok("local-admin", "PUT", "/api/v1/admin/notifications/fcm/oauth-client", {
+                        clientId: "socket-rooms.apps.googleusercontent.com"
+                    });
+                    await ok("local-admin", "POST", "/api/v1/admin/notifications/fcm/setup", {});
+                }
+            ],
+            [
+                AdminDashboardEvents.messageBackupStatus.name,
+                async () => {
+                    // With no folder chosen the run reports "running" and then "failed".
+                    await ok("local-admin", "POST", "/api/v1/admin/config", { messageBackupEnabled: true });
+                    await ok("local-admin", "POST", "/api/v1/message-backup/run");
+                }
+            ]
+        ]);
+        // new-log reaches the dashboard through Electron's preload, not its socket. new-alert has no
+        // trigger on a test daemon; alerts.test.ts shows it goes to the same dashboard-only broadcast.
+        assert.deepEqual(
+            Object.values(AdminDashboardEvents)
+                .map(event => event.name)
+                .filter(name => !triggers.has(name))
+                .sort(),
+            [AdminDashboardEvents.newAlert.name, AdminDashboardEvents.newLog.name].sort(),
+            "a new dashboard event needs a trigger here"
+        );
+        const phoneScheduledUpdate = nextEvent(phone, AdminDashboardEvents.scheduledMessageUpdate.name);
+        for (const [event, trigger] of triggers) {
+            const received = nextEvent(dashboard, event);
+            await trigger();
+            await received;
+        }
+        // Phones still get the scheduled-message change, as before.
+        assert.equal(await phoneScheduledUpdate, null);
+
+        // Another phone event, then one more dashboard event. Each connection keeps its order, so a
+        // phone event sent to the dashboard's socket (or a dashboard event sent to the phone) would
+        // have arrived before these.
+        const themeDeleted = nextEvent(phone, "theme-backup-deleted");
+        await ok("password", "DELETE", `${themeBackups}/${encodeURIComponent("Socket rooms")}`);
+        await themeDeleted;
+        const lastSnapshot = nextEvent(dashboard, AdminDashboardEvents.configSnapshot.name);
+        await ok("local-admin", "POST", "/api/v1/admin/config", { startMinimized: false, messageBackupEnabled: false });
+        await lastSnapshot;
+
+        const dashboardEvents = new Set<string>(triggers.keys());
+        assert.deepEqual(
+            dashboardSaw.filter(event => !dashboardEvents.has(event)),
+            [],
+            "the dashboard's socket got no phone event"
+        );
+        const dashboardOnlyEvents = new Set(dashboardEvents);
+        dashboardOnlyEvents.delete(AdminDashboardEvents.scheduledMessageUpdate.name);
+        assert.deepEqual(
+            phoneSaw.filter(event => dashboardOnlyEvents.has(event)),
+            [],
+            "the phone got no dashboard-only event"
+        );
+        assert.deepEqual(phoneSaw.filter(event => event.startsWith("theme-backup-")), [
+            "theme-backup-created",
+            "theme-backup-deleted"
+        ]);
+    } finally {
+        dashboard.disconnect();
+        phone.disconnect();
+        await ok("local-admin", "DELETE", "/api/v1/scheduled-message");
     }
 });

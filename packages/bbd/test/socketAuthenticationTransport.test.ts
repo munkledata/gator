@@ -348,6 +348,61 @@ for (const listener of ["primary", "tls", "tunnel"] as const) {
 }
 
 test(
+    "the dashboard's socket gets no phone event: new and updated messages reach only the phones",
+    { timeout: 10_000 },
+    async () => {
+        const rendererSession = "synthetic-renderer-session";
+        const runtime = await harness({
+            password,
+            uiSessionToken: rendererSession,
+            deviceCredentials: {
+                authenticate: token =>
+                    token === deviceToken
+                        ? { credentialId: "device-credential", deviceId: "device", scopes: ["messages:read"] }
+                        : null,
+                authorize: () => ({ result: "ok" })
+            }
+        });
+        try {
+            const passwordSocket = runtime.client({ auth: { password } });
+            const device = runtime.client({ auth: { token: deviceToken } });
+            const renderer = runtime.client({ extraHeaders: { [UI_SESSION_HEADER]: rendererSession } });
+            for (const client of [passwordSocket, device, renderer]) await connect(client);
+            const rooms = runtime.server.sockets.adapter.rooms;
+            assert.equal(rooms.get(AUTHED_ROOM)?.size, 1, "only the shared-password socket is in the phones' room");
+            assert.equal(rooms.get(DASHBOARD_ROOM)?.size, 1, "only the dashboard's socket is in its room");
+            assert.equal(rooms.get(deviceCredentialScopeRoom("messages:read"))?.size, 1);
+
+            const rendererEvents: string[] = [];
+            renderer.onAny(event => rendererEvents.push(event));
+            const phoneEvents = (client: ClientSocket): Promise<unknown[]> =>
+                Promise.all(
+                    ["new-message", "updated-message"].map(
+                        event => new Promise<unknown>(resolve => client.once(event, resolve))
+                    )
+                );
+            const passwordReceived = phoneEvents(passwordSocket);
+            const deviceReceived = phoneEvents(device);
+            // How the message fanout sends them (composeBackendDomainWorkflows.ts, emitMessagesRead).
+            runtime.sockets.emitToDeviceScopes(["messages:read"], "new-message", { guid: "new-message-guid" });
+            runtime.sockets.emitToDeviceScopes(["messages:read"], "updated-message", { guid: "updated-message-guid" });
+            // Each connection keeps its order: a phone event sent to the dashboard's socket would
+            // arrive before this dashboard event does.
+            const rendererDashboardEvent = new Promise<unknown>(resolve => renderer.once("config-snapshot", resolve));
+            runtime.sockets.emitToDashboard("config-snapshot", { marker: "dashboard-only" });
+
+            const expected = [{ guid: "new-message-guid" }, { guid: "updated-message-guid" }];
+            assert.deepEqual(await passwordReceived, expected, "the shared-password socket still gets both");
+            assert.deepEqual(await deviceReceived, expected, "the messages:read device still gets both");
+            assert.deepEqual(await rendererDashboardEvent, { marker: "dashboard-only" });
+            assert.deepEqual(rendererEvents, ["config-snapshot"], "the dashboard's socket got no phone event");
+        } finally {
+            await runtime.close();
+        }
+    }
+);
+
+test(
     "renderer and scoped-device admission preserve separate rooms and revoked-device rejection",
     { timeout: 5_000 },
     async () => {
@@ -375,7 +430,9 @@ test(
             const renderer = runtime.client({ extraHeaders: { [UI_SESSION_HEADER]: "synthetic-renderer-session" } });
             await connect(renderer);
             const server = runtime.sockets.current("primary")!;
-            assert.equal(server.sockets.adapter.rooms.get(AUTHED_ROOM)?.size, 1);
+            // Neither the device nor the dashboard's socket is in the shared-password room.
+            assert.equal(server.sockets.adapter.rooms.has(AUTHED_ROOM), false);
+            assert.equal(server.sockets.adapter.rooms.get(DASHBOARD_ROOM)?.size, 1);
             assert.equal(server.sockets.adapter.rooms.get(deviceCredentialScopeRoom("messages:read"))?.size, 1);
             assert.equal(passwordCalls, 0);
             revoked = true;

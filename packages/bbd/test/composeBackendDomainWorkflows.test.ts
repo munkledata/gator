@@ -106,6 +106,37 @@ test("a typing-indicator from the Messages helper reaches messages:read sockets 
     assert.deepEqual(dashboardEvents, [], "typing goes only through the messages:read emitter");
 });
 
+test("a scheduled-message change reaches messages:write phones and the dashboard, once each", async t => {
+    const registry = new OperationRegistry();
+    const phoneEvents: Array<{ scopes: readonly string[]; event: string; data: unknown }> = [];
+    const dashboardEvents: Array<{ event: string; data: unknown }> = [];
+    composeBackendDomainWorkflows({
+        ...testOptions(t),
+        registry,
+        scheduledMessageNow: () => 1_000,
+        emitToDashboard: (event, data) => {
+            dashboardEvents.push({ event, data });
+        },
+        emitToDeviceScopes: (scopes, event, data) => {
+            phoneEvents.push({ scopes, event, data });
+        }
+    });
+
+    const create = registry.get("create-scheduled-message");
+    assert.ok(create, "the scheduled-message operations are registered");
+    await create.handler({ logger: silent } as never, {
+        chatGuid: "iMessage;-;+15551234567",
+        text: "later",
+        scheduledFor: 2_000,
+        method: "apple-script"
+    });
+
+    // The phones' broadcast is unchanged; the dashboard's socket, which is not in the phones' rooms,
+    // gets the same event through its own room.
+    assert.deepEqual(phoneEvents, [{ scopes: ["messages:write"], event: "scheduled-message-update", data: null }]);
+    assert.deepEqual(dashboardEvents, [{ event: "scheduled-message-update", data: null }]);
+});
+
 /** Give a backup check that the mocked interval started time to finish (the stores are synchronous). */
 async function settle(): Promise<void> {
     for (let turn = 0; turn < 20; turn += 1) await new Promise(resolve => setImmediate(resolve));

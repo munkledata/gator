@@ -365,12 +365,13 @@ async function callSocket(peer: ReturnType<typeof fakeSocket>, event: string, da
     });
 }
 
-test("primary Socket accepts only the injected loopback header and joins the ordinary and dashboard rooms", async () => {
+test("primary Socket accepts only the injected loopback header and joins only the dashboard room", async () => {
     const connect = socketConnector({ allowUiSession: true });
     const peer = await connect({ headers: { [UI_SESSION_HEADER]: UI_SESSION } });
 
     assert.deepEqual(peer.disconnects, []);
-    assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM, DASHBOARD_ROOM], "only the dashboard session joins its room");
+    // Not the phones' room: a script in the dashboard's page must not receive new or updated messages.
+    assert.deepEqual(peer.joinedRooms, [DASHBOARD_ROOM], "the dashboard session joins its own room and no other");
     // The dashboard only listens on its socket, so its session gets no operation handlers at all,
     // not even for an operation on its list.
     assert.deepEqual(Object.keys(peer.handlers), [], "the dashboard's socket can call no operation");

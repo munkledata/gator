@@ -11,14 +11,15 @@ export type AuthenticatedSocketListener = "primary" | "tls" | "tunnel";
 
 export interface AuthenticatedSocketHub {
     /**
-     * Dashboard-only broadcast: only the dashboard's own renderer-session socket receives it. Config
-     * snapshots, alerts, Firebase setup progress and Message Backup status use it.
+     * Dashboard-only broadcast: only the dashboard's own renderer-session socket receives it, and it
+     * receives nothing else. Config snapshots, alerts, Firebase setup progress and Message Backup
+     * status use it, and so does the scheduled-message change event beside the phone broadcast.
      */
     readonly emitToDashboard: (event: string, data: unknown) => void;
     /**
      * The phone broadcast: shared-password (compatibility) sockets plus devices carrying at least
-     * one of the named scopes. Each production event names the scope it needs; dashboard-only
-     * events use emitToDashboard instead.
+     * one of the named scopes, never the dashboard's socket. Each production event names the scope
+     * it needs; dashboard-only events use emitToDashboard instead.
      */
     readonly emitToDeviceScopes: (scopes: readonly DeviceCredentialScope[], event: string, data: unknown) => void;
     /** Publish a listener's exact Socket.IO owner without transferring its close lifecycle. */

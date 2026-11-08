@@ -71,21 +71,24 @@ function createSocketOperationOwner(): SocketOperationOwner & {
 }
 
 /**
- * Shared-password sockets and the dashboard's own socket join this compatibility room, which
- * receives the phone events. Device sockets instead join one private room per granted scope.
- * Dashboard-only events go to {@link DASHBOARD_ROOM}, so neither the shared password nor a device
- * credential receives them. Sensitive diagnostics are never broadcast over Socket.IO; the packaged
- * dashboard receives live logs through its narrow Electron preload bridge.
+ * Shared-password sockets join this compatibility room, which receives the phone events. Device
+ * sockets instead join one private room per granted scope. The dashboard's own socket joins neither:
+ * it gets only {@link DASHBOARD_ROOM}, so a script in the dashboard's page that opens a socket
+ * receives no phone event (new and updated messages among them). Dashboard-only events go to
+ * {@link DASHBOARD_ROOM} too, so neither the shared password nor a device credential receives
+ * them. Sensitive diagnostics are never broadcast over Socket.IO; the packaged dashboard receives
+ * live logs through its narrow Electron preload bridge.
  */
 export const AUTHED_ROOM = "authed";
 
 /**
- * Only the dashboard's own socket joins this room: the renderer session that Electron injects on
- * the primary listener's loopback connection, never the shared password or a device. Config events
- * go here because they carry file paths, the SMB address and user name, hostnames and the ACME
- * email, which only the dashboard may read. So do alerts (one names the owner's iMessage
- * addresses), Firebase setup progress (it names the Google Cloud project) and Message Backup status
- * (when backups run and how much they copy).
+ * Only the dashboard's own socket joins this room, and it joins no other: the renderer session that
+ * Electron injects on the primary listener's loopback connection, never the shared password or a
+ * device. Every event the dashboard listens to is sent here. Config events go here because they
+ * carry file paths, the SMB address and user name, hostnames and the ACME email, which only the
+ * dashboard may read. So do alerts (one names the owner's iMessage addresses), Firebase setup
+ * progress (it names the Google Cloud project) and Message Backup status (when backups run and how
+ * much they copy). The scheduled-message change event goes both here and to the phones.
  */
 export const DASHBOARD_ROOM = "dashboard";
 
@@ -419,9 +422,10 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
         (socket.data as Record<string, unknown>)[SOCKET_AUTH_PRINCIPAL_DATA_KEY] = principal;
         if (principal.kind === "device") {
             for (const scope of principal.scopes) void socket.join(deviceCredentialScopeRoom(scope));
+        } else if (principal.kind === "ui-session") {
+            void socket.join(DASHBOARD_ROOM);
         } else {
             void socket.join(AUTHED_ROOM);
-            if (principal.kind === "ui-session") void socket.join(DASHBOARD_ROOM);
         }
         // The dashboard's socket only listens; the dashboard calls every operation over HTTP. So its
         // socket gets no operation handlers at all (executeOperation would refuse most of them anyway).
