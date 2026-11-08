@@ -1,9 +1,10 @@
 # BlueBubbles helper source checkpoint
 
 This directory preserves the complete Git history used to build each admitted Messages helper. The
-current checkpoint is revision `beeb4ad26586a998ac510ee1bcb91693f1ed3ace`, with tree
-`c79f9182bb486d44986b189e946eb792bff7c911`, a reviewed local
+current checkpoint is revision `008ba90f154793a86a706ece536f8a1947bcb0f3`, with tree
+`38885608b9dca84f3fa1d5cda32ab615a9190e01`, a reviewed local
 continuation of the historical upstream repository that is not published on its remote. The earlier
+`beeb4ad26586a998ac510ee1bcb91693f1ed3ace`,
 `7c48f212b46bc744844865902653bf8ba1e0d9f3`,
 `7b5d0e16d784f88d3af0807e21fb5ef50234482f`,
 `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`,
@@ -28,7 +29,48 @@ continuation of the historical upstream repository that is not published on its 
 checkpoints remain here as recoverable history. Their revision-named bundles remain covered by the
 repository's Git LFS policy.
 
-## Current 1000 MiB attachment checkpoint — 2026-11-07
+## Current one-to-one lookup checkpoint — 2026-11-08
+
+The new complete bundle is
+`bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle`, SHA-256
+`2818acd0946a32ee2f87c988b4c59ea1b768e0880d39b06d0d184e5ec2d03b53` (6921664 bytes).
+`git bundle verify` confirms complete `master` history (325 commits). The bundle was made from a
+fresh clone with `master` set to the checkpoint, so no working checkout was changed. The admitted
+bytes were built from this tip itself. On top of the 1000 MiB checkpoint it changes only the
+one-to-one chat lookup (`getExistingIMessageChatFromGuid`), which serves `send-narrow-plain-message`,
+typing and read-state. Sends to the owner's own address (a note-to-self chat) were refused there with
+HTTP 409 on production. The lookup now also tries the other spelling of the chat (`any;-;X` or
+`iMessage;-;X`) and last, read-only, asks the daemon to load the existing chat by its address.
+Whatever it finds must still be this exact chat, not a group, on the iMessage account. It never
+creates a chat, and it logs only which step found the chat or which check refused it. No command,
+argument or reply changes. On macOS 27.2 the helper validator passed 340 checks with zero failures
+(4 new), and all 134 checked selectors resolved (1 new: `IMChatRegistry
+loadChatFromDaemonWithChatIdentifier:`).
+
+- **Unsigned build:** SHA-256 `35eef3d2527e81af8db0e31671c58b63e37e9a6caeb6c8261db078e832cbb9fe`
+  (662296 bytes, linker-signed), Mach-O UUID `37755A18-AF94-3692-9947-695CD72B824D`.
+- **Signed artifact:** SHA-256 `1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78`,
+  676752 bytes, the same UUID, CDHash `c4de8daffc07c1f8dca886db72dca78e7b47d275`. The owner signed
+  it with their Apple Development identity (certificate `250D123D…`, team `L7FS2LN3TW`): identifier
+  `BlueBubblesHelper`, hardened runtime, no secure timestamp, no entitlements.
+- **Packaged form** (`local-adhoc-resign-v1`): 658560 bytes, SHA-256
+  `a9ce4567ed2031a824631879bc7c8a4eb582971ab5fc268684bb9663e92c6aaa`, predicted by the same
+  re-signing that reproduced the three preceding packaged digests exactly.
+
+How the bytes were tied to the source (2026-11-08):
+
+1. The unsigned build was made with the recorded build command (Xcode 27.1, CocoaPods 1.17.0) from
+   a `git archive` of a snapshot whose tree, `38885608b9dca84f3fa1d5cda32ab615a9190e01`, is this
+   checkpoint's tree. Against the 1000 MiB checkpoint's unsigned build, a per-function comparison
+   shows that only `-[BlueBubblesHelper getExistingIMessageChatFromGuid:transaction:]` changed (760
+   to 1488 bytes) and one function was added (`BBHOneToOneGuidOtherSpelling`). The compiler
+   renumbered 18 blocks (+10); each kept its size.
+2. The unsigned build and the signed artifact are identical in every section, the symbol table and
+   the string table; only the signature differs. After an identical ad-hoc re-signing (no
+   identity), both give CDHash `e6e04e8248f25ea1e3b2677f2cf61f0399f3f789`; the files then differ
+   only in 6 padding bytes after the signature blob.
+
+## Preceding 1000 MiB attachment checkpoint — 2026-11-07
 
 The new complete bundle is
 `bluebubbles-helper-beeb4ad26586a998ac510ee1bcb91693f1ed3ace.bundle`, SHA-256
@@ -300,19 +342,19 @@ disposable-message deletion check. Those are historical checks, not acceptance o
 replacement.
 
 The native binary manifest pins the bundle path and signed binary SHA-256
-`0e1d86ee03d261dd76f325d6651833a3d468c4f1415a54d4ecabe65b84458518`. The complete
-source bundle has SHA-256 `afb2413cd1714780d13ed3ace34b2d1fb77765e27272daf948677c083f3037c5`.
+`1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78`. The complete
+source bundle has SHA-256 `2818acd0946a32ee2f87c988b4c59ea1b768e0880d39b06d0d184e5ec2d03b53`.
 To inspect the exact source without network access:
 
 ```sh
 git clone --branch master --single-branch \
-  bluebubbles-helper-beeb4ad26586a998ac510ee1bcb91693f1ed3ace.bundle helper-source
+  bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle helper-source
 git -C helper-source rev-parse HEAD
 ```
 
-The final command must print `beeb4ad26586a998ac510ee1bcb91693f1ed3ace`. The unsigned helper has
-SHA-256 `c1d8fc43855ab8d6d69a6b184644c73206201e6463d07a3b02aff6dbea204b3b`; the signed
-artifact is 676608 bytes with Mach-O UUID `635982AB-88C1-30E6-8662-14A937F158A8`. The daemon supplies
+The final command must print `008ba90f154793a86a706ece536f8a1947bcb0f3`. The unsigned helper has
+SHA-256 `35eef3d2527e81af8db0e31671c58b63e37e9a6caeb6c8261db078e832cbb9fe`; the signed
+artifact is 676752 bytes with Mach-O UUID `37755A18-AF94-3692-9947-695CD72B824D`. The daemon supplies
 file descriptor 4 as exact ASCII `48-lowercase-hex-secret:canonical-decimal-launcherPID`. The helper still
 checks the Unix-socket peer PID and effective user ID, but compares that peer PID with the inherited
 launcher PID rather than calling `getppid()`, which the Messages sandbox denies on macOS 27. The

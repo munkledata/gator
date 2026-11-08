@@ -2,7 +2,7 @@
 
 Gator's package rules admit one exact, source-reviewed Messages artifact:
 `private-api/macos11/BlueBubblesHelper.dylib`. It is built from BlueBubbles helper revision
-`beeb4ad26586a998ac510ee1bcb91693f1ed3ace`, which is also the pinned source checkpoint. It
+`008ba90f154793a86a706ece536f8a1947bcb0f3`, which is also the pinned source checkpoint. It
 speaks the role-bound helper protocol v3, contains only
 `arm64e` code, and requires macOS 26 or newer. The native manifest pins its bytes, build metadata,
 `@rpath/BlueBubblesHelper.dylib` install name, helper and CocoaAsyncSocket licenses, and Apple
@@ -10,16 +10,17 @@ Development Team ID `L7FS2LN3TW` with the hardened-runtime flag and no entitleme
 
 Earlier admitted artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and
 existing-chat JPEG/PNG and PDF acceptance. The current FP-006 artifact, SHA-256
-`0e1d86ee03d261dd76f325d6651833a3d468c4f1415a54d4ecabe65b84458518`, is source-reviewed,
-built, signed, and admission-reviewed at its exact 676608-byte size, Mach-O UUID
-`635982AB-88C1-30E6-8662-14A937F158A8`. Its verified unsigned build has
-SHA-256 `c1d8fc43855ab8d6d69a6b184644c73206201e6463d07a3b02aff6dbea204b3b`.
+`1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78`, is source-reviewed,
+built, signed, and admission-reviewed at its exact 676752-byte size, Mach-O UUID
+`37755A18-AF94-3692-9947-695CD72B824D`. Its verified unsigned build has
+SHA-256 `35eef3d2527e81af8db0e31671c58b63e37e9a6caeb6c8261db078e832cbb9fe`.
 It keeps every reviewed command and adds the FP-006 restore commands described in the helper's
 `FP006-CONTRACT.md`, including the exact group create and group name removal commands; the
 reviewed group commands also accept `any;+;` addresses through one stricter group proof. Its
-FP-006 attachment caps are 1000 MiB per file and 1000 MiB per message (previously 100 MiB and
-200 MiB). The helper validator passed 336 checks with zero failures, and all 133 checked native
-selectors resolved on macOS 27.2. Nothing about these bytes is device-proven yet:
+FP-006 attachment caps are 1000 MiB per file and 1000 MiB per message, and its one-to-one lookup
+also finds a chat held under its other spelling (`any;-;X` or `iMessage;-;X`) or not yet loaded,
+such as a note-to-self chat. The helper validator passed 340 checks with zero failures, and all 134
+checked native selectors resolved on macOS 27.2. Nothing about these bytes is device-proven yet:
 every FP-006 server capability stays off by default until its sender exists and a live check in a
 throwaway group passes. The preceding `49514a1...` artifact's package, installation, and fresh
 Messages loading checks remain bound to its own bytes. Helper health alone is not
@@ -118,6 +119,6 @@ Any replacement binary or source revision requires a new source, build, protocol
 entitlement, and process-boundary review. A checksum alone proves byte identity, not safe behavior.
 
 The exact reviewed source and its complete history are stored in the repository at
-`provenance/bluebubbles-helper/bluebubbles-helper-beeb4ad26586a998ac510ee1bcb91693f1ed3ace.bundle`.
+`provenance/bluebubbles-helper/bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle`.
 Its historical upstream is `https://github.com/BlueBubblesApp/bluebubbles-helper.git`; the admitted
 revision is a local continuation and is not claimed to be published by that remote.

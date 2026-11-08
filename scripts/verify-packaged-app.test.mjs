@@ -71,14 +71,14 @@ const EXPECTED_JIT_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit": true
 };
 const NO_ENTITLEMENTS = {};
-const MESSAGES_HELPER_SOURCE_REVISION = "beeb4ad26586a998ac510ee1bcb91693f1ed3ace";
+const MESSAGES_HELPER_SOURCE_REVISION = "008ba90f154793a86a706ece536f8a1947bcb0f3";
 const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
-    "provenance/bluebubbles-helper/bluebubbles-helper-beeb4ad26586a998ac510ee1bcb91693f1ed3ace.bundle";
-const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "afb2413cd1714780d13ed3ace34b2d1fb77765e27272daf948677c083f3037c5";
-const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "0e1d86ee03d261dd76f325d6651833a3d468c4f1415a54d4ecabe65b84458518";
-const MESSAGES_HELPER_UNSIGNED_SHA256 = "c1d8fc43855ab8d6d69a6b184644c73206201e6463d07a3b02aff6dbea204b3b";
-const MESSAGES_HELPER_SIZE = 676608;
-const MESSAGES_HELPER_MACH_O_UUID = "635982AB-88C1-30E6-8662-14A937F158A8";
+    "provenance/bluebubbles-helper/bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle";
+const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "2818acd0946a32ee2f87c988b4c59ea1b768e0880d39b06d0d184e5ec2d03b53";
+const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78";
+const MESSAGES_HELPER_UNSIGNED_SHA256 = "35eef3d2527e81af8db0e31671c58b63e37e9a6caeb6c8261db078e832cbb9fe";
+const MESSAGES_HELPER_SIZE = 676752;
+const MESSAGES_HELPER_MACH_O_UUID = "37755A18-AF94-3692-9947-695CD72B824D";
 const RESIGNED_SIGNATURE_FIXTURE = Buffer.from("resigned-signature-fixture");
 const DEVELOPER_ID_CERTIFICATE_FIXTURE = Buffer.from("developer-id-leaf-certificate-fixture");
 const DEVELOPER_ID_CERTIFICATE_SHA1 = createHash("sha1")
@@ -2011,7 +2011,7 @@ test("other builds only get a notice when the daemon does not list the packaged 
 });
 
 test("the daemon digest check matches only the whole digest", () => {
-    const packaged = "e4c3a601e04bc043e8e2a334b3b7d7bb08f31e75313a9b3aa5bada699676da7a";
+    const packaged = "a9ce4567ed2031a824631879bc7c8a4eb582971ab5fc268684bb9663e92c6aaa";
     const listing = digests =>
         `const FP006_MESSAGES_HELPER_SHA256S = new Set([${digests.map(d => `"${d}"`).join(", ")}]);`;
     assert.equal(
