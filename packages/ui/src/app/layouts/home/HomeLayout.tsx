@@ -28,12 +28,14 @@ import { buildQrData, copyToClipboard } from '../../utils/GenericUtils';
 import { StatsSnapshotCards } from 'app/components/stats';
 import { TimeframeDropdownField } from 'app/components/fields/TimeframeDropdownField';
 import type { StatsRangeV1 } from '@bluebubbles/protocol';
+import type { MessageBackupStatusResult, TlsRuntimeStatus } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { PageTitle, SectionTitle } from '../../components/PageHeading';
 import { CapabilityMatrixPanel } from '../../components/CapabilityMatrixPanel';
 import { ServiceHealthPanel } from '../../components/ServiceHealthPanel';
 import { MessagesHelperStatus } from '../../components/MessagesHelperStatus';
 import { useBoundedRead } from '../../hooks/UseBoundedRead';
+import { expiryLabel } from '../../utils/CertificateUtils';
 
 const insecureConnectionWarning =
     'Your connection is not secure! Connecting to any server over HTTP could compromise your data! ' +
@@ -78,6 +80,49 @@ const ConnectionQrCode = ({ moduleCount, darkPath }: ConnectionQrCodeData): Reac
             <rect fill="#FFFFFF" height={moduleCount} width={moduleCount} />
             <path d={darkPath} fill="#000000" />
         </svg>
+    );
+};
+
+const readTlsStatus = (): Promise<TlsRuntimeStatus> => adminContractClient.getTlsStatus();
+const readMessageBackupStatus = (): Promise<MessageBackupStatusResult> => adminContractClient.getMessageBackupStatus();
+
+/**
+ * One line for the built-in HTTPS certificate's expiry and the last message backup's result. Each part
+ * shows only while its feature is on, and once its status has been read; a server with both off shows
+ * nothing here. Settings keeps the details.
+ */
+const CertificateAndBackupLine = (): React.JSX.Element | null => {
+    const tlsEnabled = useAppSelector(state => state.config.tlsEnabled) === true;
+    const backupEnabled = useAppSelector(state => state.config.messageBackupEnabled) === true;
+    const [tls] = useBoundedRead(readTlsStatus, tlsEnabled);
+    const [backup] = useBoundedRead(readMessageBackupStatus, backupEnabled);
+
+    // A certificate counts only while the HTTPS listener serves it.
+    const certificate = tlsEnabled && tls?.serving ? tls.certificate : null;
+    const expiry = certificate ? expiryLabel(certificate.certExpiry) : null;
+    // The newest finished run; null: none yet.
+    const lastRun = backupEnabled && backup ? (backup.runs.find(run => run.status !== 'running') ?? null) : undefined;
+    if (!expiry && lastRun === undefined) return null;
+
+    return (
+        <Text fz="md" pt={8}>
+            {expiry ? (
+                <Text span c={expiry.expired ? 'red.4' : expiry.soon ? 'yellow.4' : undefined}>
+                    <Text span fw="bold">HTTPS certificate:</Text>{' '}
+                    {!expiry.known ? 'expiry unknown' : `${expiry.expired ? 'expired' : 'valid until'} ${expiry.text}`}
+                </Text>
+            ) : null}
+            {expiry && lastRun !== undefined ? <Text span aria-hidden="true">{' · '}</Text> : null}
+            {lastRun !== undefined ? (
+                <Text span c={lastRun?.status === 'failed' ? 'red.4' : undefined}>
+                    <Text span fw="bold">Last backup:</Text>{' '}
+                    {lastRun === null
+                        ? 'none yet'
+                        : `${new Date(lastRun.finishedAt ?? lastRun.startedAt).toLocaleString()} — ` +
+                          (lastRun.status === 'failed' ? 'failed' : 'succeeded')}
+                </Text>
+            ) : null}
+        </Text>
     );
 };
 
@@ -489,6 +534,7 @@ export const HomeLayout = (): React.JSX.Element => {
                                 )}
                             </Flex>
                         </Box>
+                        <CertificateAndBackupLine />
                         <Box
                             ref={identityRegionRef}
                             role="region"

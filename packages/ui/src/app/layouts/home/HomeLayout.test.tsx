@@ -1,13 +1,31 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE } from "@bluebubbles/admin-contract";
+import {
+    MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE,
+    MESSAGE_BACKUP_STATUS_FIXTURE,
+    PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
+    TLS_RUNTIME_STATUS_SELF_SIGNED_RECOVERY_FIXTURE
+} from "@bluebubbles/admin-contract";
 import jsQR from "jsqr";
 import React from "react";
 import { act, renderWithProviders, screen, userEvent, cleanup, waitFor, within } from "../../../test/testUtils";
 
-const { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfigSnapshot, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
+const {
+    getEnvironment,
+    getRuntimeIdentity,
+    getPrivateApiStatus,
+    getTlsStatus,
+    getMessageBackupStatus,
+    getConfigSnapshot,
+    updateConfig,
+    startZrok,
+    invoke,
+    apiRequest
+} = vi.hoisted(() => ({
     getEnvironment: vi.fn(),
     getRuntimeIdentity: vi.fn(),
     getPrivateApiStatus: vi.fn(),
+    getTlsStatus: vi.fn(),
+    getMessageBackupStatus: vi.fn(),
     getConfigSnapshot: vi.fn(),
     updateConfig: vi.fn(),
     startZrok: vi.fn(),
@@ -15,7 +33,16 @@ const { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfigSnapsh
     apiRequest: vi.fn()
 }));
 vi.mock("lib/adminContractClient", () => ({
-    adminContractClient: { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfigSnapshot, updateConfig, startZrok }
+    adminContractClient: {
+        getEnvironment,
+        getRuntimeIdentity,
+        getPrivateApiStatus,
+        getTlsStatus,
+        getMessageBackupStatus,
+        getConfigSnapshot,
+        updateConfig,
+        startZrok
+    }
 }));
 vi.mock("lib/apiClient", () => ({
     invoke,
@@ -53,6 +80,8 @@ beforeEach(() => {
         ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
         messages_helper: { state: 'unavailable' }
     });
+    getTlsStatus.mockReset();
+    getMessageBackupStatus.mockReset();
     getConfigSnapshot.mockReset();
     updateConfig.mockReset();
     startZrok.mockReset();
@@ -729,5 +758,111 @@ describe("HomeLayout", () => {
         expect(screen.getByText(longComputerId)).toHaveStyle({ overflowWrap: "anywhere", minWidth: 0 });
         expect(screen.queryByText("STALE_CONFIG_COMPUTER_CANARY")).not.toBeInTheDocument();
         expect(screen.queryByText("STALE_CONFIG_ACCOUNT_CANARY")).not.toBeInTheDocument();
+    });
+});
+
+describe("HomeLayout certificate and backup line", () => {
+    const DAY_MS = 86_400_000;
+    const servingCertificate = (certExpiry: string | null) => ({
+        ...TLS_RUNTIME_STATUS_SELF_SIGNED_RECOVERY_FIXTURE,
+        certificate: { ...TLS_RUNTIME_STATUS_SELF_SIGNED_RECOVERY_FIXTURE.certificate!, certExpiry }
+    });
+    const backupStatus = (runs: unknown[]) => ({ ...MESSAGE_BACKUP_STATUS_FIXTURE, runs });
+    const renderHomeWith = (features: { tlsEnabled: boolean; messageBackupEnabled: boolean }) =>
+        renderWithProviders(<HomeLayout />, { preloadedState: { config: { ...config, ...features } } });
+    const lineOf = (label: HTMLElement): HTMLElement => label.closest("p")!;
+    const dateTime = (iso: string): string => `${new Date(iso).toLocaleDateString()} ${new Date(iso).toLocaleTimeString()}`;
+
+    test("shows nothing while built-in HTTPS and message backup are off, as on production", async () => {
+        renderHomeWith({ tlsEnabled: false, messageBackupEnabled: false });
+
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+        expect(screen.queryByText(/HTTPS certificate/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Last backup/)).not.toBeInTheDocument();
+        expect(getTlsStatus).not.toHaveBeenCalled();
+        expect(getMessageBackupStatus).not.toHaveBeenCalled();
+    });
+
+    test("shows when the served HTTPS certificate expires, or that it has expired", async () => {
+        const valid = new Date(Date.now() + 66 * DAY_MS - 60_000).toISOString();
+        getTlsStatus.mockResolvedValueOnce(servingCertificate(valid));
+        renderHomeWith({ tlsEnabled: true, messageBackupEnabled: false });
+
+        const line = lineOf(await screen.findByText("HTTPS certificate:"));
+        expect(line.textContent).toBe(`HTTPS certificate: valid until ${dateTime(valid)} (in 66 days)`);
+        expect(screen.queryByText(/Last backup/)).not.toBeInTheDocument();
+        expect(getMessageBackupStatus).not.toHaveBeenCalled();
+        cleanup();
+
+        const expired = new Date(Date.now() - 6 * DAY_MS - 60_000).toISOString();
+        getTlsStatus.mockResolvedValueOnce(servingCertificate(expired));
+        renderHomeWith({ tlsEnabled: true, messageBackupEnabled: false });
+        expect(lineOf(await screen.findByText("HTTPS certificate:")).textContent).toBe(
+            `HTTPS certificate: expired ${dateTime(expired)} (6 days ago)`
+        );
+        cleanup();
+
+        getTlsStatus.mockResolvedValueOnce(servingCertificate(null));
+        renderHomeWith({ tlsEnabled: true, messageBackupEnabled: false });
+        expect(lineOf(await screen.findByText("HTTPS certificate:")).textContent).toBe("HTTPS certificate: expiry unknown");
+    });
+
+    test("shows no certificate while HTTPS is on but not serving, or its status cannot be read", async () => {
+        getTlsStatus.mockResolvedValueOnce({
+            ...TLS_RUNTIME_STATUS_SELF_SIGNED_RECOVERY_FIXTURE,
+            serving: false,
+            boundPort: null,
+            effectiveCertificateSource: null,
+            certificate: null,
+            fallback: false
+        });
+        renderHomeWith({ tlsEnabled: true, messageBackupEnabled: false });
+        await waitFor(() => expect(getTlsStatus).toHaveBeenCalledTimes(1));
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+        expect(screen.queryByText(/HTTPS certificate/)).not.toBeInTheDocument();
+        cleanup();
+
+        getTlsStatus.mockRejectedValueOnce(new Error("PRIVATE_TLS_FAILURE"));
+        renderHomeWith({ tlsEnabled: true, messageBackupEnabled: false });
+        await waitFor(() => expect(getTlsStatus).toHaveBeenCalledTimes(2));
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+        expect(screen.queryByText(/HTTPS certificate/)).not.toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent("PRIVATE_TLS_FAILURE");
+    });
+
+    test("shows the result of the newest finished message backup, and a fixed word for a failure", async () => {
+        const finished = new Date(MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE.finishedAt!).toLocaleString();
+        const running = { ...MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE, id: "running-run", status: "running", finishedAt: undefined };
+        const failed = { ...MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE, status: "failed", error: "PRIVATE_SMB_ERROR //nas/share" };
+        const cases = [
+            { runs: [running, MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE], text: `Last backup: ${finished} — succeeded` },
+            { runs: [failed], text: `Last backup: ${finished} — failed` },
+            { runs: [], text: "Last backup: none yet" }
+        ];
+        for (const { runs, text } of cases) {
+            getMessageBackupStatus.mockResolvedValueOnce(backupStatus(runs));
+            renderHomeWith({ tlsEnabled: false, messageBackupEnabled: true });
+            expect(lineOf(await screen.findByText("Last backup:")).textContent).toBe(text);
+            expect(document.body).not.toHaveTextContent("PRIVATE_SMB_ERROR");
+            expect(screen.queryByText(/HTTPS certificate/)).not.toBeInTheDocument();
+            cleanup();
+        }
+        expect(getTlsStatus).not.toHaveBeenCalled();
+    });
+
+    test("puts both on one line when both features are on", async () => {
+        const valid = new Date(Date.now() + 30 * DAY_MS - 60_000).toISOString();
+        getTlsStatus.mockResolvedValueOnce(servingCertificate(valid));
+        getMessageBackupStatus.mockResolvedValueOnce(MESSAGE_BACKUP_STATUS_FIXTURE);
+        renderHomeWith({ tlsEnabled: true, messageBackupEnabled: true });
+
+        const line = lineOf(await screen.findByText("Last backup:"));
+        expect(within(line).getByText("HTTPS certificate:")).toBeInTheDocument();
+        expect(line.textContent).toBe(
+            `HTTPS certificate: valid until ${dateTime(valid)} (in 30 days) · Last backup: ` +
+                `${new Date(MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE.finishedAt!).toLocaleString()} — succeeded`
+        );
+        // The dot only separates the two parts on screen.
+        expect(within(line).getByText("·")).toHaveAttribute("aria-hidden", "true");
     });
 });
