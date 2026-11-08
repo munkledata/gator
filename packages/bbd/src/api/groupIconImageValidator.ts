@@ -5,8 +5,19 @@ import { PNG } from "pngjs";
 export const GROUP_ICON_MAX_PIXELS = 16_000_000;
 /** Reject an extreme single axis even when the total pixel count happens to be small. */
 export const GROUP_ICON_MAX_DIMENSION = 8_192;
-/** jpeg-js accounts for its working allocations and refuses to cross this per-decode ceiling. */
-export const GROUP_ICON_JPEG_MEMORY_LIMIT_MB = 192;
+
+/**
+ * jpeg-js adds up what it allocates while decoding one picture and refuses the picture once the
+ * total passes its memory limit. The total grows with the pixel count, so the limit is worked out
+ * from the pixel cap (see jpegMemoryLimitMb) instead of being a second number that can disagree
+ * with it: a fixed 192 MiB once refused valid photos well inside the 16 MP cap as corrupt. The
+ * costliest JPEG that can pass has four full-resolution channels (CMYK). Each channel takes 6 bytes
+ * per pixel (4 for its coefficients, 1 for its decoded plane, 1 for its copy in the interleaved
+ * output) and the RGB result 3 more: 27 in all.
+ */
+const JPEG_DECODE_BYTES_PER_PIXEL = 4 * 6 + 3;
+/** Block padding at the picture's edges (under 5 MiB at 16 MP) and the decoder's tables. */
+const JPEG_DECODE_EXTRA_MIB = 16;
 
 const DEFAULT_GROUP_ICON_INPUT_BYTES = 20 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -42,7 +53,6 @@ export interface DecodingGroupIconImageValidatorOptions {
     maxInputBytes?: number;
     maxPixels?: number;
     maxDimension?: number;
-    jpegMemoryLimitMb?: number;
 }
 
 /**
@@ -69,10 +79,7 @@ export class DecodingGroupIconImageValidator implements GroupIconImageValidator 
             options.maxDimension ?? GROUP_ICON_MAX_DIMENSION,
             "maxDimension"
         );
-        this.#jpegMemoryLimitMb = positiveSafeInteger(
-            options.jpegMemoryLimitMb ?? GROUP_ICON_JPEG_MEMORY_LIMIT_MB,
-            "jpegMemoryLimitMb"
-        );
+        this.#jpegMemoryLimitMb = jpegMemoryLimitMb(this.#maxPixels);
     }
 
     async validate(bytes: Buffer): Promise<ValidatedGroupIcon> {
@@ -173,6 +180,16 @@ export class DecodingGroupIconImageValidator implements GroupIconImageValidator 
 function positiveSafeInteger(value: number, name: string): number {
     if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${name} must be a positive safe integer`);
     return value;
+}
+
+/**
+ * The jpeg-js memory limit, in its MB (really MiB), that every supported JPEG within `maxPixels`
+ * fits: 428 for the 16 MP group-photo cap, 119 for the 4 MP link-preview cap. A file that asks for
+ * more, such as one that claims hundreds of channels, is still refused, and jpeg-js checks before
+ * each allocation, not after.
+ */
+function jpegMemoryLimitMb(maxPixels: number): number {
+    return Math.ceil((maxPixels * JPEG_DECODE_BYTES_PER_PIXEL) / (1024 * 1024)) + JPEG_DECODE_EXTRA_MIB;
 }
 
 function tooLargeImage(maxInputBytes: number): GroupIconImageError {

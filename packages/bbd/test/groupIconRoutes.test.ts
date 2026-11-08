@@ -2,11 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyMultipart from "@fastify/multipart";
+import jpeg from "jpeg-js";
 import fs from "node:fs";
 import { request as httpRequest, type ClientRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { mountGroupIconRoute, type GroupIconRoutesDeps } from "../src/api/groupIconRoutes";
+import { GROUP_ICON_MAX_BYTES, mountGroupIconRoute, type GroupIconRoutesDeps } from "../src/api/groupIconRoutes";
 import {
     DecodingGroupIconImageValidator,
     type GroupIconImageValidator,
@@ -249,6 +250,8 @@ interface BuildOpts {
     chatReader?: GroupIconRoutesDeps["chatReader"];
     /** Keep accepted staging in place when a test is specifically exercising handoff retention. */
     retainDeferred?: boolean;
+    /** The multipart plugin's file limit (1 KiB here; production's is far above the route's own cap). */
+    multipartFileSize?: number;
 }
 
 const TEST_IMAGE_RESULT: ValidatedGroupIcon = {
@@ -265,7 +268,10 @@ const acceptTestImage: GroupIconImageValidator = {
 
 async function buildApp(opts: BuildOpts = {}): Promise<{ app: FastifyInstance; transport: FakeTransport }> {
     const app = Fastify();
-    app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
+    app.register(fastifyMultipart, {
+        throwFileSizeLimit: false,
+        limits: { fileSize: opts.multipartFileSize ?? 1024, files: 1, fields: 20 }
+    });
     const transport = opts.transport ?? new FakeTransport();
     const groupPhoto = new HelperIMessageGroupPhotoSender(transport, true);
     const ledgerDirectory = opts.idempotency ? undefined : tmpDir();
@@ -1003,6 +1009,57 @@ test("SET group icon rejects excessive dimensions before decompression and relea
             assert.equal(uploadGate.reservedBytes, 0);
         }
         assert.equal(transport.sends, 0);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("SET group icon accepts a 16-megapixel JPEG and refuses one just over the pixel cap", async () => {
+    const stagingDir = tmpDir();
+    const uploadGate = new UploadConcurrencyGate();
+    const { app, transport } = await buildApp({
+        stagingDir,
+        uploadGate,
+        multipartFileSize: GROUP_ICON_MAX_BYTES,
+        imageValidator: new DecodingGroupIconImageValidator()
+    });
+    // jpeg-js writes every channel at full resolution (4:4:4), so decoding the 16 MP picture needs
+    // 321 MiB of the decoder's memory limit; the old fixed 192 MiB refused it as corrupt.
+    const width = 4_000;
+    const rgba = Buffer.alloc(width * 4_001 * 4);
+    for (let y = 0; y < 4_001; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+            const offset = (y * width + x) * 4;
+            rgba[offset] = x & 0xff;
+            rgba[offset + 1] = y & 0xff;
+            rgba[offset + 2] = (x + y) & 0xff;
+            rgba[offset + 3] = 0xff;
+        }
+    }
+    const jpegOfHeight = (height: number) => jpeg.encode({ data: rgba, width, height }, 50).data;
+    const send = (data: Buffer) =>
+        app.inject({
+            method: "POST",
+            url: url("c"),
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({}, { name: "photo.jpg", mime: "image/jpeg", data })
+        });
+
+    try {
+        const atCap = await send(jpegOfHeight(4_000)); // 4,000 x 4,000: exactly 16,000,000 pixels
+        assert.equal(atCap.statusCode, 200, atCap.body);
+        const jpegPath = String((transport.lastRequest?.data as Record<string, unknown>).filePath);
+        assert.equal(path.basename(jpegPath), "group-icon.jpg");
+
+        const overCap = await send(jpegOfHeight(4_001)); // one more row: 16,004,000 pixels
+        assert.equal(overCap.statusCode, 413);
+        assert.equal(overCap.json().error.type, "group_icon_dimensions_too_large");
+        assert.equal(overCap.json().error.retryable, false);
+
+        assert.equal(transport.sends, 1);
+        assert.deepEqual(stagedIconDirs(stagingDir), []);
+        assert.equal(uploadGate.reservedBytes, 0);
     } finally {
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });

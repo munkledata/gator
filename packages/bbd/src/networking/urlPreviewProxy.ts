@@ -45,7 +45,6 @@ const URL_PREVIEW_MAX_ATTRIBUTES_PER_TAG = 64;
 const URL_PREVIEW_MAX_RESPONSE_CHUNKS = 4_096;
 const URL_PREVIEW_MAX_IMAGE_PIXELS = 4_000_000;
 const URL_PREVIEW_MAX_IMAGE_DIMENSION = 4_096;
-const URL_PREVIEW_JPEG_MEMORY_LIMIT_MB = 64;
 
 const HTML_HEADERS = Object.freeze({
     Accept: "text/html, application/xhtml+xml;q=0.9",
@@ -328,8 +327,7 @@ class DefaultUrlPreviewProxy implements UrlPreviewProxy {
             new DecodingGroupIconImageValidator({
                 maxInputBytes: URL_PREVIEW_MAX_IMAGE_BYTES,
                 maxPixels: URL_PREVIEW_MAX_IMAGE_PIXELS,
-                maxDimension: URL_PREVIEW_MAX_IMAGE_DIMENSION,
-                jpegMemoryLimitMb: URL_PREVIEW_JPEG_MEMORY_LIMIT_MB
+                maxDimension: URL_PREVIEW_MAX_IMAGE_DIMENSION
             });
         this.#gate = options.gate ?? new OutboundConcurrencyGate(3, 12);
         this.#createCircuitBreaker =
