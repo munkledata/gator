@@ -347,8 +347,12 @@ Every direct npm dependency moved to its newest patch or minor release, and thes
 | `@testing-library/jest-dom` | 7 → **8.0.0** | |
 | jsdom | 29.1.1 → **30.1.3** | Computed `font-weight: normal` now reads `400`; one test expectation changed. |
 
-Root overrides `ws@8 → ^8.23.1` and `tar@7 → ^8.1.3` clear the remaining runtime and packaging
-advisories; the full audit is left with the allowlisted Electron Builder `glob`/`minimatch` findings.
+Root override `ws@8 → ^8.23.1` clears the remaining runtime advisory. `tar@7` is held at `^7.5.24`:
+`tar` 8 is the only release that clears the `tar` advisories, but `node-gyp` 12 and 13 (used by
+`@electron/rebuild` to compile `node-mac-contacts` and `node-mac-permissions`) depend on `tar` 7 and
+fail to unpack the Electron headers with `tar` 8, which breaks `npm run package`. The full audit
+therefore still reports the build-only `tar` advisories and the Electron Builder
+`glob`/`minimatch` findings; none is in the runtime graph (`npm audit --omit=dev` is clean).
 
 Not moved: **jsdom 31** (34 UI tests fail on its CSS changes), **Mantine 8/9** (55 and 68 UI tests
 fail and the bundle exceeds its budget; needs the UI migration below), **TypeScript 7**
