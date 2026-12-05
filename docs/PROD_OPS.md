@@ -57,7 +57,7 @@ local changes and its dependencies installed (the install lines of the
 again after any pull that changes `package-lock.json`: `npm ci` starts from an empty
 `node_modules`, while an older install can keep a package copy the new lockfile removed (such as
 the Zod 3 copies under `packages/bbd/node_modules`), and the build would bundle that old copy.
-Put Node 24.19.0 and npm 11.19.0 first on `PATH`, then check:
+Put Node 24.23.0 and npm 11.19.0 first on `PATH`, then check:
 
 ```bash
 VERSION="$(node -p 'require("./package.json").version')"
@@ -67,7 +67,7 @@ node --version; npm --version
 security find-identity -v -p codesigning | grep -c 250D123DD98D8292B2CB88D9224F9CF88496494D
 ```
 
-`git status --porcelain` must print nothing, and the versions must be `v24.19.0` and `11.19.0`. The
+`git status --porcelain` must print nothing, and the versions must be `v24.23.0` and `11.19.0`. The
 last line checks that the owner's Apple Development certificate is in this Mac's keychain and valid:
 
 - `1`: go on.

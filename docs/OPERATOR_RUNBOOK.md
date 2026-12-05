@@ -2058,7 +2058,7 @@ exception is a release blocker.
 ## Release verification checklist
 
 These commands are required evidence, not a claim that the current checkout passes. Run them on the
-exact reviewed commit with Node 24.19.0 and npm 11.19.0. Any failure blocks the artifact.
+exact reviewed commit with Node 24.23.0 and npm 11.19.0. Any failure blocks the artifact.
 
 The following hosted-workflow description is **history**: the workflows were deleted on 2026-11-06
 (GitHub Actions is disabled for this repository and the owner chose not to pay for it). It records the
@@ -2067,7 +2067,7 @@ workflow was manual-only. A dispatch rejects branches,
 unprotected tags, prerelease spellings, tags whose version differs from any reviewed manifest, and
 tagged commits that are not reachable from the protected default branch. The exact tagged commit must
 pass the complete reusable CI graph before the signing job can enter the protected `production`
-environment. The signing job rejects anything except an ARM64 macOS 15 runner with Node 24.19.0,
+environment. The signing job rejects anything except an ARM64 macOS 15 runner with Node 24.23.0,
 uses `--publish never`, and notarizes/staples both the final app and the final signed DMG. Same-ref
 attempts are serialized and never cancel an older attempt; an ordinary push cannot invoke the graph.
 

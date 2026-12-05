@@ -32,7 +32,7 @@ test("repository npm configuration cannot alter script execution", () => {
 });
 
 test("repository metadata pins the exact Node and npm toolchain", () => {
-    assert.equal(nodeVersion, "24.19.0");
+    assert.equal(nodeVersion, "24.23.0");
     assert.equal(rootPackage.packageManager, "npm@11.19.0");
     assert.deepEqual(rootPackage.devEngines, {
         runtime: { name: "node", version: nodeVersion, onFail: "error" },

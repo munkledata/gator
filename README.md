@@ -89,7 +89,7 @@ deferred recovery/hard-delete cases are recorded under `FEATURE-08` in
 
 ## Prerequisites
 
-- **Node.js 24.19.0 and npm 11.19.0** (see `.nvmrc` and `packageManager`; the native addons —
+- **Node.js 24.23.0 and npm 11.19.0** (see `.nvmrc` and `packageManager`; the native addons —
   better-sqlite3, node-mac-contacts, node-mac-permissions — build cleanly on this pinned toolchain)
 - **Apple Silicon Mac running macOS 15 or later** (Intel development/runtime is unsupported; the
   daemon reads the local Messages database and uses ARM64 macOS-only native modules)
@@ -106,7 +106,7 @@ git lfs install --skip-repo             # one-time: register LFS filters without
 git clone git@github.com:munkledata/gator.git
 cd gator
 git lfs pull                            # download the retained native payloads
-nvm use                                # Node 24.19.0 (optional, if you use nvm)
+nvm use                                # Node 24.23.0 (optional, if you use nvm)
 corepack enable npm                    # make `npm` follow packageManager
 corepack install                       # install the pinned npm 11.19.0
 
