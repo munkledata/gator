@@ -2766,13 +2766,11 @@ test("server-info returns version aliases and feature/proxy flags", async () => 
     assert.equal(data.supports_header_auth, true);
     assert.equal(data.supports_socket_auth, true);
     assert.equal(data.supports_download_grants, true);
-    assert.equal(data.supports_repair_snapshot, true);
     assert.equal(data.legacy_query_auth, false, "the retired compatibility transport remains unavailable");
     assert.equal(data.legacy_query_auth_deprecated, true);
     assert.equal(data.legacy_query_auth_removal_date, "2026-09-13");
     assert.equal(data.supports_message_deleted, false, "capability defaults off when the reader isn't enabled (P6)");
     assert.equal(data.supports_message_search, false, "capability defaults off without a live searchable reader");
-    assert.equal(data.supports_icloud_account, false, "icloud/account capability off when Private API is disabled");
     await app.close();
 });
 
@@ -2859,7 +2857,6 @@ test("server-info surfaces an active proxy while the retired private API stays u
     const data = res.json().data;
     assert.equal(data.private_api, false);
     assert.equal(data.proxy_service, "zrok");
-    assert.equal(data.supports_icloud_account, false, "retired helper capabilities remain unavailable");
     await app.close();
 });
 
@@ -2875,7 +2872,6 @@ test("server-info does not advertise a stored Private API opt-in without a trust
     });
     assert.equal(res.statusCode, 200);
     assert.equal(res.json().data.private_api, false);
-    assert.equal(res.json().data.supports_icloud_account, false);
     await app.close();
 });
 

@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import type { ContactCardV1, MessagePartTopologyV1, MessageV1, ServerInfoV1 } from "../src/v1/index";
 import {
     MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
-    MESSAGE_PART_INDEX_MAX,
     MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
     MESSAGE_PART_TOPOLOGY_MAX_PARTS,
     REPAIR_SNAPSHOT_HEADER
@@ -241,26 +240,19 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         supports_header_auth: true,
         supports_socket_auth: true,
         supports_download_grants: true,
-        supports_url_preview_proxy: true,
-        supports_repair_snapshot: true,
         legacy_query_auth: false,
         legacy_query_auth_deprecated: true,
         legacy_query_auth_removal_date: "2026-09-13",
         supports_message_deleted: false,
-        supports_message_search: true,
-        supports_icloud_account: false
+        supports_message_search: true
     };
     assert.equal(info.supports_download_grants, true);
     assert.equal(typeof info.supports_download_grants, "boolean");
-    assert.equal(info.supports_url_preview_proxy, true);
-    assert.equal(info.supports_repair_snapshot, true);
     assert.equal(REPAIR_SNAPSHOT_HEADER, "x-gator-repair-snapshot");
     const begin: RepairSnapshotRequestV1 = { action: "begin" };
     const completed: RepairSnapshotResultV1 = { version: 1, action: "finish", stable: true };
     assert.equal(begin.action, "begin");
     assert.equal(completed.stable, true);
-    assert.equal(info.supports_icloud_account, false);
-    assert.equal(typeof info.supports_icloud_account, "boolean");
     assert.equal(info.supports_message_search, true);
     assert.equal(typeof info.supports_message_search, "boolean");
 
@@ -277,13 +269,6 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_download_grants is required, not optional
         const missingDownloadGrants: Pick<ServerInfoV1, "supports_download_grants"> = {};
         void missingDownloadGrants;
-        const previewProxy: Pick<ServerInfoV1, "supports_url_preview_proxy"> = { supports_url_preview_proxy: true };
-        void previewProxy;
-        const oldServerWithoutPreviewProxy: Pick<ServerInfoV1, "supports_url_preview_proxy"> = {};
-        void oldServerWithoutPreviewProxy;
-        // @ts-expect-error supports_url_preview_proxy must be a boolean when present
-        const wrongPreviewProxyType: Pick<ServerInfoV1, "supports_url_preview_proxy"> = { supports_url_preview_proxy: "yes" };
-        void wrongPreviewProxyType;
         const videoPoster: Pick<ServerInfoV1, "supports_video_poster"> = { supports_video_poster: true };
         void videoPoster;
         const oldServerWithoutVideoPoster: Pick<ServerInfoV1, "supports_video_poster"> = {};
@@ -291,13 +276,6 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_video_poster must be a boolean when present
         const wrongVideoPosterType: Pick<ServerInfoV1, "supports_video_poster"> = { supports_video_poster: "yes" };
         void wrongVideoPosterType;
-        const livePhoto: Pick<ServerInfoV1, "supports_live_photo"> = { supports_live_photo: true };
-        void livePhoto;
-        const oldServerWithoutLivePhoto: Pick<ServerInfoV1, "supports_live_photo"> = {};
-        void oldServerWithoutLivePhoto;
-        // @ts-expect-error supports_live_photo must be a boolean when present
-        const wrongLivePhotoType: Pick<ServerInfoV1, "supports_live_photo"> = { supports_live_photo: "yes" };
-        void wrongLivePhotoType;
         const liveStill: Pick<AttachmentV1, "hasLivePhoto"> = { hasLivePhoto: true };
         void liveStill;
         const ordinaryStill: Pick<AttachmentV1, "hasLivePhoto"> = {};
@@ -313,35 +291,6 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_message_search is required, not optional
         const missingMessageSearch: Pick<ServerInfoV1, "supports_message_search"> = {};
         void missingMessageSearch;
-    `);
-});
-
-test("attachment-text capability negotiation is service-specific and old-server safe", () => {
-    const supported: Pick<
-        ServerInfoV1,
-        "supports_rcs_text_with_attachment" | "supports_imessage_text_with_attachment"
-    > = {
-        supports_rcs_text_with_attachment: true,
-        supports_imessage_text_with_attachment: false
-    };
-    const oldServer: Pick<
-        ServerInfoV1,
-        "supports_rcs_text_with_attachment" | "supports_imessage_text_with_attachment"
-    > = {};
-
-    assert.equal(supported.supports_rcs_text_with_attachment, true);
-    assert.equal(supported.supports_imessage_text_with_attachment, false);
-    assert.equal(oldServer.supports_rcs_text_with_attachment, undefined);
-    assert.equal(MESSAGE_PART_INDEX_MAX, 10_000);
-    assertContract(`
-        import type { ServerInfoV1 } from "__ENTITIES__";
-        const oldServer: Pick<ServerInfoV1, "supports_rcs_text_with_attachment"> = {};
-        void oldServer;
-        const wrong: Pick<ServerInfoV1, "supports_rcs_text_with_attachment"> = {
-            // @ts-expect-error capability flags are booleans when present
-            supports_rcs_text_with_attachment: "yes"
-        };
-        void wrong;
     `);
 });
 
@@ -412,14 +361,8 @@ test("message part topology preserves gapped Apple ids and remains old-server sa
             { attachmentGuid: "a", partIndex: 7 }
         ]
     };
-    const capable: Pick<ServerInfoV1, "supports_message_part_topology"> = {
-        supports_message_part_topology: true
-    };
-    const oldServer: Pick<ServerInfoV1, "supports_message_part_topology"> = {};
 
     assert.deepEqual(topology.originalPartIndexes, [0, 2, 7]);
-    assert.equal(capable.supports_message_part_topology, true);
-    assert.equal(oldServer.supports_message_part_topology, undefined);
     assert.equal(MESSAGE_PART_TOPOLOGY_MAX_PARTS, 128);
     assert.equal(MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP, 256);
     assert.equal(MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES, 1_024);

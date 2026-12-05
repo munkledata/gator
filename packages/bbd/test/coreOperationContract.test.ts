@@ -434,10 +434,6 @@ test("server-info advertises RCS only when it is enabled and the sidecar command
             (result.data as { supports_rcs_epoch_qualified_ids?: boolean }).supports_rcs_epoch_qualified_ids,
             true
         );
-        assert.equal(
-            (result.data as { supports_rcs_find_or_create_chat?: boolean }).supports_rcs_find_or_create_chat,
-            true
-        );
     }
     assert.equal((unavailable.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, null);
     assert.equal((available.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, providerEpoch);
@@ -486,18 +482,13 @@ test("server-info keeps broad iMessage mutations closed and carries no per-featu
     assert.equal(response.status, 200);
     const data = response.data as Record<string, unknown>;
     assert.equal(data["private_api"], false);
-    assert.equal(data["supports_icloud_account"], false);
-    assert.equal(data["supports_rcs_text_with_attachment"], true);
-    assert.equal(data["supports_imessage_text_with_attachment"], false);
-    assert.equal(data["supports_message_part_topology"], true);
-    assert.equal(data["supports_url_preview_proxy"], true);
     assert.deepEqual((data["capabilities"] as { imessage: unknown }).imessage, {
         helper: true,
         files: true,
         extended: false
     });
     for (const key of Object.keys(data)) {
-        assert.equal(/^supports_imessage_(?!text_with_attachment$)|^supports_send_contact$/.test(key), false, key);
+        assert.equal(/^supports_imessage_|^supports_send_contact$|^supports_icloud_account$/.test(key), false, key);
     }
 });
 
@@ -966,16 +957,6 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
     assert.equal(
         serverInfo.responses["200"].content["application/json"].examples["base-capabilities"].value.data
             .supports_download_grants,
-        true
-    );
-    assert.equal(
-        serverInfo.responses["200"].content["application/json"].schema.properties.data.properties
-            .supports_url_preview_proxy.type,
-        "boolean"
-    );
-    assert.equal(
-        serverInfo.responses["200"].content["application/json"].examples["base-capabilities"].value.data
-            .supports_url_preview_proxy,
         true
     );
     const configResult = config.responses["200"].content["application/json"];

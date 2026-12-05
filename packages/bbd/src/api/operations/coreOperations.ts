@@ -69,19 +69,13 @@ const ServerInfoResultSchema = z
         supports_header_auth: z.boolean(),
         supports_socket_auth: z.boolean(),
         supports_download_grants: z.boolean(),
-        supports_url_preview_proxy: z.boolean(),
         supports_video_poster: z.boolean(),
-        supports_live_photo: z.boolean(),
-        supports_rcs_text_with_attachment: z.boolean(),
-        supports_imessage_text_with_attachment: z.boolean(),
         supports_facetime_link_creation: z.boolean(),
         supports_facetime_call_start: z.boolean(),
         supports_facetime_call_answer: z.boolean(),
         supports_facetime_call_leave: z.boolean(),
         imessage_restored_attachment_max_file_bytes: z.number().int().positive().optional(),
         imessage_restored_attachment_max_total_bytes: z.number().int().positive().optional(),
-        supports_message_part_topology: z.boolean(),
-        supports_repair_snapshot: z.boolean(),
         supports_message_state_sync: z.boolean().optional(),
         message_state_sync_version: z.literal(1).optional(),
         imessage_provider_epoch: z.guid().nullable().optional(),
@@ -89,7 +83,6 @@ const ServerInfoResultSchema = z
         supports_message_state_presence: z.boolean().optional(),
         supports_rcs_send_attempt_ownership: z.boolean(),
         supports_rcs_epoch_qualified_ids: z.boolean(),
-        supports_rcs_find_or_create_chat: z.boolean(),
         rcs_provider_epoch: z.string().refine(isRcsProviderEpoch).nullable(),
         supports_fcm_device_encryption: z.boolean(),
         supports_fcm_push_encryption_v3: z.boolean(),
@@ -100,7 +93,6 @@ const ServerInfoResultSchema = z
         legacy_query_auth_removal_date: z.literal(LEGACY_QUERY_AUTH_REMOVAL_DATE),
         supports_message_deleted: z.boolean(),
         supports_message_search: z.boolean(),
-        supports_icloud_account: z.boolean(),
         rcs: z.boolean(),
         supports_error_log_upload: z.boolean(),
         supports_apple_screening: z.boolean(),
@@ -609,20 +601,13 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_header_auth: true,
                         supports_socket_auth: true,
                         supports_download_grants: true,
-                        supports_url_preview_proxy: true,
                         supports_video_poster: false,
-                        supports_live_photo: true,
-                        supports_rcs_text_with_attachment: true,
-                        supports_imessage_text_with_attachment: false,
                         supports_facetime_link_creation: false,
                         supports_facetime_call_start: false,
                         supports_facetime_call_answer: false,
                         supports_facetime_call_leave: false,
-                        supports_message_part_topology: true,
-                        supports_repair_snapshot: true,
                         supports_rcs_send_attempt_ownership: false,
                         supports_rcs_epoch_qualified_ids: true,
-                        supports_rcs_find_or_create_chat: true,
                         rcs_provider_epoch: null,
                         supports_fcm_device_encryption: true,
                         supports_fcm_push_encryption_v3: true,
@@ -633,7 +618,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         legacy_query_auth_removal_date: LEGACY_QUERY_AUTH_REMOVAL_DATE,
                         supports_message_deleted: true,
                         supports_message_search: true,
-                        supports_icloud_account: false,
                         rcs: false,
                         supports_error_log_upload: false,
                         supports_apple_screening: false,
@@ -667,20 +651,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_header_auth: true,
                     supports_socket_auth: true,
                     supports_download_grants: true,
-                    // The authenticated REST operation fetches only through the pinned outbound
-                    // transport and returns image bytes inline instead of exposing remote URLs.
-                    supports_url_preview_proxy: true,
                     // Video previews come from the bundled gator-video-poster, which runs sandboxed. The
                     // app asks for /attachment/:guid/poster only when this is true.
                     supports_video_poster: deps.supportsVideoPoster ?? false,
-                    // Live Photos: attachments carry hasLivePhoto, and /attachment/:guid/live streams
-                    // the clip. Plain file reads only, so every run supports it.
-                    supports_live_photo: true,
-                    // The reviewed RCS sidecar's single /send-media mutation carries one media part
-                    // plus optional text. Clients must also require the live `rcs` capability.
-                    supports_rcs_text_with_attachment: true,
-                    // Broad text-with-attachment fidelity remains retired.
-                    supports_imessage_text_with_attachment: false,
                     supports_facetime_link_creation: (() => {
                         try {
                             return deps.supportsFaceTimeLinkCreation?.() === true;
@@ -709,12 +682,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                             return false;
                         }
                     })(),
-                    // Current serializers emit bounded Apple part identity and explicit
-                    // `complete:false` when a lean/malformed row cannot prove it.
-                    supports_message_part_topology: true,
-                    // This advertises protocol availability. A begin request can still return a
-                    // typed 409/503 when RCS is active or Apple chat.db is temporarily unavailable.
-                    supports_repair_snapshot: true,
                     // Exact attempt correlation is safe to advertise only while the reservation
                     // ledger survives process restart. Missing or failed discovery stays closed.
                     supports_rcs_send_attempt_ownership: (() => {
@@ -726,8 +693,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     })(),
                     // Every app-facing RCS identity emitted by this build is pairing-qualified.
                     supports_rcs_epoch_qualified_ids: true,
-                    // POST /rcs/chat/find-or-create exists; the route itself refuses while RCS is off.
-                    supports_rcs_find_or_create_chat: true,
                     rcs_provider_epoch: (() => {
                         try {
                             const providerEpoch = deps.rcsProviderEpoch?.();
@@ -773,9 +738,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // hard-coded number (older servers omit them: 100 MiB per file, 200 MiB per message).
                     imessage_restored_attachment_max_file_bytes: IMESSAGE_RESTORED_ATTACHMENT_MAX_FILE_BYTES,
                     imessage_restored_attachment_max_total_bytes: IMESSAGE_RESTORED_ATTACHMENT_MAX_TOTAL_BYTES,
-                    // The `icloud/account` endpoints require the retired Private API helper, so this
-                    // build cannot advertise account info or send-from alias discovery.
-                    supports_icloud_account: false,
                     // RCS is a usable client capability only when the operator enabled it AND this
                     // ARM64 installation can actually launch its reviewed sidecar.
                     rcs: cfg.rcsEnabled && (deps.rcsAvailable?.() ?? false),

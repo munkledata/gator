@@ -380,7 +380,7 @@ export interface AttachmentV1 {
      * Additive: present (always `true`) only on a still image that is a Live Photo, i.e. Messages
      * kept its motion clip beside it. `GET /api/v1/attachment/:guid/live` streams that clip as
      * video/quicktime. Omitted on every other attachment, and when the still's pixel size could not
-     * be read, so the wire stays byte-identical for them. Advertised by `supports_live_photo`.
+     * be read, so the wire stays byte-identical for them.
      */
     hasLivePhoto?: true;
 }
@@ -435,11 +435,6 @@ export interface ServerInfoV1 {
     /** Additive: authenticated clients can mint short-lived, resource-scoped byte-route URLs. */
     supports_download_grants: boolean;
     /**
-     * Additive: authenticated clients can request bounded, public-address-pinned link metadata.
-     * Preview artwork is returned only as embedded validated bytes, never as a remote image URL.
-     */
-    supports_url_preview_proxy?: boolean;
-    /**
      * Additive: `GET /api/v1/attachment/:guid/poster?width=N` returns a small JPEG of one frame of
      * an iMessage video attachment (longest side at most N, 64 to 1024, default 512). It never
      * returns the video itself:
@@ -448,19 +443,6 @@ export interface ServerInfoV1 {
      * Old servers omit this field, which clients must treat as false.
      */
     supports_video_poster?: boolean;
-    /**
-     * Additive: Live Photos. A still image that has a motion clip carries `hasLivePhoto: true`, and
-     * `GET /api/v1/attachment/:guid/live` (the still's GUID) streams the clip as video/quicktime,
-     * with Range. 404 means no clip: not a Live Photo, or the clip is missing or failed a check.
-     */
-    supports_live_photo?: boolean;
-    /**
-     * Additive: the streamed upload route can send one RCS media attachment and its text in one
-     * transport mutation. Old servers omit this field, which clients must treat as false.
-     */
-    supports_rcs_text_with_attachment?: boolean;
-    /** Broad iMessage attachment + text as one message. This build emits false. */
-    supports_imessage_text_with_attachment?: boolean;
     /** Separately gated creation of one plain Apple FaceTime link; old servers omit it. */
     supports_facetime_link_creation?: boolean;
     /** Separately gated one-target FaceTime call start; old servers omit it. */
@@ -476,13 +458,6 @@ export interface ServerInfoV1 {
      */
     imessage_restored_attachment_max_file_bytes?: number;
     imessage_restored_attachment_max_total_bytes?: number;
-    /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
-    supports_message_part_topology?: boolean;
-    /**
-     * Additive: the server supports token-bound repair pages and the repair-snapshot control
-     * endpoint. Old servers omit this field, which clients must treat as unsupported.
-     */
-    supports_repair_snapshot?: boolean;
     /** Negotiated Apple-source delete/restore stream; legacy delete-only clients are unchanged. */
     supports_message_state_sync?: boolean;
     message_state_sync_version?: 1;
@@ -496,8 +471,6 @@ export interface ServerInfoV1 {
     supports_rcs_send_attempt_ownership?: boolean;
     /** Additive: all public RCS chat/message/media ids carry the current Google pairing epoch. */
     supports_rcs_epoch_qualified_ids?: boolean;
-    /** Additive: POST /rcs/chat/find-or-create returns one one-to-one RCS chat without sending. */
-    supports_rcs_find_or_create_chat?: boolean;
     /** Current pairing epoch; null while RCS identity is unavailable or not durably paired. */
     rcs_provider_epoch?: string | null;
     /**
@@ -542,14 +515,6 @@ export interface ServerInfoV1 {
      * clients must retain their local-only search path.
      */
     supports_message_search: boolean;
-    /**
-     * Additive: true when the server can read/modify the signed-in iMessage account — the
-     * `icloud/account` endpoints (Apple ID, display name, and the send-from alias picker),
-     * which require the Private-API helper. Emitted as `enablePrivateApi` (the endpoints only
-     * work when the helper is present). The app gates the Settings "iMessage Account" row on
-     * this. An old server that predates it reads as `undefined` (falsy) on the client.
-     */
-    supports_icloud_account: boolean;
     /**
      * Additive: true when the Google Messages RCS/SMS bridge is enabled and this server build can
      * launch its sidecar. The app gates RCS-chat visibility on this capability. Omitted when the

@@ -371,7 +371,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         path: "/api/v1/attachment/:guid/live",
         summary: "Stream a Live Photo's motion clip",
         description:
-            "Streams the motion clip of a Live Photo, asked for by the still image's GUID, as video/quicktime, or one byte range of it. Messages keeps the clip as a .MOV file beside the still with no attachment row of its own; it passes the same containment and file checks as any attachment. 404 means no clip: no such attachment, not a still image, not a Live Photo, or a clip that is missing or failed a check. The attachment list marks a Live Photo with hasLivePhoto. Offered while server info reports supports_live_photo. HEAD is not offered.",
+            "Streams the motion clip of a Live Photo, asked for by the still image's GUID, as video/quicktime, or one byte range of it. Messages keeps the clip as a .MOV file beside the still with no attachment row of its own; it passes the same containment and file checks as any attachment. 404 means no clip: no such attachment, not a still image, not a Live Photo, or a clip that is missing or failed a check. The attachment list marks a Live Photo with hasLivePhoto. HEAD is not offered.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         parameters: [

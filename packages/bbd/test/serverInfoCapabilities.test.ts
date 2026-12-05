@@ -55,7 +55,7 @@ test("server-info capabilities report the live helper and RCS state", async () =
         rcs: { available: true, epoch: EPOCH, send_attempt_ownership: true }
     });
     for (const key of Object.keys(info)) {
-        assert.equal(/^supports_imessage_(?!text_with_attachment$)|^supports_send_contact$/.test(key), false, key);
+        assert.equal(/^supports_imessage_|^supports_send_contact$/.test(key), false, key);
     }
     assert.equal(info.rcs, true);
     assert.equal(info.rcs_provider_epoch, EPOCH);
