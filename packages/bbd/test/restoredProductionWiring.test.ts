@@ -16,7 +16,6 @@ import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
 import type { SendResult } from "../src/messaging/MessageSender";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import { composePrivateApiRuntime } from "../src/private-api/composePrivateApiRuntime";
-import { IMESSAGE_RESTORED_FEATURES } from "../src/private-api/IMessageRestoredFeatures";
 import { encodeFrame, FrameDecoder } from "../src/private-api/framing";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 
@@ -177,10 +176,9 @@ async function production(options: { listDigest: boolean; ownerEnabled: () => bo
                 { password: "pw" }
             )
         ).data as Record<string, unknown>;
-        return Object.fromEntries(IMESSAGE_RESTORED_FEATURES.map(feature => [feature, data[feature]]));
+        return { extended: (data["capabilities"] as { imessage: { extended: boolean } }).imessage.extended };
     };
-    const allFlags = (value: boolean) =>
-        Object.fromEntries(IMESSAGE_RESTORED_FEATURES.map(feature => [feature, value]));
+    const allFlags = (value: boolean) => ({ extended: value });
     const started = await supervisor.start();
     if (!started.ok) assert.fail("the helper services did not start");
     await waitFor(() => launch !== undefined, "the helper launch was not scheduled");

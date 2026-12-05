@@ -458,7 +458,7 @@ test("positive control: with all three guards satisfied the switches and routes 
     const h = await harness("all-on");
     try {
         const info = await h.info();
-        for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(info[feature], true, feature);
+        assert.equal((info["capabilities"] as { imessage: { extended: boolean } }).imessage.extended, true);
         assert.equal(h.gate.acceptsAnyGroupPrefix(), true);
         const status = await exerciseEverything(h);
         // Every acceptance is really open, so each refusal below is the gate's doing.
@@ -518,8 +518,12 @@ for (const scenario of ["empty-digest-list", "owner-off", "helper-disconnected"]
         const h = await harness(scenario);
         try {
             const info = await h.info();
+            assert.equal(
+                (info["capabilities"] as { imessage: { extended: boolean } }).imessage.extended,
+                false,
+                scenario
+            );
             for (const feature of IMESSAGE_RESTORED_FEATURES) {
-                assert.equal(info[feature], false, `${scenario}: ${feature}`);
                 assert.equal(h.gate.isEnabled(feature), false, `${scenario}: gate ${feature}`);
             }
             assert.equal(h.gate.acceptsAnyGroupPrefix(), false, `${scenario}: any;+;`);

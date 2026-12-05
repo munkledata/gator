@@ -473,243 +473,31 @@ test("server-info advertises RCS send-attempt ownership only from a live durable
     );
 });
 
-test("server-info keeps broad iMessage mutations closed while reporting narrow live capabilities", async () => {
-    const executeServerInfo = (
-        supportsIMessageAvailability?: () => boolean,
-        supportsIMessageNewChat?: () => boolean,
-        supportsIMessageAttachmentUpload?: () => boolean,
-        supportsIMessagePdfAttachmentUpload?: () => boolean,
-        supportsIMessageAttachmentCaptionUpload?: () => boolean,
-        supportsIMessageReactions?: () => boolean,
-        supportsIMessageScheduledAttachment?: () => boolean,
-        supportsIMessageVoiceUpload?: () => boolean,
-        supportsIMessageContact?: () => boolean,
-        supportsIMessageReplies?: () => boolean,
-        supportsIMessageLocation?: () => boolean,
-        supportsIMessageEdit?: () => boolean,
-        supportsIMessageUnsend?: () => boolean,
-        supportsIMessageEffects?: () => boolean,
-        supportsIMessageGroupRename?: () => boolean,
-        supportsIMessageMentions?: () => boolean,
-        supportsIMessageGroupPhoto?: () => boolean,
-        supportsIMessageGroupParticipantAdd?: () => boolean,
-        supportsIMessageGroupParticipantRemove?: () => boolean,
-        supportsIMessageGroupLeave?: () => boolean,
-        supportsIMessageFormattedMessages?: () => boolean,
-        supportsIMessageRemoteDelete?: () => boolean
-    ) =>
-        executeOperation(
-            contractOperations(new InMemoryConfigStore(), {
-                supportsIMessageAvailability,
-                supportsIMessageNewChat,
-                supportsIMessageAttachmentUpload,
-                supportsIMessagePdfAttachmentUpload,
-                supportsIMessageAttachmentCaptionUpload,
-                supportsIMessageReactions,
-                supportsIMessageScheduledAttachment,
-                supportsIMessageVoiceUpload,
-                supportsIMessageContact,
-                supportsIMessageReplies,
-                supportsIMessageLocation,
-                supportsIMessageEdit,
-                supportsIMessageUnsend,
-                supportsIMessageEffects,
-                supportsIMessageGroupRename,
-                supportsIMessageMentions,
-                supportsIMessageGroupPhoto,
-                supportsIMessageGroupParticipantAdd,
-                supportsIMessageGroupParticipantRemove,
-                supportsIMessageGroupLeave,
-                supportsIMessageFormattedMessages,
-                supportsIMessageRemoteDelete
-            }).find(candidate => candidate.name === "server-info")!,
-            { input: {}, credential: "shared-password" },
-            { logger: quietLogger },
-            auth
-        );
-
-    const defaultsResponse = await executeServerInfo();
-    const liveResponse = await executeServerInfo(
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true,
-        () => true
+test("server-info keeps broad iMessage mutations closed and carries no per-feature iMessage switch", async () => {
+    const response = await executeOperation(
+        contractOperations(new InMemoryConfigStore(), {
+            supportsIMessageNewChat: () => true,
+            supportsIMessageAttachmentUpload: () => true
+        }).find(candidate => candidate.name === "server-info")!,
+        { input: {}, credential: "shared-password" },
+        { logger: quietLogger },
+        auth
     );
-    const imageOnlyResponse = await executeServerInfo(
-        () => true,
-        () => true,
-        () => true
-    );
-    const pdfWithoutImageResponse = await executeServerInfo(
-        () => true,
-        () => true,
-        () => false,
-        () => true
-    );
-    const captionWithoutImageResponse = await executeServerInfo(
-        () => true,
-        () => true,
-        () => false,
-        () => false,
-        () => true
-    );
-    const failedResponse = await executeServerInfo(() => {
-        throw new Error("private availability callback failure");
+    assert.equal(response.status, 200);
+    const data = response.data as Record<string, unknown>;
+    assert.equal(data["private_api"], false);
+    assert.equal(data["supports_icloud_account"], false);
+    assert.equal(data["supports_rcs_text_with_attachment"], true);
+    assert.equal(data["supports_imessage_text_with_attachment"], false);
+    assert.equal(data["supports_message_part_topology"], true);
+    assert.equal(data["supports_url_preview_proxy"], true);
+    assert.deepEqual((data["capabilities"] as { imessage: unknown }).imessage, {
+        helper: true,
+        files: true,
+        extended: false
     });
-    assert.equal(defaultsResponse.status, 200);
-    assert.equal(liveResponse.status, 200);
-    assert.equal(failedResponse.status, 200);
-    const defaults = defaultsResponse.data as {
-        private_api: boolean;
-        supports_rcs_text_with_attachment: boolean;
-        supports_imessage_text_with_attachment: boolean;
-        supports_imessage_availability: boolean;
-        supports_imessage_new_chat: boolean;
-        supports_imessage_attachment_upload: boolean;
-        supports_imessage_voice_upload: boolean;
-        supports_imessage_pdf_attachment_upload: boolean;
-        supports_imessage_attachment_caption_upload: boolean;
-        supports_imessage_reactions: boolean;
-        supports_imessage_reaction_temp_guid: boolean;
-        supports_imessage_effects: boolean;
-        supports_imessage_mentions: boolean;
-        supports_imessage_formatted_messages: boolean;
-        supports_imessage_plain_text: boolean;
-        supports_imessage_group_rename: boolean;
-        supports_imessage_group_photo: boolean;
-        supports_imessage_group_participant_add: boolean;
-        supports_imessage_group_participant_remove: boolean;
-        supports_imessage_group_leave: boolean;
-        supports_imessage_replies: boolean;
-        supports_imessage_edit: boolean;
-        supports_imessage_unsend: boolean;
-        supports_imessage_remote_delete: boolean;
-        supports_imessage_location: boolean;
-        supports_imessage_read_state: boolean;
-        supports_imessage_typing: boolean;
-        supports_imessage_scheduled_attachment: boolean;
-        supports_send_contact: boolean;
-        supports_message_part_topology: boolean;
-        supports_url_preview_proxy: boolean;
-    };
-    assert.equal(defaults.supports_rcs_text_with_attachment, true);
-    assert.equal(defaults.private_api, false);
-    assert.equal(defaults.supports_imessage_text_with_attachment, false);
-    assert.equal(defaults.supports_imessage_availability, false);
-    assert.equal(defaults.supports_imessage_new_chat, false);
-    assert.equal(defaults.supports_imessage_voice_upload, false);
-    assert.equal(defaults.supports_imessage_pdf_attachment_upload, false);
-    assert.equal(defaults.supports_imessage_attachment_caption_upload, false);
-    assert.equal(defaults.supports_imessage_reactions, false);
-    // An API shape, not a feature: the retry key is accepted even while reactions are off.
-    assert.equal(defaults.supports_imessage_reaction_temp_guid, true);
-    assert.equal(defaults.supports_imessage_effects, false);
-    assert.equal(defaults.supports_imessage_mentions, false);
-    assert.equal(defaults.supports_imessage_formatted_messages, false);
-    assert.equal(defaults.supports_imessage_plain_text, false);
-    assert.equal(defaults.supports_imessage_group_rename, false);
-    assert.equal(defaults.supports_imessage_group_photo, false);
-    assert.equal(defaults.supports_imessage_group_participant_add, false);
-    assert.equal(defaults.supports_imessage_group_participant_remove, false);
-    assert.equal(defaults.supports_imessage_group_leave, false);
-    assert.equal(defaults.supports_imessage_replies, false);
-    assert.equal(defaults.supports_imessage_edit, false);
-    assert.equal(defaults.supports_imessage_unsend, false);
-    assert.equal(defaults.supports_imessage_remote_delete, false);
-    assert.equal(defaults.supports_imessage_location, false);
-    assert.equal(defaults.supports_imessage_read_state, false);
-    assert.equal(defaults.supports_imessage_typing, false);
-    assert.equal(defaults.supports_imessage_scheduled_attachment, false);
-    assert.equal(defaults.supports_send_contact, false);
-    assert.equal(defaults.supports_message_part_topology, true);
-    assert.equal(defaults.supports_url_preview_proxy, true);
-
-    const live = liveResponse.data as typeof defaults;
-    assert.equal(live.supports_imessage_availability, true);
-    assert.equal(live.supports_imessage_new_chat, true);
-    assert.equal(live.supports_imessage_attachment_upload, true);
-    assert.equal(live.supports_imessage_voice_upload, true);
-    assert.equal(live.supports_imessage_pdf_attachment_upload, true);
-    assert.equal(live.supports_imessage_attachment_caption_upload, true);
-    assert.equal(live.supports_imessage_reactions, true);
-    assert.equal(live.supports_imessage_reaction_temp_guid, true);
-    assert.equal(live.supports_imessage_effects, true);
-    assert.equal(live.supports_imessage_mentions, true);
-    assert.equal(live.supports_imessage_formatted_messages, true);
-    assert.equal(live.supports_imessage_group_rename, true);
-    assert.equal(live.supports_imessage_group_photo, true);
-    assert.equal(live.supports_imessage_group_participant_add, true);
-    assert.equal(live.supports_imessage_group_participant_remove, true);
-    assert.equal(live.supports_imessage_group_leave, true);
-    assert.equal(live.supports_imessage_replies, true);
-    assert.equal(live.supports_imessage_edit, true);
-    assert.equal(live.supports_imessage_unsend, true);
-    assert.equal(live.supports_imessage_remote_delete, true);
-    assert.equal(live.supports_imessage_location, true);
-    assert.equal(live.supports_imessage_typing, false);
-    assert.equal(live.supports_imessage_scheduled_attachment, true);
-    assert.equal(live.supports_send_contact, true);
-    assert.equal((imageOnlyResponse.data as typeof defaults).supports_imessage_pdf_attachment_upload, false);
-    assert.equal((imageOnlyResponse.data as typeof defaults).supports_imessage_attachment_caption_upload, false);
-    assert.equal((pdfWithoutImageResponse.data as typeof defaults).supports_imessage_pdf_attachment_upload, false);
-    assert.equal(
-        (captionWithoutImageResponse.data as typeof defaults).supports_imessage_attachment_caption_upload,
-        false
-    );
-    assert.equal(live.private_api, false);
-    assert.equal(live.supports_imessage_text_with_attachment, false);
-    assert.equal(
-        (failedResponse.data as typeof defaults).supports_imessage_availability,
-        false,
-        "an unhealthy status callback fails closed"
-    );
-    assert.equal((failedResponse.data as typeof defaults).supports_imessage_new_chat, false);
-});
-
-test("server-info exposes plain iMessage sends only through their independent live capability", async () => {
-    for (const [callback, expected] of [
-        [undefined, false],
-        [() => true, true],
-        [
-            () => {
-                throw new Error("plain-message status unavailable");
-            },
-            false
-        ]
-    ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), {
-            supportsIMessagePlainText: callback
-        }).find(candidate => candidate.name === "server-info")!;
-        const response = await executeOperation(
-            operation,
-            { input: {}, credential: "shared-password" },
-            { logger: quietLogger },
-            auth
-        );
-        assert.equal(response.status, 200);
-        assert.equal(
-            (response.data as { supports_imessage_plain_text: boolean }).supports_imessage_plain_text,
-            expected
-        );
-        assert.equal((response.data as { private_api: boolean }).private_api, false);
+    for (const key of Object.keys(data)) {
+        assert.equal(/^supports_imessage_(?!text_with_attachment$)|^supports_send_contact$/.test(key), false, key);
     }
 });
 
@@ -789,125 +577,6 @@ test("server-info exposes FaceTime answer and leave only through their independe
     assert.equal((response.data as { supports_facetime_call_leave: boolean }).supports_facetime_call_leave, false);
 });
 
-test("server-info reports read-only account status separately from retired iCloud alias access", async () => {
-    const serverInfo = (supportsIMessageAccountStatus?: () => boolean) =>
-        contractOperations(new InMemoryConfigStore(), { supportsIMessageAccountStatus }).find(
-            operation => operation.name === "server-info"
-        )!;
-    for (const [callback, expected] of [
-        [undefined, false],
-        [() => true, true],
-        [
-            () => {
-                throw new Error("status check failed");
-            },
-            false
-        ]
-    ] as const) {
-        const result = await executeOperation(
-            serverInfo(callback),
-            { input: {}, credential: "shared-password" },
-            { logger: quietLogger },
-            auth
-        );
-        assert.equal(result.status, 200);
-        const data = result.data as {
-            supports_imessage_account_status: boolean;
-            supports_icloud_account: boolean;
-            private_api: boolean;
-        };
-        assert.equal(data.supports_imessage_account_status, expected);
-        assert.equal(data.supports_icloud_account, false);
-        assert.equal(data.private_api, false);
-    }
-});
-
-test("server-info reports vetted alias mutation only through its independent live gate", async () => {
-    for (const [callback, expected] of [
-        [undefined, false],
-        [() => true, true],
-        [
-            () => {
-                throw new Error("alias status failed");
-            },
-            false
-        ]
-    ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageAliasChange: callback }).find(
-            candidate => candidate.name === "server-info"
-        )!;
-        const result = await executeOperation(
-            operation,
-            { input: {}, credential: "shared-password" },
-            { logger: quietLogger },
-            auth
-        );
-        assert.equal(result.status, 200);
-        const data = result.data as {
-            supports_imessage_alias_change: boolean;
-            supports_icloud_account: boolean;
-            private_api: boolean;
-        };
-        assert.equal(data.supports_imessage_alias_change, expected);
-        assert.equal(data.supports_icloud_account, false);
-        assert.equal(data.private_api, false);
-    }
-});
-
-test("server-info reports one-to-one iMessage typing only through its independent live gate", async () => {
-    for (const [callback, expected] of [
-        [undefined, false],
-        [() => true, true],
-        [
-            () => {
-                throw new Error("typing status failed");
-            },
-            false
-        ]
-    ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageTyping: callback }).find(
-            candidate => candidate.name === "server-info"
-        )!;
-        const result = await executeOperation(
-            operation,
-            { input: {}, credential: "shared-password" },
-            { logger: quietLogger },
-            auth
-        );
-        assert.equal(result.status, 200);
-        const data = result.data as { supports_imessage_typing: boolean; private_api: boolean };
-        assert.equal(data.supports_imessage_typing, expected);
-        assert.equal(data.private_api, false);
-    }
-});
-
-test("server-info reports iMessage read state only through its independent live gate", async () => {
-    for (const [callback, expected] of [
-        [undefined, false],
-        [() => true, true],
-        [
-            () => {
-                throw new Error("read-state status failed");
-            },
-            false
-        ]
-    ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageReadState: callback }).find(
-            candidate => candidate.name === "server-info"
-        )!;
-        const result = await executeOperation(
-            operation,
-            { input: {}, credential: "shared-password" },
-            { logger: quietLogger },
-            auth
-        );
-        assert.equal(result.status, 200);
-        const data = result.data as { supports_imessage_read_state: boolean; private_api: boolean };
-        assert.equal(data.supports_imessage_read_state, expected);
-        assert.equal(data.private_api, false);
-    }
-});
-
 test("get-config refuses the shared password, answers the dashboard, and returns only its strict reviewed public projection", async () => {
     const privateValues = [
         "PRIVATE_PASSWORD_CANARY",
@@ -980,8 +649,14 @@ test("get-config refuses the shared password, answers the dashboard, and returns
     assert.equal(sharedPassword.status, 403, "the shared password authenticates but may not read configuration");
     assert.equal(sharedPassword.error?.type, "dashboard_only");
     assert.equal(
-        (await executeOperation(snapshotOperation, { input: {}, credential: "shared-password" }, { logger: quietLogger }, auth))
-            .error?.type,
+        (
+            await executeOperation(
+                snapshotOperation,
+                { input: {}, credential: "shared-password" },
+                { logger: quietLogger },
+                auth
+            )
+        ).error?.type,
         "dashboard_only"
     );
     const response = await executeOperation(operation, { input: {}, trusted: true }, { logger: quietLogger }, auth);
@@ -1059,12 +734,7 @@ test("get-config returns every setting under its one camelCase name", async () =
         proxyService: "lan-url"
     });
     const operation = contractOperations(store).find(item => item.name === "get-config")!;
-    const response = await executeOperation(
-        operation,
-        { input: {}, trusted: true },
-        { logger: quietLogger },
-        auth
-    );
+    const response = await executeOperation(operation, { input: {}, trusted: true }, { logger: quietLogger }, auth);
 
     assert.equal(response.status, 200);
     const data = response.data as Record<string, unknown>;

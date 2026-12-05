@@ -459,61 +459,8 @@ export interface ServerInfoV1 {
      * transport mutation. Old servers omit this field, which clients must treat as false.
      */
     supports_rcs_text_with_attachment?: boolean;
-    /**
-     * Additive: a reviewed, connected iMessage transport can send attachment + text as one message.
-     * The current retired-helper build emits false. Old servers omit it and clients must fail closed.
-     */
+    /** Broad iMessage attachment + text as one message. This build emits false. */
     supports_imessage_text_with_attachment?: boolean;
-    /**
-     * Additive: the server currently has an authenticated, read-only Messages helper that can
-     * answer the bounded iMessage reachability lookup. This does not authorize any mutation.
-     */
-    supports_imessage_availability?: boolean;
-    /** Additive: the authenticated Messages helper can answer bounded, read-only account status. */
-    supports_imessage_account_status?: boolean;
-    /** Additive: an independently gated helper can set and verify a vetted iMessage send-from alias. */
-    supports_imessage_alias_change?: boolean;
-    /** Additive: a separately gated helper can mark an existing one-to-one iMessage chat read or unread. */
-    supports_imessage_read_state?: boolean;
-    /** Additive: a separately gated, authenticated helper can start/stop typing in an existing one-to-one iMessage chat. */
-    supports_imessage_typing?: boolean;
-    /**
-     * Additive: the authenticated Messages helper can create a one-to-one iMessage chat with a
-     * plain-text initial message. This does not enable other Private API mutations. Old servers
-     * omit this field and clients must treat it as false.
-     */
-    supports_imessage_new_chat?: boolean;
-    /** Additive: one file up to 10 MiB to an existing one-to-one iMessage chat. */
-    supports_imessage_attachment_upload?: boolean;
-    /** Additive: independently gated M4A voice upload to an existing one-to-one iMessage chat. */
-    supports_imessage_voice_upload?: boolean;
-    /** Additive: the narrow attachment upload also accepts PDF on a verified PDF-capable helper. */
-    supports_imessage_pdf_attachment_upload?: boolean;
-    /** Additive: the narrow attachment upload accepts bounded plain text in the same iMessage. */
-    supports_imessage_attachment_caption_upload?: boolean;
-    /** Separately gated classic tapbacks on a proven one-to-one iMessage target. */
-    supports_imessage_reactions?: boolean;
-    /**
-     * Additive: POST /message/react accepts an optional tempGuid retry key on iMessage tapbacks; a retry
-     * with the same key replays the first answer instead of sending again.
-     */
-    supports_imessage_reaction_temp_guid?: boolean;
-    /** Separately gated plain-text send with one of the twelve allowlisted iMessage effects. */
-    supports_imessage_effects?: boolean;
-    /** Separately gated bounded mention send to a proven existing iMessage group. */
-    supports_imessage_mentions?: boolean;
-    /** Separately gated bounded formatting send to a proven existing one-to-one iMessage chat. */
-    supports_imessage_formatted_messages?: boolean;
-    /** Separately gated rename of one exact existing iMessage group. */
-    supports_imessage_group_rename?: boolean;
-    /** Separately gated photo set/remove for one proven existing iMessage group. */
-    supports_imessage_group_photo?: boolean;
-    /** Separately gated add of one reachable non-local participant to a proven iMessage group. */
-    supports_imessage_group_participant_add?: boolean;
-    /** Separately gated removal of one existing non-local participant from a proven iMessage group. */
-    supports_imessage_group_participant_remove?: boolean;
-    /** Separately gated leave of one proven existing iMessage group. */
-    supports_imessage_group_leave?: boolean;
     /** Separately gated creation of one plain Apple FaceTime link; old servers omit it. */
     supports_facetime_link_creation?: boolean;
     /** Separately gated one-target FaceTime call start; old servers omit it. */
@@ -522,46 +469,6 @@ export interface ServerInfoV1 {
     supports_facetime_call_answer?: boolean;
     /** Separately gated exact-call leave command; old servers omit it. */
     supports_facetime_call_leave?: boolean;
-    /** Separately gated plain-text part-zero replies to a proven message in a one-to-one iMessage chat. */
-    supports_imessage_replies?: boolean;
-    /** Separately gated edit of one recent, sent, non-retracted part-zero plain-text iMessage. */
-    supports_imessage_edit?: boolean;
-    /** Separately gated unsend of one recent, sent, non-retracted part-zero plain-text iMessage. */
-    supports_imessage_unsend?: boolean;
-    /** Separately gated ordinary plain-text send with an exact native message UUID acknowledgement. */
-    supports_imessage_plain_text?: boolean;
-    /** Separately gated deletion of one exact whole message from Mac Messages history. */
-    supports_imessage_remote_delete?: boolean;
-    /** Separately gated current-location card to a proven existing one-to-one iMessage chat. */
-    supports_imessage_location?: boolean;
-    /** Separately gated scheduled one-file sends through the narrow iMessage attachment command. */
-    supports_imessage_scheduled_attachment?: boolean;
-    /**
-     * FP-006 (additive, default false): restored iMessage features behind the new Messages helper
-     * build and an owner setting. Group tapbacks; emoji tapbacks; tapbacks on part > 0; group
-     * replies; replies to part > 0; group edit; group unsend; group effects; group read state; group
-     * contact cards; group location cards; the multi-file upload route
-     * (`POST /api/v1/message/attachments/upload`, more types, 1000 MiB per file, 1000 MiB total);
-     * multi-file uploads to groups; and a subject line on `/api/v1/message/text`.
-     */
-    supports_imessage_group_reactions?: boolean;
-    supports_imessage_emoji_reactions?: boolean;
-    supports_imessage_part_reactions?: boolean;
-    supports_imessage_group_replies?: boolean;
-    supports_imessage_part_replies?: boolean;
-    supports_imessage_group_edit?: boolean;
-    supports_imessage_group_unsend?: boolean;
-    supports_imessage_group_effects?: boolean;
-    supports_imessage_group_read_state?: boolean;
-    supports_imessage_group_contact?: boolean;
-    supports_imessage_group_location?: boolean;
-    supports_imessage_attachments_v2?: boolean;
-    supports_imessage_group_attachment_upload?: boolean;
-    supports_imessage_subject?: boolean;
-    /** FP-006: remove one exact iMessage group's name (POST /api/v1/chat/:guid/rename/clear). */
-    supports_imessage_group_name_clear?: boolean;
-    /** FP-006: start (or reuse) one iMessage group and send its first message (POST /api/v1/chat/new-group). */
-    supports_imessage_group_create?: boolean;
     /**
      * FP-006 multi-file upload limits in bytes (`POST /api/v1/message/attachments/upload`): one file,
      * and all files of one message together. Older servers omit both; clients then assume 100 MiB
@@ -635,13 +542,6 @@ export interface ServerInfoV1 {
      * clients must retain their local-only search path.
      */
     supports_message_search: boolean;
-    /**
-     * Additive: true only while the server's dedicated, generated-vCard iMessage command is live.
-     * The `send-contact` action assembles vCard 3.0 from structured fields; RCS contact cards remain
-     * independently gated by `rcs`. Always emitted as a boolean; an old server that predates it
-     * reads as `undefined` (falsy) on the client.
-     */
-    supports_send_contact: boolean;
     /**
      * Additive: true when the server can read/modify the signed-in iMessage account — the
      * `icloud/account` endpoints (Apple ID, display name, and the send-from alias picker),

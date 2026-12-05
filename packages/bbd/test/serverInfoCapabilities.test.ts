@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { executeOperation } from "../src/api/execute";
 import { buildCoreOperations } from "../src/api/operations/coreOperations";
 import { createConsoleLogger } from "../src/core/logger";
-import { IMESSAGE_RESTORED_FEATURES } from "../src/private-api/IMessageRestoredFeatures";
 
 const EPOCH = `gpe1_${Buffer.alloc(32, 7).toString("base64url")}`;
 
@@ -39,11 +38,10 @@ test("server-info capabilities are all closed when nothing is live", async () =>
     });
 });
 
-test("server-info capabilities mirror the live state the per-feature switches report", async () => {
+test("server-info capabilities report the live helper and RCS state", async () => {
     const info = await serverInfo(
         {
             supportsIMessageNewChat: () => true,
-            supportsIMessageReactions: () => true,
             supportsIMessageAttachmentUpload: () => true,
             supportsIMessageRestoredFeature: () => true,
             rcsAvailable: () => true,
@@ -56,11 +54,9 @@ test("server-info capabilities mirror the live state the per-feature switches re
         imessage: { helper: true, files: true, extended: true },
         rcs: { available: true, epoch: EPOCH, send_attempt_ownership: true }
     });
-    // The compact fields must agree with the switches they stand in for.
-    assert.equal(info.supports_imessage_new_chat, true);
-    assert.equal(info.supports_imessage_reactions, true);
-    assert.equal(info.supports_imessage_attachment_upload, true);
-    for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(info[feature], true);
+    for (const key of Object.keys(info)) {
+        assert.equal(/^supports_imessage_(?!text_with_attachment$)|^supports_send_contact$/.test(key), false, key);
+    }
     assert.equal(info.rcs, true);
     assert.equal(info.rcs_provider_epoch, EPOCH);
 });

@@ -196,7 +196,7 @@ test("FP-006 gate needs a listed build AND the owner setting AND a connected hel
     assert.equal(throwing.isEnabled("supports_imessage_subject"), false);
 });
 
-test("server-info advertises every FP-006 switch as false by default and true only from the live probe", async () => {
+test("server-info reports FP-006 as one extended fact, false by default and true only from the live probe", async () => {
     const logger = createConsoleLogger("fp006-test", { level: "fatal" });
     const serverInfo = async (probe?: (feature: IMessageRestoredFeature) => boolean) => {
         const store = new InMemoryConfigStore();
@@ -219,17 +219,18 @@ test("server-info advertises every FP-006 switch as false by default and true on
             { password: "shared-password" }
         );
         assert.equal(result.status, 200);
-        return result.data as Record<string, unknown>;
+        const data = result.data as { capabilities: { imessage: { extended: boolean } } } & Record<string, unknown>;
+        for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(feature in data, false, feature);
+        return data.capabilities.imessage.extended;
     };
     const defaults = await serverInfo();
-    for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(defaults[feature], false, feature);
-    const live = await serverInfo(feature => feature === "supports_imessage_subject");
-    assert.equal(live["supports_imessage_subject"], true);
-    assert.equal(live["supports_imessage_group_reactions"], false);
+    assert.equal(defaults, false);
+    assert.equal(await serverInfo(() => true), true);
+    assert.equal(await serverInfo(() => false), false);
     const throwing = await serverInfo(() => {
         throw new Error("probe failed");
     });
-    for (const feature of IMESSAGE_RESTORED_FEATURES) assert.equal(throwing[feature], false, feature);
+    assert.equal(throwing, false);
 });
 
 test("every FP-006 action is on the Messages helper allowlist", () => {
