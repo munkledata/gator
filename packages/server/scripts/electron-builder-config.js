@@ -66,7 +66,7 @@ module.exports = {
     // Access under this id (needed to read chat.db) — expected on a new machine.
     "appId": "com.gator.server",
     // Match the locked development runtime so tests and shipped packages exercise the same patch.
-    "electronVersion": "44.10.0",
+    "electronVersion": "45.6.1",
     // Disable packaged-only command surfaces that Gator does not use, and require the signed
     // embedded ASAR header as the only application-code source. The daemon runs through
     // utilityProcess, and the renderer is served over HTTP rather than file://.

@@ -15,7 +15,7 @@ npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow t
   Yarn — Yarn can hit native-build errors on this project.
 - **Apple Silicon Mac running macOS 15 or later** — Intel development and runtime are unsupported;
   the daemon reads the local Messages database and uses ARM64 macOS-only native modules.
-- **Go 1.26.10 or newer** and **Python 3** — `npm test` also runs the RCS sidecar's Go tests
+- **Go 1.26.11 or newer** and **Python 3** — `npm test` also runs the RCS sidecar's Go tests
   (`packages/rcs-sidecar/go.mod` sets the Go version) and one Python test file.
 - A code editor with TypeScript, ESLint, and Prettier support (e.g. VS Code).
 

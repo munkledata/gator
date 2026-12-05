@@ -847,11 +847,10 @@ func (b *Bridge) persistSession(sess *libgm.AuthData) error {
 		return nil
 	}
 	// libgm updates Cookies in place under CookiesLock when responses rotate
-	// Google cookies. Marshal while holding the matching read lock, but release
-	// it before filesystem I/O so a durable save does not stall the long-poll.
-	sess.CookiesLock.RLock()
+	// Google cookies. AuthData.MarshalJSON takes the matching read lock itself
+	// (libgm v0.2611); taking it here too would deadlock behind a waiting writer.
+	// The lock is released before filesystem I/O, so a save does not stall the long-poll.
 	data, err := json.Marshal(sess)
-	sess.CookiesLock.RUnlock()
 	if err != nil {
 		return fmt.Errorf("marshal session: %w", err)
 	}
@@ -1781,8 +1780,7 @@ func (b *Bridge) SessionBytes() ([]byte, error) {
 	if sess == nil {
 		return nil, errors.New("no session")
 	}
-	sess.CookiesLock.RLock()
-	defer sess.CookiesLock.RUnlock()
+	// AuthData.MarshalJSON holds CookiesLock for the read.
 	return json.Marshal(sess)
 }
 
@@ -2039,7 +2037,7 @@ func (b *Bridge) SendMedia(
 		// classifyUploadError re-tags a 401/403 as an auth error — without this the
 		// refresh-and-retry never fired for media and an expired-token picture send
 		// died with a 502 while a text on the same token self-healed.
-		media, e := cli.UploadMedia(data, fileName, mime)
+		media, e := cli.UploadMedia(context.Background(), data, fileName, mime)
 		if e != nil {
 			return fmt.Errorf("failed to upload media: %w", classifyUploadError(e))
 		}
@@ -2201,7 +2199,7 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 		if e != nil {
 			return e
 		}
-		body, e := cli.DownloadMedia(mediaID, key)
+		body, e := cli.DownloadMedia(context.Background(), mediaID, key)
 		if e != nil {
 			return e
 		}

@@ -6,8 +6,8 @@
       "path": "packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
       "product": "gator-rcs",
       "version": "same-commit",
-      "size": 14160546,
-      "sha256": "1d5ff858f9d5ce9d4f9f78f01bc15b4a394d978d9c22484393b8d50459017e20",
+      "size": 14180226,
+      "sha256": "3009796b9d071c3314f833654346395bcc44fdfbfeb8666ede32567504c81752",
       "architectures": [
         "arm64"
       ],
@@ -26,10 +26,10 @@
         "status": "same-commit-source",
         "sourceDirectory": "packages/rcs-sidecar",
         "sourceRevision": "same-commit",
-        "sourceBinarySha256": "1d5ff858f9d5ce9d4f9f78f01bc15b4a394d978d9c22484393b8d50459017e20",
-        "goModSha256": "90d0712a856f0bc5b75a0e449b53899aeba0c1bcf13c2343a8444a2f18d77105",
-        "goSumSha256": "f39ad6321b5cc35e28e98a02421c0be2acadcfa8f903ed2a1f32322bf331c5e8",
-        "buildCommand": "GOTOOLCHAIN=go1.26.10 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor && GOTOOLCHAIN=go1.26.10 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -o <output> ."
+        "sourceBinarySha256": "3009796b9d071c3314f833654346395bcc44fdfbfeb8666ede32567504c81752",
+        "goModSha256": "f1e65be646b62fa81fe52e62d7293d03fc1238c201af7e6fc15f609b35b017ae",
+        "goSumSha256": "c52bec2fe1b9a02f6196108dd58666e9ca8768deb06f888a88bd27e722e644b7",
+        "buildCommand": "GOTOOLCHAIN=go1.26.11 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor && GOTOOLCHAIN=go1.26.11 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -o <output> ."
       },
       "securityReview": {
         "status": "source-scanned-in-ci",

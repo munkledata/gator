@@ -24,18 +24,18 @@
     "rebuild": "ZERO_AR_DATE=1 LDFLAGS='-Wl,-S' electron-rebuild --force --platform darwin --arch arm64 --only node-mac-contacts,node-mac-permissions"
   },
   "devDependencies": {
-    "@electron/notarize": "^3.0.0",
-    "@electron/rebuild": "^4.0.1",
+    "@electron/notarize": "^3.1.2",
+    "@electron/rebuild": "^4.2.1",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^24.0.0",
-    "electron": "44.10.0",
-    "electron-builder": "^26.0.0",
-    "esbuild": "^0.28.1",
+    "@types/node": "^24.19.4",
+    "electron": "45.6.1",
+    "electron-builder": "^26.18.1",
+    "esbuild": "^0.28.2",
     "typescript": "5.9.3"
   },
   "dependencies": {
     "@bluebubbles/admin-contract": "*",
-    "better-sqlite3": "13.0.3",
+    "better-sqlite3": "13.2.0",
     "node-mac-contacts": "1.7.2",
     "node-mac-permissions": "2.5.0"
   },

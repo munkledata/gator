@@ -320,6 +320,20 @@ compares. Run the recipe with the pinned Go itself first on `PATH`: its build st
 until Go 1.28 is released (expected February 2027), and `govulncheck` runs on both retained Go modules
 at every weekly review.
 
+### Go 1.26.11 — GO-2026-6859 (2026-12-04)
+
+`govulncheck` v1.6.0 reported GO-2026-6859 (standard library `net/http`), fixed in Go 1.26.11. Both
+modules now declare **Go 1.26.11**, and the manifest's build command and the contributor docs name
+it. In the same change `go.mau.fi/mautrix-gmessages` moved 0.2610.0 → 0.2611.0 and `golang.org/x/sys`
+0.49.0 → 0.50.0, with the indirect modules `go get` selected. 0.2611 needed two source changes:
+`UploadMedia` and `DownloadMedia` take a context, and `AuthData.MarshalJSON` now takes `CookiesLock`
+itself, so the sidecar no longer holds that lock around `json.Marshal` (doing both deadlocks behind a
+waiting writer; `TestBridgeSessionMarshallingSynchronizesCookieUpdates` caught it).
+
+gator-rcs was rebuilt with the manifest's recipe and Go 1.26.11 first on `PATH`; two builds are
+identical. `go vet`, `go test` and `govulncheck` pass for both modules. Not yet run against a paired
+phone.
+
 ### `golang.org/x/net` 0.62.0 — GO-2026-6860 and GO-2026-6866 (2026-11-02)
 
 On 2026-10-28 `govulncheck` v1.6.0 reported [GO-2026-6860](https://pkg.go.dev/vuln/GO-2026-6860) and
@@ -688,7 +702,7 @@ packer emits multiple identical files at one deduplicated offset.
 | Go toolchain                  | 1.26.10 in both modules  | Current Go 1.26 patch, required for GO-2026-6809 (see "Go 1.26.10 — GO-2026-6809" above). Go 1.26 receives fixes until Go 1.28 is released.                                            |
 | `github.com/google/uuid`      | 1.6.0 in both modules    | Current; keep.                                                                                                                                                                         |
 | `github.com/rs/zerolog`       | 1.35.1 in both modules   | Current; its Go floor is satisfied by the declared Go 1.26 baseline.                                                                                                                   |
-| `go.mau.fi/mautrix-gmessages` | 0.2610.0 in both modules | Current monthly release (moved 2026-11-06, see below). Move both modules together; Dependabot watches `gomod`; verify with the step 10 RCS sends after every bump. |
+| `go.mau.fi/mautrix-gmessages` | 0.2611.0 in both modules | Current monthly release (moved 2026-12-04, see below). Move both modules together; Dependabot watches `gomod`; verify with the step 10 RCS sends after every bump. |
 | `golang.org/x/sys`            | 0.49.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
 | `x/text`, `x/net`, `x/crypto` | 0.43.0 / 0.62.0 / 0.58.0 | Both module graphs use the coordinated releases required by `x/net` 0.62.0 (GO-2026-6860, GO-2026-6866); GO-2026-6303 no longer applies to the retained module version.                |
 

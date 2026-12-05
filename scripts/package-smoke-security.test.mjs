@@ -854,7 +854,7 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     // One exact Electron version: the package, the packager and the packaged-app verifier must agree.
     const electronVersion = serverPackage.devDependencies.electron;
     assert.match(electronVersion, /^[0-9]+\.[0-9]+\.[0-9]+$/);
-    assert.equal(serverPackage.dependencies["better-sqlite3"], "13.0.3");
+    assert.equal(serverPackage.dependencies["better-sqlite3"], "13.2.0");
     assert.ok(source.includes(`"electronVersion": "${electronVersion}",`));
     assert.ok(
         readFileSync(new URL("./verify-packaged-app.mjs", import.meta.url), "utf8").includes(
@@ -1656,7 +1656,7 @@ test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds ins
         "ZERO_AR_DATE=1 LDFLAGS='-Wl,-S' electron-rebuild --force --platform darwin --arch arm64 --only node-mac-contacts,node-mac-permissions"
     );
     const daemonPackage = JSON.parse(readFileSync(new URL("../packages/bbd/package.json", import.meta.url), "utf8"));
-    assert.equal(daemonPackage.dependencies["better-sqlite3"], "13.0.3");
+    assert.equal(daemonPackage.dependencies["better-sqlite3"], "13.2.0");
 });
 
 test("the content proof and the helper pre-sign share one ad-hoc codesign command", () => {

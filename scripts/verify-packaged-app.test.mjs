@@ -485,7 +485,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
         path.join(app, "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"),
         buildPlist({
             CFBundleIdentifier: "com.github.Electron.framework",
-            CFBundleVersion: "44.10.0"
+            CFBundleVersion: "45.6.1"
         })
     );
     const trustedNodeModules = fileURLToPath(new URL("../node_modules", import.meta.url));
@@ -855,7 +855,7 @@ function addProductionDistributionFixture(root, app) {
                 commit: "a".repeat(40),
                 sourceDirty: false,
                 architecture: "arm64",
-                toolchain: { node: "24.19.0", electron: "44.10.0" },
+                toolchain: { node: "24.19.0", electron: "45.6.1" },
                 buildTime: "2026-09-26T19:00:00.000Z",
                 buildTimeSource: "source-date-epoch"
             },
@@ -2437,7 +2437,7 @@ test("packaging smoke verifies the Electron version and honest macOS floor", () 
     );
     assert.throws(
         () => verifyPackagedApp(versionFixture.root, { run: signatureOnlyRun }),
-        /Electron Framework must be version 44\.10\.0/
+        /Electron Framework must be version 45\.6\.1/
     );
 
     const floorFixture = fakePackage();
@@ -2829,7 +2829,7 @@ test("packaging smoke requires owner-executable sidecars", () => {
     );
 });
 
-test("packaging smoke pins both packaged better-sqlite3 trees to version 13.0.3", () => {
+test("packaging smoke pins both packaged better-sqlite3 trees to version 13.2.0", () => {
     const { root, app } = fakePackage();
     const metadataPath = path.join(app, "Contents/Resources/bbd/node_modules/better-sqlite3/package.json");
     fs.writeFileSync(metadataPath, JSON.stringify({ name: "better-sqlite3", version: "13.0.4" }));

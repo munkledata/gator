@@ -1,7 +1,7 @@
 # gator-rcs — production RCS/SMS/MMS bridge sidecar
 
 A standalone Go binary (Prompt 2 of `docs/RCS_BRIDGE_PLAN.md`) that embeds
-[`go.mau.fi/mautrix-gmessages`](https://github.com/mautrix/gmessages) **v0.2610.0**
+[`go.mau.fi/mautrix-gmessages`](https://github.com/mautrix/gmessages) **v0.2611.0**
 (libgm) to pair with Google Messages on an Android phone as a companion device and
 expose a **loopback-only HTTP API** to the Gator (`bbd`) Node server.
 
