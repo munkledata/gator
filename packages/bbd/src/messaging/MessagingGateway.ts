@@ -150,6 +150,7 @@ export interface RcsMutationTransport {
         action: "add" | "remove",
         providerEpoch: string
     ): Promise<unknown>;
+    deleteMessage(messageId: string, providerEpoch: string): Promise<void>;
 }
 
 export interface MessagingGatewayDependencies {
@@ -180,6 +181,10 @@ export interface MessagingGatewayDependencies {
      * tmpID it carried back (RcsCacheStore.outboundCopyStored).
      */
     rcsCopyStored?: (tmpId: string) => boolean;
+    /** The conversation the cache holds this message in; undefined when it holds no such message. */
+    rcsMessageConversation?: (messageId: string) => string | undefined;
+    /** Record Google's deletion and drop the stored content (RcsCacheStore.markMessageDeleted). */
+    markRcsMessageDeleted?: (messageId: string) => void;
     /** Report a detached RCS media failure using the caller's temporary message identity. */
     onRcsSendError?: (
         tempGuid: string,
@@ -330,7 +335,14 @@ export interface MessagingGateway {
         messageGuid: string;
         partIndex?: number;
     }): Promise<MessagingIMessageOnlyResult>;
+    /** Delete one whole RCS message from Google Messages on the phone and record that in the cache. */
+    deleteRcsMessage(input: { chatGuid: string; messageGuid: string }): Promise<MessagingRcsDeleteResult>;
 }
+
+export type MessagingRcsDeleteResult =
+    | { kind: "performed"; transport: "rcs" }
+    | { kind: "invalid-target" }
+    | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
 type RcsAdmission =
     | {
@@ -956,6 +968,34 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 transport: "rcs",
                 result: { guid: input.messageGuid, viaPrivateApi: false }
             };
+        },
+
+        async deleteRcsMessage(input) {
+            const admission = admitRcs();
+            if (admission.kind !== "ready") return admission;
+            const conversationId = rcsConversationIdFromGuid(input.chatGuid, admission.providerEpoch);
+            const messageIdentity = parseRcsMessageGuid(input.messageGuid);
+            if (!conversationId || !messageIdentity || messageIdentity.providerEpoch !== admission.providerEpoch) {
+                return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+            }
+            // Only a message the cache holds in this exact conversation is deleted.
+            let storedConversation: string | undefined;
+            try {
+                storedConversation = deps.rcsMessageConversation?.(messageIdentity.sourceId);
+            } catch {
+                return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+            }
+            if (storedConversation !== conversationId) return { kind: "invalid-target" };
+            assertRcsDispatchReady(admission);
+            await admission.transport.deleteMessage(messageIdentity.sourceId, admission.providerEpoch);
+            // Google has deleted it. A cache that cannot be updated now is corrected by Google's own
+            // deletion notice, so it never turns a done deletion into a failure.
+            try {
+                deps.markRcsMessageDeleted?.(messageIdentity.sourceId);
+            } catch {
+                // See above.
+            }
+            return { kind: "performed", transport: "rcs" };
         },
 
         async editMessage(input) {

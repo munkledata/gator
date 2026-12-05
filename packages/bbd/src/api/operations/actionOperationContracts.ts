@@ -854,7 +854,8 @@ export const ACTION_OPERATION_ERROR_CAPABILITIES = {
     "leave-chat": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "send-reaction": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
     "start-typing": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false },
-    "mark-chat-read": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false }
+    "mark-chat-read": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false },
+    "remote-delete-message": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false }
 } as const satisfies Record<string, { rcsUnavailable: boolean; bridgeUnavailable: boolean; idempotency: boolean }>;
 
 type ActionErrorCapabilityName = keyof typeof ACTION_OPERATION_ERROR_CAPABILITIES;

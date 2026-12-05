@@ -28,13 +28,14 @@ import {
     UnsentResultSchema,
     IMessageRemoteDeleteResultSchema,
     UNSUPPORTED_RCS_ACTION_ERRORS,
-    UnsupportedRcsActionError
+    UnsupportedRcsActionError,
+    actionOperationErrors
 } from "./actionOperationContracts";
 import type { ActionHelpers, ActionOperationDeps } from "./actionOperationHelpers";
 
 /** edit-message, unsend-message and remote-delete-message, in that order. */
 export function buildMessageChangeOperations(deps: ActionOperationDeps, helpers: ActionHelpers): Operation[] {
-    const { now } = helpers;
+    const { now, messagingGateway, rcsRefusalError } = helpers;
     return [
         defineContractOperation({
             name: "edit-message",
@@ -170,10 +171,20 @@ export function buildMessageChangeOperations(deps: ActionOperationDeps, helpers:
                 })
                 .strict(),
             outputSchema: IMessageRemoteDeleteResultSchema,
-            errors: IMESSAGE_REMOTE_DELETE_ERRORS,
+            errors: actionOperationErrors("remote-delete-message", IMESSAGE_REMOTE_DELETE_ERRORS),
             summary:
-                "Delete one whole message from Mac Messages history; this is not unsend and may sync through Messages in iCloud",
+                "Delete one whole message from Mac Messages history, or an RCS message from Google Messages on the phone; this is not unsend",
             handler: async (_ctx, input) => {
+                // An RCS message is deleted on the paired phone through the sidecar.
+                if (isRcsChatGuid(input.chatGuid)) {
+                    const result = await messagingGateway.deleteRcsMessage({
+                        chatGuid: input.chatGuid,
+                        messageGuid: input.guid
+                    });
+                    if (result.kind === "invalid-target") throw new IMessageRemoteDeleteInvalidTargetError();
+                    if (result.kind === "unavailable") throw rcsRefusalError(result.reason);
+                    return { deleted: true as const, guid: input.guid };
+                }
                 if (
                     !isValidIMessageRemoteDeleteChatGuid(
                         input.chatGuid,

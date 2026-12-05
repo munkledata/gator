@@ -912,6 +912,23 @@ test("a reply keeps its target through a later frame that leaves it out", () => 
     });
 });
 
+test("a message marked deleted stays stored as Google's own tombstone, without its content", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ text: "secret" }));
+        store.upsertMessage(msg({ messageID: "m2", text: "kept" }));
+        store.replaceReactions("m1", [{ sender: "+15550001111", emoji: "👍" }]);
+
+        store.markMessageDeleted("m1");
+
+        const stored = store.getMessage("m1");
+        assert.equal(stored?.statusRaw, "MESSAGE_DELETED");
+        assert.equal(stored?.text, "");
+        assert.deepEqual(store.getReactions("m1"), []);
+        assert.equal(store.countMessages("conv1"), 2, "the row stays, so nothing brings it back as new");
+        assert.equal(store.getMessage("m2")?.text, "kept");
+    });
+});
+
 test("upsertMessage is idempotent by messageID: same id twice → one row, status/text advance", () => {
     withStore(store => {
         const first = store.upsertMessage(msg({ status: "sending", text: "hi" }));

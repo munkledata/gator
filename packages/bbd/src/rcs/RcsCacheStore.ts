@@ -1991,6 +1991,24 @@ export class RcsCacheStore {
         })();
     }
 
+    /**
+     * Record that Google deleted this message, exactly as Google's own deletion frame is stored: its
+     * status becomes MESSAGE_DELETED and its text, attachment keys and reactions are removed. The
+     * row itself stays, so a later frame or sweep never brings the message back as new.
+     */
+    markMessageDeleted(messageId: string): void {
+        if (!isRcsSourceId(messageId)) return;
+        this.#sqlite.transaction(() => {
+            this.#db
+                .update(rcsMessagesTable)
+                .set({ statusRaw: "MESSAGE_DELETED", text: null })
+                .where(eq(rcsMessagesTable.id, messageId))
+                .run();
+            this.#db.delete(rcsAttachmentsTable).where(eq(rcsAttachmentsTable.messageId, messageId)).run();
+            this.#db.delete(rcsReactionsTable).where(eq(rcsReactionsTable.messageId, messageId)).run();
+        })();
+    }
+
     // ---- cursor ----
 
     getCursor(convId: string): RcsCursorState | undefined {

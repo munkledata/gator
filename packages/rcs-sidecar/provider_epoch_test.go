@@ -96,6 +96,7 @@ func TestEveryProviderIDEffectRouteRejectsMissingEpochBeforeBodyParsing(t *testi
 		"/send",
 		"/send-media",
 		"/send-reaction",
+		"/delete-message",
 		"/mark-read",
 		"/typing",
 		"/media/provider-media-id",

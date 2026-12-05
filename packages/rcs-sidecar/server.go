@@ -51,6 +51,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /send", s.providerEpochMutationMW(s.handleSend))
 	mux.HandleFunc("POST /send-media", s.providerEpochMutationMW(s.handleSendMedia))
 	mux.HandleFunc("POST /send-reaction", s.providerEpochMutationMW(s.handleSendReaction))
+	mux.HandleFunc("POST /delete-message", s.providerEpochMutationMW(s.handleDeleteMessage))
 	mux.HandleFunc("POST /mark-read", s.providerEpochMutationMW(s.handleMarkRead))
 	mux.HandleFunc("POST /typing", s.providerEpochMutationMW(s.handleTyping))
 	mux.HandleFunc("POST /media/{mediaID}", s.providerEpochMutationMW(s.handleMedia))
@@ -474,6 +475,30 @@ func (s *Server) handleSendReaction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		withSafeError(s.log.Warn(), err).
 			Str("operation", "send_reaction").
+			Int("status", statusForBridgeErr(err)).
+			Msg("RCS operation failed")
+		writeBridgeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MessageID string `json:"messageID"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.MessageID == "" {
+		writeErr(w, http.StatusBadRequest, "messageID is required")
+		return
+	}
+	res, err := s.bridge.DeleteMessage(body.MessageID)
+	if err != nil {
+		withSafeError(s.log.Warn(), err).
+			Str("operation", "delete_message").
 			Int("status", statusForBridgeErr(err)).
 			Msg("RCS operation failed")
 		writeBridgeErr(w, err)

@@ -2419,6 +2419,39 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 	return result, err
 }
 
+// DeleteMessage deletes one message from Google Messages on the phone. The result has the same
+// shape as a reaction's: Success is Google's own answer.
+func (b *Bridge) DeleteMessage(messageID string) (*ReactionResult, error) {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+
+	b.ensureConnectedForSend("delete-message")
+	if messageID == "" {
+		return nil, errors.New("messageID is required")
+	}
+	var result *ReactionResult
+	err = b.withReauthRetry("delete-message", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
+		}
+		resp, e := callRPC(rpcTimeout, func() (*gmproto.DeleteMessageResponse, error) {
+			ctx, cancel := rpcContext(rpcTimeout)
+			defer cancel()
+			return cli.DeleteMessage(ctx, messageID)
+		})
+		if e != nil {
+			return e
+		}
+		result = &ReactionResult{Ok: resp.GetSuccess(), Success: resp.GetSuccess()}
+		return nil
+	})
+	return result, err
+}
+
 // ---- event handling ----
 
 // handleEvent is the single libgm callback. Each client captures the generation

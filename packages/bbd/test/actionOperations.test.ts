@@ -44,7 +44,7 @@ import { HelperIMessageGroupLeaver } from "../src/private-api/IMessageGroupLeave
 import type { IMessageContactRequest, IMessageContactSender } from "../src/private-api/IMessageContactSender";
 import type { IMessageLocationRequest, IMessageLocationSender } from "../src/private-api/IMessageLocationSender";
 import { buildVLocation, VLOCATION_FILE_NAME } from "../src/messaging/vlocation";
-import { rcsChatGuid } from "../src/rcs/rcsProviderIdentity";
+import { rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsProviderIdentity";
 import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
@@ -3599,4 +3599,86 @@ test("send-message: an AppleScript timeout keeps the uncertain outcome and refus
     assert.equal(replay.status, 500);
     assert.equal(replay.error?.type, "idempotency_outcome_unknown");
     assert.equal(runner.calls, 1, "a send that may have happened is never run again under the same tempGuid");
+});
+
+// --- RCS remote delete: one message deleted on the paired phone through the sidecar ---
+
+function setupRcsDelete(options?: { ready?: boolean; stored?: { conversationID: string; statusRaw: string } }) {
+    const deleted: Array<{ messageId: string; providerEpoch: string }> = [];
+    const marked: string[] = [];
+    const rcsSender = {
+        captureAdmission: () => ({
+            assertReady: (liveReady: boolean) => {
+                if (!liveReady)
+                    throw new RcsSendError("sender_stopped_not_dispatched", "RCS sender stopped before dispatch");
+            }
+        }),
+        deleteMessage: async (messageId: string, providerEpoch: string) => {
+            deleted.push({ messageId, providerEpoch });
+        }
+    } as unknown as Parameters<typeof buildActionOperations>[0]["rcsSender"];
+    const list = buildActionOperations({
+        sender: new MessageSender(
+            new FakeTransport(),
+            new AppleScriptFallback(new FakeRunner(), silent),
+            silent,
+            new FakeAttachmentStager()
+        ),
+        chatReader: fakeChatReader,
+        rcsSender,
+        rcsEnabled: () => true,
+        rcsReady: () => options?.ready ?? true,
+        rcsProviderEpoch: () => RCS_PROVIDER_EPOCH,
+        rcsCache: {
+            getMessage: (id: string) =>
+                id === "msg-1" ? (options?.stored ?? { conversationID: "conv-1", statusRaw: "INCOMING_COMPLETE" }) : undefined,
+            markMessageDeleted: (id: string) => marked.push(id)
+        } as unknown as Parameters<typeof buildActionOperations>[0]["rcsCache"]
+    });
+    const op = list.find(o => o.name === "remote-delete-message")!;
+    return {
+        deleted,
+        marked,
+        call: (messageGuid: string, chatGuid = rcsChatGuid("conv-1", RCS_PROVIDER_EPOCH)) =>
+            executeOperation(op, { input: { guid: messageGuid, chatGuid }, credential: "pw" }, ctx, auth)
+    };
+}
+
+test("remote-delete-message deletes an RCS message on the phone and records that in the cache", async () => {
+    const h = setupRcsDelete();
+    const guid = rcsMessageGuid("msg-1", RCS_PROVIDER_EPOCH);
+    const response = await h.call(guid);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.data, { deleted: true, guid });
+    assert.deepEqual(h.deleted, [{ messageId: "msg-1", providerEpoch: RCS_PROVIDER_EPOCH }]);
+    assert.deepEqual(h.marked, ["msg-1"]);
+});
+
+test("remote-delete-message refuses an RCS target it cannot prove before asking the phone", async () => {
+    const unknown = setupRcsDelete();
+    const missing = await unknown.call(rcsMessageGuid("msg-2", RCS_PROVIDER_EPOCH));
+    assert.equal(missing.status, 400);
+    assert.equal(missing.error?.type, "imessage_remote_delete_invalid_target");
+
+    const otherChat = await unknown.call(
+        rcsMessageGuid("msg-1", RCS_PROVIDER_EPOCH),
+        rcsChatGuid("conv-2", RCS_PROVIDER_EPOCH)
+    );
+    assert.equal(otherChat.status, 400);
+
+    const alreadyDeleted = setupRcsDelete({ stored: { conversationID: "conv-1", statusRaw: "MESSAGE_DELETED" } });
+    assert.equal((await alreadyDeleted.call(rcsMessageGuid("msg-1", RCS_PROVIDER_EPOCH))).status, 400);
+
+    const stale = await unknown.call(rcsMessageGuid("msg-1", STALE_RCS_PROVIDER_EPOCH));
+    assert.equal(stale.status, 503);
+    assert.equal(stale.error?.type, "bridge_unavailable");
+
+    const notReady = setupRcsDelete({ ready: false });
+    assert.equal((await notReady.call(rcsMessageGuid("msg-1", RCS_PROVIDER_EPOCH))).status, 503);
+
+    for (const h of [unknown, alreadyDeleted, notReady]) {
+        assert.equal(h.deleted.length, 0);
+        assert.equal(h.marked.length, 0);
+    }
 });

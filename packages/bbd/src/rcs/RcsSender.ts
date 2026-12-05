@@ -97,7 +97,14 @@ const MEDIA_PREPARATION_TIMEOUT = "media_preparation_timeout";
 const MEDIA_PREPARATION_TIMEOUT_MESSAGE = "RCS media preparation timed out before dispatch; delivery was not attempted";
 
 /** Fixed labels for the only sidecar actions this class can issue. */
-type RcsPostOperation = "send" | "create-conversation" | "send-media" | "send-reaction" | "mark-read" | "typing";
+type RcsPostOperation =
+    | "send"
+    | "create-conversation"
+    | "send-media"
+    | "send-reaction"
+    | "delete-message"
+    | "mark-read"
+    | "typing";
 
 /** Keep untrusted response values out of logs while retaining a useful HTTP classification. */
 function safeHttpStatus(status: number): string {
@@ -1070,6 +1077,50 @@ export class RcsSender {
                     throw new RcsSendError("reaction_failed", "RCS reaction was not accepted by Google Messages");
                 }
                 return { ok: body.ok === true, success };
+            } finally {
+                pending.complete();
+            }
+        });
+    }
+
+    /**
+     * Delete one message from Google Messages on the phone via the sidecar's `POST /delete-message`.
+     * `messageID` is the decoded sidecar message id. Anything but Google's own success throws.
+     */
+    deleteMessage(messageID: string, providerEpoch?: string): Promise<void> {
+        return this.#runOwned(async (ticket, dispatch) => {
+            this.#assertBeforeDispatch(ticket);
+            this.#logger.debug("rcs sender request started; operation=delete-message");
+            const pending = await this.#post(
+                ticket,
+                dispatch,
+                "/delete-message",
+                { messageID },
+                SEND_TIMEOUT_MS,
+                "delete-message",
+                providerEpoch
+            );
+            const res = pending.response;
+            try {
+                pending.assertCurrent();
+                if (!res.ok) {
+                    const detail = await this.#readErrorOwned(pending);
+                    this.#logger.warn(
+                        `rcs sender request failed; operation=delete-message http_status=${safeHttpStatus(res.status)}`
+                    );
+                    pending.assertCurrent();
+                    throw new RcsSendError(
+                        "http_" + String(res.status),
+                        `RCS delete-message failed (HTTP ${res.status})${detail}`
+                    );
+                }
+                const body = classifyReactionResponse(await this.#readJsonOwned(pending));
+                if (!body) throw invalidRcsResponse();
+                if (body.success !== true) {
+                    this.#logger.warn("rcs sender request rejected; operation=delete-message result_status=rejected");
+                    pending.assertCurrent();
+                    throw new RcsSendError("delete_failed", "Google Messages did not delete the message");
+                }
             } finally {
                 pending.complete();
             }

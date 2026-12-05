@@ -100,6 +100,9 @@ export interface RcsChatCache {
     }): string | undefined;
     /** True when Google's copy of the send with this tmpID is already stored. */
     outboundCopyStored(tmpId: string): boolean;
+    /** RCS remote delete only; a cache without these two refuses every delete as an invalid target. */
+    getMessage?(id: string): { conversationID: string; statusRaw: string } | undefined;
+    markMessageDeleted?(id: string): void;
 }
 
 export interface ActionOperationDeps {
@@ -275,6 +278,12 @@ export function createActionHelpers(deps: ActionOperationDeps) {
         cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation),
         mintRcsTmpId: input => deps.rcsCache?.mintOutboundTmpId(input),
         rcsCopyStored: tmpId => deps.rcsCache?.outboundCopyStored(tmpId) ?? false,
+        rcsMessageConversation: messageId => {
+            const stored = deps.rcsCache?.getMessage?.(messageId);
+            // A message already recorded as deleted is no longer a target.
+            return stored && stored.statusRaw !== "MESSAGE_DELETED" ? stored.conversationID : undefined;
+        },
+        markRcsMessageDeleted: messageId => deps.rcsCache?.markMessageDeleted?.(messageId),
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });
