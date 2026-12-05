@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { createConsoleLogger } from "../src/core/logger";
 import { createMessagingGateway } from "../src/messaging/MessagingGateway";
 import { RcsSender, RcsSendError, type RcsSidecarSource } from "../src/rcs/RcsSender";
-import { rcsChatGuid } from "../src/rcs/rcsMapping";
+import { rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsMapping";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
@@ -515,6 +515,53 @@ test("an RCS text send carries the cache's UUID tmp id, or its envelope when non
     };
     await send("temp-throws");
     assert.equal(parseRcsAttemptCorrelation(tmpIds[2])?.tempGuid, "temp-throws", "a failing cache never blocks a send");
+});
+
+test("an RCS inline reply names its target to the sidecar, and a target outside the pairing sends nothing", async () => {
+    const bodies: Array<{ replyToMessageID?: string }> = [];
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
+        logger,
+        fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as { tmpID: string; replyToMessageID?: string };
+            bodies.push(body);
+            return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }), {
+                status: 200,
+                headers: { "content-type": "application/json" }
+            });
+        }) as typeof fetch
+    });
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage transport");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH,
+        mediaDispatchGate: { acquire: () => () => undefined }
+    });
+    const admit = (selectedMessageGuid?: string) =>
+        gateway.admitTextSend({
+            chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+            text: "on my way",
+            tempGuid: "temp-reply",
+            clientAttemptGeneration: 1,
+            ...(selectedMessageGuid !== undefined ? { selectedMessageGuid, partIndex: 0 } : {})
+        });
+
+    const reply = admit(rcsMessageGuid("message-original", PROVIDER_EPOCH));
+    assert.equal(reply.kind, "ready");
+    if (reply.kind === "ready") await reply.dispatch();
+    assert.equal(bodies[0]?.replyToMessageID, "message-original");
+
+    const plain = admit();
+    if (plain.kind === "ready") await plain.dispatch();
+    assert.equal(Object.hasOwn(bodies[1] ?? {}, "replyToMessageID"), false);
+
+    assert.equal(admit(rcsMessageGuid("message-original", STALE_PROVIDER_EPOCH)).kind, "unavailable");
+    assert.equal(admit("iMessage-guid-0001").kind, "unavailable");
+    assert.equal(bodies.length, 2);
 });
 
 test("an RCS send keeps its envelope when the cache answers with anything but a UUID tmp id", async () => {

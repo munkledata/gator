@@ -124,7 +124,8 @@ export interface RcsMutationTransport {
         conversationId: string,
         text: string,
         tempGuid: string | undefined,
-        providerEpoch: string
+        providerEpoch: string,
+        replyToMessageId?: string
     ): Promise<{ tmpID: string }>;
     sendMedia(
         conversationId: string,
@@ -614,6 +615,18 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 if (admission.kind !== "ready") return admission;
                 const conversationId = rcsConversationIdFromGuid(input.chatGuid, admission.providerEpoch);
                 if (!conversationId) return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+                // An inline reply names a message of the current pairing; any other target is refused
+                // before anything is sent.
+                const replyTarget =
+                    input.selectedMessageGuid === undefined
+                        ? undefined
+                        : parseRcsMessageGuid(input.selectedMessageGuid);
+                if (
+                    input.selectedMessageGuid !== undefined &&
+                    (!replyTarget || replyTarget.providerEpoch !== admission.providerEpoch)
+                ) {
+                    return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+                }
                 return {
                     kind: "ready",
                     transport: "rcs",
@@ -633,7 +646,8 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 conversationId,
                                 text,
                                 tmpId ?? correlation.wireTmpId,
-                                admission.providerEpoch
+                                admission.providerEpoch,
+                                replyTarget?.sourceId
                             );
                             return {
                                 guid: correlation.tempGuid,

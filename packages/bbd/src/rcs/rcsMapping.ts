@@ -162,7 +162,7 @@ export function mapRcsMessageToMessageV1(
         associatedMessageEmoji: null,
         balloonBundleId: null,
         expressiveSendStyleId: null,
-        threadOriginatorGuid: null,
+        threadOriginatorGuid: msg.replyToMessageID ? rcsMessageGuid(msg.replyToMessageID, providerEpoch) : null,
         threadOriginatorPart: null,
         partCount: null,
         attachments: msg.attachments.map(att => mapRcsAttachment(att, msg.messageID, providerEpoch)),

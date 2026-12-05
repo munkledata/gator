@@ -899,6 +899,19 @@ test("RCS SQLite rejects database and companion symlinks without touching their 
     }
 });
 
+test("a reply keeps its target through a later frame that leaves it out", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ replyToMessageID: "m0" }));
+        assert.equal(store.getMessage("m1")?.replyToMessageID, "m0");
+
+        store.upsertMessage(msg({ status: "read" }));
+        assert.equal(store.getMessage("m1")?.replyToMessageID, "m0", "a status-only frame does not erase it");
+
+        store.upsertMessage(msg({ messageID: "m2" }));
+        assert.equal(store.getMessage("m2")?.replyToMessageID, undefined);
+    });
+});
+
 test("upsertMessage is idempotent by messageID: same id twice → one row, status/text advance", () => {
     withStore(store => {
         const first = store.upsertMessage(msg({ status: "sending", text: "hi" }));

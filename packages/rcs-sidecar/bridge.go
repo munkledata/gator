@@ -1981,7 +1981,7 @@ func (b *Bridge) ensureConnectedForSend(op string) {
 // Send sends a plain text to an existing conversation. Wrapped in withReauthRetry
 // so an expired-token auth failure triggers an automatic token refresh + one retry.
 // tmpID is minted up-front so it stays STABLE across the retry (the correlation key).
-func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
+func (b *Bridge) Send(convID, text, tmpID, replyToMessageID string) (*SendResult, error) {
 	lease, err := b.beginMutation()
 	if err != nil {
 		return nil, err
@@ -1995,7 +1995,7 @@ func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
 	var res *SendResult
 	err = b.withReauthRetry("send", func() error {
 		var e error
-		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
+		res, e = b.sendWithInfo(convID, tmpID, replyToMessageID, func() []*gmproto.MessageInfo {
 			return []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MessageContent{
 					MessageContent: &gmproto.MessageContent{Content: text},
@@ -2011,7 +2011,11 @@ func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
 // conversation. Mirrors the mautrix connector's media path
 // (connector/handlematrix.go: UploadMedia -> MessageInfo_MediaContent, caption
 // appended as a second MessageInfo_MessageContent).
-func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmpID string) (*SendResult, error) {
+func (b *Bridge) SendMedia(
+	convID, text, fileName, mime string,
+	data []byte,
+	tmpID, replyToMessageID string,
+) (*SendResult, error) {
 	lease, err := b.beginMutation()
 	if err != nil {
 		return nil, err
@@ -2039,7 +2043,7 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 		if e != nil {
 			return fmt.Errorf("failed to upload media: %w", classifyUploadError(e))
 		}
-		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
+		res, e = b.sendWithInfo(convID, tmpID, replyToMessageID, func() []*gmproto.MessageInfo {
 			info := []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MediaContent{MediaContent: media},
 			}}
@@ -2063,7 +2067,8 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 // the caller) so it stays stable across a retry; the guard is defensive.
 func (b *Bridge) sendWithInfo(
 	convID,
-	tmpID string,
+	tmpID,
+	replyToMessageID string,
 	buildInfo func() []*gmproto.MessageInfo,
 ) (*SendResult, error) {
 	cli, err := b.client()
@@ -2092,6 +2097,11 @@ func (b *Bridge) sendWithInfo(
 		},
 		SIMPayload: conv.GetSimCard().GetSIMData().GetSIMPayload(),
 		TmpID:      tmpID,
+	}
+	// An inline reply names the message it answers. Google Messages only threads RCS chats; for
+	// SMS/MMS it sends a plain message, as the connector does (handlematrix.go).
+	if replyToMessageID != "" && conv.GetType() == gmproto.ConversationType_RCS {
+		req.Reply = &gmproto.ReplyPayload{MessageID: replyToMessageID}
 	}
 	resp, err := callRPC(rpcTimeout, func() (*gmproto.SendMessageResponse, error) {
 		ctx, cancel := rpcContext(rpcTimeout)

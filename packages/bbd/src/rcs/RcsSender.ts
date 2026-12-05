@@ -701,7 +701,14 @@ export class RcsSender {
      * auto-handles the RCS→SMS fallback transparently and still reports `SUCCESS`, so we do NOT
      * force-fail on the send-mode — only a non-SUCCESS status (or an HTTP/transport error) throws.
      */
-    sendText(conversationID: string, text: string, tmpID?: string, providerEpoch?: string): Promise<RcsSendOutcome> {
+    sendText(
+        conversationID: string,
+        text: string,
+        tmpID?: string,
+        providerEpoch?: string,
+        /** Google's id of the message this text answers inline. */
+        replyToMessageID?: string
+    ): Promise<RcsSendOutcome> {
         return this.#runOwned(async (ticket, dispatch) => {
             this.#assertBeforeDispatch(ticket);
             this.#logger.debug(`rcs sender request started; operation=send-text text_chars=${text.length}`);
@@ -709,7 +716,7 @@ export class RcsSender {
                 ticket,
                 dispatch,
                 "/send",
-                { conversationID, text, tmpID },
+                { conversationID, text, tmpID, ...(replyToMessageID ? { replyToMessageID } : {}) },
                 SEND_TIMEOUT_MS,
                 "send",
                 providerEpoch

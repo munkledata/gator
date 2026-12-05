@@ -65,6 +65,19 @@ func TestNormalizeMessageInboundHasNoTmpID(t *testing.T) {
 	}
 }
 
+func TestNormalizeMessageCarriesTheReplyTarget(t *testing.T) {
+	reply := normalizeMessage(&gmproto.Message{
+		MessageID:    "m-reply",
+		ReplyMessage: &gmproto.ReplyMessage{MessageID: "m-original"},
+	})
+	if reply.ReplyToMessageID != "m-original" {
+		t.Errorf("ReplyToMessageID: got %q, want m-original", reply.ReplyToMessageID)
+	}
+	if plain := normalizeMessage(&gmproto.Message{MessageID: "m-plain"}); plain.ReplyToMessageID != "" {
+		t.Errorf("ReplyToMessageID: got %q, want empty for a plain message", plain.ReplyToMessageID)
+	}
+}
+
 // TestAttachmentsCarryTheirPartID pins attachment-by-part: Google can give a message part a new
 // MediaID later (most often the phone re-uploading our send), so each attachment also carries the
 // part's ActionMessageID, which is expected to stay the same (upstream proves this only for received

@@ -194,6 +194,17 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                             message: "selectedMessageGuid must be a bounded exact message GUID"
                         });
                     }
+                    // An RCS inline reply is an ordinary RCS text send that names its target.
+                    if (isRcsChatGuid(input.chatGuid)) {
+                        if (input.partIndex !== 0) {
+                            context.addIssue({
+                                code: z.ZodIssueCode.custom,
+                                path: ["partIndex"],
+                                message: "RCS replies require exact partIndex 0"
+                            });
+                        }
+                        return;
+                    }
                     // FP-006: part-N (and group) replies only while their switches are on.
                     const restoredReply = deps.sender.restored?.partReply?.canSend(input) === true;
                     if (restoredReply && !isValidRestoredText(input.text)) {
@@ -296,7 +307,8 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
             summary: "Send plain text, including a narrowly gated reply to an existing one-to-one iMessage chat",
             handler: (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, input.clientAttemptGeneration);
-                if (input.selectedMessageGuid !== undefined) {
+                // An RCS inline reply goes through the ordinary RCS text send below.
+                if (input.selectedMessageGuid !== undefined && !isRcsChatGuid(input.chatGuid)) {
                     if (!input.tempGuid) {
                         throw new IdempotencyCacheError(
                             "idempotency_key_invalid",

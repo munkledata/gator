@@ -930,6 +930,7 @@ export class RcsCacheStore {
                     senderIsMeStorageClass: sql<string>`typeof(${rcsMessagesTable.senderIsMe})`,
                     outboundCorrelation: rcsMessagesTable.outboundCorrelation,
                     outboundCorrelationPhoneId: rcsMessagesTable.outboundCorrelationPhoneId,
+                    replyToId: rcsMessagesTable.replyToId,
                     cachedAtMs: rcsMessagesTable.cachedAtMs
                 })
                 .from(rcsMessagesTable)
@@ -1001,7 +1002,9 @@ export class RcsCacheStore {
                 statusRaw: msg.statusRaw ? msg.statusRaw : null,
                 isMms: msg.type === "MMS" ? 1 : 0,
                 outboundCorrelation: retainedCorrelation,
-                outboundCorrelationPhoneId: retainedCorrelationPhoneId
+                outboundCorrelationPhoneId: retainedCorrelationPhoneId,
+                // A later status-only frame can leave the reply target out; keep the stored one.
+                replyToId: msg.replyToMessageID ?? stringOrUndefined(existing?.replyToId) ?? null
             };
             this.#db
                 .insert(rcsMessagesTable)
@@ -2380,6 +2383,7 @@ function rowToMessage(
         type: messageType,
         status: statusPair.status,
         statusRaw: statusPair.statusRaw,
+        ...(isRcsSourceId(row.replyToId) ? { replyToMessageID: row.replyToId } : {}),
         ...(outboundAttempt ? { outboundAttempt } : {}),
         isOld: false,
         attachments: loadAttachments()

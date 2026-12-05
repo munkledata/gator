@@ -49,6 +49,8 @@ export const rcsMessagesTable = sqliteTable("rcs_messages", {
     /** Raw libgm status name (diagnostics; the v1 contract has no error field). */
     statusRaw: text("status_raw"),
     isMms: integer("is_mms").notNull(),
+    /** Google's id of the message this one answers inline. */
+    replyToId: text("reply_to_id"),
     /** Versioned server correlation for an outbound physical attempt; never exposed as message content. */
     outboundCorrelation: text("outbound_correlation"),
     /** Paired-phone identity that owns outboundCorrelation's message-id namespace. */

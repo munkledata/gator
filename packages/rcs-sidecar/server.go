@@ -342,6 +342,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		ConversationID string `json:"conversationID"`
 		Text           string `json:"text"`
 		TmpID          string `json:"tmpID"`
+		ReplyToID      string `json:"replyToMessageID"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -355,7 +356,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "text is required")
 		return
 	}
-	res, err := s.bridge.Send(body.ConversationID, body.Text, body.TmpID)
+	res, err := s.bridge.Send(body.ConversationID, body.Text, body.TmpID, body.ReplyToID)
 	if err != nil {
 		withSafeError(s.log.Warn(), err).
 			Str("operation", "send").
@@ -377,6 +378,7 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		MimeType       string `json:"mimeType"`
 		DataBase64     string `json:"dataBase64"`
 		TmpID          string `json:"tmpID"`
+		ReplyToID      string `json:"replyToMessageID"`
 	}
 	// 160 MiB: covers Google's ~100 MB raw media limit after base64 inflation (~133 MB) +
 	// JSON overhead. Scoped to THIS route — every other route keeps the 64 MiB default.
@@ -401,7 +403,9 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	if fileName == "" {
 		fileName = "attachment"
 	}
-	res, err := s.bridge.SendMedia(body.ConversationID, body.Text, fileName, body.MimeType, data, body.TmpID)
+	res, err := s.bridge.SendMedia(
+		body.ConversationID, body.Text, fileName, body.MimeType, data, body.TmpID, body.ReplyToID,
+	)
 	if err != nil {
 		withSafeError(s.log.Warn(), err).
 			Str("operation", "send_media").

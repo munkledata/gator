@@ -135,7 +135,7 @@ export function createOrUpgradeRcsSchema(sqlite: Database.Database, retentionNow
                  text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
                  status_raw TEXT, is_mms INTEGER NOT NULL, outbound_correlation TEXT,
                  outbound_correlation_phone_id TEXT,
-                 cached_at_ms INTEGER NOT NULL DEFAULT 0
+                 cached_at_ms INTEGER NOT NULL DEFAULT 0, reply_to_id TEXT
              );
              CREATE TABLE IF NOT EXISTS rcs_attachments (
                  message_id TEXT NOT NULL, media_id TEXT NOT NULL, mime_type TEXT, file_name TEXT,
@@ -404,6 +404,9 @@ function ensureOutboundCorrelationColumns(sqlite: Database.Database): void {
     }
     if (!names.has("outbound_correlation_phone_id")) {
         sqlite.exec("ALTER TABLE rcs_messages ADD COLUMN outbound_correlation_phone_id TEXT");
+    }
+    if (!names.has("reply_to_id")) {
+        sqlite.exec("ALTER TABLE rcs_messages ADD COLUMN reply_to_id TEXT");
     }
 }
 

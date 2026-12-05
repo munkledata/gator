@@ -95,10 +95,12 @@ type NormMessage struct {
 	// ProviderEpoch scopes every Google-owned conversation/message/media id to one durable
 	// pairing. REST paths capture it before awaiting libgm; live paths stamp it while holding the
 	// matching session-generation lock. Empty means the persisted session lacks safe evidence.
-	ProviderEpoch string           `json:"providerEpoch"`
-	IsOld         bool             `json:"isOld"`
-	Attachments   []NormAttachment `json:"attachments"`
-	Reactions     []NormReaction   `json:"reactions"`
+	ProviderEpoch string `json:"providerEpoch"`
+	IsOld         bool   `json:"isOld"`
+	// ReplyToMessageID is the message this one answers inline; empty when it is not a reply.
+	ReplyToMessageID string           `json:"replyToMessageID,omitempty"`
+	Attachments      []NormAttachment `json:"attachments"`
+	Reactions        []NormReaction   `json:"reactions"`
 }
 
 // microToMillis converts libgm's microsecond epoch timestamps to milliseconds.
@@ -237,18 +239,19 @@ func normalizeConversation(c *gmproto.Conversation) NormConversation {
 // embeds *gmproto.Message.
 func normalizeMessage(m *gmproto.Message) NormMessage {
 	return NormMessage{
-		MessageID:      m.GetMessageID(),
-		ConversationID: m.GetConversationID(),
-		Sender:         senderOf(m),
-		SenderIsMe:     m.GetSenderParticipant().GetIsMe(),
-		Text:           messageText(m),
-		TimestampMs:    microToMillis(m.GetTimestamp()),
-		Type:           msgTypeLabel(m.GetType()),
-		Status:         shortStatus(m.GetMessageStatus().GetStatus()),
-		StatusRaw:      m.GetMessageStatus().GetStatus().String(),
-		TmpID:          m.GetTmpID(),
-		Attachments:    attachmentsOf(m),
-		Reactions:      reactionsOf(m),
+		MessageID:        m.GetMessageID(),
+		ConversationID:   m.GetConversationID(),
+		Sender:           senderOf(m),
+		SenderIsMe:       m.GetSenderParticipant().GetIsMe(),
+		Text:             messageText(m),
+		TimestampMs:      microToMillis(m.GetTimestamp()),
+		Type:             msgTypeLabel(m.GetType()),
+		Status:           shortStatus(m.GetMessageStatus().GetStatus()),
+		StatusRaw:        m.GetMessageStatus().GetStatus().String(),
+		TmpID:            m.GetTmpID(),
+		ReplyToMessageID: m.GetReplyMessage().GetMessageID(),
+		Attachments:      attachmentsOf(m),
+		Reactions:        reactionsOf(m),
 	}
 }
 

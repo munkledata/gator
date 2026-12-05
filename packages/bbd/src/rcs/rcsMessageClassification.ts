@@ -105,6 +105,7 @@ export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSide
         const statusRaw = ownDataValue(record, "statusRaw");
         const tmpID = ownDataValue(record, "tmpID");
         const phoneID = ownDataValue(record, "phoneID");
+        const replyToMessageID = ownDataValue(record, "replyToMessageID");
         const isOld = ownDataValue(record, "isOld");
         const attachments = ownDataValue(record, "attachments");
 
@@ -170,6 +171,10 @@ export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSide
             statusRaw: statusRaw.value,
             ...(tmpID.present ? { tmpID: tmpID.value as string } : {}),
             ...(phoneID.present ? { phoneID: phoneID.value as string } : {}),
+            // A reply target that is not a usable id is dropped; the message itself still shows.
+            ...(replyToMessageID?.present && isRcsSourceId(replyToMessageID.value)
+                ? { replyToMessageID: replyToMessageID.value }
+                : {}),
             isOld: isOld.value,
             attachments: copiedAttachments
         };

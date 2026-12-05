@@ -79,6 +79,8 @@ export interface RcsSidecarMessage {
     timestampMs: number;
     /** "SMS" | "MMS" | "RCS". */
     type: string;
+    /** Google's id of the message this one answers inline; absent when it is not a reply. */
+    replyToMessageID?: string;
     /** Collapsed status: sending|sent|delivered|read|failed|received. */
     status: string;
     /**

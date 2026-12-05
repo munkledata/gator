@@ -184,6 +184,12 @@ test("attachment → null fallbacks when mime/name/size are empty or omitted", (
     );
 });
 
+test("an inline reply carries its target as the thread originator; a plain message carries none", () => {
+    const reply = mapRcsMessageToMessageV1(msg({ replyToMessageID: "m0" }), PROVIDER_EPOCH);
+    assert.equal(reply.threadOriginatorGuid, rcsMessageGuid("m0", PROVIDER_EPOCH));
+    assert.equal(mapRcsMessageToMessageV1(msg(), PROVIDER_EPOCH).threadOriginatorGuid, null);
+});
+
 test("inbound RCS message → MessageV1 with sender handle, null ROWID, attachments, chat", () => {
     const chat = mapRcsConversationToChat(conv(), PROVIDER_EPOCH);
     const m = mapRcsMessageToMessageV1(
