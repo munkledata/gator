@@ -18,6 +18,7 @@ import { HelperIMessageTapbackSender } from "../src/private-api/IMessageTapbackS
 import { HelperIMessageGroupReadStateSender } from "../src/private-api/IMessageGroupReadStateSender";
 import { HelperIMessageGroupEditSender } from "../src/private-api/IMessageGroupEditSender";
 import { HelperIMessageGroupEffectSender } from "../src/private-api/IMessageGroupEffectSender";
+import { HelperIMessageGroupFormattedSender } from "../src/private-api/IMessageGroupFormattedSender";
 import { HelperIMessageSubjectSender } from "../src/private-api/IMessageSubjectSender";
 import { HelperIMessagePartReplySender } from "../src/private-api/IMessagePartReplySender";
 import { HelperIMessageGroupPhotoSender } from "../src/private-api/IMessageGroupPhotoSender";
@@ -70,6 +71,7 @@ function fixture(restoredGate: IMessageRestoredFeatureGate, targetInChat = true)
         tapback: new HelperIMessageTapbackSender(transport, restoredGate),
         groupEdit: new HelperIMessageGroupEditSender(transport, restoredGate),
         groupEffect: new HelperIMessageGroupEffectSender(transport, restoredGate),
+        groupFormatted: new HelperIMessageGroupFormattedSender(transport, restoredGate),
         groupReadState: new HelperIMessageGroupReadStateSender(transport, restoredGate),
         subject: new HelperIMessageSubjectSender(transport, restoredGate),
         partReply: new HelperIMessagePartReplySender(transport, restoredGate)
@@ -157,6 +159,13 @@ test("with every FP-006 switch off, group targets are refused exactly as before 
         tempGuid: "e1"
     });
     assert.equal(effect.status, 400);
+    const formatted = await run("send-imessage-formatted-message", {
+        chatGuid: GROUP,
+        message: "hello there",
+        textFormatting: [{ start: 0, length: 5, styles: ["bold"] }],
+        tempGuid: "f1"
+    });
+    assert.equal(formatted.status, 400);
     // The pinned helper refuses any;+;, so the reviewed rename must too while no FP-006 build runs.
     const rename = await run("rename-imessage-group", { guid: GROUP, displayName: "Weekend", tempGuid: "r1" });
     assert.equal(rename.status, 400);
@@ -187,6 +196,13 @@ test("with the switches on, group tapbacks, edits, effects and read state reach 
         tempGuid: "e2"
     });
     assert.equal(effect.status, 200, JSON.stringify(effect));
+    const formatted = await run("send-imessage-formatted-message", {
+        chatGuid: GROUP,
+        message: "hello there",
+        textFormatting: [{ start: 0, length: 5, styles: ["bold"] }],
+        tempGuid: "f2"
+    });
+    assert.equal(formatted.status, 200, JSON.stringify(formatted));
     const directRead = await run("mark-chat-read", { guid: DIRECT });
     assert.equal(directRead.status, 200);
     // The FP-006 build accepts any;+; for the reviewed rename (chat.db still proves an iMessage group).
@@ -200,6 +216,7 @@ test("with the switches on, group tapbacks, edits, effects and read state reach 
             "mark-narrow-group-unread",
             "edit-narrow-group-message",
             "send-narrow-group-effect",
+            "send-narrow-group-formatted-message",
             "mark-chat-read",
             "rename-narrow-group"
         ],

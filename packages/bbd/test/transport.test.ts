@@ -937,6 +937,7 @@ test("the helper allowlist matches the narrow senders", async () => {
             "edit-narrow-group-message",
             "unsend-narrow-group-message",
             "send-narrow-group-effect",
+            "send-narrow-group-formatted-message",
             "mark-narrow-group-read",
             "mark-narrow-group-unread",
             "send-narrow-group-contact",

@@ -4,6 +4,7 @@ import type { IMessagePartReplySender } from "./IMessagePartReplySender";
 import type { IMessageGroupEditSender } from "./IMessageGroupEditSender";
 import type { IMessageGroupUnsendSender } from "./IMessageGroupUnsendSender";
 import type { IMessageGroupEffectSender } from "./IMessageGroupEffectSender";
+import type { IMessageFormattedSender } from "./IMessageFormattedSender";
 import type { IMessageGroupReadStateSender } from "./IMessageGroupReadStateSender";
 import type { IMessageGroupContactSender } from "./IMessageGroupContactSender";
 import type { IMessageGroupLocationSender } from "./IMessageGroupLocationSender";
@@ -20,6 +21,7 @@ export interface IMessageRestoredSenders {
     groupEdit?: IMessageGroupEditSender;
     groupUnsend?: IMessageGroupUnsendSender;
     groupEffect?: IMessageGroupEffectSender;
+    groupFormatted?: IMessageFormattedSender;
     groupReadState?: IMessageGroupReadStateSender;
     groupContact?: IMessageGroupContactSender;
     groupLocation?: IMessageGroupLocationSender;

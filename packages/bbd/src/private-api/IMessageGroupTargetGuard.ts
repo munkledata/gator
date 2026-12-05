@@ -57,6 +57,7 @@ export const HELPER_ACTION_CHAT_SCOPE: Readonly<Record<string, "group" | "group-
         "edit-narrow-group-message": "group",
         "unsend-narrow-group-message": "group",
         "send-narrow-group-effect": "group",
+        "send-narrow-group-formatted-message": "group",
         "mark-narrow-group-read": "group",
         "mark-narrow-group-unread": "group",
         "send-narrow-group-contact": "group",

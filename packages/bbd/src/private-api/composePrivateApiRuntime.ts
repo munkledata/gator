@@ -67,6 +67,7 @@ import { HelperIMessagePartReplySender } from "./IMessagePartReplySender";
 import { HelperIMessageGroupEditSender } from "./IMessageGroupEditSender";
 import { HelperIMessageGroupUnsendSender } from "./IMessageGroupUnsendSender";
 import { HelperIMessageGroupEffectSender } from "./IMessageGroupEffectSender";
+import { HelperIMessageGroupFormattedSender } from "./IMessageGroupFormattedSender";
 import { HelperIMessageGroupReadStateSender } from "./IMessageGroupReadStateSender";
 import { HelperIMessageGroupContactSender } from "./IMessageGroupContactSender";
 import { HelperIMessageGroupLocationSender } from "./IMessageGroupLocationSender";
@@ -712,6 +713,10 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                   groupEdit: new HelperIMessageGroupEditSender(availabilityTransport, imessageRestoredFeatures),
                   groupUnsend: new HelperIMessageGroupUnsendSender(availabilityTransport, imessageRestoredFeatures),
                   groupEffect: new HelperIMessageGroupEffectSender(availabilityTransport, imessageRestoredFeatures),
+                  groupFormatted: new HelperIMessageGroupFormattedSender(
+                      availabilityTransport,
+                      imessageRestoredFeatures
+                  ),
                   groupReadState: new HelperIMessageGroupReadStateSender(
                       availabilityTransport,
                       imessageRestoredFeatures

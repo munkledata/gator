@@ -308,12 +308,16 @@ export function buildIMessageSendOperations(deps: ActionOperationDeps): Operatio
                 }),
             outputSchema: NarrowSendResultSchema,
             errors: actionOperationErrors("send-imessage-formatted-message", IMESSAGE_FORMATTED_MESSAGE_ERRORS),
-            summary: "Send bounded formatted text to one proven existing one-to-one iMessage chat",
+            summary: "Send bounded formatted text to one proven existing iMessage chat",
             handler: async (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, undefined);
                 requireDurableSendLedger(deps, "durable formatted iMessage retry protection is unavailable");
                 return withIdempotency(deps, input.tempGuid, "send-imessage-formatted-message", input, async lease => {
-                    if (!isValidIMessageFormattedChatGuid(input.chatGuid)) {
+                    // A group uses its own helper command, only while its switch is on.
+                    const groupFormatted =
+                        restoredChatKind(input.chatGuid) === "group" &&
+                        deps.sender.restored?.groupFormatted?.isConnected() === true;
+                    if (!groupFormatted && !isValidIMessageFormattedChatGuid(input.chatGuid)) {
                         throw new IMessageFormattedInvalidTargetError();
                     }
 
@@ -322,11 +326,11 @@ export function buildIMessageSendOperations(deps: ActionOperationDeps): Operatio
                         input.chatGuid,
                         () => new IMessageFormattedUnavailableError()
                     );
-                    if (!isExactIMessageChat(chat, input.chatGuid, "direct")) {
+                    if (!isExactIMessageChat(chat, input.chatGuid, groupFormatted ? "group" : "direct")) {
                         throw new IMessageFormattedInvalidTargetError();
                     }
 
-                    const formatted = deps.imessageFormatted;
+                    const formatted = groupFormatted ? deps.sender.restored?.groupFormatted : deps.imessageFormatted;
                     if (!formatted?.isConnected()) throw new IMessageFormattedUnavailableError();
                     try {
                         lease?.retainSuccessFor(IMESSAGE_FORMATTED_REPLAY_TTL_MS);

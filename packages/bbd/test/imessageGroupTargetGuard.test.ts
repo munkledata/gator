@@ -46,6 +46,7 @@ import { HelperIMessagePartReplySender } from "../src/private-api/IMessagePartRe
 import { HelperIMessageGroupEditSender } from "../src/private-api/IMessageGroupEditSender";
 import { HelperIMessageGroupUnsendSender } from "../src/private-api/IMessageGroupUnsendSender";
 import { HelperIMessageGroupEffectSender } from "../src/private-api/IMessageGroupEffectSender";
+import { HelperIMessageGroupFormattedSender } from "../src/private-api/IMessageGroupFormattedSender";
 import { HelperIMessageGroupReadStateSender } from "../src/private-api/IMessageGroupReadStateSender";
 import { HelperIMessageGroupContactSender } from "../src/private-api/IMessageGroupContactSender";
 import { HelperIMessageGroupLocationSender } from "../src/private-api/IMessageGroupLocationSender";
@@ -503,6 +504,17 @@ function groupSenderCases(transport: FramedUdsTransport, stagingRoot: string, fi
                     partIndex: 0
                 }),
             refusal: { type: "imessage_unsend_invalid_target" }
+        },
+        {
+            name: "group formatted message",
+            actions: ["send-narrow-group-formatted-message"],
+            send: chatGuid =>
+                new HelperIMessageGroupFormattedSender(transport, allOn).sendFormatted({
+                    chatGuid,
+                    message: "hello there",
+                    textFormatting: [{ start: 0, length: 5, styles: ["bold"] }]
+                }),
+            refusal: { type: "imessage_formatted_message_invalid_target" }
         },
         {
             name: "FP-006 group effect",

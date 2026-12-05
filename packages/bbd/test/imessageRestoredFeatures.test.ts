@@ -1,4 +1,11 @@
 import assert from "node:assert/strict";
+import { HelperIMessageGroupFormattedSender } from "../src/private-api/IMessageGroupFormattedSender";
+import {
+    IMessageFormattedInvalidTargetError,
+    IMessageFormattedOutcomeUnknownError,
+    IMessageFormattedRejectedError,
+    IMessageFormattedUnavailableError
+} from "../src/private-api/IMessageFormattedSender";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -240,6 +247,7 @@ test("every FP-006 action is on the Messages helper allowlist", () => {
         "edit-narrow-group-message",
         "unsend-narrow-group-message",
         "send-narrow-group-effect",
+        "send-narrow-group-formatted-message",
         "mark-narrow-group-read",
         "mark-narrow-group-unread",
         "send-narrow-group-contact",
@@ -490,6 +498,51 @@ test("group edit and unsend senders reuse the reviewed reply format and error cl
         ).unsendMessage(unsendInput),
         IMessageUnsendOutcomeUnknownError
     );
+});
+
+test("group formatted sender: switch, group-only, refusal and unknown paths", async () => {
+    const formatted = {
+        chatGuid: GROUP,
+        message: "hello there",
+        textFormatting: [{ start: 0, length: 5, styles: ["bold" as const, "italic" as const] }]
+    };
+    const off = fakeTransport(sent());
+    await assert.rejects(
+        new HelperIMessageGroupFormattedSender(off.transport, DISABLED_IMESSAGE_RESTORED_FEATURES).sendFormatted(
+            formatted
+        ),
+        IMessageFormattedUnavailableError
+    );
+    assert.equal(off.requests.length, 0);
+    const on = fakeTransport(sent());
+    assert.deepEqual(await new HelperIMessageGroupFormattedSender(on.transport, allOn()).sendFormatted(formatted), {
+        guid: SENT
+    });
+    assert.deepEqual(on.requests[0], { action: "send-narrow-group-formatted-message", data: formatted });
+    await assert.rejects(
+        new HelperIMessageGroupFormattedSender(fakeTransport(refused).transport, allOn()).sendFormatted(formatted),
+        IMessageFormattedRejectedError
+    );
+    await assert.rejects(
+        new HelperIMessageGroupFormattedSender(fakeTransport(unknown).transport, allOn()).sendFormatted(formatted),
+        IMessageFormattedOutcomeUnknownError
+    );
+    const direct = fakeTransport(sent());
+    await assert.rejects(
+        new HelperIMessageGroupFormattedSender(direct.transport, allOn()).sendFormatted({
+            ...formatted,
+            chatGuid: "iMessage;-;friend@example.invalid"
+        }),
+        IMessageFormattedInvalidTargetError
+    );
+    await assert.rejects(
+        new HelperIMessageGroupFormattedSender(direct.transport, allOn()).sendFormatted({
+            ...formatted,
+            textFormatting: [{ start: 0, length: 99, styles: ["bold" as const] }]
+        }),
+        IMessageFormattedInvalidTargetError
+    );
+    assert.equal(direct.requests.length, 0);
 });
 
 test("group effect and group read-state senders: switch, group-only, refusal and unknown paths", async () => {

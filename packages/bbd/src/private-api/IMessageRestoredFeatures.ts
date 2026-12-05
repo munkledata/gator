@@ -37,6 +37,7 @@ export const IMESSAGE_RESTORED_FEATURES = [
     "supports_imessage_group_edit",
     "supports_imessage_group_unsend",
     "supports_imessage_group_effects",
+    "supports_imessage_group_formatting",
     "supports_imessage_group_read_state",
     "supports_imessage_group_contact",
     "supports_imessage_group_location",
