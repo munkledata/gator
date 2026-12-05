@@ -29,6 +29,7 @@
         "sourceBinarySha256": "3009796b9d071c3314f833654346395bcc44fdfbfeb8666ede32567504c81752",
         "goModSha256": "f1e65be646b62fa81fe52e62d7293d03fc1238c201af7e6fc15f609b35b017ae",
         "goSumSha256": "c52bec2fe1b9a02f6196108dd58666e9ca8768deb06f888a88bd27e722e644b7",
+        "goSourceSha256": "b4e7071997d0c2ec7759e139b3996af062f19d158cee9ab88d61450d1e929d88",
         "buildCommand": "GOTOOLCHAIN=go1.26.11 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor && GOTOOLCHAIN=go1.26.11 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -o <output> ."
       },
       "securityReview": {

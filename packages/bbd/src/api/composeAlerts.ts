@@ -17,6 +17,19 @@ export const PUSH_CREDENTIALS_ACCEPTED_ALERT: AlertText = {
     value: "Google is accepting this server's push notifications again."
 };
 
+export const RCS_SYNC_FAILING_ALERT_AFTER_MS = 30 * 60 * 1_000;
+export const RCS_SYNC_FAILING_ALERT: AlertText = {
+    type: "warn",
+    value:
+        "Gator has not been able to read conversations from Google Messages for 30 minutes. Sending " +
+        "may still work, but sent and received RCS messages are not syncing. Check the Google Messages " +
+        "(RCS) page and bbd.log for 'rcs-reconcile: inbox discovery failed'."
+};
+export const RCS_SYNC_RECOVERED_ALERT: AlertText = {
+    type: "info",
+    value: "Gator is reading conversations from Google Messages again."
+};
+
 export interface AlertsCompositionOptions {
     /** Dashboard-only broadcast; production sends it only to the dashboard's own socket. */
     emitToDashboard?: (event: string, data: unknown) => void;
@@ -34,6 +47,11 @@ export interface AlertsComposition {
      * one when a push gets through again.
      */
     reportPushCredentials(refused: boolean): void;
+    /**
+     * Report each attempt to list the phone's RCS inbox. One alert once the attempts have failed
+     * for RCS_SYNC_FAILING_ALERT_AFTER_MS without a success, and one when a list works again.
+     */
+    reportRcsSync(ok: boolean): void;
 }
 
 /** Own the daemon's process-local dashboard alerts, their API surface and their live event. */
@@ -51,10 +69,22 @@ export function composeAlerts(options: AlertsCompositionOptions = {}): AlertsCom
         }
     };
     const pushCredentials = new AlertCondition(raise, PUSH_CREDENTIALS_REFUSED_ALERT, PUSH_CREDENTIALS_ACCEPTED_ALERT);
+    const rcsSync = new AlertCondition(raise, RCS_SYNC_FAILING_ALERT, RCS_SYNC_RECOVERED_ALERT);
+    const now = options.now ?? Date.now;
+    let rcsSyncFailingSince: number | null = null;
 
     return {
         operations: buildAlertOperations({ store }),
         raise,
-        reportPushCredentials: refused => pushCredentials.set(refused)
+        reportPushCredentials: refused => pushCredentials.set(refused),
+        reportRcsSync: ok => {
+            if (ok) {
+                rcsSyncFailingSince = null;
+                rcsSync.set(false);
+                return;
+            }
+            rcsSyncFailingSince ??= now();
+            if (now() - rcsSyncFailingSince >= RCS_SYNC_FAILING_ALERT_AFTER_MS) rcsSync.set(true);
+        }
     };
 }

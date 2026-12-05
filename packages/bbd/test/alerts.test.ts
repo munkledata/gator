@@ -13,7 +13,10 @@ import {
 import {
     composeAlerts,
     PUSH_CREDENTIALS_ACCEPTED_ALERT,
-    PUSH_CREDENTIALS_REFUSED_ALERT
+    PUSH_CREDENTIALS_REFUSED_ALERT,
+    RCS_SYNC_FAILING_ALERT,
+    RCS_SYNC_FAILING_ALERT_AFTER_MS,
+    RCS_SYNC_RECOVERED_ALERT
 } from "../src/api/composeAlerts";
 import type { AlertSeverity } from "../src/api/operations/alertOperations";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
@@ -216,13 +219,16 @@ test("every raised alert is stored and sent to an open dashboard", () => {
     assert.equal(emitted.length, 2, "the sources decide when to raise; the store keeps every alert");
     const [event, alert] = emitted[0]!;
     assert.equal(event, AdminDashboardEvents.newAlert.name);
-    assert.deepEqual({ ...(alert as object), id: "id" }, {
-        id: "id",
-        type: "warn",
-        value: "helper down",
-        created: 5,
-        isRead: false
-    });
+    assert.deepEqual(
+        { ...(alert as object), id: "id" },
+        {
+            id: "id",
+            type: "warn",
+            value: "helper down",
+            created: 5,
+            isRead: false
+        }
+    );
 });
 
 test("a failing dashboard event is logged and the alert is still stored", async () => {
@@ -262,11 +268,38 @@ test("push credential reports raise one alert when refusals start and one when a
     );
 });
 
+test("RCS sync reports raise one alert after 30 minutes of failures and one when a list works again", () => {
+    const emitted: unknown[] = [];
+    let at = 1_000_000;
+    const alerts = composeAlerts({ emitToDashboard: (_event, data) => void emitted.push(data), now: () => at });
+    alerts.reportRcsSync(true);
+    alerts.reportRcsSync(false);
+    at += RCS_SYNC_FAILING_ALERT_AFTER_MS - 1;
+    alerts.reportRcsSync(false);
+    assert.equal(emitted.length, 0, "a short outage raises nothing");
+    at += 1;
+    alerts.reportRcsSync(false);
+    alerts.reportRcsSync(false);
+    alerts.reportRcsSync(true);
+    alerts.reportRcsSync(false);
+    assert.deepEqual(
+        emitted.map(alert => [(alert as { type: string }).type, (alert as { value: string }).value]),
+        [
+            [RCS_SYNC_FAILING_ALERT.type, RCS_SYNC_FAILING_ALERT.value],
+            [RCS_SYNC_RECOVERED_ALERT.type, RCS_SYNC_RECOVERED_ALERT.value]
+        ],
+        "a success restarts the 30 minutes"
+    );
+});
+
 test("only a clean list of address strings under the removed-aliases key is read", () => {
     const key = IMESSAGE_ALIASES_REMOVED_KEY;
     assert.deepEqual(parseRemovedIMessageAliases({ [key]: ["+15551234567"] }), ["+15551234567"]);
     assert.deepEqual(
-        parseRemovedIMessageAliases({ [key]: [" someone@example.com ", "someone@example.com", "+15551234567"], other: 1 }),
+        parseRemovedIMessageAliases({
+            [key]: [" someone@example.com ", "someone@example.com", "+15551234567"],
+            other: 1
+        }),
         ["someone@example.com", "+15551234567"],
         "trimmed, de-duplicated, other userInfo keys ignored"
     );
@@ -282,7 +315,11 @@ test("only a clean list of address strings under the removed-aliases key is read
         { [key]: ["x".repeat(321)] },
         { [key]: Array.from({ length: IMESSAGE_ALIASES_REMOVED_MAX + 1 }, (_, i) => `+1555000${i}`) }
     ]) {
-        assert.equal(parseRemovedIMessageAliases(data as Record<string, unknown>), null, JSON.stringify(data).slice(0, 80));
+        assert.equal(
+            parseRemovedIMessageAliases(data as Record<string, unknown>),
+            null,
+            JSON.stringify(data).slice(0, 80)
+        );
     }
 });
 
@@ -391,7 +428,10 @@ test("a failed phone event is logged and the alert and push still happen", async
     await Promise.all(socket.send("aliases-removed", { [IMESSAGE_ALIASES_REMOVED_KEY]: ["+15551234567"] }));
     assert.equal(raised.length, 1);
     assert.deepEqual(pushes, [["+15551234567"]]);
-    assert.equal(lines.filter(line => line.startsWith("[error] imessage: alias relay step failed; step=phones;")).length, 1);
+    assert.equal(
+        lines.filter(line => line.startsWith("[error] imessage: alias relay step failed; step=phones;")).length,
+        1
+    );
 });
 
 test("a failed alias push is logged once and the other two still happen", async () => {

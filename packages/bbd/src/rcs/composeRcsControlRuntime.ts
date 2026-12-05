@@ -29,6 +29,8 @@ export interface RcsControlRuntimeOptions {
     notifyBridgeDown: NonNullable<RcsListenerDeps["notifyBridgeDown"]>;
     reconcileEnabled: () => boolean;
     discoveryMinutes: () => number;
+    /** Told after every inbox listing whether it worked; raises the dashboard's RCS sync alert. */
+    reportSync?: (ok: boolean) => void;
     privateTemporaryDirectory: string;
     logger: Logger;
 }
@@ -209,6 +211,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         enabled: options.enabled,
         reconcileEnabled: options.reconcileEnabled,
         discoveryMinutes: options.discoveryMinutes,
+        onInboxDiscovery: options.reportSync,
         phoneEpochGate: {
             close: closePhoneEpoch,
             open: (phoneId, providerEpoch) => options.phoneEpochGate.open(phoneId, providerEpoch)

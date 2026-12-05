@@ -44,6 +44,8 @@ export interface RcsReconcilerDeps {
     phoneEpochGate: Pick<RcsPhoneEpochGate, "close" | "open">;
     /** Wake consumers immediately after the verified phone epoch becomes readable. */
     onPhoneEpochReady?: () => void;
+    /** Told after every inbox listing whether it worked, so a long outage can raise an alert. */
+    onInboxDiscovery?: (ok: boolean) => void;
     /** Minutes between conversation-list discoveries. Default 5. */
     discoveryMinutes?: () => number;
     /** Fan a recovered message out to socket + webhook. No push — see the sweep doc. */
@@ -145,6 +147,32 @@ function cancelResponseBody(body: ReadableStream<Uint8Array> | null | undefined)
     } catch {
         // Cancellation is best-effort; the request deadline remains active.
     }
+}
+
+/**
+ * What a failed sidecar read was, for the log. `formatSafeErrorMetadata` reports only numeric and
+ * reviewed codes, so a malformed answer or a refused connection used to log `details=omitted` and
+ * a production outage could not be told apart from an expired sign-in. The reasons are a fixed
+ * vocabulary; no error message or payload is ever written.
+ */
+export function describeReconcileFailure(error: unknown): string {
+    const metadata = formatSafeErrorMetadata(error);
+    if (metadata !== "details=omitted") return metadata;
+    let message: unknown;
+    let cause: unknown;
+    try {
+        if (typeof error === "object" && error !== null) {
+            message = Reflect.get(error, "message");
+            cause = Reflect.get(error, "cause");
+        }
+    } catch {
+        return "reason=unknown";
+    }
+    if (message === INVALID_DISCOVERY_SNAPSHOT_MESSAGE) return "reason=invalid_snapshot";
+    if (message === INVALID_SIDECAR_RESPONSE_MESSAGE) return "reason=invalid_response";
+    const causeMetadata = formatSafeErrorMetadata(cause);
+    if (causeMetadata !== "details=omitted") return `reason=network ${causeMetadata}`;
+    return "reason=unknown";
 }
 
 function readErrorName(error: unknown): string | undefined {
@@ -610,6 +638,14 @@ export class RcsReconciler implements Service {
         return this.#deps.cache.listSyncStates().some(state => state.outcome !== "clean") ? "incomplete" : "clean";
     }
 
+    #reportInboxDiscovery(ok: boolean): void {
+        try {
+            this.#deps.onInboxDiscovery?.(ok);
+        } catch {
+            // An alert that cannot be raised never stops the sweep.
+        }
+    }
+
     #logPassFailure(error: unknown): void {
         try {
             this.#deps.logger.warn(`rcs-reconcile: pass failed; ${formatSafeErrorMetadata(error)}`);
@@ -852,6 +888,7 @@ export class RcsReconciler implements Service {
                 convs.push(...(await this.#discover("inbox", identity, generation, signal)));
                 if (!this.#canReconcile(generation)) return "incomplete";
                 this.#phaseHealth.inbox = true;
+                this.#reportInboxDiscovery(true);
                 // Only consume the interval on SUCCESS. Setting it first meant a failed discovery
                 // still pushed the next attempt a full cycle away.
                 this.#lastDiscoveryAt = now;
@@ -860,11 +897,12 @@ export class RcsReconciler implements Service {
                 if (!this.#canReconcile(generation)) return "incomplete";
                 complete = false;
                 this.#phaseHealth.inbox = false;
+                this.#reportInboxDiscovery(false);
                 // A transient failure must not consume the alert that bypassed the normal cadence.
                 // Assignment (rather than toggling) also preserves any newer in-flight hint.
                 if (consumedDiscoveryHint) this.#discoveryHint = true;
                 this.#deps.logger.warn(
-                    `rcs-reconcile: inbox discovery failed; using known conversations; ${formatSafeErrorMetadata(
+                    `rcs-reconcile: inbox discovery failed; using known conversations; ${describeReconcileFailure(
                         error
                     )}`
                 );
@@ -884,7 +922,7 @@ export class RcsReconciler implements Service {
                     complete = false;
                     this.#phaseHealth.archive = false;
                     this.#deps.logger.warn(
-                        `rcs-reconcile: archive discovery failed; retrying next tick; ${formatSafeErrorMetadata(error)}`
+                        `rcs-reconcile: archive discovery failed; retrying next tick; ${describeReconcileFailure(error)}`
                     );
                 }
             }
@@ -1158,7 +1196,7 @@ export class RcsReconciler implements Service {
                 return { recovered, complete: false };
             }
             outcome = "error";
-            errorMetadata = formatSafeErrorMetadata(error);
+            errorMetadata = describeReconcileFailure(error);
         }
 
         if (!this.#canReconcile(generation) || signal.aborted) {

@@ -42,6 +42,7 @@ export interface BackendBackgroundRuntimeOptions {
     releaseFailedRcsAttempt: (tempGuid: string, attemptGuid: string) => void;
     reconcileEnabled: RcsControlRuntimeOptions["reconcileEnabled"];
     discoveryMinutes: RcsControlRuntimeOptions["discoveryMinutes"];
+    reportRcsSync?: RcsControlRuntimeOptions["reportSync"];
     userDataDirectory: string;
     privateTemporaryDirectory: string;
     chatDatabaseUnavailable: ReadPathCompositionOptions["chatDatabaseUnavailable"];
@@ -72,14 +73,7 @@ export function composeRcsDeliveryErrorForwarder(
         // A downstream delivery failure proves this physical attempt is terminal. Release its
         // exact reservation before fanout so a retry can reserve a fresh attempt id.
         if (attemptGuid) options.releaseFailedRcsAttempt(bubbleGuid, attemptGuid);
-        options.emitRcsSendError(
-            bubbleGuid,
-            chatGuid,
-            errorCode,
-            false,
-            attemptGuid,
-            clientAttemptGeneration
-        );
+        options.emitRcsSendError(bubbleGuid, chatGuid, errorCode, false, attemptGuid, clientAttemptGeneration);
     };
 }
 
@@ -114,6 +108,7 @@ export function composeBackendBackgroundRuntime(
         notifyBridgeDown: options.notifications.pushBridgeAlert,
         reconcileEnabled: options.reconcileEnabled,
         discoveryMinutes: options.discoveryMinutes,
+        reportSync: options.reportRcsSync,
         privateTemporaryDirectory: options.privateTemporaryDirectory,
         logger: options.logger
     });

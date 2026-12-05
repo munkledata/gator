@@ -4,7 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
+import {
+    describeReconcileFailure,
+    RcsReconciler,
+    SidecarHttpError,
+    type RcsReconcilerDeps
+} from "../src/rcs/RcsReconciler";
 import { RcsCacheStore, type RcsCacheStoreOptions } from "../src/rcs/RcsCacheStore";
 import { RcsListener } from "../src/rcs/RcsListener";
 import { RcsPhoneEpochGate } from "../src/rcs/RcsPhoneEpochGate";
@@ -2838,4 +2843,19 @@ test("wake() runs one pass at once after start() and does nothing before start()
     } finally {
         h.cleanup();
     }
+});
+
+test("a failed sidecar read is logged with a fixed reason, never its message", () => {
+    assert.equal(describeReconcileFailure(new SidecarHttpError(502, "/conversations")), "status=502");
+    assert.equal(describeReconcileFailure(new Error("invalid RCS discovery snapshot")), "reason=invalid_snapshot");
+    assert.equal(describeReconcileFailure(new Error("invalid RCS sidecar response")), "reason=invalid_response");
+    const refused = new TypeError("fetch failed PRIVATE_CANARY", {
+        cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8099"), { code: "ECONNREFUSED", errno: -61 })
+    });
+    const described = describeReconcileFailure(refused);
+    assert.match(described, /^reason=network /);
+    assert.match(described, /errno=-61/);
+    assert.doesNotMatch(described, /PRIVATE_CANARY|127\.0\.0\.1/);
+    assert.equal(describeReconcileFailure(new Error("PRIVATE_CANARY")), "reason=unknown");
+    assert.equal(describeReconcileFailure(undefined), "reason=unknown");
 });

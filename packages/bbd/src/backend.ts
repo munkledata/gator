@@ -418,7 +418,10 @@ async function composeAndStartBackend(
         progress.part = "message-sync";
         const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
         deletionObservationStore.startRuntimeEpoch();
-        const deletionObservationCoordinator = new DeletionObservationCoordinator(deletedMessageReader, deletionObservationStore);
+        const deletionObservationCoordinator = new DeletionObservationCoordinator(
+            deletedMessageReader,
+            deletionObservationStore
+        );
         // Creating the socket hub only builds an object; listeners attach their Socket.IO servers to it
         // later. It comes before message state because the onCommitted callback below emits through it.
         const authenticatedSockets = composeAuthenticatedSocketHub();
@@ -635,6 +638,7 @@ async function composeAndStartBackend(
                 sendIdempotency.releaseFailedAttempt(tempGuid, attemptGuid),
             reconcileEnabled: () => Boolean(configService.get().rcsReconcileEnabled),
             discoveryMinutes: () => Number(configService.get().rcsDiscoveryMinutes ?? 5),
+            reportRcsSync: ok => alerts.reportRcsSync(ok),
             userDataDirectory: userDataPath,
             privateTemporaryDirectory,
             chatDatabaseUnavailable: readPathDegraded,

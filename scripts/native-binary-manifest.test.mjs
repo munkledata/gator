@@ -156,6 +156,17 @@ function sha256(file) {
     return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
+/** One digest over the non-test Go files directly in `sourceRoot`, by name and content. */
+function goSourceDigest(sourceRoot) {
+    const digest = createHash("sha256");
+    const names = fs
+        .readdirSync(sourceRoot)
+        .filter(name => name.endsWith(".go") && !name.endsWith("_test.go"))
+        .sort();
+    for (const name of names) digest.update(`${name}\0${sha256(path.join(sourceRoot, name))}\n`);
+    return digest.digest("hex");
+}
+
 function nativePayloads(directory) {
     const found = [];
     const visit = current => {
@@ -312,6 +323,7 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                 "sourceBinarySha256",
                 "goModSha256",
                 "goSumSha256",
+                "goSourceSha256",
                 "buildCommand"
             ]) {
                 if (typeof entry.provenance[key] !== "string" || entry.provenance[key].length === 0) {
@@ -345,6 +357,15 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                         } else if (sha256(sourceFile) !== declaredHash) {
                             violations.push(`${label}: same-commit ${filename} SHA-256 mismatch`);
                         }
+                    }
+                    // The binary is committed, so its tests pass without it. This digest fails the
+                    // check when the Go source changes and the binary was not rebuilt with it.
+                    if (!/^[0-9a-f]{64}$/.test(entry.provenance.goSourceSha256 ?? "")) {
+                        violations.push(`${label}: invalid same-commit Go source SHA-256`);
+                    } else if (goSourceDigest(sourceRoot) !== entry.provenance.goSourceSha256) {
+                        violations.push(
+                            `${label}: the Go source changed since the binary was built; rebuild the binary and update goSourceSha256`
+                        );
                     }
                     const goModFile = path.join(sourceRoot, "go.mod");
                     if (fs.existsSync(goModFile) && fs.lstatSync(goModFile).isFile()) {
