@@ -533,10 +533,27 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
             auth: true,
             input: z
                 .object({
-                    address: z.string().trim().min(1).max(320),
+                    address: z.string().trim().min(1).max(320).optional(),
+                    /** The members of a group, instead of `address`. */
+                    addresses: z.array(z.string().trim().min(1).max(320)).min(2).max(99).optional(),
                     providerEpoch: z.string().refine(isRcsProviderEpoch)
                 })
-                .strict(),
+                .strict()
+                .superRefine((input, context) => {
+                    if ((input.address === undefined) === (input.addresses === undefined)) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["address"],
+                            message: "supply either address or addresses"
+                        });
+                    } else if (input.addresses && new Set(input.addresses).size !== input.addresses.length) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["addresses"],
+                            message: "addresses must not repeat"
+                        });
+                    }
+                }),
             outputSchema: z.object({ chat: ChatSchema }).strict(),
             errors: actionOperationErrors("find-or-create-rcs-chat"),
             examples: [
@@ -567,11 +584,14 @@ export function buildSendOperations(deps: ActionOperationDeps, helpers: ActionHe
                     }
                 }
             ],
-            summary: "Find, or create empty, the one-to-one RCS chat for one address without sending",
+            summary: "Find, or create empty, the RCS chat for one address or a group of addresses without sending",
             handler: async (_ctx, input) => {
                 // Google's get-or-create returns an existing thread unchanged; no message is sent,
                 // so the app sends through its normal outgoing path afterwards.
-                const result = await rcsChatFinder.findOrCreate(input.address, input.providerEpoch);
+                const result = await rcsChatFinder.findOrCreate(
+                    input.addresses ?? [input.address!],
+                    input.providerEpoch
+                );
                 if (result.kind !== "found") throw rcsRefusalError(result.reason);
                 return {
                     chat: mapRcsConversationToChat(result.conversation, result.providerEpoch, {

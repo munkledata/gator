@@ -265,17 +265,19 @@ func parseFolder(raw string) (gmproto.ListConversationsRequest_Folder, bool) {
 
 func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Address string `json:"address"`
+		Address   string   `json:"address"`
+		Addresses []string `json:"addresses"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if strings.TrimSpace(body.Address) == "" {
+	addresses, ok := conversationAddresses(body.Address, body.Addresses)
+	if !ok {
 		writeErr(w, http.StatusBadRequest, "address field is required")
 		return
 	}
-	conv, err := s.bridge.GetOrCreateConversation(body.Address)
+	conv, err := s.bridge.GetOrCreateConversation(addresses)
 	if err != nil {
 		withSafeError(s.log.Warn(), err).
 			Str("operation", "create_conversation").
@@ -285,6 +287,33 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, conv)
+}
+
+// maxGroupAddresses bounds one create request; Google's RCS groups hold at most 100 people.
+const maxGroupAddresses = 99
+
+// conversationAddresses is the member list of a create request: `address` for a 1:1 chat, or
+// `addresses` for a group. Blank, repeated, or too many members are refused.
+func conversationAddresses(address string, addresses []string) ([]string, bool) {
+	if len(addresses) == 0 {
+		addresses = []string{address}
+	} else if address != "" {
+		return nil, false
+	}
+	if len(addresses) > maxGroupAddresses {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(addresses))
+	for _, member := range addresses {
+		if strings.TrimSpace(member) == "" {
+			return nil, false
+		}
+		if _, dup := seen[member]; dup {
+			return nil, false
+		}
+		seen[member] = struct{}{}
+	}
+	return addresses, true
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {

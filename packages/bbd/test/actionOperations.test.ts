@@ -3364,7 +3364,7 @@ function setupRcsFinder(options?: {
     onGetOrCreate?: () => void;
 }) {
     let ready = options?.ready ?? true;
-    const asked: Array<{ address: string; providerEpoch?: string }> = [];
+    const asked: Array<{ address: string | readonly string[]; providerEpoch?: string }> = [];
     const cached: RcsSidecarConversation[] = [];
     const rcsSender = {
         captureAdmission: () => ({
@@ -3373,7 +3373,7 @@ function setupRcsFinder(options?: {
                     throw new RcsSendError("sender_stopped_not_dispatched", "RCS sender stopped before dispatch");
             }
         }),
-        getOrCreateConversation: async (address: string, providerEpoch?: string) => {
+        getOrCreateConversation: async (address: string | readonly string[], providerEpoch?: string) => {
             asked.push({ address, providerEpoch });
             options?.onGetOrCreate?.();
             return {
@@ -3437,6 +3437,39 @@ test("find-or-create-rcs-chat returns the one-to-one chat Google found and cache
     });
     assert.deepEqual(h.asked, [{ address: "+15557654321", providerEpoch: RCS_PROVIDER_EPOCH }]);
     assert.equal(h.cached.length, 1);
+});
+
+test("find-or-create-rcs-chat finds or creates the group for several addresses, and refuses a malformed member list", async () => {
+    const members = ["+15557654321", "+15550001111"];
+    const h = setupRcsFinder({ conversation: { isGroup: true, name: "", participants: members } });
+    const response = await h.call({ addresses: members, providerEpoch: RCS_PROVIDER_EPOCH });
+
+    assert.equal(response.status, 200);
+    const chat = (response.data as { chat: { guid: string; style: number; participants: { address: string }[] } }).chat;
+    assert.equal(chat.guid, rcsChatGuid("conv-1", RCS_PROVIDER_EPOCH));
+    assert.equal(chat.style, 43);
+    assert.deepEqual(
+        chat.participants.map(participant => participant.address),
+        members
+    );
+    assert.deepEqual(h.asked, [{ address: members, providerEpoch: RCS_PROVIDER_EPOCH }]);
+    assert.equal(h.cached.length, 1);
+
+    // Google answered a group request with a one-to-one chat: not the chat that was asked for.
+    const notGroup = setupRcsFinder();
+    assert.equal((await notGroup.call({ addresses: members, providerEpoch: RCS_PROVIDER_EPOCH })).status, 500);
+    assert.equal(notGroup.cached.length, 0);
+
+    const refused = setupRcsFinder();
+    for (const input of [
+        { addresses: ["+15557654321"] },
+        { addresses: ["+15557654321", "+15557654321"] },
+        { address: "+15557654321", addresses: members },
+        {}
+    ]) {
+        assert.equal((await refused.call({ ...input, providerEpoch: RCS_PROVIDER_EPOCH })).status, 400);
+    }
+    assert.equal(refused.asked.length, 0);
 });
 
 test("find-or-create-rcs-chat refuses before asking Google when RCS is off, not ready, or another pairing", async () => {

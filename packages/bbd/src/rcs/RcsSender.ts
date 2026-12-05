@@ -759,17 +759,22 @@ export class RcsSender {
      * `POST /conversations`. Used by `new-chat` so the app can START an RCS conversation, not
      * just reply. Returns the normalized conversation (the caller caches it + mints the guid).
      */
-    getOrCreateConversation(address: string, providerEpoch?: string): Promise<RcsSidecarConversation> {
+    getOrCreateConversation(
+        address: string | readonly string[],
+        providerEpoch?: string
+    ): Promise<RcsSidecarConversation> {
         return this.#runOwned(async (ticket, dispatch) => {
             this.#assertBeforeDispatch(ticket);
+            // Several addresses name the members of a group; the sidecar creates it when Google has none.
+            const members = typeof address === "string" ? [address] : [...address];
             this.#logger.debug(
-                `rcs sender request started; operation=create-conversation address_chars=${address.length}`
+                `rcs sender request started; operation=create-conversation members=${members.length}`
             );
             const pending = await this.#post(
                 ticket,
                 dispatch,
                 "/conversations",
-                { address },
+                members.length === 1 ? { address: members[0] } : { addresses: members },
                 SEND_TIMEOUT_MS,
                 "create-conversation",
                 providerEpoch

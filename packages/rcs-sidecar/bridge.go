@@ -2118,10 +2118,11 @@ func (b *Bridge) sendWithInfo(
 	}, nil
 }
 
-// GetOrCreateConversation finds (or creates) the 1:1 conversation for a phone
-// number and returns it normalized. Mirrors the connector's ResolveIdentifier
-// (connector/startchat.go): ContactNumber{MysteriousInt:2, Number, Number2}.
-func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, error) {
+// GetOrCreateConversation finds (or creates) the conversation for one phone number, or the group
+// for several, and returns it normalized. Mirrors the connector's ResolveIdentifier and CreateGroup
+// (connector/startchat.go): ContactNumber{MysteriousInt:2, Number, Number2} per member, and a second
+// request with CreateRCSGroup when Google answers CREATE_RCS for a group that does not exist yet.
+func (b *Bridge) GetOrCreateConversation(addresses []string) (*NormConversation, error) {
 	identity := b.captureProviderIdentity()
 	lease, err := b.beginMutation()
 	if err != nil {
@@ -2139,17 +2140,25 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 		if !b.providerIdentityIsCurrent(identity) {
 			return errSessionIdentityChanged
 		}
-		resp, e := callRPC(rpcTimeout, func() (*gmproto.GetOrCreateConversationResponse, error) {
-			ctx, cancel := rpcContext(rpcTimeout)
-			defer cancel()
-			return cli.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
-				Numbers: []*gmproto.ContactNumber{{
-					MysteriousInt: 2,
-					Number:        address,
-					Number2:       address,
-				}},
+		req := conversationRequest(addresses)
+		request := func() (*gmproto.GetOrCreateConversationResponse, error) {
+			return callRPC(rpcTimeout, func() (*gmproto.GetOrCreateConversationResponse, error) {
+				ctx, cancel := rpcContext(rpcTimeout)
+				defer cancel()
+				return cli.GetOrCreateConversation(ctx, req)
 			})
-		})
+		}
+		resp, e := request()
+		if e == nil && len(addresses) > 1 &&
+			resp.GetStatus() == gmproto.GetOrCreateConversationResponse_CREATE_RCS {
+			if !b.providerIdentityIsCurrent(identity) {
+				return errSessionIdentityChanged
+			}
+			emptyName, create := "", true
+			req.RCSGroupName = &emptyName
+			req.CreateRCSGroup = &create
+			resp, e = request()
+		}
 		if e != nil {
 			return e
 		}
@@ -2167,6 +2176,15 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 		return nil
 	})
 	return out, err
+}
+
+// conversationRequest names every member of the conversation to find or create.
+func conversationRequest(addresses []string) *gmproto.GetOrCreateConversationRequest {
+	numbers := make([]*gmproto.ContactNumber, len(addresses))
+	for i, address := range addresses {
+		numbers[i] = &gmproto.ContactNumber{MysteriousInt: 2, Number: address, Number2: address}
+	}
+	return &gmproto.GetOrCreateConversationRequest{Numbers: numbers}
 }
 
 // DownloadMedia fetches and decrypts one attachment's bytes. `key` is the

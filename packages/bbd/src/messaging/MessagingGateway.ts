@@ -137,7 +137,10 @@ export interface RcsMutationTransport {
         providerEpoch: string
     ): Promise<{ tmpID: string }>;
     sendPreparedMedia(input: RcsPreparedMediaSendInput): RcsPreparedMediaSendAttempt;
-    getOrCreateConversation(address: string, providerEpoch: string): Promise<RcsSidecarConversation>;
+    getOrCreateConversation(
+        address: string | readonly string[],
+        providerEpoch: string
+    ): Promise<RcsSidecarConversation>;
     setTyping(conversationId: string, active: boolean, providerEpoch: string): Promise<void>;
     markRead(conversationId: string, messageId: string | undefined, providerEpoch: string): Promise<void>;
     sendReaction(
