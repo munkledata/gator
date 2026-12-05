@@ -44,15 +44,15 @@ describe("LogsTable", () => {
         expect(warnCell).toHaveStyle({ color: "#ffa94d", fontWeight: "500" });
 
         const infoCell = screen.getByText("just some info");
-        expect(infoCell).toHaveStyle({ fontWeight: "normal" });
+        expect(infoCell).toHaveStyle({ fontWeight: "400" });
         expect(infoCell).not.toHaveStyle({ color: "#ff8787" });
         expect(infoCell).not.toHaveStyle({ color: "#ffa94d" });
         expect(infoCell).not.toHaveStyle({ color: "#a6bfda" });
 
         const debugCell = screen.getByText("verbose debug detail");
-        expect(debugCell).toHaveStyle({ color: "#a6bfda", fontWeight: "normal" });
+        expect(debugCell).toHaveStyle({ color: "#a6bfda", fontWeight: "400" });
         const traceCell = screen.getByText("fine-grained trace");
-        expect(traceCell).toHaveStyle({ color: "#a6bfda", fontWeight: "normal" });
+        expect(traceCell).toHaveStyle({ color: "#a6bfda", fontWeight: "400" });
         expect(screen.getAllByRole("columnheader").map(header => header.textContent)).toEqual([
             "Level", "Log", "Timestamp"
         ]);

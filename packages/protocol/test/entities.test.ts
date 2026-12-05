@@ -45,6 +45,7 @@ function assertContract(fixtureBody: string): void {
                 [
                     tsc,
                     "--noEmit",
+                    "--ignoreConfig",
                     "--strict",
                     "--noUncheckedIndexedAccess",
                     "--moduleResolution",

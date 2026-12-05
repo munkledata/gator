@@ -6,6 +6,7 @@
       "@bluebubbles/admin-contract": ["../../admin-contract/src/index.ts"]
     },
     "jsx": "react-jsx",
+    "types": ["node"],
     "moduleResolution": "Bundler",
     "allowJs": true,
     "noFallthroughCasesInSwitch": true

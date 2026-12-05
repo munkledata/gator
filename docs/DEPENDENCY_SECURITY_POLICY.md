@@ -334,6 +334,26 @@ gator-rcs was rebuilt with the manifest's recipe and Go 1.26.11 first on `PATH`;
 identical. `go vet`, `go test` and `govulncheck` pass for both modules. Not yet run against a paired
 phone.
 
+### Dependency update — 2026-12-04
+
+Every direct npm dependency moved to its newest patch or minor release, and these majors moved:
+
+| Package | From → to | Notes |
+| --- | --- | --- |
+| Electron | 44.10.0 → **45.6.1** | Node 24.23.0, Chromium 156, native-module ABI 150 (was 149). The package, the packager's `electronVersion` and the packaged-app verifier agree. The only sandboxed preload requires `electron` alone, so the removed preload shims (`events`, `timers`, `url`, `Buffer`) do not apply; Gator does not use `safeStorage`, `contentTracing` or screen capture. |
+| TypeScript | 5.9.3 → **6.0.3** | The newest release TypeScript-ESLint accepts (`<6.1`). `ignoreDeprecations: "6.0"` keeps `baseUrl`, `downlevelIteration` and `moduleResolution: Node`, which TypeScript 7 removes; the UI now lists `types: ["node"]` because TypeScript 6 no longer loads every `@types` package. |
+| Vite / React plugin | 7.3.8 → **8.4.1**, 5 → **6.3.1** | UI build and bundle budget pass (846 KiB of 854 KiB). |
+| Vitest / coverage-v8 | 4.1.12 → **5.1.2** | 1,371 UI tests pass. |
+| `@testing-library/jest-dom` | 7 → **8.0.0** | |
+| jsdom | 29.1.1 → **30.1.3** | Computed `font-weight: normal` now reads `400`; one test expectation changed. |
+
+Root overrides `ws@8 → ^8.23.1` and `tar@7 → ^8.1.3` clear the remaining runtime and packaging
+advisories; the full audit is left with the allowlisted Electron Builder `glob`/`minimatch` findings.
+
+Not moved: **jsdom 31** (34 UI tests fail on its CSS changes), **Mantine 8/9** (55 and 68 UI tests
+fail and the bundle exceeds its budget; needs the UI migration below), **TypeScript 7**
+(TypeScript-ESLint cannot load it), **`@types/node` 26** (the runtime is Node 24) and **npm 12**.
+
 ### `golang.org/x/net` 0.62.0 — GO-2026-6860 and GO-2026-6866 (2026-11-02)
 
 On 2026-10-28 `govulncheck` v1.6.0 reported [GO-2026-6860](https://pkg.go.dev/vuln/GO-2026-6860) and
@@ -671,12 +691,12 @@ production dependency, not a development-only one: bbd bundles it into the daemo
 | Tool group                              | Reviewed state                                                                            | Decision                                                                                                                                                                                                                                                                          |
 | --------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ESLint / TypeScript-ESLint / Prettier   | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6                                   | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint.                                                 |
-| TypeScript                              | 5.9.3 exact in every compiling workspace                                                  | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only.                                                                                                                                                           |
-| SQLite/DOM type-test adapters           | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1                          | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests.               |
+| TypeScript                              | 6.0.3 exact in every compiling workspace                                                  | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only.                                                                                                                                                           |
+| SQLite/DOM type-test adapters           | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 8.0.0                          | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests.               |
 | Electron shell bundler                  | esbuild `^0.28.1` (the release the UI workspace pins)                                     | Replaced Babel 7 + webpack 5 on 2026-11-06 (see "esbuild replaces webpack and Babel" above); one bundler now serves the shell and the dashboard. |
 | Electron packaging                      | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0           | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification.                                                                  |
-| Vite/Vitest/browser tools               | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1                         | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence.     |
-| jsdom                                   | 29.1.1                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
+| Vite/Vitest/browser tools               | Vite 8, Terser 5.51.2, React plugin 6.3.1, Vitest 5, Playwright 1                         | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence.     |
+| jsdom                                   | 30.1.3                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
 | Repository hooks and verifier utilities | Husky 9.1.7, lint-staged 17.4.1, parse5 8.0.1, picomatch 4.0.7, YAML 2.9.0                | Current resolved releases. Keep the parsers and matcher coordinated with the bounded release/package verifiers that consume them.                                                                                                                                                 |
 | Local process orchestration             | concurrently 7.6.0                                                                        | Development-only supported hold. Its newer majors provide no shipped-runtime benefit; move only with local dual-process startup, signal forwarding, child-exit, and shutdown evidence.                                                                                            |
 | Node ambient types                      | Node 24                                                                                   | Matches the repository runtime family. Move only with the supported runtime and clean-install/build matrix.                                                                                                                                                                |
@@ -712,19 +732,17 @@ These are support decisions, not vulnerability waivers. A newly affected version
 removed immediately under the zero-exception security policy above.
 
 - **Electron:** the Electron 42 hold closed on 2026-10-11 with the move to Electron 44.7.0 (see
-  "Electron 44 upgrade" above); Gator has pinned 44.10.0 since 2026-10-28, first shipped in 2.0.36 (see "Electron 44.10.0" above). Electron 44 support ends on **2027-03-02**; do not release an
+  "Electron 44 upgrade" above); Gator pinned 44.10.0 from 2026-10-28 and moved to 45.6.1 on 2026-12-04 (see "Dependency update — 2026-12-04" above); do not release an
   unsupported Electron line.
 - **Babel 7 and webpack 5:** removed from the shell build on 2026-11-06 (esbuild replaced them), so
   the Babel 7 end-of-support deadline no longer applies.
-- **TypeScript 5.9.3 (moved from 5.6.3 on 2026-11-06, the last 5.x line):** the current
+- **TypeScript 6.0.3 (moved from 5.9.3 on 2026-12-04):** the current
   TypeScript-ESLint peer range accepts TypeScript only below 6.1,
   while TypeScript 7.0 ships no programmatic API and directs tools such as TypeScript-ESLint to the
-  TypeScript 6 compatibility package. Move through a tested TypeScript 6/tooling migration before
-  evaluating the different TypeScript 7.1 API; do not jump the compiler independently.
-- **Vite 7 / React plugin 5 / jsdom 29:** keep this browser-test/build baseline until the current UI
-  suite and package gate are clean. Then migrate Vite's Rolldown/Oxc and code-splitting behavior as a
-  dedicated change; review jsdom 30's computed-style changes separately so neither major can hide a
-  regression in the other.
+  TypeScript 6 compatibility package. The deprecated options silenced with
+  `ignoreDeprecations: "6.0"` must be migrated before TypeScript 7.
+- **jsdom 30.1.3:** jsdom 31 changes computed styles enough to fail 34 UI tests; move it as its own
+  change.
 - **Mantine 7.17.8 (`legacy` npm tag):** no published security advisory or formal end-of-support date
   was found. Its 7→8→9 migration remains coupled to the named UI accessibility/visual gate rather
   than being hidden in this security batch.
