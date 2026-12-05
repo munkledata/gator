@@ -130,7 +130,7 @@ describe("ServiceHealthPanel", () => {
 
         isAdminRouteBridgeAvailable.mockReturnValue(false);
         rendered.rerender(<ServiceHealthPanel />);
-        const desktopOnlyAlert = screen.getByRole("alert", { name: "Desktop app only" });
+        const desktopOnlyAlert = screen.getByRole("status", { name: "Desktop app only" });
         expect(desktopOnlyAlert).toHaveTextContent(
             "Detailed service status is available only in the Gator desktop app."
         );
@@ -141,7 +141,7 @@ describe("ServiceHealthPanel", () => {
             await Promise.resolve();
         });
 
-        expect(screen.getByRole("alert", { name: "Desktop app only" })).toBe(desktopOnlyAlert);
+        expect(screen.getByRole("status", { name: "Desktop app only" })).toBe(desktopOnlyAlert);
         expect(screen.queryByText("Overall: Healthy")).not.toBeInTheDocument();
         expect(screen.queryByText("database")).not.toBeInTheDocument();
     });

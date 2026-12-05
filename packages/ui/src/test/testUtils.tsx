@@ -5,7 +5,7 @@
 import { type PropsWithChildren, type ReactElement } from "react";
 import { combineReducers, configureStore } from "@reduxjs/toolkit";
 import { Provider } from "react-redux";
-import { MantineProvider } from "@mantine/core";
+import { MantineProvider, Menu, mergeThemeOverrides, Popover } from "@mantine/core";
 import { render, type RenderOptions } from "@testing-library/react";
 
 import { gatorCssVariablesResolver, theme } from "../theme";
@@ -32,6 +32,15 @@ const rootReducer = combineReducers({
     deviceStore: DevicesSlice,
     statistics: StatsSlice,
     webhookStore: WebhooksSlice
+});
+
+// Mantine 9 hides a dropdown whose target is scrolled out of view. jsdom lays nothing out, so every
+// target counts as out of view and every menu and popover would stay hidden.
+const testTheme = mergeThemeOverrides(theme, {
+    components: {
+        Menu: Menu.extend({ defaultProps: { hideDetached: false } }),
+        Popover: Popover.extend({ defaultProps: { hideDetached: false } })
+    }
 });
 
 type TestRootState = ReturnType<typeof rootReducer>;
@@ -66,7 +75,7 @@ export function renderWithProviders(
         return (
             <Provider store={store}>
                 <MantineProvider
-                    theme={theme}
+                    theme={testTheme}
                     forceColorScheme="dark"
                     cssVariablesResolver={gatorCssVariablesResolver}
                 >

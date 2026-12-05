@@ -1,9 +1,9 @@
-.gator-menu-item[data-hovered]:not(:disabled, [data-disabled]) {
+.gator-menu-item:is(:hover, :focus, [data-menu-active]):not(:disabled, [data-disabled]) {
     color: var(--mantine-color-black);
 }
 
 @media (forced-colors: active) {
-    .gator-menu-item[data-hovered]:not(:disabled, [data-disabled]) {
+    .gator-menu-item:is(:hover, :focus, [data-menu-active]):not(:disabled, [data-disabled]) {
         outline: 2px solid Highlight;
         outline-offset: -2px;
     }

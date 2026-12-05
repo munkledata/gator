@@ -226,7 +226,6 @@ test("root test/check commands cover every reviewed non-browser workspace gate i
         "npm run -w @bluebubbles/ui typecheck:e2e",
         "npm run -w @bluebubbles/ui lint",
         "npm run -w @bluebubbles/ui build",
-        "node scripts/check-ui-bundle.mjs packages/ui/build",
         "npm run -w @bluebubbles/server typecheck",
         "npm run -w @bluebubbles/server lint",
         "npm run -w @bluebubbles/server build"

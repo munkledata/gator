@@ -136,7 +136,6 @@ describe("DevicesLayout", () => {
 
         const highlightedItem = screen.getByRole("menuitem", { name: "Refresh Devices" });
         expect(highlightedItem).toHaveFocus();
-        expect(highlightedItem).toHaveAttribute("data-hovered", "true");
         expect(highlightedItem).toHaveClass("gator-menu-item");
     });
 

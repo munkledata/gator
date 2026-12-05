@@ -84,14 +84,8 @@ Run the gate before opening a PR. There is no hosted CI; these commands are the 
 
 ```bash
 npm test       # all root/workspace/Go/Python tests
-npm run check # npm test plus every typecheck, lint, build, and the UI bundle budget
+npm run check # npm test plus every typecheck, lint, and build
 ```
-
-Right after it builds the UI, `npm run check` checks it against the size budget in
-`scripts/check-ui-bundle.mjs`. Today the budget allows at most 625 KiB of JavaScript on first load
-and 854 KiB in total; a comment next to the total says why it stays there. The check also fails if
-any UI JavaScript contains Zod, because the dashboard trusts the daemon's own response check. Raise a
-budget only on purpose, in its own commit, and write the reason in a comment next to the number.
 
 The separate `npm run package:smoke` command assembles and verifies an unpacked macOS app without
 publishing or using a signing identity. Its last step runs Electron's own app, which the

@@ -13,7 +13,7 @@ import { afterAll, vi } from "vitest";
 // 20s testTimeout so a truly stuck wait still fails the test rather than hanging it.
 configure({ asyncUtilTimeout: 5000 });
 
-// Mantine 7 reads `window.matchMedia` (e.g. color-scheme / responsive hooks),
+// Mantine reads `window.matchMedia` (e.g. color-scheme / responsive hooks),
 // observes elements with `ResizeObserver`, and calls `scrollIntoView` on some
 // components. jsdom implements none of these, so stub them or components crash.
 
@@ -46,6 +46,14 @@ globalThis.ResizeObserver = globalThis.ResizeObserver ?? (ResizeObserverStub as 
 // jsdom does not lay out elements, so scrollIntoView is undefined.
 if (typeof Element.prototype.scrollIntoView !== "function") {
     Element.prototype.scrollIntoView = vi.fn();
+}
+
+// Mantine 9's autosizing Textarea listens for font loads on `document.fonts`, which jsdom lacks.
+if (document.fonts === undefined) {
+    Object.defineProperty(document, "fonts", {
+        configurable: true,
+        value: { addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    });
 }
 
 // Mantine's Transition (use-transition.mjs) can leave a timer of up to 250 ms running after its

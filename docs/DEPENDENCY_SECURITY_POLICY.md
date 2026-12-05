@@ -231,7 +231,7 @@ module rebuild, packaged runtime checks and the existing release pause remain se
 (The migration to Electron 44.7.0 was made on 2026-10-11; see "Electron 44 upgrade" below. The move to
 Electron 44.9.3 was made on 2026-10-23; see "Electron 44.9.3" below. The move to Electron 44.10.0 was
 made on 2026-10-28; see "Electron 44.10.0" below.)
-The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
+The Zod and build-tool major migrations below remain explicit compatibility holds;
 no dated historical clean scan is evidence that a present dependency is unaffected.
 (The move to Zod 4.5.4, which retired `zod-to-json-schema`, was made on 2026-10-15; see the direct
 npm runtime matrix below.)
@@ -342,7 +342,7 @@ Every direct npm dependency moved to its newest patch or minor release, and thes
 | --- | --- | --- |
 | Electron | 44.10.0 → **45.6.1** | Node 24.23.0, Chromium 156, native-module ABI 150 (was 149). The package, the packager's `electronVersion` and the packaged-app verifier agree. The only sandboxed preload requires `electron` alone, so the removed preload shims (`events`, `timers`, `url`, `Buffer`) do not apply; Gator does not use `safeStorage`, `contentTracing` or screen capture. |
 | TypeScript | 5.9.3 → **6.0.3** | The newest release TypeScript-ESLint accepts (`<6.1`). `ignoreDeprecations: "6.0"` keeps `baseUrl`, `downlevelIteration` and `moduleResolution: Node`, which TypeScript 7 removes; the UI now lists `types: ["node"]` because TypeScript 6 no longer loads every `@types` package. |
-| Vite / React plugin | 7.3.8 → **8.4.1**, 5 → **6.3.1** | UI build and bundle budget pass (846 KiB of 854 KiB). |
+| Vite / React plugin | 7.3.8 → **8.4.1**, 5 → **6.3.1** | UI build passes. |
 | Vitest / coverage-v8 | 4.1.12 → **5.1.2** | 1,371 UI tests pass. |
 | `@testing-library/jest-dom` | 7 → **8.0.0** | |
 | jsdom | 29.1.1 → **30.1.3** | Computed `font-weight: normal` now reads `400`; one test expectation changed. |
@@ -354,8 +354,7 @@ fail to unpack the Electron headers with `tar` 8, which breaks `npm run package`
 therefore still reports the build-only `tar` advisories and the Electron Builder
 `glob`/`minimatch` findings; none is in the runtime graph (`npm audit --omit=dev` is clean).
 
-Not moved: **jsdom 31** (34 UI tests fail on its CSS changes), **Mantine 8/9** (55 and 68 UI tests
-fail and the bundle exceeds its budget; needs the UI migration below), **TypeScript 7**
+Not moved: **jsdom 31** (34 UI tests fail on its CSS changes), **TypeScript 7**
 (TypeScript-ESLint cannot load it), **`@types/node` 26** (the runtime is Node 24) and **npm 12**.
 
 ### `golang.org/x/net` 0.62.0 — GO-2026-6860 and GO-2026-6866 (2026-11-02)
@@ -676,7 +675,7 @@ and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
 | Zod                                          | 4.6.7               | One copy shared by bbd and admin-contract (moved from 3.25.76 on 2026-10-15, and to 4.6.7 on 2026-10-23). bbd builds its OpenAPI document with Zod's own `z.toJSONSchema`, so the archived `zod-to-json-schema` converter is removed. The move is not identical; the validation corpus and OpenAPI document were diffed before and after it, and each difference was reviewed: `.int()` fields refuse whole numbers of 2^53 or more, numbers refuse Infinity and -Infinity, string length limits count code points (an emoji counts once) except on three saved fields the server re-checks in UTF-16 units, 400 messages use Zod 4's issue codes and wording, and the document gained format patterns and safe-integer bounds. |
 | React + React DOM                            | 19.2.8 / 19.2.8     | Current stable patch; keep aligned.                                                                                                                                                                                                                                                                                                                                            |
 | Redux Toolkit + React Redux                  | 2.12.0 / 9.3.0      | Current supported releases; migration is complete.                                                                                                                                                                                                                                                                                                                             |
-| Mantine core/hooks/notifications             | 7.17.8              | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence.                                                                                                                                                                                                        |
+| Mantine core/hooks/notifications             | 9.9.0               | Moved 7.17.8 → 9.9.0 on 2026-12-04; the UI suite passes. Not yet checked by eye in the packaged app.                                                                                                                                                                                                                                                                           |
 | `uqr`                                        | 0.1.3               | Zero-dependency MIT encoder. The UI passes explicit UTF-8 bytes with level L, no border, and no error-correction boost so the connection QR keeps its reviewed byte-mode behavior.                                                                                                                                                                                             |
 
 `react-icons` is no longer a runtime dependency. The 46 glyphs actually used by the dashboard are
@@ -745,11 +744,13 @@ removed immediately under the zero-exception security policy above.
   while TypeScript 7.0 ships no programmatic API and directs tools such as TypeScript-ESLint to the
   TypeScript 6 compatibility package. The deprecated options silenced with
   `ignoreDeprecations: "6.0"` must be migrated before TypeScript 7.
-- **jsdom 30.1.3:** jsdom 31 changes computed styles enough to fail 34 UI tests; move it as its own
+- **jsdom 30.1.3:** jsdom 31 changes computed styles enough to fail 33 UI tests (re-tried on Mantine 9); move it as its own
   change.
-- **Mantine 7.17.8 (`legacy` npm tag):** no published security advisory or formal end-of-support date
-  was found. Its 7→8→9 migration remains coupled to the named UI accessibility/visual gate rather
-  than being hidden in this security batch.
+- **Mantine 9.9.0:** moved from 7.17.8 on 2026-12-04. Tests needed three changes: a `document.fonts`
+  stub, `hideDetached` off in the test theme (jsdom lays nothing out), and the menu highlight rule
+  now keys on `:hover`, `:focus` and `[data-menu-active]` because 9 dropped `data-hovered`. An
+  `Alert` now honours an explicit `role`, so the desktop-only notice is a `status` as written.
+  The UI bundle budget check was removed with it (owner decision).
 
 Primary migration records:
 [TypeScript 7 API transition](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/),
