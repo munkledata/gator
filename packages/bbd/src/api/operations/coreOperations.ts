@@ -147,7 +147,20 @@ const ServerInfoResultSchema = z
         supports_icloud_account: z.boolean(),
         rcs: z.boolean(),
         supports_error_log_upload: z.boolean(),
-        supports_apple_screening: z.boolean()
+        supports_apple_screening: z.boolean(),
+        capabilities: z
+            .object({
+                imessage: z.object({ helper: z.boolean(), files: z.boolean(), extended: z.boolean() }).strict(),
+                rcs: z
+                    .object({
+                        available: z.boolean(),
+                        epoch: z.string().nullable(),
+                        send_attempt_ownership: z.boolean()
+                    })
+                    .strict()
+            })
+            .strict()
+            .optional()
     })
     .strict();
 const CanonicalFcmPushUuidV4Schema = z.string().refine(isCanonicalFcmPushUuidV4, {
@@ -745,13 +758,25 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_icloud_account: false,
                         rcs: false,
                         supports_error_log_upload: false,
-                        supports_apple_screening: false
+                        supports_apple_screening: false,
+                        capabilities: {
+                            imessage: { helper: false, files: false, extended: false },
+                            rcs: { available: false, epoch: null, send_attempt_ownership: false }
+                        }
                     }
                 }
             ],
             summary: "Server version and metadata",
             handler: () => {
                 const cfg = deps.configStore.getConfig();
+                // A probe that throws reads as "not available", like every per-feature switch.
+                const live = (probe: () => boolean | undefined): boolean => {
+                    try {
+                        return probe() === true;
+                    } catch {
+                        return false;
+                    }
+                };
                 const info = {
                     version: deps.version,
                     server_version: deps.version, // the field name upstream/the app reads
@@ -1049,7 +1074,11 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     ...(() => {
                         if (!deps.messageStateProviderEpoch) return {};
                         let epoch: string | null = null;
-                        try { epoch = deps.messageStateProviderEpoch(); } catch { /* fail closed */ }
+                        try {
+                            epoch = deps.messageStateProviderEpoch();
+                        } catch {
+                            /* fail closed */
+                        }
                         return {
                             supports_message_state_sync: epoch !== null,
                             message_state_sync_version: 1 as const,
@@ -1096,7 +1125,29 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_error_log_upload: cfg.errorLogIngestionEnabled,
                     // Live capability: chats carry `isFiltered` and messages `isSpam` only while the
                     // operator has turned `exposeAppleScreening` on.
-                    supports_apple_screening: cfg.exposeAppleScreening === true
+                    supports_apple_screening: cfg.exposeAppleScreening === true,
+                    // The compact live state behind every per-feature `supports_*` switch above. App
+                    // and server ship together, so a client needs only these facts, not one flag per
+                    // route. The per-feature switches stay until the app stops reading them.
+                    capabilities: {
+                        imessage: {
+                            helper: live(() => deps.supportsIMessageNewChat?.()),
+                            files: live(() => deps.supportsIMessageAttachmentUpload?.()),
+                            extended: live(() => deps.supportsIMessageRestoredFeature?.(IMESSAGE_RESTORED_FEATURES[0]))
+                        },
+                        rcs: {
+                            available: cfg.rcsEnabled && live(() => deps.rcsAvailable?.()),
+                            epoch: (() => {
+                                try {
+                                    const providerEpoch = deps.rcsProviderEpoch?.();
+                                    return isRcsProviderEpoch(providerEpoch) ? providerEpoch : null;
+                                } catch {
+                                    return null;
+                                }
+                            })(),
+                            send_attempt_ownership: live(() => deps.supportsRcsSendAttemptOwnership?.())
+                        }
+                    }
                 } satisfies ServerInfoV1;
                 return info;
             }

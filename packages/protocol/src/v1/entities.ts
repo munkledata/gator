@@ -670,6 +670,30 @@ export interface ServerInfoV1 {
      * the fields are never sent, so a client must not read their absence as "not filtered".
      */
     supports_apple_screening?: boolean;
+    /**
+     * Additive: the live state behind the per-feature `supports_*` switches. App and server ship
+     * together, so a client derives what it may offer from these facts and the chat's own shape.
+     */
+    capabilities?: ServerCapabilitiesV1;
+}
+
+export interface ServerCapabilitiesV1 {
+    imessage: {
+        /** The Messages helper is admitted and connected right now. */
+        helper: boolean;
+        /** `helper`, and the attachment staging folder is usable (file, voice, contact, location sends). */
+        files: boolean;
+        /** `helper`, the helper is a build with the group/emoji/part commands, and the owner enabled them. */
+        extended: boolean;
+    };
+    rcs: {
+        /** The operator enabled RCS and its sidecar can run. */
+        available: boolean;
+        /** Current pairing epoch; null while RCS is not durably paired. */
+        epoch: string | null;
+        /** Exact send-attempt correlation survives a server restart. */
+        send_attempt_ownership: boolean;
+    };
 }
 
 /** One phone number on a {@link ContactCardV1}. `label` (e.g. "cell", "home", "work") is optional. */
