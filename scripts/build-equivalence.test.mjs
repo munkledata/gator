@@ -17,7 +17,7 @@ const { BUILD_METADATA_FILE, createBuildMetadata } = require("../packages/server
 const temporaryRoots = [];
 const COMMIT = "b".repeat(40);
 const VERSION = "2.0.15";
-const NODE_VERSION = "24.19.0";
+const NODE_VERSION = "24.23.0";
 const ELECTRON_VERSION = "42.8.0";
 
 afterEach(() => {
