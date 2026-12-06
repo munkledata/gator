@@ -32,14 +32,15 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
 Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
-Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle
-Signed binary SHA-256: 1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8.bundle
+Signed binary SHA-256: 8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7
 
 Application package policy includes only the reviewed macOS Messages helper built from this exact
 source revision. The FaceTime helper and all historical helper binaries are excluded.
-This checkpoint lets the one-to-one lookup find a chat held under its other spelling (any;-;X or
-iMessage;-;X) or not yet loaded, such as a note-to-self chat; no command, argument or reply
-changes. The checkpoint before it raised the FP-006 attachment caps to 1000 MiB per file and per
+This checkpoint adds one exact command, send-narrow-group-formatted-message (formatted text to an
+existing iMessage group), and removes the unused macOS 10 and FaceTime helper sources. The
+checkpoint before it let the one-to-one lookup find a chat held under its other spelling (any;-;X
+or iMessage;-;X) or not yet loaded, such as a note-to-self chat. The one before that raised the FP-006 attachment caps to 1000 MiB per file and per
 message, and the one before that added two exact commands, create-narrow-imessage-group and
 clear-narrow-group-name; bbd sends them only behind their own restored-feature switches.
 The prior admitted artifacts passed protocol-v3, one-to-one new-chat, and narrow JPEG/PNG/PDF

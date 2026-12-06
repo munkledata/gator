@@ -33,8 +33,8 @@ const {
 const REVIEWED_MESSAGES_HELPER = fileURLToPath(
     new URL("../packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib", import.meta.url)
 );
-const MESSAGES_HELPER_SOURCE_SIZE = 676752;
-const MESSAGES_HELPER_SOURCE_SHA256 = "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78";
+const MESSAGES_HELPER_SOURCE_SIZE = 676016;
+const MESSAGES_HELPER_SOURCE_SHA256 = "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7";
 const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const MESSAGES_HELPER_PACKAGED_PATH = "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 // A made-up certificate SHA-1 in the exact form GATOR_SIGN_ID must take: 40 capital hex digits.
@@ -622,16 +622,16 @@ test("afterSign records a complete Developer-ID Messages helper transform before
     const entry = manifest.files[0];
     assert.deepEqual(entry.packagingTransform, {
         kind: "developer-id-resign-v1",
-        sourceBinarySize: 676752,
-        sourceBinarySha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78",
+        sourceBinarySize: 676016,
+        sourceBinarySha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7",
         finalBinarySize: fs.statSync(helper).size,
         finalBinarySha256: createHash("sha256").update(fs.readFileSync(helper)).digest("hex"),
         contentProof: {
             algorithm: "codesign-adhoc-resign-v1",
-            sourceCanonicalSize: 676752,
-            sourceCanonicalSha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78",
-            finalCanonicalSize: 676752,
-            finalCanonicalSha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78"
+            sourceCanonicalSize: 676016,
+            sourceCanonicalSha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7",
+            finalCanonicalSize: 676016,
+            finalCanonicalSha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7"
         },
         signature: {
             kind: "developer-id",
@@ -976,12 +976,12 @@ test("Developer-ID signing refuses source drift before re-signing the Messages h
             files: [
                 {
                     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
-                    size: 676752,
-                    sha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78",
+                    size: 676016,
+                    sha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7",
                     packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
                     provenance: {
-                        sourceBinarySize: 676752,
-                        sourceBinarySha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78"
+                        sourceBinarySize: 676016,
+                        sourceBinarySha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7"
                     }
                 }
             ]

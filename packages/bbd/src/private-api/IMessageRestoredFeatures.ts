@@ -18,13 +18,13 @@ import {
  *
  * Each digest is the one bbd receives as BBD_MESSAGES_HELPER_SHA256 for that build (the manifest
  * entry's `sha256`, which is the final packaged binary's digest). Both listed digests are the FP-006
- * helper built from helper revision 008ba90: the Apple Development-signed artifact, and the same code
+ * helper built from helper revision 46e4af0: the Apple Development-signed artifact, and the same code
  * after packaging's `local-adhoc-resign-v1` transform, which is what Gator.app ships and what bbd
- * actually receives (its manifest entry records 1377ed65… as `provenance.sourceBinarySha256`).
+ * actually receives (its manifest entry records 8bf5b306… as `provenance.sourceBinarySha256`).
  */
 export const FP006_MESSAGES_HELPER_SHA256S: ReadonlySet<string> = new Set<string>([
-    "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78",
-    "a9ce4567ed2031a824631879bc7c8a4eb582971ab5fc268684bb9663e92c6aaa"
+    "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7",
+    "ee85cee05e8a9ae6fd2eb4c41e4a8b08ea72740a6a9e379807895339a0cda0db"
 ]);
 
 /** The additive server-info switches. Each one defaults to false. */

@@ -71,14 +71,14 @@ const EXPECTED_JIT_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit": true
 };
 const NO_ENTITLEMENTS = {};
-const MESSAGES_HELPER_SOURCE_REVISION = "008ba90f154793a86a706ece536f8a1947bcb0f3";
+const MESSAGES_HELPER_SOURCE_REVISION = "46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8";
 const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
-    "provenance/bluebubbles-helper/bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle";
-const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "2818acd0946a32ee2f87c988b4c59ea1b768e0880d39b06d0d184e5ec2d03b53";
-const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78";
-const MESSAGES_HELPER_UNSIGNED_SHA256 = "35eef3d2527e81af8db0e31671c58b63e37e9a6caeb6c8261db078e832cbb9fe";
-const MESSAGES_HELPER_SIZE = 676752;
-const MESSAGES_HELPER_MACH_O_UUID = "37755A18-AF94-3692-9947-695CD72B824D";
+    "provenance/bluebubbles-helper/bluebubbles-helper-46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8.bundle";
+const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "96f71bd9a5df6c5aadfa11d82c0726a28078fd475f44649a31904bce80454bd2";
+const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7";
+const MESSAGES_HELPER_UNSIGNED_SHA256 = "a545b3ee75151fe3a3af720a56c666544774deaa847299c5dd14492331cc0f93";
+const MESSAGES_HELPER_SIZE = 676016;
+const MESSAGES_HELPER_MACH_O_UUID = "9F27618F-985C-33E4-B27C-F1ABABC36A6B";
 const RESIGNED_SIGNATURE_FIXTURE = Buffer.from("resigned-signature-fixture");
 const DEVELOPER_ID_CERTIFICATE_FIXTURE = Buffer.from("developer-id-leaf-certificate-fixture");
 const DEVELOPER_ID_CERTIFICATE_SHA1 = createHash("sha1")
@@ -536,7 +536,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
                     ? {
                           architectures: ["arm64e"],
                           minimumMacOS: "26.0",
-                          sdk: "27.0",
+                          sdk: "27.2",
                           installName: "@rpath/BlueBubblesHelper.dylib",
                           machOUuid: MESSAGES_HELPER_MACH_O_UUID,
                           packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
@@ -2011,7 +2011,7 @@ test("other builds only get a notice when the daemon does not list the packaged 
 });
 
 test("the daemon digest check matches only the whole digest", () => {
-    const packaged = "a9ce4567ed2031a824631879bc7c8a4eb582971ab5fc268684bb9663e92c6aaa";
+    const packaged = "ee85cee05e8a9ae6fd2eb4c41e4a8b08ea72740a6a9e379807895339a0cda0db";
     const listing = digests =>
         `const FP006_MESSAGES_HELPER_SHA256S = new Set([${digests.map(d => `"${d}"`).join(", ")}]);`;
     assert.equal(

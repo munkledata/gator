@@ -140,9 +140,9 @@ function privateApiFixture() {
         helperProtocolVersion: PRIVATE_API_HELPER_PROTOCOL_VERSION,
         helperRole: "messages",
         minimumMacOS: "26.0",
-        sdk: "27.0",
+        sdk: "27.2",
         installName: "@rpath/BlueBubblesHelper.dylib",
-        machOUuid: "37755A18-AF94-3692-9947-695CD72B824D",
+        machOUuid: "9F27618F-985C-33E4-B27C-F1ABABC36A6B",
         packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
         sourceSignature: {
             kind: "apple-development",
@@ -156,12 +156,12 @@ function privateApiFixture() {
         provenance: {
             status: "pinned-repository-bundle",
             sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-            sourceRevision: "008ba90f154793a86a706ece536f8a1947bcb0f3",
+            sourceRevision: "46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8",
             sourceBundlePath:
-                "provenance/bluebubbles-helper/bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle",
-            sourceBundleSha256: "2818acd0946a32ee2f87c988b4c59ea1b768e0880d39b06d0d184e5ec2d03b53",
+                "provenance/bluebubbles-helper/bluebubbles-helper-46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8.bundle",
+            sourceBundleSha256: "96f71bd9a5df6c5aadfa11d82c0726a28078fd475f44649a31904bce80454bd2",
             sourceBinarySize: fs.statSync(current.binary).size,
-            sourceBinarySha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78"
+            sourceBinarySha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7"
         },
         securityReview: { status: "source-reviewed" }
     });
@@ -384,8 +384,8 @@ function developerIdPrivateApiFixture() {
     entry.sha256 = sha256(fs.readFileSync(current.binary));
     entry.packagingTransform = {
         kind: "developer-id-resign-v1",
-        sourceBinarySize: 676752,
-        sourceBinarySha256: "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78",
+        sourceBinarySize: 676016,
+        sourceBinarySha256: "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7",
         finalBinarySize: entry.size,
         finalBinarySha256: entry.sha256,
         contentProof: {

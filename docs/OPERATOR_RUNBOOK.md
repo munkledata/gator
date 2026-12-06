@@ -78,16 +78,16 @@ checks permits a load attempt; it does not establish that macOS will load the he
 authenticated helper connection before treating any dependent capability as available.
 
 The current repository artifact is the FP-006 helper built from, and pinned at, source revision
-`008ba90f154793a86a706ece536f8a1947bcb0f3`: signed SHA-256
-`1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78`, unsigned SHA-256
-`35eef3d2527e81af8db0e31671c58b63e37e9a6caeb6c8261db078e832cbb9fe`, size 676752 bytes, Mach-O
-UUID `37755A18-AF94-3692-9947-695CD72B824D`. Its complete source bundle has SHA-256
-`2818acd0946a32ee2f87c988b4c59ea1b768e0880d39b06d0d184e5ec2d03b53`. It keeps every reviewed
+`46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8`: signed SHA-256
+`8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7`, unsigned SHA-256
+`a545b3ee75151fe3a3af720a56c666544774deaa847299c5dd14492331cc0f93`, size 676016 bytes, Mach-O
+UUID `9F27618F-985C-33E4-B27C-F1ABABC36A6B`. Its complete source bundle has SHA-256
+`96f71bd9a5df6c5aadfa11d82c0726a28078fd475f44649a31904bce80454bd2`. It keeps every reviewed
 command, adds the FP-006 restore commands and the exact group create and group name removal
 commands, and lets reviewed group commands accept `any;+;` addresses through a stricter
 exact-group proof. Its FP-006 attachment caps are 1000 MiB per file and 1000 MiB per message,
 and its one-to-one lookup also finds a chat held under its other spelling (`any;-;X` or
-`iMessage;-;X`) or not yet loaded, such as a note-to-self chat. The helper validator passed 340
+`iMessage;-;X`) or not yet loaded, such as a note-to-self chat. It also adds `send-narrow-group-formatted-message`, formatted text to an exact existing iMessage group, and its source no longer holds the macOS 10 or FaceTime helpers. The helper validator passed 348
 checks with zero failures and all 134 checked selectors resolved; source review and Apple Development signature verification
 passed. No package, installation, or live check has run against these bytes yet; every FP-006
 capability still defaults to off.

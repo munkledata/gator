@@ -167,10 +167,10 @@ export const ELECTRON_RUNTIME_FILES = [
 export const MESSAGES_HELPER_PAYLOAD = "private-api/macos11/BlueBubblesHelper.dylib";
 export const MESSAGES_HELPER_PACKAGED_PATH = `Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`;
 const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
-    "provenance/bluebubbles-helper/bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle";
+    "provenance/bluebubbles-helper/bluebubbles-helper-46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8.bundle";
 const MESSAGES_HELPER_SOURCE_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
-const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "1377ed65360b52fa2d7c026848a2f593f69c5a18e08da439181d7ec6edc0cf78";
-const MESSAGES_HELPER_SOURCE_SIZE = 676752;
+const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7";
+const MESSAGES_HELPER_SOURCE_SIZE = 676016;
 const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
 const MESSAGES_HELPER_LOCAL_TRANSFORM_KIND = "local-adhoc-resign-v1";
 export const REQUIRED_PRIVATE_API_FILES = ["macos11/BlueBubblesHelper.dylib"];

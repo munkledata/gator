@@ -1,9 +1,10 @@
 # BlueBubbles helper source checkpoint
 
 This directory preserves the complete Git history used to build each admitted Messages helper. The
-current checkpoint is revision `008ba90f154793a86a706ece536f8a1947bcb0f3`, with tree
-`38885608b9dca84f3fa1d5cda32ab615a9190e01`, a reviewed local
+current checkpoint is revision `46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8`, with tree
+`4dcdf2c676f5bf1e0ef0a98c974fd0bb2918cc81`, a reviewed local
 continuation of the historical upstream repository that is not published on its remote. The earlier
+`008ba90f154793a86a706ece536f8a1947bcb0f3`,
 `beeb4ad26586a998ac510ee1bcb91693f1ed3ace`,
 `7c48f212b46bc744844865902653bf8ba1e0d9f3`,
 `7b5d0e16d784f88d3af0807e21fb5ef50234482f`,
@@ -29,7 +30,57 @@ continuation of the historical upstream repository that is not published on its 
 checkpoints remain here as recoverable history. Their revision-named bundles remain covered by the
 repository's Git LFS policy.
 
-## Current one-to-one lookup checkpoint — 2026-11-08
+## Current group formatting checkpoint — 2026-12-06
+
+The new complete bundle is
+`bluebubbles-helper-46e4af0ee23b3cebc0ef6d9ce55df7f367a626a8.bundle`, SHA-256
+`96f71bd9a5df6c5aadfa11d82c0726a28078fd475f44649a31904bce80454bd2` (6945951 bytes).
+`git bundle verify` confirms complete `master` history (328 commits). The bundle was made from a
+fresh clone with `master` set to the checkpoint, so no working checkout was changed. The admitted
+bytes were built from this tip itself. On top of the one-to-one lookup checkpoint it has three
+commits:
+
+- `5f8a8c9` adds `send-narrow-group-formatted-message`, which sends formatted text to an exact
+  existing iMessage group. It reuses the existing exact-group proof and the one-to-one formatted
+  message builder, and never creates a chat.
+- `a4145f9` documents that command.
+- `46e4af0` deletes the macOS 10 Messages helper and the FaceTime helper from the source tree.
+  Neither was ever built into the admitted artifact; the macOS 11+ Messages helper source is
+  untouched by that commit.
+
+Every other command, argument and reply is unchanged. On macOS 27.2.1 the helper validator passed
+348 checks with zero failures (8 new), and all 134 checked selectors resolved.
+
+- **Unsigned build:** SHA-256 `a545b3ee75151fe3a3af720a56c666544774deaa847299c5dd14492331cc0f93`
+  (661560 bytes, linker-signed), Mach-O UUID `9F27618F-985C-33E4-B27C-F1ABABC36A6B`, SDK 27.2.
+- **Signed artifact:** SHA-256 `8bf5b306ff5e0f4b245713944c5d82c7de525c8202c8f0009ae5984eca908ef7`,
+  676016 bytes, the same UUID, CDHash `568e1c7b7a513b6e26f649ce0500afaa2d367d78`. It was signed on
+  the owner's development Mac with their Apple Development identity (certificate `250D123D…`, team
+  `L7FS2LN3TW`): identifier `BlueBubblesHelper`, hardened runtime, no secure timestamp, no
+  entitlements.
+- **Packaged form** (`local-adhoc-resign-v1`): 657824 bytes, SHA-256
+  `ee85cee05e8a9ae6fd2eb4c41e4a8b08ea72740a6a9e379807895339a0cda0db`, predicted by the same
+  re-signing, which on this Mac reproduced the preceding packaged digest exactly.
+
+How the bytes were tied to the source (2026-12-06):
+
+1. The unsigned build was made by `tools/build-helpers.sh` with the recorded build command (Xcode
+   27.2, CocoaPods 1.17.0) from the checkpoint's own checkout. The preceding checkpoint was rebuilt
+   the same way with the same Xcode (unsigned SHA-256
+   `4a7e7cc9a95908dce4f36cd50d6458ca8ada290138b080d1733b8371611d091f`; it differs from the recorded
+   Xcode 27.1 build). Both builds have 880 functions. A per-function comparison shows that only
+   these changed: the `BBHActionSchemas` block (8000 to 8148 bytes),
+   `BBHNarrowFormattedAttributedText` (740 to 776), `BBHNarrowFormattedAttributedTextMatches`
+   (1252 to 1324), `BBHValidateNarrowFormattedData` (2036), now
+   `BBHValidateNarrowFormattedDataForShape` (2092), and
+   `-[BlueBubblesHelper handleServerEvent:data:transactionId:]` (35072 to 35156). The compiler
+   renumbered 21 blocks (+3); each kept its size.
+2. After an identical ad-hoc re-signing (no identity), the unsigned build and the signed artifact
+   differ only in 6 bytes.
+
+No live check has run against these bytes.
+
+## Preceding one-to-one lookup checkpoint — 2026-11-08
 
 The new complete bundle is
 `bluebubbles-helper-008ba90f154793a86a706ece536f8a1947bcb0f3.bundle`, SHA-256
@@ -70,7 +121,7 @@ How the bytes were tied to the source (2026-11-08):
    identity), both give CDHash `e6e04e8248f25ea1e3b2677f2cf61f0399f3f789`; the files then differ
    only in 6 padding bytes after the signature blob.
 
-## Preceding 1000 MiB attachment checkpoint — 2026-11-07
+## Earlier 1000 MiB attachment checkpoint — 2026-11-07
 
 The new complete bundle is
 `bluebubbles-helper-beeb4ad26586a998ac510ee1bcb91693f1ed3ace.bundle`, SHA-256
