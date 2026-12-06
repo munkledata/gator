@@ -51,15 +51,6 @@ const verifiedMessagesHelperFromEnvironment = (
         process.env.BBD_MESSAGES_HELPER_SHA256
     );
 
-const verifiedFaceTimeNarrowHelperFromEnvironment = (
-    hasElectronParent: boolean
-): { path: string; sha256: string } | undefined =>
-    verifiedHelperFromEnvironment(
-        hasElectronParent,
-        process.env.BBD_FACETIME_NARROW_HELPER_PATH,
-        process.env.BBD_FACETIME_NARROW_HELPER_SHA256
-    );
-
 /**
  * The bundled video-preview program (BBD_VIDEO_POSTER_BIN), which the Electron shell passes only
  * after checking it against its native manifest. A standalone or headless run never trusts the
@@ -134,7 +125,6 @@ async function runDaemonEntry(): Promise<void> {
         // Plain HTTP stays loopback-only unless the host explicitly opts in (audit S4).
         bindAll: process.env.BBD_BIND_ALL === "1",
         verifiedMessagesHelper: verifiedMessagesHelperFromEnvironment(parentPort !== undefined),
-        verifiedFaceTimeNarrowHelper: verifiedFaceTimeNarrowHelperFromEnvironment(parentPort !== undefined),
         videoPosterBinPath: verifiedVideoPosterFromEnvironment(parentPort !== undefined),
         zrokBinPath: process.env.BBD_ZROK_BIN || undefined,
         serveUiFrom: process.env.BBD_UI_DIR,

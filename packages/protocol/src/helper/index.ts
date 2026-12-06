@@ -13,7 +13,7 @@
 export const HELPER_PROTOCOL_VERSION = 3;
 
 /** The only host roles that may authenticate on a private-API helper socket. */
-export type HelperProcess = "messages" | "facetime";
+export type HelperProcess = "messages";
 
 /** First frame the dylib sends after connecting. Authenticates + negotiates. */
 export interface HelperHandshake {

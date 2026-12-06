@@ -443,14 +443,6 @@ export interface ServerInfoV1 {
      * Old servers omit this field, which clients must treat as false.
      */
     supports_video_poster?: boolean;
-    /** Separately gated creation of one plain Apple FaceTime link; old servers omit it. */
-    supports_facetime_link_creation?: boolean;
-    /** Separately gated one-target FaceTime call start; old servers omit it. */
-    supports_facetime_call_start?: boolean;
-    /** Separately gated exact-call answer command; old servers omit it. */
-    supports_facetime_call_answer?: boolean;
-    /** Separately gated exact-call leave command; old servers omit it. */
-    supports_facetime_call_leave?: boolean;
     /**
      * FP-006 multi-file upload limits in bytes (`POST /api/v1/message/attachments/upload`): one file,
      * and all files of one message together. Older servers omit both; clients then assume 100 MiB

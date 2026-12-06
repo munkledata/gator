@@ -295,59 +295,6 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
     `);
 });
 
-test("plain FaceTime-link capability is additive and old-server safe", () => {
-    const supported: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {
-        supports_facetime_link_creation: true
-    };
-    const oldServer: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {};
-
-    assert.equal(supported.supports_facetime_link_creation, true);
-    assert.equal(oldServer.supports_facetime_link_creation, undefined);
-    assertContract(`
-        import type { ServerInfoV1 } from "__ENTITIES__";
-        const oldServer: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {};
-        void oldServer;
-        const wrong: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {
-            // @ts-expect-error capability flag must be boolean when present
-            supports_facetime_link_creation: "yes"
-        };
-        void wrong;
-    `);
-});
-
-test("narrow FaceTime call-start capability is additive and old-server safe", () => {
-    const supported: Pick<ServerInfoV1, "supports_facetime_call_start"> = {
-        supports_facetime_call_start: true
-    };
-    const oldServer: Pick<ServerInfoV1, "supports_facetime_call_start"> = {};
-
-    assert.equal(supported.supports_facetime_call_start, true);
-    assert.equal(oldServer.supports_facetime_call_start, undefined);
-    assertContract(`
-        import type { ServerInfoV1 } from "__ENTITIES__";
-        const oldServer: Pick<ServerInfoV1, "supports_facetime_call_start"> = {};
-        void oldServer;
-        const wrong: Pick<ServerInfoV1, "supports_facetime_call_start"> = {
-            // @ts-expect-error capability flag must be boolean when present
-            supports_facetime_call_start: "yes"
-        };
-        void wrong;
-    `);
-});
-
-test("narrow FaceTime call-control capabilities are additive and old-server safe", () => {
-    const supported: Pick<ServerInfoV1, "supports_facetime_call_answer" | "supports_facetime_call_leave"> = {
-        supports_facetime_call_answer: true,
-        supports_facetime_call_leave: true
-    };
-    const oldServer: Pick<ServerInfoV1, "supports_facetime_call_answer" | "supports_facetime_call_leave"> = {};
-
-    assert.equal(supported.supports_facetime_call_answer, true);
-    assert.equal(supported.supports_facetime_call_leave, true);
-    assert.equal(oldServer.supports_facetime_call_answer, undefined);
-    assert.equal(oldServer.supports_facetime_call_leave, undefined);
-});
-
 test("message part topology preserves gapped Apple ids and remains old-server safe", () => {
     const topology: MessagePartTopologyV1 = {
         complete: true,

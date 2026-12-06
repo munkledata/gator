@@ -467,9 +467,8 @@ test("injects an enabled target with DYLD_INSERT and relaunches when it exits", 
 test("skips a disabled target and starts it after it is enabled and refreshed", async () => {
     const runner = new MockRunner();
     const msg = tmpDylib("HELPER_ENABLE_REFRESH_MESSAGE_DYLIB_CANARY_f73e");
-    const ft = tmpDylib("HELPER_ENABLE_REFRESH_FACETIME_DYLIB_CANARY_15d0");
     const logger = new CapturingLogger();
-    let ftEnabled = false;
+    let enabled = false;
     const injector = new HelperInjector({
         runner,
         logger,
@@ -482,44 +481,27 @@ test("skips a disabled target and starts it after it is enabled and refreshed", 
                 expectedSha256: dylibSha256(msg),
                 secret: helperSecret,
                 socketPath: helperSocketPath,
-                isEnabled: () => true
-            },
-            {
-                appName: "FaceTime",
-                dylibPath: ft,
-                expectedSha256: dylibSha256(ft),
-                secret: helperSecret,
-                socketPath: helperSocketPath,
-                isEnabled: () => ftEnabled
+                isEnabled: () => enabled
             }
         ]
     });
 
     await injector.start();
     await flush();
-    assert.deepEqual(
-        runner.spawns.map(s => s.binary),
-        ["/Apps/Messages"],
-        "only the enabled target is injected"
-    );
+    assert.equal(runner.spawns.length, 0, "a disabled target is not injected");
 
-    // Enable FaceTime, then refresh: its loop starts alongside the running Messages loop.
-    ftEnabled = true;
+    enabled = true;
     await injector.refresh();
     await flush();
     assert.ok(
-        runner.spawns.some(s => s.binary === "/Apps/FaceTime"),
-        "FaceTime injected after refresh"
+        runner.spawns.some(s => s.binary === "/Apps/Messages"),
+        "Messages injected after refresh"
     );
-    assertSafeInjectorLogs(logger, [msg, ft]);
+    assertSafeInjectorLogs(logger, [msg]);
 
     await injector.stop();
-    assert.ok(
-        runner.kills.includes("Messages") && runner.kills.includes("FaceTime"),
-        "lifecycle control reached both enabled apps before stop completed"
-    );
+    assert.ok(runner.kills.includes("Messages"), "lifecycle control reached the enabled app before stop completed");
     fs.unlinkSync(msg);
-    fs.unlinkSync(ft);
 });
 
 test("no targets (resources dir unset) is a no-op", async () => {
@@ -751,7 +733,7 @@ test("production spawnInjected feeds unsuccessful exits into the bounded failure
 
 test("runner kill failures retry to the same cap without leaking process or error details", async () => {
     const runner = new MockRunner();
-    const privateBinary = "/private/HELPER_KILL_BINARY_CANARY_809f/FaceTime";
+    const privateBinary = "/private/HELPER_KILL_BINARY_CANARY_809f/Messages";
     const privateUrl = "https://helper.invalid/HELPER_KILL_URL_CANARY_d363?token=secret";
     const privateToken = "HELPER_KILL_TOKEN_CANARY_01c4";
     runner.binaryOverride = privateBinary;
@@ -769,7 +751,7 @@ test("runner kill failures retry to the same cap without leaking process or erro
         hideDelayMs: 0,
         targets: [
             {
-                appName: "FaceTime",
+                appName: "Messages",
                 dylibPath: dylib,
                 expectedSha256: dylibSha256(dylib),
                 secret: helperSecret,
@@ -795,11 +777,11 @@ test("runner kill failures retry to the same cap without leaking process or erro
         assert.match(
             logs,
             new RegExp(
-                `helper injection failed; target=facetime attempt=${attempt} max_attempts=5 result=retrying; code=EACCES`
+                `helper injection failed; target=messages attempt=${attempt} max_attempts=5 result=retrying; code=EACCES`
             )
         );
     }
-    assert.match(logs, /helper injection stopped; target=facetime attempts=5 result=failure_cap/);
+    assert.match(logs, /helper injection stopped; target=messages attempts=5 result=failure_cap/);
 
     await injector.stop();
     fs.unlinkSync(dylib);
@@ -903,7 +885,7 @@ test("does not spawn when the helper dylib file is missing", async () => {
         hideDelayMs: 0,
         targets: [
             {
-                appName: "FaceTime",
+                appName: "Messages",
                 dylibPath: missing,
                 expectedSha256: unavailableDylibSha256,
                 secret: helperSecret,
@@ -913,7 +895,7 @@ test("does not spawn when the helper dylib file is missing", async () => {
         ]
     });
 
-    assert.equal(injector.isAvailable("FaceTime"), false, "missing baseline is not advertised as available");
+    assert.equal(injector.isAvailable("Messages"), false, "missing baseline is not advertised as available");
     await injector.start();
     await flush();
     assert.deepEqual(runner.resolves, [], "rejected helper never reaches the runner");
@@ -922,7 +904,7 @@ test("does not spawn when the helper dylib file is missing", async () => {
     assert.deepEqual(runner.hides, [], "rejected helper does not hide the app");
     assert.equal(
         assertSafeInjectorLogs(logger, [missing]),
-        "helper injection skipped; target=facetime result=dylib_integrity_rejected"
+        "helper injection skipped; target=messages result=dylib_integrity_rejected"
     );
 
     await injector.stop();
@@ -1032,7 +1014,7 @@ test("an oversized sparse regular file is rejected before helper hashing", async
         hideDelayMs: 0,
         targets: [
             {
-                appName: "FaceTime",
+                appName: "Messages",
                 dylibPath: oversized,
                 expectedSha256: unavailableDylibSha256,
                 secret: helperSecret,
@@ -1043,7 +1025,7 @@ test("an oversized sparse regular file is rejected before helper hashing", async
     });
 
     try {
-        assert.equal(injector.isAvailable("FaceTime"), false);
+        assert.equal(injector.isAvailable("Messages"), false);
         assert.ok(Date.now() - startedAt < 1_000, "oversized sparse baseline is rejected promptly");
         await injector.start();
         await flush();
@@ -1053,7 +1035,7 @@ test("an oversized sparse regular file is rejected before helper hashing", async
         assert.deepEqual(runner.hides, []);
         assert.equal(
             assertSafeInjectorLogs(logger, [oversized]),
-            "helper injection skipped; target=facetime result=dylib_integrity_rejected"
+            "helper injection skipped; target=messages result=dylib_integrity_rejected"
         );
     } finally {
         fs.unlinkSync(oversized);

@@ -860,46 +860,6 @@ test("the Messages helper socket never writes a broad action, even to an authent
     }
 });
 
-test("the FaceTime helper socket refuses actions that are not on the FaceTime list", async () => {
-    const socketPath = sockPath();
-    const transport = createTransportFixture({
-        socketPath,
-        secret: "s",
-        expectedProcess: "facetime",
-        logger: silent,
-        useProductionActionList: true
-    });
-    const receivedActions: string[] = [];
-    let client: net.Socket | undefined;
-
-    try {
-        await transport.start();
-        client = await fakeDylib(
-            socketPath,
-            "s",
-            (message, reply) => {
-                receivedActions.push(String(message["action"]));
-                reply({ transactionId: message["transactionId"], identifier: "ok" });
-            },
-            "facetime"
-        );
-
-        const error = await transport.send({ action: "send-narrow-plain-message" }).then(
-            () => undefined,
-            reason => reason
-        );
-        assert.ok(error instanceof PrivateApiTransportError, "a Messages action must be refused");
-        assert.equal(error.dispatchState, "not_dispatched");
-        assert.equal(error.message, ACTION_REFUSED_MESSAGE);
-
-        assert.equal((await transport.send({ action: "create-narrow-facetime-link" })).identifier, "ok");
-        assert.deepEqual(receivedActions, ["create-narrow-facetime-link"]);
-    } finally {
-        client?.destroy();
-        await transport.stop().catch(() => undefined);
-    }
-});
-
 test("the helper allowlist matches the narrow senders", async () => {
     const sorted = (actions: Iterable<string>): string[] => [...actions].sort();
     assert.deepEqual(
@@ -948,15 +908,6 @@ test("the helper allowlist matches the narrow senders", async () => {
             "create-narrow-imessage-group"
         ])
     );
-    assert.deepEqual(
-        sorted(HELPER_ACTIONS_BY_ROLE.facetime),
-        sorted([
-            "create-narrow-facetime-link",
-            "start-narrow-facetime-call",
-            "answer-narrow-facetime-call",
-            "leave-narrow-facetime-call"
-        ])
-    );
 
     // Read every action name the narrow senders can send straight from their source files. If a
     // real sender is missing from the list, the list is wrong: fix the list, never the sender.
@@ -980,7 +931,6 @@ test("the helper allowlist matches the narrow senders", async () => {
     // Exactly equal: a missing action would break its sender, and an extra one would let through an
     // action that nothing in Gator needs.
     assert.deepEqual(sorted(await actionsSentBy("IMessage")), sorted(HELPER_ACTIONS_BY_ROLE.messages));
-    assert.deepEqual(sorted(await actionsSentBy("FaceTime")), sorted(HELPER_ACTIONS_BY_ROLE.facetime));
 
     // No production file may switch the allowlist off; only PrivateApiTransport.ts names the option.
     const sourceDirectory = new URL("../src/", import.meta.url);
@@ -1163,7 +1113,7 @@ test("handshake requires the exact helper process role before acknowledgement", 
     const transport = createTransportFixture({
         socketPath,
         secret: "right",
-        expectedProcess: "facetime",
+        expectedProcess: "messages",
         logger: silent
     });
     const clients: net.Socket[] = [];
@@ -1173,8 +1123,8 @@ test("handshake requires the exact helper process role before acknowledgement", 
         await transport.start();
         const rejectedHandshakes: Record<string, unknown>[] = [
             { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right" },
-            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: "messages" },
-            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: "com.apple.FaceTime" },
+            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: "facetime" },
+            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: "com.apple.MobileSMS" },
             { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: null }
         ];
 
@@ -1202,8 +1152,8 @@ test("handshake requires the exact helper process role before acknowledgement", 
             assert.equal(transport.isConnected(), false);
         }
 
-        admitted = await fakeDylib(socketPath, "right", () => undefined, "facetime");
-        assert.equal(transport.isConnected(), true, "the exact configured FaceTime role is admitted");
+        admitted = await fakeDylib(socketPath, "right", () => undefined, "messages");
+        assert.equal(transport.isConnected(), true, "the exact configured Messages role is admitted");
     } finally {
         admitted?.destroy();
         for (const client of clients) client.destroy();

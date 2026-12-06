@@ -49,14 +49,6 @@ import {
 } from "./IMessageGroupParticipantRemover";
 import { HelperIMessageGroupLeaver, type IMessageGroupLeaver } from "./IMessageGroupLeaver";
 import {
-    HelperFaceTimeCallAnswerer,
-    HelperFaceTimeCallLeaver,
-    type FaceTimeCallAnswerer,
-    type FaceTimeCallLeaver
-} from "./FaceTimeCallController";
-import { HelperFaceTimeCallStarter, type FaceTimeCallStarter } from "./FaceTimeCallStarter";
-import { HelperFaceTimeLinkCreator, type FaceTimeLinkCreator } from "./FaceTimeLinkCreator";
-import {
     createIMessageRestoredFeatureGate,
     type IMessageRestoredFeature,
     type IMessageRestoredFeatureGate
@@ -84,13 +76,6 @@ export interface VerifiedMessagesHelper {
     sha256: string;
 }
 
-export interface VerifiedFaceTimeNarrowHelper {
-    /** Exact absolute path admitted by Electron's future immutable narrow FaceTime helper entry. */
-    path: string;
-    /** Digest returned by that same strict helper verification. */
-    sha256: string;
-}
-
 export interface IMessageAvailabilityRuntimeStatus {
     artifactAvailable: boolean;
     listening: boolean;
@@ -99,15 +84,12 @@ export interface IMessageAvailabilityRuntimeStatus {
 
 export interface PrivateApiRuntimeCompositionOptions {
     messagesContainer: string;
-    faceTimeContainer: string;
     /** Where Gator versions before 2.0.52 kept ownership receipts; only their leftovers are removed. */
     privateApiOwnershipReceiptRoot: string;
     attachmentStager: AttachmentStager;
     attachmentStagingDirectory?: string;
     /** Omitted outside the Electron trust boundary; a path without its verified digest is unusable. */
     verifiedMessagesHelper?: VerifiedMessagesHelper;
-    /** Omitted until a distinct, strictly verified FaceTime helper artifact is packaged. */
-    verifiedFaceTimeNarrowHelper?: VerifiedFaceTimeNarrowHelper;
     /** Test-only OS process seam. Production always uses the real macOS runner. */
     helperProcessRunner?: HelperProcessRunner;
     /**
@@ -118,14 +100,6 @@ export interface PrivateApiRuntimeCompositionOptions {
     // There is no per-command switch for the narrow iMessage commands. Each one works only while the
     // verified helper is connected (file sends also need the exact staging folder), and the transport
     // refuses any action that HELPER_ACTIONS_BY_ROLE does not list.
-    /** Default-off source gate for the dedicated plain FaceTime-link command. */
-    enableFaceTimeLinkCreation?: boolean;
-    /** Default-off source gate for the dedicated one-target FaceTime call-start command. */
-    enableFaceTimeCallStart?: boolean;
-    /** Default-off source gate for answering one exact FaceTime call. */
-    enableFaceTimeCallAnswer?: boolean;
-    /** Default-off source gate for leaving one exact FaceTime call. */
-    enableFaceTimeCallLeave?: boolean;
     /**
      * FP-006 owner setting (`imessageRestoredFeaturesEnabled`, default false), read on every check.
      * Omitted means off. It has no effect unless the admitted helper is a listed FP-006 build.
@@ -165,10 +139,6 @@ export interface PrivateApiRuntimeComposition {
     imessageRestored: IMessageRestoredSenders;
     imessageRestoredFeatures: IMessageRestoredFeatureGate;
     supportsIMessageRestoredFeature(feature: IMessageRestoredFeature): boolean;
-    faceTimeLinkCreator: FaceTimeLinkCreator;
-    faceTimeCallStarter: FaceTimeCallStarter;
-    faceTimeCallAnswerer: FaceTimeCallAnswerer;
-    faceTimeCallLeaver: FaceTimeCallLeaver;
     imessageTypingSender: IMessageTypingSender;
     /** Only the normalized, gated typing event; not the raw availability transport. */
     imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
@@ -201,13 +171,8 @@ export interface PrivateApiRuntimeComposition {
     supportsIMessageContact(): boolean;
     supportsIMessageReplies(): boolean;
     supportsIMessageLocation(): boolean;
-    supportsFaceTimeLinkCreation(): boolean;
-    supportsFaceTimeCallStart(): boolean;
-    supportsFaceTimeCallAnswer(): boolean;
-    supportsFaceTimeCallLeave(): boolean;
     services: {
         messagesTransport: Service;
-        faceTimeNarrowTransport: Service;
         injector: Service;
     };
 }
@@ -277,23 +242,17 @@ function classifyAvailabilityTransportHealth(
 
 function classifyInjectorHealth(options: {
     messagesArtifactAvailable: boolean;
-    faceTimeArtifactAvailable: boolean;
     messagesLoopOwned: boolean;
-    faceTimeLoopOwned: boolean;
     stopTimedOut: boolean;
 }): HealthStatus {
-    if (!options.messagesArtifactAvailable && !options.faceTimeArtifactAvailable) {
+    if (!options.messagesArtifactAvailable) {
         return {
             ok: true,
             detail: "Private API helper injection is unavailable",
             classification: { state: "healthy", requirement: "optional" }
         };
     }
-    if (
-        options.stopTimedOut ||
-        (options.messagesArtifactAvailable && !options.messagesLoopOwned) ||
-        (options.faceTimeArtifactAvailable && !options.faceTimeLoopOwned)
-    ) {
+    if (options.stopTimedOut || !options.messagesLoopOwned) {
         return {
             ok: false,
             detail: "An admitted Private API helper injection is not supervised",
@@ -303,46 +262,6 @@ function classifyInjectorHealth(options: {
     return {
         ok: true,
         detail: "Every admitted Private API helper injection is supervised",
-        classification: { state: "healthy", requirement: "optional" }
-    };
-}
-
-function classifyFaceTimeNarrowTransportHealth(
-    artifactAvailable: boolean,
-    transport: { listening: boolean; connected: boolean },
-    disabledReason: string | undefined
-): HealthStatus {
-    if (!artifactAvailable) {
-        return {
-            ok: true,
-            detail: "Dedicated narrow FaceTime helper is unavailable in this deployment",
-            classification: { state: "healthy", requirement: "optional" }
-        };
-    }
-    if (disabledReason !== undefined) {
-        return {
-            ok: false,
-            detail: `Dedicated narrow FaceTime helper is off: ${disabledReason}`,
-            classification: { state: "degraded", requirement: "optional" }
-        };
-    }
-    if (!transport.listening) {
-        return {
-            ok: false,
-            detail: "Dedicated narrow FaceTime helper listener is not active",
-            classification: { state: "degraded", requirement: "optional" }
-        };
-    }
-    if (!transport.connected) {
-        return {
-            ok: false,
-            detail: "Dedicated narrow FaceTime helper is waiting to authenticate",
-            classification: { state: "degraded", requirement: "optional" }
-        };
-    }
-    return {
-        ok: true,
-        detail: "Dedicated narrow FaceTime helper is authenticated",
         classification: { state: "healthy", requirement: "optional" }
     };
 }
@@ -359,10 +278,7 @@ const HELPER_LISTENER_RETRY_DELAYS_MS: readonly number[] = [30_000, 2 * 60_000, 
 const LEFTOVER_HELPER_FILES_RECOVERY = {
     Messages:
         "quit Gator, delete bb-pa.sock (and Library/Application Support/bluebubbles-helper/handshake.json, " +
-        "if present) inside ~/Library/Containers/com.apple.MobileSMS/Data, then reopen Gator",
-    FaceTime:
-        "quit Gator, delete bb-pa-ft.sock (and Library/Application Support/bluebubbles-helper/handshake-ft.json, " +
-        "if present) inside ~/Library/Containers/com.apple.FaceTime/Data, then reopen Gator"
+        "if present) inside ~/Library/Containers/com.apple.MobileSMS/Data, then reopen Gator"
 } as const;
 
 /**
@@ -373,7 +289,7 @@ const LEFTOVER_HELPER_FILES_RECOVERY = {
  * learn that it is live. Only the first failure, a recovery, and the final give-up are logged.
  */
 class OptionalHelperListener {
-    readonly #helper: "Messages" | "FaceTime";
+    readonly #helper: "Messages";
     readonly #transport: FramedUdsTransport;
     readonly #logger: Logger;
     readonly #retryDelaysMs: readonly number[];
@@ -385,7 +301,7 @@ class OptionalHelperListener {
     #run = 0;
 
     constructor(
-        helper: "Messages" | "FaceTime",
+        helper: "Messages",
         transport: FramedUdsTransport,
         logger: Logger,
         retryDelaysMs: readonly number[],
@@ -498,13 +414,7 @@ class OptionalHelperListener {
 export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOptions): PrivateApiRuntimeComposition {
     const messagesSocketPath = path.join(options.messagesContainer, "bb-pa.sock");
     const messagesHandshakePath = path.join(privateApiHelperDirectory(options.messagesContainer), "handshake.json");
-    const faceTimeNarrowSocketPath = path.join(options.faceTimeContainer, "bb-pa-ft.sock");
-    const faceTimeNarrowHandshakePath = path.join(
-        privateApiHelperDirectory(options.faceTimeContainer),
-        "handshake-ft.json"
-    );
     const availabilitySecret = randomBytes(24).toString("hex");
-    const faceTimeNarrowSecret = randomBytes(24).toString("hex");
     const availabilityTransport = new FramedUdsTransport({
         socketPath: messagesSocketPath,
         secret: availabilitySecret,
@@ -519,18 +429,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         logger: options.logger
     });
     const messagesTransport = new DisabledPrivateApiTransport();
-    const faceTimeNarrowTransport = new FramedUdsTransport({
-        socketPath: faceTimeNarrowSocketPath,
-        secret: faceTimeNarrowSecret,
-        expectedProcess: "facetime",
-        artifactOwnership: new PrivateApiArtifactOwnership({
-            receiptRoot: options.privateApiOwnershipReceiptRoot,
-            role: "facetime",
-            socketPath: faceTimeNarrowSocketPath,
-            handshakeFilePath: faceTimeNarrowHandshakePath
-        }),
-        logger: options.logger
-    });
 
     const messagesCandidate = options.verifiedMessagesHelper;
     const verifiedMessagesCandidate =
@@ -540,23 +438,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         /^[0-9a-f]{64}$/.test(messagesCandidate.sha256)
             ? messagesCandidate
             : undefined;
-    const faceTimeCandidate = options.verifiedFaceTimeNarrowHelper;
-    const verifiedFaceTimeCandidate =
-        faceTimeCandidate !== undefined &&
-        path.isAbsolute(faceTimeCandidate.path) &&
-        path.resolve(faceTimeCandidate.path) === faceTimeCandidate.path &&
-        /^[0-9a-f]{64}$/.test(faceTimeCandidate.sha256)
-            ? faceTimeCandidate
-            : undefined;
-    const faceTimeLinkSourceEnabled = options.enableFaceTimeLinkCreation === true;
-    const faceTimeCallStartSourceEnabled = options.enableFaceTimeCallStart === true;
-    const faceTimeCallAnswerSourceEnabled = options.enableFaceTimeCallAnswer === true;
-    const faceTimeCallLeaveSourceEnabled = options.enableFaceTimeCallLeave === true;
-    const anyFaceTimeNarrowSourceEnabled =
-        faceTimeLinkSourceEnabled ||
-        faceTimeCallStartSourceEnabled ||
-        faceTimeCallAnswerSourceEnabled ||
-        faceTimeCallLeaveSourceEnabled;
     // A helper listener that could not start, and a helper that crashed five times in a row at
     // launch, both wait 30 s, 2 min and 10 min before each retry.
     const retryDelaysMs = options.helperListenerRetryDelaysMs ?? HELPER_LISTENER_RETRY_DELAYS_MS;
@@ -577,19 +458,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                           isEnabled: () => availabilityTransport.status().listening
                       }
                   ]
-                : []),
-            ...(verifiedFaceTimeCandidate && anyFaceTimeNarrowSourceEnabled
-                ? [
-                      {
-                          appName: "FaceTime" as const,
-                          dylibPath: verifiedFaceTimeCandidate.path,
-                          expectedSha256: verifiedFaceTimeCandidate.sha256,
-                          secret: faceTimeNarrowSecret,
-                          socketPath: faceTimeNarrowSocketPath,
-                          // Same rule: launch only while Gator's own listener owns socketPath.
-                          isEnabled: () => faceTimeNarrowTransport.status().listening
-                      }
-                  ]
                 : [])
         ],
         runner: options.helperProcessRunner ?? new MacHelperProcessRunner(),
@@ -597,17 +465,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         failureCapRetryDelaysMs: retryDelaysMs
     });
     const artifactAvailable = verifiedMessagesCandidate !== undefined && injector.isAvailable("Messages");
-    const faceTimeNarrowArtifactAvailable =
-        verifiedFaceTimeCandidate !== undefined && anyFaceTimeNarrowSourceEnabled && injector.isAvailable("FaceTime");
-    const faceTimeLinkEnabled = faceTimeNarrowArtifactAvailable && faceTimeLinkSourceEnabled;
-    const faceTimeCallStartEnabled = faceTimeNarrowArtifactAvailable && faceTimeCallStartSourceEnabled;
-    const faceTimeCallAnswerEnabled = faceTimeNarrowArtifactAvailable && faceTimeCallAnswerSourceEnabled;
-    const faceTimeCallLeaveEnabled = faceTimeNarrowArtifactAvailable && faceTimeCallLeaveSourceEnabled;
-    const anyHelperArtifactAvailable = artifactAvailable || faceTimeNarrowArtifactAvailable;
-    const faceTimeLinkCreator = new HelperFaceTimeLinkCreator(faceTimeNarrowTransport, faceTimeLinkEnabled);
-    const faceTimeCallStarter = new HelperFaceTimeCallStarter(faceTimeNarrowTransport, faceTimeCallStartEnabled);
-    const faceTimeCallAnswerer = new HelperFaceTimeCallAnswerer(faceTimeNarrowTransport, faceTimeCallAnswerEnabled);
-    const faceTimeCallLeaver = new HelperFaceTimeCallLeaver(faceTimeNarrowTransport, faceTimeCallLeaveEnabled);
     // FP-006: off unless the admitted helper is a listed FP-006 build AND the owner enabled it. The
     // pinned helper's digest is not listed, so with it every new switch stays false and the reviewed
     // group senders keep refusing `any;+;`.
@@ -779,13 +636,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         retryDelaysMs,
         () => injector.refresh()
     );
-    const faceTimeListener = new OptionalHelperListener(
-        "FaceTime",
-        faceTimeNarrowTransport,
-        options.logger,
-        retryDelaysMs,
-        () => injector.refresh()
-    );
 
     const sender = new MessageSender(
         messagesTransport,
@@ -824,10 +674,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         imessageRestored,
         imessageRestoredFeatures,
         supportsIMessageRestoredFeature,
-        faceTimeLinkCreator,
-        faceTimeCallStarter,
-        faceTimeCallAnswerer,
-        faceTimeCallLeaver,
         imessageTypingSender,
         imessageTypingEvents,
         imessageAliasEvents,
@@ -862,10 +708,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         supportsIMessageContact: fileSendsLive,
         supportsIMessageReplies: helperLive,
         supportsIMessageLocation: fileSendsLive,
-        supportsFaceTimeLinkCreation: () => faceTimeLinkCreator.isConnected(),
-        supportsFaceTimeCallStart: () => faceTimeCallStarter.isConnected(),
-        supportsFaceTimeCallAnswer: () => faceTimeCallAnswerer.isConnected(),
-        supportsFaceTimeCallLeave: () => faceTimeCallLeaver.isConnected(),
         services: {
             messagesTransport: {
                 name: "imessage-availability-helper",
@@ -874,20 +716,9 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                 health: () =>
                     classifyAvailabilityTransportHealth(imessageAvailabilityStatus(), messagesListener.disabledReason)
             },
-            faceTimeNarrowTransport: {
-                name: "facetime-narrow-helper",
-                start: () => (faceTimeNarrowArtifactAvailable ? faceTimeListener.start() : Promise.resolve()),
-                stop: () => faceTimeListener.stop(),
-                health: () =>
-                    classifyFaceTimeNarrowTransportHealth(
-                        faceTimeNarrowArtifactAvailable,
-                        faceTimeNarrowTransport.status(),
-                        faceTimeListener.disabledReason
-                    )
-            },
             injector: {
                 name: "private-api-helper-injector",
-                start: () => (anyHelperArtifactAvailable ? injector.start() : Promise.resolve()),
+                start: () => (artifactAvailable ? injector.start() : Promise.resolve()),
                 stop: () => injector.stop(),
                 health: () => {
                     const status = injector.status();
@@ -895,10 +726,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                         // A helper whose listener could not start is deliberately never launched, so it
                         // is not counted as an admitted injection awaiting supervision.
                         messagesArtifactAvailable: artifactAvailable && messagesListener.disabledReason === undefined,
-                        faceTimeArtifactAvailable:
-                            faceTimeNarrowArtifactAvailable && faceTimeListener.disabledReason === undefined,
                         messagesLoopOwned: status.messagesLoopOwned,
-                        faceTimeLoopOwned: status.faceTimeLoopOwned,
                         stopTimedOut: status.stopTimedOut
                     });
                 }

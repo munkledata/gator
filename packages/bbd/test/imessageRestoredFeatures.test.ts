@@ -256,7 +256,6 @@ test("every FP-006 action is on the Messages helper allowlist", () => {
         "send-narrow-subject-message"
     ]) {
         assert.equal(HELPER_ACTIONS_BY_ROLE.messages.has(action), true, action);
-        assert.equal(HELPER_ACTIONS_BY_ROLE.facetime.has(action), false, action);
     }
 });
 

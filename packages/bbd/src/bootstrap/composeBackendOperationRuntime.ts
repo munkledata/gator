@@ -5,7 +5,6 @@ import type { AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHu
 import { isPublicHttpsUrl } from "../networking/webhook";
 import { composeNotifications, type NotificationsComposition } from "../notifications/composeNotifications";
 import { composeWebhooks, type WebhookComposition } from "../webhooks/composeWebhooks";
-import { composeFaceTime } from "../facetime/composeFaceTime";
 import { composeCloudflareDdns, type CloudflareDdnsComposition } from "../networking/composeCloudflareDdns";
 import { composeRcsCache, type RcsCacheComposition } from "../rcs/composeRcsCache";
 import { composeRcsOutbound, type RcsOutboundComposition } from "../rcs/composeRcsOutbound";
@@ -111,7 +110,7 @@ export interface BackendOperationRuntimeComposition {
 /**
  * Compose, in this order: the password-change listener for the authenticated socket hub, runtime
  * logging, alerts, Notifications, Webhooks, the rcs.db cache, error reports, RCS sending, DDNS,
- * FaceTime, the device-credential operations, the repair fence, the URL preview proxy, and finally
+ * the device-credential operations, the repair fence, the URL preview proxy, and finally
  * the initial operation registry.
  */
 export function composeBackendOperationRuntime(
@@ -199,13 +198,6 @@ export function composeBackendOperationRuntime(
     const { privateApi, attachmentWrites } = options;
     const { sender } = privateApi;
     const { contacts, runtimeStatus, findMy, sendIdempotency } = options.localRuntime;
-    const faceTime = composeFaceTime({
-        linkCreator: privateApi.faceTimeLinkCreator,
-        callStarter: privateApi.faceTimeCallStarter,
-        callAnswerer: privateApi.faceTimeCallAnswerer,
-        callLeaver: privateApi.faceTimeCallLeaver,
-        idempotency: sendIdempotency
-    });
     const readModel = options.readModel;
     let readZrokAvailable: (() => boolean) | null = null;
     const attachZrokAvailability = (candidate: () => boolean): void => {
@@ -275,10 +267,6 @@ export function composeBackendOperationRuntime(
             supportsIMessageNewChat: privateApi.supportsIMessageNewChat,
             supportsIMessageAttachmentUpload: privateApi.supportsIMessageAttachmentUpload,
             supportsIMessageRestoredFeature: privateApi.supportsIMessageRestoredFeature,
-            supportsFaceTimeLinkCreation: privateApi.supportsFaceTimeLinkCreation,
-            supportsFaceTimeCallStart: privateApi.supportsFaceTimeCallStart,
-            supportsFaceTimeCallAnswer: privateApi.supportsFaceTimeCallAnswer,
-            supportsFaceTimeCallLeave: privateApi.supportsFaceTimeCallLeave,
             rcsProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
             supportsRcsSendAttemptOwnership: () => sendIdempotency.hasDurablePersistence(),
             capabilityMatrix
@@ -338,7 +326,6 @@ export function composeBackendOperationRuntime(
         imessageAccount: { accountStatus: privateApi.imessageAccountStatus },
         imessageAlias: { aliasChanger: privateApi.imessageAliasChanger },
         contactOperations: contacts.operations,
-        faceTimeOperations: faceTime.operations,
         findMyOperations: findMy.operations
     });
 

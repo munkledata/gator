@@ -2,7 +2,10 @@ import { withDeviceScopes, type Operation } from "./Operation";
 import { buildActionOperations, type ActionOperationDeps } from "./operations/actionOperations";
 import { buildCoreOperations, type CoreOperationDeps } from "./operations/coreOperations";
 import { buildHandleOperations, type HandleOperationDeps } from "./operations/handleOperations";
-import { buildIMessageAccountOperations, type IMessageAccountOperationDeps } from "./operations/imessageAccountOperations";
+import {
+    buildIMessageAccountOperations,
+    type IMessageAccountOperationDeps
+} from "./operations/imessageAccountOperations";
 import { buildIMessageAliasOperations, type IMessageAliasOperationDeps } from "./operations/imessageAliasOperations";
 import { buildReadOperations, type ReadOperationDeps } from "./operations/readOperations";
 import { buildRecoveryOperations, withRepairSnapshotPageFence } from "./operations/recoveryOperations";
@@ -30,7 +33,6 @@ export interface OperationRegistryCompositionOptions {
     imessageAccount: IMessageAccountOperationDeps;
     imessageAlias: IMessageAliasOperationDeps;
     contactOperations: readonly Operation[];
-    faceTimeOperations: readonly Operation[];
     findMyOperations: readonly Operation[];
 }
 
@@ -64,7 +66,6 @@ export function composeOperationRegistry(options: OperationRegistryCompositionOp
             .registerAll(buildIMessageAccountOperations(options.imessageAccount))
             .registerAll(buildIMessageAliasOperations(options.imessageAlias))
             .registerAll(withDeviceScopes(options.contactOperations, ["personal-data:read"]))
-            .registerAll(withDeviceScopes(options.faceTimeOperations, ["messages:write"]))
             .registerAll(withDeviceScopes(options.findMyOperations, ["personal-data:read"]))
     );
 }

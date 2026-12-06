@@ -18,7 +18,6 @@ export interface BackendEnvironmentComposition {
     chatDbPath: string;
     effectiveLogsDir: string;
     messagesContainer: string;
-    facetimeContainer: string;
     attachmentStagingDir: string;
     findMyKeysDirectory: string;
     privateTemporaryDirectory: string;
@@ -31,9 +30,7 @@ const privateApiHelperDirectory = (containerDir: string): string =>
     path.join(containerDir, "Library", "Application Support", "bluebubbles-helper");
 
 /** Compose the process-owned host identity and every path derived before backend construction. */
-export function composeBackendEnvironment(
-    options: BackendEnvironmentOptions = {}
-): BackendEnvironmentComposition {
+export function composeBackendEnvironment(options: BackendEnvironmentOptions = {}): BackendEnvironmentComposition {
     const host = new HeadlessHostPlatform();
     const requestedUserDataPath = options.userDataPath ?? host.userDataPath();
     // Canonicalize and require the current user's 0700 root before deriving any child path.
@@ -44,12 +41,9 @@ export function composeBackendEnvironment(
     const chatDbPath = options.chatDbPath ?? path.join(messagesDir, "chat.db");
     const effectiveLogsDir = options.logsDir ?? path.join(userDataPath, "logs");
     const messagesContainer = appContainerPath(privateApiHomeDir, "com.apple.MobileSMS");
-    const facetimeContainer = appContainerPath(privateApiHomeDir, "com.apple.FaceTime");
     const messagesHelperDirectory = privateApiHelperDirectory(messagesContainer);
     const findMyKeysDirectory = path.join(userDataPath, "FindMyKeys");
-    const privateTemporaryDirectory = ensureOwnerOnlyDirectory(
-        path.join(userDataPath, "cache", "private-temp")
-    ).path;
+    const privateTemporaryDirectory = ensureOwnerOnlyDirectory(path.join(userDataPath, "cache", "private-temp")).path;
 
     return {
         host,
@@ -58,7 +52,6 @@ export function composeBackendEnvironment(
         chatDbPath,
         effectiveLogsDir,
         messagesContainer,
-        facetimeContainer,
         // Keep Gator's upload staging distinguishable inside the helper's necessarily shared
         // sandbox-visible root. The helper receives full paths, so no protocol change is needed.
         attachmentStagingDir: path.join(messagesHelperDirectory, "uploads", "gator-server"),

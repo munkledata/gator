@@ -146,8 +146,6 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
     assert.deepEqual(bbdNames, [
         "BBD_APP_EXE",
         "BBD_DEPLOYMENT_MODE",
-        "BBD_FACETIME_NARROW_HELPER_PATH",
-        "BBD_FACETIME_NARROW_HELPER_SHA256",
         "BBD_LOGS_DIR",
         "BBD_MESSAGES_DIR",
         "BBD_MESSAGES_HELPER_PATH",
@@ -170,9 +168,7 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
     assert.doesNotMatch(daemonEntrySource, /BBD_LOCAL_AUTH|BBD_UI_SESSION/);
     assert.doesNotMatch(daemonEntrySource, /process\.env[^\n]*(?:localAuthToken|uiSessionToken)/);
     assert.match(daemonEntrySource, /receiveDaemonPrivateBootstrap\(parentPort\)/);
-    assert.match(daemonEntrySource, /verifiedFaceTimeNarrowHelper:\s*verifiedFaceTimeNarrowHelperFromEnvironment/);
-    assert.match(daemonEntrySource, /process\.env\.BBD_FACETIME_NARROW_HELPER_PATH/);
-    assert.match(daemonEntrySource, /process\.env\.BBD_FACETIME_NARROW_HELPER_SHA256/);
+    assert.doesNotMatch(daemonEntrySource, /FACETIME/i);
     assert.match(
         daemonEntrySource,
         /if \(!hasElectronParent\) return undefined;/,

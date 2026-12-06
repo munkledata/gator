@@ -106,8 +106,8 @@ export interface FramedUdsTransportOptions {
 }
 
 /**
- * These are the only actions bbd's narrow senders send (src/private-api/IMessage*.ts and
- * FaceTime*.ts). The pinned helpers still run older broad actions, such as delete-chat,
+ * These are the only actions bbd's narrow senders send (src/private-api/IMessage*.ts).
+ * The pinned helper still runs older broad actions, such as delete-chat,
  * delete-message, send-message and send-multipart. This list, not whichever code holds the
  * transport, keeps those off the socket. A new narrow sender must add its action here.
  */
@@ -155,12 +155,6 @@ export const HELPER_ACTIONS_BY_ROLE: Readonly<Record<HelperHandshake["process"],
         "send-narrow-subject-message",
         "clear-narrow-group-name",
         "create-narrow-imessage-group"
-    ]),
-    facetime: new Set([
-        "create-narrow-facetime-link",
-        "start-narrow-facetime-call",
-        "answer-narrow-facetime-call",
-        "leave-narrow-facetime-call"
     ])
 };
 
@@ -323,8 +317,8 @@ export class FramedUdsTransport implements PrivateApiTransport {
     constructor(opts: FramedUdsTransportOptions) {
         this.#socketPath = opts.socketPath;
         this.#secret = opts.secret;
-        if (opts.expectedProcess !== "messages" && opts.expectedProcess !== "facetime") {
-            throw new RangeError("private API expected process must be messages or facetime");
+        if (opts.expectedProcess !== "messages") {
+            throw new RangeError("private API expected process must be messages");
         }
         this.#expectedProcess = opts.expectedProcess;
         this.#isActionAllowed =

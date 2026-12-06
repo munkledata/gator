@@ -186,8 +186,10 @@ const FiniteUpdateConfigInputSchema = z.object(UpdateConfigInputShape).strict();
 // Inspect the raw object first so an unknown own `undefined` field cannot disappear during object
 // parsing. The finite strict object then closes the key set and documents it in OpenAPI. The daemon
 // remains authoritative for opaque values and nested notification data.
-export const UpdateConfigInputSchema: z.ZodType<Record<string, unknown>, unknown> =
-    UpdateConfigOwnPropertyGuardSchema.pipe(FiniteUpdateConfigInputSchema);
+export const UpdateConfigInputSchema: z.ZodType<
+    Record<string, unknown>,
+    unknown
+> = UpdateConfigOwnPropertyGuardSchema.pipe(FiniteUpdateConfigInputSchema);
 export type UpdateConfigInput = z.infer<typeof UpdateConfigInputSchema>;
 
 const ConfigPortSchema = z.number().int().min(CONFIG_PORT_MIN).max(CONFIG_PORT_MAX);
@@ -1073,9 +1075,8 @@ export const PrivateApiStatusSchema = z
     });
 export type PrivateApiStatus = z.infer<typeof PrivateApiStatusSchema>;
 
-export const HelperTargetSchema = z.enum(["Messages", "FaceTime"]);
+export const HelperTargetSchema = z.enum(["Messages"]);
 export type HelperTarget = z.infer<typeof HelperTargetSchema>;
-
 
 export const TlsModeSchema = z.enum(["self-signed", "letsencrypt", "custom"]);
 export type TlsMode = z.infer<typeof TlsModeSchema>;

@@ -173,14 +173,12 @@ export interface BackendOptions {
      */
     bindAll?: boolean;
     /**
-     * Trusted process-owned home root used only to derive Messages/FaceTime helper container paths.
+     * Trusted process-owned home root used only to derive the Messages helper container path.
      * Production omits this and uses `os.homedir()`; isolated hosts may supply an owned temp root.
      */
     privateApiHomeDir?: string;
     /** Exact Messages helper path/hash admitted by the Electron parent's native manifest gate. */
     verifiedMessagesHelper?: import("./private-api/composePrivateApiRuntime").VerifiedMessagesHelper;
-    /** Exact narrow FaceTime helper path/hash admitted by a distinct future Electron manifest gate. */
-    verifiedFaceTimeNarrowHelper?: import("./private-api/composePrivateApiRuntime").VerifiedFaceTimeNarrowHelper;
     /** Path to the bundled zrok v2 binary (the shell passes the stable packaged location). */
     zrokBinPath?: string;
     /**
@@ -307,7 +305,6 @@ async function composeAndStartBackend(
         messagesDir,
         chatDbPath,
         messagesContainer,
-        facetimeContainer,
         attachmentStagingDir,
         findMyKeysDirectory,
         privateTemporaryDirectory
@@ -352,7 +349,7 @@ async function composeAndStartBackend(
         // Write path (Phase 5): attachment staging, the AppleScript fallback, a disconnected broad
         // mutation transport, and one admitted Messages helper whose narrow commands are listed in
         // HELPER_ACTIONS_BY_ROLE (PrivateApiTransport.ts). Only Electron can hand off the exact manifest-
-        // verified artifact; rich sends, broad helper events, Find My, iCloud, FaceTime, and broad
+        // verified artifact; rich sends, broad helper events, Find My, iCloud, and broad
         // reinjection remain disconnected. Typing events reach the app only through their own narrow filter.
         // One gate is shared by legacy JSON attachments, multipart uploads, group photos and every
         // listener; it counts slots, bytes and objects in this process's memory.
@@ -365,20 +362,8 @@ async function composeAndStartBackend(
         });
         const privateApi = composePrivateApiRuntime({
             messagesContainer,
-            faceTimeContainer: facetimeContainer,
             privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
             verifiedMessagesHelper: options.verifiedMessagesHelper,
-            verifiedFaceTimeNarrowHelper: options.verifiedFaceTimeNarrowHelper,
-            // FaceTime has no admitted artifact or authenticated role transport. Keep the new plain-link
-            // source slice inert until its separate native review and packaging work is complete.
-            enableFaceTimeLinkCreation: false,
-            // Call start shares only the authenticated narrow FaceTime transport, with an independent
-            // source gate. No FaceTime helper artifact is admitted in production yet.
-            enableFaceTimeCallStart: false,
-            // Answer and leave use separate fixed commands but helper lineage 693647 can report only
-            // outcome-unknown after dispatch. Keep both source gates false in production.
-            enableFaceTimeCallAnswer: false,
-            enableFaceTimeCallLeave: false,
             // FP-006 owner switch, read live. It does nothing unless the admitted helper is a listed
             // FP-006 build (none is listed until the owner signs and pins it).
             imessageRestoredFeaturesEnabled: () => Boolean(configService.get().imessageRestoredFeaturesEnabled),
@@ -731,7 +716,6 @@ async function composeAndStartBackend(
                 webhooks.service,
                 notifications.services.webPushTransport,
                 privateApi.services.messagesTransport,
-                privateApi.services.faceTimeNarrowTransport,
                 privateApi.services.injector,
                 // Reverse shutdown closes HTTP/socket callback admission first, then aborts and drains
                 // accepted Firebase provisioning while config.db is still available for an entered save.

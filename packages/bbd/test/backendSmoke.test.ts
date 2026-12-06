@@ -583,7 +583,11 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         assert.equal((await fetch(`${base}/api/v1/config`)).status, 401);
         assert.equal((await fetch(`${base}/api/v1/system/identity`)).status, 401);
         assert.equal((await fetch(autoStartStatusUrl)).status, 401);
-        assert.equal(autoStartStatusReads, autoStartReadBaseline, "anonymous callers cannot read the Auto Start snapshot");
+        assert.equal(
+            autoStartStatusReads,
+            autoStartReadBaseline,
+            "anonymous callers cannot read the Auto Start snapshot"
+        );
         assert.equal(
             (
                 await fetch(autoStartReconcileUrl, {
@@ -595,7 +599,11 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             401
         );
         assert.equal(autoStartApplyCalls, 1, "anonymous callers cannot reconcile Auto Start");
-        assert.equal(autoStartStatusReads, autoStartReadBaseline, "anonymous reconciliation cannot read the result snapshot");
+        assert.equal(
+            autoStartStatusReads,
+            autoStartReadBaseline,
+            "anonymous reconciliation cannot read the result snapshot"
+        );
         assert.equal((await fetch(keepAwakeStatusUrl)).status, 401);
         assert.equal(
             (
@@ -1244,7 +1252,11 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             ["unset", "unset"],
             "manual reconciliation uses the canonical saved method rather than request data"
         );
-        assert.equal(autoStartStatusReads, autoStartReadBaseline + 3, "the response reads one post-apply status snapshot");
+        assert.equal(
+            autoStartStatusReads,
+            autoStartReadBaseline + 3,
+            "the response reads one post-apply status snapshot"
+        );
         assert.deepEqual(
             readRawConfigPayload(dir),
             rawBeforeAutoStartReconcile,
@@ -1577,7 +1589,11 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         );
         assert.equal(openApi.paths["/api/v1/admin/network/lan/activate"]?.post?.operationId, "admin-activate-lan");
         assert.equal(openApi.paths["/api/v1/admin/network/zrok/start"]?.post?.operationId, "admin-start-zrok");
-        assert.equal(openApi.paths["/api/v1/admin/private-api/reinject"], undefined, "the retired reinject route is gone");
+        assert.equal(
+            openApi.paths["/api/v1/admin/private-api/reinject"],
+            undefined,
+            "the retired reinject route is gone"
+        );
         assert.equal(openApi.paths["/api/v1/system/identity"]?.get?.operationId, "admin-get-runtime-identity");
         assert.equal(
             openApi.paths["/api/v1/system/auto-start/status"]?.get?.operationId,
@@ -1706,19 +1722,19 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         ] as const) {
             assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
         }
-        assert.equal(Object.keys(openApi.paths).length, 137, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 133, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 150, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 146, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 14, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            136,
-            "the real OperationRegistry contributes exactly 136 operations"
+            132,
+            "the real OperationRegistry contributes exactly 132 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);
@@ -4562,24 +4578,30 @@ test("test-push responses retain counts but never expose device or provider fail
 
         assert.deepEqual(dispatchedDeviceIds, [registered.data.id, registered.data.id]);
         const typedPayloads = dispatchedPayloads as NotificationPayload[];
-        assert.deepEqual(typedPayloads.map(({ fcmV3Identity: _identity, ...payload }) => payload), [
-            {
-                type: "test-notification",
-                data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
-                priority: "high"
-            },
-            {
-                type: "test-notification",
-                data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
-                priority: "high"
-            }
-        ]);
+        assert.deepEqual(
+            typedPayloads.map(({ fcmV3Identity: _identity, ...payload }) => payload),
+            [
+                {
+                    type: "test-notification",
+                    data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
+                    priority: "high"
+                },
+                {
+                    type: "test-notification",
+                    data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
+                    priority: "high"
+                }
+            ]
+        );
         const identities = typedPayloads.map(payload => payload.fcmV3Identity);
         for (const identity of identities) {
             assert.ok(identity, "each physical test push has a bounded V3 event identity");
             assert.ok(Number.isSafeInteger(identity.issuedAt));
             assert.equal(identity.expiresAt - identity.issuedAt, 5 * 60_000);
-            assert.match(identity.occurrenceId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+            assert.match(
+                identity.occurrenceId,
+                /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+            );
         }
         assert.notEqual(identities[0]?.occurrenceId, identities[1]?.occurrenceId);
     } finally {
@@ -5017,10 +5039,7 @@ test("composition root permanently rejects query auth while Bearer and Socket au
             rejectedNotice = (error as Error & { data: { message?: unknown } }).data;
         });
         rejectedSocket.connect();
-        await waitFor(
-            () => rejectedNotice !== undefined,
-            "retired Socket.IO query credential was not rejected"
-        );
+        await waitFor(() => rejectedNotice !== undefined, "retired Socket.IO query credential was not rejected");
         assert.deepEqual(rejectedNotice, { message: "authentication required", code: "AUTH_REQUIRED" });
         assert.equal(rejectedSocket.connected, false);
 
@@ -5063,8 +5082,7 @@ test("rotating the password takes effect immediately on the running daemon (no r
     let oldPasswordSocket: ReturnType<typeof io> | undefined;
     try {
         const base = `http://127.0.0.1:${running.port}`;
-        const get = (pw: string) =>
-            fetch(`${base}/api/v1/server/info`, { headers: { authorization: `Bearer ${pw}` } });
+        const get = (pw: string) => fetch(`${base}/api/v1/server/info`, { headers: { authorization: `Bearer ${pw}` } });
 
         assert.equal((await get("original-pass-123")).status, 200, "original password works");
         oldPasswordSocket = io(base, {
@@ -6280,7 +6298,7 @@ test("backend Logger calls have a one-reviewed-string AST contract", () => {
     }
 });
 
-test("backend.ts passes the helper runtime its staging folder, stager and verified helper, with FaceTime off", () => {
+test("backend.ts passes the helper runtime its staging folder, stager and verified helper", () => {
     // Most of these options are optional, so dropping one would still compile; the runtime tests build their own.
     const sourcePath = new URL("../src/backend.ts", import.meta.url);
     const source = fs.readFileSync(sourcePath, "utf8");
@@ -6309,11 +6327,7 @@ test("backend.ts passes the helper runtime its staging folder, stager and verifi
     const expected = {
         attachmentStagingDirectory: "attachmentStagingDir",
         attachmentStager: "attachmentWrites.stager",
-        verifiedMessagesHelper: "options.verifiedMessagesHelper",
-        enableFaceTimeLinkCreation: "false",
-        enableFaceTimeCallStart: "false",
-        enableFaceTimeCallAnswer: "false",
-        enableFaceTimeCallLeave: "false"
+        verifiedMessagesHelper: "options.verifiedMessagesHelper"
     };
     for (const [name, value] of Object.entries(expected)) {
         assert.equal(passed.get(name), value, `backend.ts passes ${name}: ${value}`);

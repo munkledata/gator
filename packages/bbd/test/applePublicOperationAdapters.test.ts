@@ -5,7 +5,6 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { Server as SocketIOServer } from "socket.io";
 import { io as connectSocketIo, type Socket } from "socket.io-client";
 import { mountFastify } from "../src/api/fastifyAdapter";
-import { buildFaceTimeOperations } from "../src/api/operations/facetimeOperations";
 import { buildFindMyOperations, type FindMyOperationDeps } from "../src/api/operations/findmyOperations";
 import { buildHandleOperations } from "../src/api/operations/handleOperations";
 import { OperationRegistry } from "../src/api/registry";
@@ -13,10 +12,6 @@ import { mountSocket } from "../src/api/socketAdapter";
 import { createConsoleLogger } from "../src/core/logger";
 import type { FindMyFriend } from "../src/findmy/FindMyService";
 import type { FindMyDevice } from "../src/findmy/FindMyDevicesReader";
-import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
-import { HelperFaceTimeLinkCreator } from "../src/private-api/FaceTimeLinkCreator";
-import { HelperFaceTimeCallStarter } from "../src/private-api/FaceTimeCallStarter";
-import { HelperFaceTimeCallAnswerer, HelperFaceTimeCallLeaver } from "../src/private-api/FaceTimeCallController";
 import { HelperIMessageAvailabilityReader } from "../src/private-api/IMessageAvailabilityReader";
 import type {
     EventHandler,
@@ -169,18 +164,9 @@ function normalizeInternalError(
 
 test("Apple public operations traverse real HTTP and Socket.IO adapters without live host effects", async () => {
     const messagesTransport = new DisconnectedTransport();
-    const faceTimeTransport = new DisconnectedTransport();
-    const faceTimeLinkIdempotency = new IdempotencyCache<unknown>();
     const retiredOperations = [
         ...buildHandleOperations({
             imessageAvailability: new HelperIMessageAvailabilityReader(messagesTransport)
-        }),
-        ...buildFaceTimeOperations({
-            linkCreator: new HelperFaceTimeLinkCreator(faceTimeTransport, false),
-            callStarter: new HelperFaceTimeCallStarter(faceTimeTransport, false),
-            callAnswerer: new HelperFaceTimeCallAnswerer(faceTimeTransport, false),
-            callLeaver: new HelperFaceTimeCallLeaver(faceTimeTransport, false),
-            idempotency: faceTimeLinkIdempotency
         })
     ];
 
@@ -294,21 +280,17 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
     }).filter(operation => !operation.path?.startsWith("/api/v1/admin/"));
     const operations = [...retiredOperations, ...publicFindMyOperations];
     const expectedOperationNames = [
-        "answer-facetime-call",
         "check-imessage-availability",
-        "create-facetime-link",
         "get-findmy-devices",
         "get-findmy-friends",
         "get-findmy-item-groups",
         "get-findmy-items",
-        "leave-facetime-call",
         "refresh-findmy-devices",
         "refresh-findmy-friends",
-        "refresh-findmy-items",
-        "start-facetime-call"
+        "refresh-findmy-items"
     ];
     assert.deepEqual(operations.map(operation => operation.name).sort(), expectedOperationNames);
-    assert.equal(operations.length, 12);
+    assert.equal(operations.length, 8);
     assert.equal(
         operations.every(operation => operation.auth === true),
         true
@@ -340,21 +322,7 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
     const privateHandle = "PRIVATE_HANDLE_ADAPTER_CANARY_71d2@example.invalid";
     const privateAlias = "PRIVATE_ICLOUD_ALIAS_CANARY_f91e@example.invalid";
     const privateUuid = "01234567-89ab-cdef-0123-456789abcdef";
-    const privateRecipient = "private-facetime-recipient-928b@example.invalid";
-    const privateLinkTempGuid = "PRIVATE_FACETIME_LINK_TEMP_GUID_CANARY_d11c";
-    const privateCallTempGuid = "PRIVATE_FACETIME_CALL_TEMP_GUID_CANARY_a19e";
-    const privateAnswerTempGuid = "PRIVATE_FACETIME_ANSWER_TEMP_GUID_CANARY_b20f";
-    const privateLeaveTempGuid = "PRIVATE_FACETIME_LEAVE_TEMP_GUID_CANARY_c31a";
-    const privateInputs = [
-        privateHandle,
-        privateAlias,
-        privateUuid,
-        privateRecipient,
-        privateLinkTempGuid,
-        privateCallTempGuid,
-        privateAnswerTempGuid,
-        privateLeaveTempGuid
-    ];
+    const privateInputs = [privateHandle, privateAlias, privateUuid];
     const availabilityScenario: OperationScenario = {
         name: "check-imessage-availability",
         method: "POST",
@@ -492,64 +460,24 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
                 `${scenario.name} failures have independent request IDs`
             );
         }
-        const linkResponse = await callHttp(app, {
-            name: "create-facetime-link",
-            method: "POST",
-            url: "/api/v1/facetime/link",
-            httpPayload: { tempGuid: privateLinkTempGuid },
-            socketInput: {}
-        });
-        assert.equal(linkResponse.status, 503);
-        assert.equal(linkResponse.error?.["type"], "idempotency_persistence_unavailable");
-        assert.equal(linkResponse.error?.["retryable"], true);
-        assert.equal(JSON.stringify(linkResponse).includes(privateLinkTempGuid), false);
-        const callResponse = await callHttp(app, {
-            name: "start-facetime-call",
-            method: "POST",
-            url: "/api/v1/facetime/call",
-            httpPayload: { address: privateRecipient, video: true, tempGuid: privateCallTempGuid },
-            socketInput: {}
-        });
-        assert.equal(callResponse.status, 503);
-        assert.equal(callResponse.error?.["type"], "idempotency_persistence_unavailable");
-        assert.equal(callResponse.error?.["retryable"], true);
-        assert.equal(JSON.stringify(callResponse).includes(privateRecipient), false);
-        assert.equal(JSON.stringify(callResponse).includes(privateCallTempGuid), false);
-        for (const [action, tempGuid] of [
-            ["answer", privateAnswerTempGuid],
-            ["leave", privateLeaveTempGuid]
-        ] as const) {
-            const controlResponse = await callHttp(app, {
-                name: `${action}-facetime-call`,
-                method: "POST",
-                url: `/api/v1/facetime/call/${action}`,
-                httpPayload: { callUuid: privateUuid, tempGuid },
-                socketInput: {}
-            });
-            assert.equal(controlResponse.status, 503);
-            assert.equal(controlResponse.error?.["type"], "idempotency_persistence_unavailable");
-            assert.equal(JSON.stringify(controlResponse).includes(privateUuid), false);
-            assert.equal(JSON.stringify(controlResponse).includes(tempGuid), false);
-            assert.equal(registry.get(`${action}-facetime-call`)?.restOnly, true);
-        }
-        for (const retiredPath of [`/api/v1/facetime/${privateUuid}/answer`, `/api/v1/facetime/${privateUuid}/leave`]) {
+        for (const retiredPath of [
+            "/api/v1/facetime/link",
+            "/api/v1/facetime/call",
+            "/api/v1/facetime/call/answer",
+            "/api/v1/facetime/call/leave",
+            `/api/v1/facetime/${privateUuid}/answer`,
+            `/api/v1/facetime/${privateUuid}/leave`
+        ]) {
             const retired = await app.inject({
                 method: "POST",
                 url: retiredPath,
                 headers: { authorization: `Bearer ${PASSWORD}` },
                 payload: {}
             });
-            assert.equal(retired.statusCode, 404, "the broad path-parameter call controls stay removed");
+            assert.equal(retired.statusCode, 404, "FaceTime routes are removed");
         }
-        assert.equal(
-            registry.get("start-facetime-call")?.restOnly,
-            true,
-            "the call-start operation is intentionally REST-only"
-        );
         assert.equal(messagesTransport.isConnectedCalls, 2);
-        assert.equal(faceTimeTransport.isConnectedCalls, 0);
         assert.deepEqual(messagesTransport.requests, [], "retired Messages helper operations never dispatch");
-        assert.deepEqual(faceTimeTransport.requests, [], "disabled narrow FaceTime operations never dispatch");
 
         for (const scenario of publicFindMyScenarios) {
             const http = await callHttp(app, scenario);
@@ -571,7 +499,6 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
             launcher: 4
         });
     } finally {
-        faceTimeLinkIdempotency.close();
         socket?.disconnect();
         await new Promise<void>(resolve => socketServer.close(() => resolve()));
         await app.close();

@@ -70,10 +70,6 @@ const ServerInfoResultSchema = z
         supports_socket_auth: z.boolean(),
         supports_download_grants: z.boolean(),
         supports_video_poster: z.boolean(),
-        supports_facetime_link_creation: z.boolean(),
-        supports_facetime_call_start: z.boolean(),
-        supports_facetime_call_answer: z.boolean(),
-        supports_facetime_call_leave: z.boolean(),
         imessage_restored_attachment_max_file_bytes: z.number().int().positive().optional(),
         imessage_restored_attachment_max_total_bytes: z.number().int().positive().optional(),
         supports_message_state_sync: z.boolean().optional(),
@@ -514,14 +510,6 @@ export interface CoreOperationDeps {
     supportsIMessageAttachmentUpload?: () => boolean;
     /** FP-006: true only for a listed helper build, the owner setting on, and a connected helper. */
     supportsIMessageRestoredFeature?: (feature: IMessageRestoredFeature) => boolean;
-    /** True only for the separately gated plain FaceTime-link command. */
-    supportsFaceTimeLinkCreation?: () => boolean;
-    /** True only for the separately gated one-target FaceTime call-start command. */
-    supportsFaceTimeCallStart?: () => boolean;
-    /** True only for the separately gated exact-call FaceTime answer command. */
-    supportsFaceTimeCallAnswer?: () => boolean;
-    /** True only for the separately gated exact-call FaceTime leave command. */
-    supportsFaceTimeCallLeave?: () => boolean;
 }
 
 /**
@@ -602,10 +590,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_socket_auth: true,
                         supports_download_grants: true,
                         supports_video_poster: false,
-                        supports_facetime_link_creation: false,
-                        supports_facetime_call_start: false,
-                        supports_facetime_call_answer: false,
-                        supports_facetime_call_leave: false,
                         supports_rcs_send_attempt_ownership: false,
                         supports_rcs_epoch_qualified_ids: true,
                         rcs_provider_epoch: null,
@@ -654,34 +638,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Video previews come from the bundled gator-video-poster, which runs sandboxed. The
                     // app asks for /attachment/:guid/poster only when this is true.
                     supports_video_poster: deps.supportsVideoPoster ?? false,
-                    supports_facetime_link_creation: (() => {
-                        try {
-                            return deps.supportsFaceTimeLinkCreation?.() === true;
-                        } catch {
-                            return false;
-                        }
-                    })(),
-                    supports_facetime_call_start: (() => {
-                        try {
-                            return deps.supportsFaceTimeCallStart?.() === true;
-                        } catch {
-                            return false;
-                        }
-                    })(),
-                    supports_facetime_call_answer: (() => {
-                        try {
-                            return deps.supportsFaceTimeCallAnswer?.() === true;
-                        } catch {
-                            return false;
-                        }
-                    })(),
-                    supports_facetime_call_leave: (() => {
-                        try {
-                            return deps.supportsFaceTimeCallLeave?.() === true;
-                        } catch {
-                            return false;
-                        }
-                    })(),
                     // Exact attempt correlation is safe to advertise only while the reservation
                     // ledger survives process restart. Missing or failed discovery stays closed.
                     supports_rcs_send_attempt_ownership: (() => {

@@ -9,8 +9,6 @@ import {
     RCS_TEMP_GUID_MAX_BYTES
 } from "../rcs/rcsAttemptCorrelation";
 import { IdempotencyCache, type IdempotencyPersistence } from "./IdempotencyCache";
-import { isFaceTimeLinkSuccessMarker } from "../private-api/FaceTimeLinkCreator";
-import { isFaceTimeCallStartSuccessMarker } from "../private-api/FaceTimeCallStarter";
 import { isValidIMessageTextAcknowledgement } from "../private-api/IMessageTextSender";
 import {
     SqliteIdempotencyStore,
@@ -77,8 +75,6 @@ function isSendReplayValue(value: unknown, context: IdempotencyReplayValueContex
     const exactAttemptOwner = isRcsAttemptGuid(attemptGuid) && attemptGuid === context.token;
     const exactLogicalOwner = values.has("tempGuid") ? tempGuid === context.key : guid === context.key;
     return (
-        isFaceTimeLinkSuccessMarker(value) ||
-        isFaceTimeCallStartSuccessMarker(value) ||
         (hasOnly(values, ["groupRenameAccepted"]) && values.get("groupRenameAccepted") === true) ||
         (hasOnly(values, ["viaPrivateApi"]) && typeof viaPrivateApi === "boolean") ||
         (hasOnly(values, ["guid", "viaPrivateApi"]) &&

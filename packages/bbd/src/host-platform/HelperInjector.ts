@@ -11,12 +11,12 @@ import { formatSafeErrorMetadata } from "../core/safeError";
 /**
  * Supervises only helper artifacts admitted by a caller-owned trust gate. Production currently
  * supplies one reviewed Messages helper for isolated availability and separately gated one-to-one
- * plain iMessage new-chat; broad Messages mutations and the FaceTime helper remain disconnected.
+ * plain iMessage new-chat; broad Messages mutations remain disconnected.
  */
 
 /** A target app to keep injected, re-evaluated against config each cycle. */
 export interface InjectableTarget {
-    /** Process + .app name, e.g. "Messages" / "FaceTime". */
+    /** Process + .app name, "Messages". */
     appName: HelperTarget;
     /** Absolute path to the bundled dylib to inject. */
     dylibPath: string;
@@ -535,7 +535,6 @@ export interface HelperInjectorStatus {
     lifecycle: "open" | "stopping" | "stopped";
     stopTimedOut: boolean;
     messagesLoopOwned: boolean;
-    faceTimeLoopOwned: boolean;
 }
 
 interface HelperLoop {
@@ -614,7 +613,7 @@ export class HelperInjector {
     }
 
     /** A target exists only when the host supplied a helper directory that passed its trust gate. */
-    isAvailable(appName: "Messages" | "FaceTime"): boolean {
+    isAvailable(appName: "Messages"): boolean {
         return this.#targets.some(target => {
             const baseline = this.#helperBaselines.get(target);
             return target.appName === appName && baseline !== undefined && baseline !== null;
@@ -627,8 +626,7 @@ export class HelperInjector {
         return {
             lifecycle: owner === null ? "stopped" : this.#ownsOpenGeneration(owner) ? "open" : "stopping",
             stopTimedOut: owner?.stopTimedOut ?? false,
-            messagesLoopOwned: owner?.loops.has("Messages") ?? false,
-            faceTimeLoopOwned: owner?.loops.has("FaceTime") ?? false
+            messagesLoopOwned: owner?.loops.has("Messages") ?? false
         };
     }
 
@@ -932,8 +930,7 @@ export class HelperInjector {
 }
 
 /** Never retain a runtime-derived application name in diagnostics. */
-function safeTargetLabel(appName: unknown): "messages" | "facetime" | "unsupported" {
+function safeTargetLabel(appName: unknown): "messages" | "unsupported" {
     if (appName === "Messages") return "messages";
-    if (appName === "FaceTime") return "facetime";
     return "unsupported";
 }

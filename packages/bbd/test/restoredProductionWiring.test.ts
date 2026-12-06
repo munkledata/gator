@@ -119,7 +119,6 @@ async function production(options: { listDigest: boolean; ownerEnabled: () => bo
     };
     const runtime = composePrivateApiRuntime({
         messagesContainer: path.join(root, "Messages"),
-        faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
         attachmentStager: new FakeAttachmentStager(),
         attachmentStagingDirectory: path.join(root, "staging"),
@@ -133,7 +132,7 @@ async function production(options: { listDigest: boolean; ownerEnabled: () => bo
         logger
     });
     const supervisor = new Supervisor(
-        [runtime.services.messagesTransport, runtime.services.faceTimeNarrowTransport, runtime.services.injector],
+        [runtime.services.messagesTransport, runtime.services.injector],
         createConsoleLogger("fp006-supervisor", { level: "fatal" })
     );
     const idempotency = new IdempotencyCache<SendResult>({

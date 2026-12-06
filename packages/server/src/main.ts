@@ -310,10 +310,6 @@ interface VerifiedBundledNativeResources {
         path: string;
         sha256: string;
     };
-    faceTimeNarrowHelper?: {
-        path: string;
-        sha256: string;
-    };
     /** Payloads that failed verification for this fork; the daemon shows them on the dashboard. */
     rejections: NativeIntegrityRejection[];
 }
@@ -321,7 +317,7 @@ interface VerifiedBundledNativeResources {
 const MINIMUM_MESSAGES_HELPER_MACOS_MAJOR = 26;
 // The exact hardened helper passed a live protocol-v3 handshake on the owner-approved host.
 // Admit only the manifest-pinned helper handoff. Each narrow Messages command is still gated in
-// the daemon; broad mutation, unlisted events, and every FaceTime transport remain disconnected.
+// the daemon; broad mutation, and unlisted events remain disconnected.
 const MESSAGES_HELPER_RUNTIME_ENABLED = true;
 
 /** The injected helper is admitted only on the macOS generation it was built and reviewed for. */
@@ -398,9 +394,6 @@ const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
         rcsBinary: rcsBinPath(verification, resourcesRoot, rejections),
         videoPosterBinary: videoPosterBinPath(verification, resourcesRoot, rejections),
         messagesHelper: messagesHelperResource(verification, resourcesRoot, rejections),
-        // There is deliberately no generic-native fallback here. This handoff remains absent until
-        // a separate link-only FaceTime artifact profile is fully pinned and packaged.
-        faceTimeNarrowHelper: undefined,
         rejections
     };
 };
@@ -427,7 +420,7 @@ function forkBackend(): Promise<number> {
         backendAuthorityGeneration += 1;
         localAuthToken = randomBytes(32).toString("hex");
         uiSessionToken = randomBytes(32).toString("hex");
-        const { zrokBinary, rcsBinary, videoPosterBinary, messagesHelper, faceTimeNarrowHelper, rejections } =
+        const { zrokBinary, rcsBinary, videoPosterBinary, messagesHelper, rejections } =
             verifiedBundledNativeResources();
         const requestAbortController = new AbortController();
         const child = utilityProcess.fork(entry, [], {
@@ -450,12 +443,6 @@ function forkBackend(): Promise<number> {
                     ? {
                           BBD_MESSAGES_HELPER_PATH: messagesHelper.path,
                           BBD_MESSAGES_HELPER_SHA256: messagesHelper.sha256
-                      }
-                    : {}),
-                ...(faceTimeNarrowHelper
-                    ? {
-                          BBD_FACETIME_NARROW_HELPER_PATH: faceTimeNarrowHelper.path,
-                          BBD_FACETIME_NARROW_HELPER_SHA256: faceTimeNarrowHelper.sha256
                       }
                     : {}),
                 // Bundled payloads that failed verification for this fork, names and reason codes only,
@@ -847,10 +834,7 @@ async function closeElectronDataWritersForPrivacyErase(): Promise<void> {
     }
 }
 
-function requestStrictBackendShutdown(
-    authority: BackendAuthoritySnapshot,
-    timeoutMs: number
-): Promise<void> {
+function requestStrictBackendShutdown(authority: BackendAuthoritySnapshot, timeoutMs: number): Promise<void> {
     let nonce: string;
     try {
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000) {
@@ -1165,18 +1149,26 @@ function registerRendererBridgeHandlers(): void {
             try {
                 const authority = captureBackendAuthority();
                 await performTerminalRestart({
-                    prepare: () => prepareTerminalRestart({
-                        programPath: app.getPath("exe"),
-                        tempPath: app.getPath("temp"),
-                        homePath: app.getPath("home"),
-                        userName: userInfo().username,
-                        parentPid: process.pid
-                    }),
-                    openTerminal: commandPath => new Promise<void>((resolve, reject) => {
-                        execFile("/usr/bin/open", ["-b", "com.apple.Terminal", commandPath], {
-                            env: minimalChildProcessEnv(), timeout: 10_000
-                        }, error => error ? reject(new TerminalRestartError()) : resolve());
-                    }),
+                    prepare: () =>
+                        prepareTerminalRestart({
+                            programPath: app.getPath("exe"),
+                            tempPath: app.getPath("temp"),
+                            homePath: app.getPath("home"),
+                            userName: userInfo().username,
+                            parentPid: process.pid
+                        }),
+                    openTerminal: commandPath =>
+                        new Promise<void>((resolve, reject) => {
+                            execFile(
+                                "/usr/bin/open",
+                                ["-b", "com.apple.Terminal", commandPath],
+                                {
+                                    env: minimalChildProcessEnv(),
+                                    timeout: 10_000
+                                },
+                                error => (error ? reject(new TerminalRestartError()) : resolve())
+                            );
+                        }),
                     stopBackend: async () => {
                         assertBackendAuthority(authority);
                         shutdownStarted = true;
@@ -1192,14 +1184,20 @@ function registerRendererBridgeHandlers(): void {
                 // never start a competing daemon. Surface the fixed error in native UI too.
                 if (!shutdownStarted) isQuitting = false;
                 const failure = new TerminalRestartError();
-                try { dialog.showErrorBox("Gator Terminal restart did not complete", failure.message); } catch { /* IPC reports it. */ }
+                try {
+                    dialog.showErrorBox("Gator Terminal restart did not complete", failure.message);
+                } catch {
+                    /* IPC reports it. */
+                }
                 throw failure;
             }
         })();
         terminalRestartTask = task;
-        void task.finally(() => {
-            if (terminalRestartTask === task) terminalRestartTask = null;
-        }).catch(() => undefined);
+        void task
+            .finally(() => {
+                if (terminalRestartTask === task) terminalRestartTask = null;
+            })
+            .catch(() => undefined);
         return task;
     };
     const sysPref = (pane: string): Promise<void> =>
@@ -1302,8 +1300,11 @@ function registerRendererBridgeHandlers(): void {
         await confirmPrivilegedCall(event, call, privacyEraseAuthority);
         assertTrustedRenderer(event);
         // Dialog serialization does not serialize the subsequent async lifecycle work.
-        if ((terminalRestartTask || isQuitting) && request.channel !== "restart-via-terminal" &&
-            ["full-restart", "reset-app", "erase-all-local-data"].includes(request.channel)) {
+        if (
+            (terminalRestartTask || isQuitting) &&
+            request.channel !== "restart-via-terminal" &&
+            ["full-restart", "reset-app", "erase-all-local-data"].includes(request.channel)
+        ) {
             throw new Error("Gator lifecycle action is already in progress");
         }
         return invokeShellHandler(

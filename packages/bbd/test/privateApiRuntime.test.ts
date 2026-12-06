@@ -8,20 +8,12 @@ import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
 import { Supervisor } from "../src/core/lifecycle";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { HelperLaunchMaterial, HelperProcessRunner } from "../src/host-platform/HelperInjector";
-import {
-    FaceTimeCallAnswerUnavailableError,
-    FaceTimeCallLeaveUnavailableError
-} from "../src/private-api/FaceTimeCallController";
-import { FaceTimeCallStartUnavailableError } from "../src/private-api/FaceTimeCallStarter";
-import { FaceTimeLinkUnavailableError } from "../src/private-api/FaceTimeLinkCreator";
 import { PrivateApiTransportError } from "../src/private-api/PrivateApiTransport";
 import { composePrivateApiRuntime } from "../src/private-api/composePrivateApiRuntime";
 import { encodeFrame, FrameDecoder } from "../src/private-api/framing";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 
 const silent = createConsoleLogger("private-api-runtime-test", { level: "fatal" });
-const VALID_FACETIME_LINK =
-    "https://facetime.apple.com/join#v=1&p=5rYoTVvAEe6LSjJziwUUiw&k=h9yNjziqokL3lLK-JEq-1_uae-KCvqKvayGsrkdNmGg";
 
 async function waitFor(check: () => boolean, message: string, attempts = 150): Promise<void> {
     for (let attempt = 0; attempt < attempts; attempt++) {
@@ -83,7 +75,6 @@ test("a verified read-only helper never connects mutation transports", async () 
     try {
         const runtime = composePrivateApiRuntime({
             messagesContainer: path.join(root, "Messages"),
-            faceTimeContainer: path.join(root, "FaceTime"),
             privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
             attachmentStager: new FakeAttachmentStager(),
             verifiedMessagesHelper: { path: helperPath, sha256: helperSha256 },
@@ -103,18 +94,6 @@ test("a verified read-only helper never connects mutation transports", async () 
             connected: false
         });
         assert.equal(runtime.messagesTransport.isConnected(), false);
-        assert.equal(runtime.faceTimeLinkCreator.isConnected(), false);
-        assert.equal(runtime.faceTimeCallStarter.isConnected(), false);
-        assert.equal(runtime.faceTimeCallAnswerer.isConnected(), false);
-        assert.equal(runtime.faceTimeCallLeaver.isConnected(), false);
-        assert.equal(
-            runtime.supportsFaceTimeLinkCreation(),
-            false,
-            "FaceTime link creation has an independent default-off gate"
-        );
-        assert.equal(runtime.supportsFaceTimeCallStart(), false, "FaceTime call start defaults off independently");
-        assert.equal(runtime.supportsFaceTimeCallAnswer(), false, "FaceTime call answer defaults off independently");
-        assert.equal(runtime.supportsFaceTimeCallLeave(), false, "FaceTime call leave defaults off independently");
         assert.equal(runtime.imessageAvailability.isConnected(), false);
         assert.equal(runtime.imessageAccountStatus.isConnected(), false);
         assert.equal(
@@ -212,22 +191,6 @@ test("a verified read-only helper never connects mutation transports", async () 
                 error.dispatchState === "not_dispatched" &&
                 error.message === "Private API mutations are unavailable"
         );
-        await assert.rejects(
-            runtime.faceTimeLinkCreator.createLink({}),
-            error => error instanceof FaceTimeLinkUnavailableError
-        );
-        await assert.rejects(
-            runtime.faceTimeCallStarter.startCall({ address: "+15551234567", video: true }),
-            error => error instanceof FaceTimeCallStartUnavailableError
-        );
-        await assert.rejects(
-            runtime.faceTimeCallAnswerer.answerCall({ callUuid: "01234567-89ab-cdef-0123-456789abcdef" }),
-            FaceTimeCallAnswerUnavailableError
-        );
-        await assert.rejects(
-            runtime.faceTimeCallLeaver.leaveCall({ callUuid: "01234567-89ab-cdef-0123-456789abcdef" }),
-            FaceTimeCallLeaveUnavailableError
-        );
 
         const fallback = await runtime.sender.sendText({
             chatGuid: "iMessage;-;+15551234567",
@@ -274,261 +237,9 @@ test("a verified read-only helper never connects mutation transports", async () 
     }
 });
 
-test("narrow FaceTime source gates cannot advertise without an admitted FaceTime transport", () => {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-ft-link-runtime-"));
-    try {
-        const runtime = composePrivateApiRuntime({
-            messagesContainer: path.join(root, "Messages"),
-            faceTimeContainer: path.join(root, "FaceTime"),
-            privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-            attachmentStager: new FakeAttachmentStager(),
-            enableFaceTimeLinkCreation: true,
-            enableFaceTimeCallStart: true,
-            enableFaceTimeCallAnswer: true,
-            enableFaceTimeCallLeave: true,
-            logger: silent
-        });
-
-        assert.equal(runtime.faceTimeLinkCreator.isConnected(), false);
-        assert.equal(runtime.supportsFaceTimeLinkCreation(), false);
-        assert.equal(runtime.supportsFaceTimeCallStart(), false);
-        assert.equal(runtime.supportsFaceTimeCallAnswer(), false);
-        assert.equal(runtime.supportsFaceTimeCallLeave(), false);
-    } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("a FaceTime helper handoff remains inert while its independent source gate is off", async () => {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-ft-link-gate-"));
-    const helperPath = path.join(root, "FaceTimeNarrowHelper.dylib");
-    fs.writeFileSync(helperPath, "unadmitted source-only helper bytes");
-    const helperSha256 = createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex");
-    let processCalls = 0;
-    const runner: HelperProcessRunner = {
-        resolveAppBinary: () => {
-            processCalls++;
-            return null;
-        },
-        killApp: async () => {
-            processCalls++;
-        },
-        hideApp: async () => {
-            processCalls++;
-        },
-        spawnInjected: async () => {
-            processCalls++;
-        }
-    };
-    try {
-        const runtime = composePrivateApiRuntime({
-            messagesContainer: path.join(root, "Messages"),
-            faceTimeContainer: path.join(root, "FaceTime"),
-            privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-            attachmentStager: new FakeAttachmentStager(),
-            verifiedFaceTimeNarrowHelper: { path: helperPath, sha256: helperSha256 },
-            helperProcessRunner: runner,
-            logger: silent
-        });
-
-        await runtime.services.faceTimeNarrowTransport.start();
-        await runtime.services.injector.start();
-        assert.equal(runtime.supportsFaceTimeLinkCreation(), false);
-        assert.equal(runtime.supportsFaceTimeCallStart(), false);
-        assert.equal(runtime.supportsFaceTimeCallAnswer(), false);
-        assert.equal(runtime.supportsFaceTimeCallLeave(), false);
-        assert.equal(processCalls, 0, "the disabled source gate creates no FaceTime target or process work");
-        assert.equal(fs.existsSync(path.join(root, "FaceTime", "bb-pa-ft.sock")), false);
-        assert.equal(
-            fs.existsSync(
-                path.join(root, "FaceTime", "Library", "Application Support", "bluebubbles-helper", "handshake-ft.json")
-            ),
-            false
-        );
-        assert.equal((await runtime.services.faceTimeNarrowTransport.health?.())?.ok, true);
-        assert.equal((await runtime.services.injector.health?.())?.ok, true);
-        await runtime.services.injector.stop?.();
-        await runtime.services.faceTimeNarrowTransport.stop?.();
-    } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("call-control gates own the narrow FaceTime lifecycle without enabling link or call start", async () => {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-ft-call-gate-"));
-    const helperPath = path.join(root, "FaceTimeNarrowHelper.dylib");
-    fs.writeFileSync(helperPath, "future reviewed narrow FaceTime helper bytes");
-    const helperSha256 = createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex");
-    let capturedLaunch: HelperLaunchMaterial | undefined;
-    const runner: HelperProcessRunner = {
-        resolveAppBinary: appName => `/System/Applications/${appName}.app/Contents/MacOS/${appName}`,
-        killApp: async () => undefined,
-        hideApp: async () => undefined,
-        spawnInjected: (_binaryPath, launch, signal) => {
-            capturedLaunch = launch;
-            return new Promise<void>(resolve => {
-                if (signal?.aborted) resolve();
-                else signal?.addEventListener("abort", () => resolve(), { once: true });
-            });
-        }
-    };
-    const runtime = composePrivateApiRuntime({
-        messagesContainer: path.join(root, "Messages"),
-        faceTimeContainer: path.join(root, "FaceTime"),
-        privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-        attachmentStager: new FakeAttachmentStager(),
-        verifiedFaceTimeNarrowHelper: { path: helperPath, sha256: helperSha256 },
-        enableFaceTimeCallAnswer: true,
-        enableFaceTimeCallLeave: true,
-        helperProcessRunner: runner,
-        logger: silent
-    });
-
-    try {
-        await runtime.services.faceTimeNarrowTransport.start();
-        await runtime.services.injector.start();
-        await waitFor(() => capturedLaunch !== undefined, "the call-only FaceTime helper launch was not scheduled");
-        assert.equal(runtime.supportsFaceTimeLinkCreation(), false, "the link gate remains independently closed");
-        assert.equal(runtime.supportsFaceTimeCallStart(), false, "the call-start gate remains independently closed");
-        assert.equal(runtime.supportsFaceTimeCallAnswer(), false, "capability requires helper authentication");
-        assert.equal(runtime.supportsFaceTimeCallLeave(), false, "capability requires helper authentication");
-        assert.equal(capturedLaunch!.dylibPath, helperPath);
-        assert.equal(capturedLaunch!.expectedSha256, helperSha256);
-        assert.equal(fs.existsSync(path.join(root, "FaceTime", "bb-pa-ft.sock")), true);
-    } finally {
-        await runtime.services.injector.stop?.();
-        await runtime.services.faceTimeNarrowTransport.stop?.();
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
-test("the dedicated narrow FaceTime helper cannot lend authority to the broad transport", async () => {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-ft-link-boundary-"));
-    const helperPath = path.join(root, "FaceTimeNarrowHelper.dylib");
-    const faceTimeSocketPath = path.join(root, "FaceTime", "bb-pa-ft.sock");
-    const faceTimeHandshakePath = path.join(
-        root,
-        "FaceTime",
-        "Library",
-        "Application Support",
-        "bluebubbles-helper",
-        "handshake-ft.json"
-    );
-    fs.writeFileSync(helperPath, "reviewed FaceTime link-only helper bytes");
-    const helperSha256 = createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex");
-    let capturedBinaryPath: string | undefined;
-    let capturedLaunch: HelperLaunchMaterial | undefined;
-    const runner: HelperProcessRunner = {
-        resolveAppBinary: appName => `/System/Applications/${appName}.app/Contents/MacOS/${appName}`,
-        killApp: async () => undefined,
-        hideApp: async () => undefined,
-        spawnInjected: (binaryPath, launch, signal) => {
-            capturedBinaryPath = binaryPath;
-            capturedLaunch = launch;
-            return new Promise<void>(resolve => {
-                if (signal?.aborted) resolve();
-                else signal?.addEventListener("abort", () => resolve(), { once: true });
-            });
-        }
-    };
-    const runtime = composePrivateApiRuntime({
-        messagesContainer: path.join(root, "Messages"),
-        faceTimeContainer: path.join(root, "FaceTime"),
-        privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
-        attachmentStager: new FakeAttachmentStager(),
-        verifiedFaceTimeNarrowHelper: { path: helperPath, sha256: helperSha256 },
-        enableFaceTimeLinkCreation: true,
-        enableFaceTimeCallStart: true,
-        enableFaceTimeCallAnswer: true,
-        enableFaceTimeCallLeave: true,
-        helperProcessRunner: runner,
-        logger: silent
-    });
-    let helperSocket: net.Socket | undefined;
-    let receivedLinkRequest: Record<string, unknown> | undefined;
-
-    try {
-        assert.equal(runtime.messagesTransport.isConnected(), false, "the broad Messages transport stays closed");
-        assert.equal(runtime.supportsFaceTimeLinkCreation(), false, "an artifact alone is not a live capability");
-        assert.equal((await runtime.services.faceTimeNarrowTransport.health?.())?.ok, false);
-        await runtime.services.faceTimeNarrowTransport.start();
-        assert.equal((await runtime.services.faceTimeNarrowTransport.health?.())?.ok, false);
-
-        assert.equal(fs.existsSync(faceTimeHandshakePath), false, "no rendezvous file is published");
-
-        await runtime.services.injector.start();
-        await waitFor(() => capturedLaunch !== undefined, "the FaceTime-only helper launch was not scheduled");
-        assert.equal((await runtime.services.injector.health?.())?.ok, true);
-        assert.equal(capturedBinaryPath, "/System/Applications/FaceTime.app/Contents/MacOS/FaceTime");
-        assert.equal(capturedLaunch!.dylibPath, helperPath);
-        assert.equal(capturedLaunch!.expectedSha256, helperSha256);
-        assert.equal(capturedLaunch!.socketPath, faceTimeSocketPath);
-        assert.match(capturedLaunch!.secret, /^[0-9a-f]{48}$/);
-
-        helperSocket = await new Promise<net.Socket>((resolve, reject) => {
-            const socket = net.connect(capturedLaunch!.socketPath, () => {
-                socket.write(
-                    encodeFrame({
-                        protocolVersion: HELPER_PROTOCOL_VERSION,
-                        secret: capturedLaunch!.secret,
-                        process: "facetime"
-                    })
-                );
-            });
-            const decoder = new FrameDecoder();
-            socket.on("data", chunk => {
-                for (const value of decoder.push(chunk)) {
-                    const message = value as Record<string, unknown>;
-                    if (message["event"] === "handshake-ok") {
-                        resolve(socket);
-                        continue;
-                    }
-                    receivedLinkRequest = message;
-                    socket.write(
-                        encodeFrame({
-                            transactionId: message["transactionId"],
-                            data: { link: VALID_FACETIME_LINK }
-                        })
-                    );
-                }
-            });
-            socket.once("error", reject);
-        });
-
-        await waitFor(() => runtime.supportsFaceTimeLinkCreation(), "the FaceTime link helper did not authenticate");
-        assert.equal(runtime.supportsFaceTimeCallStart(), true);
-        assert.equal(runtime.supportsFaceTimeCallAnswer(), true);
-        assert.equal(runtime.supportsFaceTimeCallLeave(), true);
-        assert.equal((await runtime.services.faceTimeNarrowTransport.health?.())?.ok, true);
-        assert.deepEqual(await runtime.faceTimeLinkCreator.createLink({}), { link: VALID_FACETIME_LINK });
-        assert.equal(receivedLinkRequest?.["action"], "create-narrow-facetime-link");
-        assert.deepEqual(receivedLinkRequest?.["data"], {});
-        await assert.rejects(
-            runtime.messagesTransport.send({ action: "start-facetime", data: { addresses: ["+15551234567"] } }),
-            error =>
-                error instanceof PrivateApiTransportError &&
-                error.dispatchState === "not_dispatched" &&
-                error.message === "Private API mutations are unavailable"
-        );
-
-        helperSocket.destroy();
-        helperSocket = undefined;
-        await runtime.services.injector.stop?.();
-        await runtime.services.faceTimeNarrowTransport.stop?.();
-        assert.equal(fs.existsSync(faceTimeSocketPath), false);
-        assert.equal(fs.existsSync(faceTimeHandshakePath), false);
-    } finally {
-        helperSocket?.destroy();
-        await Promise.resolve(runtime.services.injector.stop?.()).catch(() => undefined);
-        await Promise.resolve(runtime.services.faceTimeNarrowTransport.stop?.()).catch(() => undefined);
-        fs.rmSync(root, { recursive: true, force: true });
-    }
-});
-
 test("a helper socket that another process is listening on disables only that helper", async t => {
     const cases = [
-        { helper: "Messages", socketName: "bb-pa.sock", healthName: "imessage-availability-helper" },
-        { helper: "FaceTime", socketName: "bb-pa-ft.sock", healthName: "facetime-narrow-helper" }
+        { helper: "Messages", socketName: "bb-pa.sock", healthName: "imessage-availability-helper" }
     ] as const;
     for (const { helper, socketName, healthName } of cases) {
         await t.test(helper, async () => {
@@ -578,12 +289,9 @@ test("a helper socket that another process is listening on disables only that he
             const { logger, warnings } = collectLogs();
             const runtime = composePrivateApiRuntime({
                 messagesContainer: path.join(root, "Messages"),
-                faceTimeContainer: path.join(root, "FaceTime"),
                 privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
                 attachmentStager: new FakeAttachmentStager(),
-                ...(helper === "Messages"
-                    ? { verifiedMessagesHelper: verifiedHelper }
-                    : { verifiedFaceTimeNarrowHelper: verifiedHelper, enableFaceTimeCallAnswer: true }),
+                verifiedMessagesHelper: verifiedHelper,
                 helperProcessRunner: runner,
                 // Retry almost at once, so the test also covers every retry and the final give-up.
                 helperListenerRetryDelaysMs: [1, 1],
@@ -595,7 +303,6 @@ test("a helper socket that another process is listening on disables only that he
             const supervisor = new Supervisor(
                 [
                     runtime.services.messagesTransport,
-                    runtime.services.faceTimeNarrowTransport,
                     runtime.services.injector,
                     {
                         name: "http-and-later-services",
@@ -675,7 +382,6 @@ test("a strict stop clears the Messages socket", async () => {
     };
     const runtime = composePrivateApiRuntime({
         messagesContainer: path.join(root, "Messages"),
-        faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
         attachmentStager: new FakeAttachmentStager(),
         verifiedMessagesHelper: {
@@ -686,10 +392,7 @@ test("a strict stop clears the Messages socket", async () => {
         logger: silent
     });
     // The real backend's supervised order for the helper services.
-    const supervisor = new Supervisor(
-        [runtime.services.messagesTransport, runtime.services.faceTimeNarrowTransport, runtime.services.injector],
-        silent
-    );
+    const supervisor = new Supervisor([runtime.services.messagesTransport, runtime.services.injector], silent);
 
     try {
         const started = await supervisor.start();
@@ -738,7 +441,6 @@ function blockedMessagesListener(retryDelaysMs: readonly number[]) {
     const { logger, infos, warnings } = collectLogs();
     const runtime = composePrivateApiRuntime({
         messagesContainer: path.join(root, "Messages"),
-        faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
         attachmentStager: new FakeAttachmentStager(),
         verifiedMessagesHelper: {
@@ -750,10 +452,7 @@ function blockedMessagesListener(retryDelaysMs: readonly number[]) {
         logger
     });
     // The real backend's supervised order for the helper services.
-    const supervisor = new Supervisor(
-        [runtime.services.messagesTransport, runtime.services.faceTimeNarrowTransport, runtime.services.injector],
-        silent
-    );
+    const supervisor = new Supervisor([runtime.services.messagesTransport, runtime.services.injector], silent);
     return { root, blocker, runnerCalls, infos, warnings, runtime, supervisor };
 }
 
@@ -871,7 +570,6 @@ function composeProduction(
     };
     return composePrivateApiRuntime({
         messagesContainer: path.join(root, "Messages"),
-        faceTimeContainer: path.join(root, "FaceTime"),
         privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
         attachmentStager: new FakeAttachmentStager(),
         attachmentStagingDirectory: stagingDirectory,
@@ -919,14 +617,7 @@ test("with the production helper wiring, each narrow iMessage capability is on e
                 data: { __kIMAccountAliasesRemovedKey: ["+15550001111"], __kIMAccountRegistrationStatusKey: 5 }
             });
             // The real backend's supervised order for the helper services.
-            const supervisor = new Supervisor(
-                [
-                    runtime.services.messagesTransport,
-                    runtime.services.faceTimeNarrowTransport,
-                    runtime.services.injector
-                ],
-                silent
-            );
+            const supervisor = new Supervisor([runtime.services.messagesTransport, runtime.services.injector], silent);
             // Every live iMessage capability the runtime reports, by name.
             const capabilities = (): Record<string, boolean> => ({
                 availability: runtime.imessageAvailability.isConnected(),
@@ -971,12 +662,6 @@ test("with the production helper wiring, each narrow iMessage capability is on e
                 location: runtime.sender.canSendNarrowLocation(),
                 reply: runtime.sender.canSendNarrowReply()
             });
-            const faceTime = () => [
-                runtime.supportsFaceTimeLinkCreation(),
-                runtime.supportsFaceTimeCallStart(),
-                runtime.supportsFaceTimeCallAnswer(),
-                runtime.supportsFaceTimeCallLeave()
-            ];
             let helper: net.Socket | undefined;
             let unauthenticated: net.Socket | undefined;
 
@@ -998,7 +683,6 @@ test("with the production helper wiring, each narrow iMessage capability is on e
                     location: withStaging,
                     reply: true
                 });
-                assert.deepEqual(faceTime(), [false, false, false, false], "no FaceTime capability comes with it");
                 const typingEvent = { guid: "iMessage;-;test-recipient", display: true };
                 helper.write(encodeFrame({ event: "typing-indicator", data: typingEvent }));
                 await waitFor(() => typingEvents.length > 0, "the helper's typing event was not delivered");
