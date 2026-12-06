@@ -46,7 +46,6 @@ const canonicalConfigFields = [
     ["autoStart", "auto_start", true],
     ["autoStartMethod", "auto_start_method", "login-item"],
     ["enablePrivateApi", "enable_private_api", true],
-    ["enableFtPrivateApi", "enable_ft_private_api", false],
     ["encryptComs", "encrypt_coms", true],
     ["tunnelProvider", "tunnel_provider", "lan"],
     ["cloudflareDdnsEnabled", "cloudflare_ddns_enabled", true],
@@ -83,7 +82,6 @@ const canonicalConfigFields = [
     ["startMinimized", "start_minimized", true],
     ["startViaTerminal", "start_via_terminal", false],
     ["useCustomCertificate", "use_custom_certificate", true],
-    ["facetimeCalling", "facetime_calling", true],
     ["hideDockIcon", "hide_dock_icon", false]
 ] as const;
 
@@ -213,8 +211,7 @@ describe("dashboard config boundary", () => {
             ["messageBackupRetainSnapshots", [1, 11]],
             ["hideDockIcon", [false, true]],
             ["startMinimized", [false, true]],
-            ["startViaTerminal", [false, true]],
-            ["facetimeCalling", [false, true]]
+            ["startViaTerminal", [false, true]]
         ] as const;
 
         for (const [key, values] of exactValues) {
@@ -244,7 +241,6 @@ describe("dashboard config boundary", () => {
         ["hideDockIcon", ["true", 1, null]],
         ["startMinimized", ["true", 1, null]],
         ["startViaTerminal", ["true", 1, null]],
-        ["facetimeCalling", ["true", 1, null]],
         ["proxyService", [0, false, ["legacy"], { value: "canonical" }]]
     ] as const)("rejects a malformed %s", (key, values) => {
         for (const value of values) {

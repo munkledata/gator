@@ -35,7 +35,7 @@ const unavailableMessagesHelper = (): IMessageAvailabilityRuntimeStatus => ({
 test("runtime snapshots sample only live authorities and preserve truthful unavailable states", () => {
     let configReads = 0;
     let permissionReads = 0;
-    const store = new InMemoryConfigStore({ enablePrivateApi: true, enableFtPrivateApi: true });
+    const store = new InMemoryConfigStore({ enablePrivateApi: true });
     const snapshots = createRuntimeStatusSnapshotService({
         messagesHelperStatus: unavailableMessagesHelper,
         hostname: () => "bluebubbles-mac.local",
@@ -60,7 +60,6 @@ test("runtime snapshots sample only live authorities and preserve truthful unava
     assert.deepEqual(snapshots.privateApiStatus(), {
         ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
         enabled: true,
-        ft_enabled: true,
         messages_helper: { state: "unavailable" }
     });
     assert.equal(configReads, 1);
@@ -71,7 +70,7 @@ test("runtime snapshots sample only live authorities and preserve truthful unava
 
 test("runtime snapshots keep retired Messages and FaceTime helpers unavailable", () => {
     let configReads = 0;
-    const store = new InMemoryConfigStore({ enablePrivateApi: true, enableFtPrivateApi: false });
+    const store = new InMemoryConfigStore({ enablePrivateApi: true });
     const snapshots = createRuntimeStatusSnapshotService({
         messagesHelperStatus: unavailableMessagesHelper,
         hostname: () => "bluebubbles-mac.local",
@@ -90,10 +89,6 @@ test("runtime snapshots keep retired Messages and FaceTime helpers unavailable",
         connected: false,
         enabled: true,
         unavailable_reason: "trusted_helper_unavailable",
-        ft_available: false,
-        ft_connected: false,
-        ft_enabled: false,
-        ft_unavailable_reason: "trusted_helper_unavailable",
         messages_helper: { state: "unavailable" }
     });
     assert.equal(configReads, 1);
@@ -108,7 +103,7 @@ test("runtime snapshots keep retired Messages and FaceTime helpers unavailable",
 test("current helper snapshots track authentication separately from legacy settings", async () => {
     let helper = unavailableMessagesHelper();
     let reads = 0;
-    const store = new InMemoryConfigStore({ enablePrivateApi: false, enableFtPrivateApi: false });
+    const store = new InMemoryConfigStore({ enablePrivateApi: false });
     const snapshots = createRuntimeStatusSnapshotService({
         hostname: () => "synthetic-mac.local",
         chatReader: { detectImessageAccount: () => ({ status: "unavailable" }) },
@@ -139,11 +134,10 @@ test("current helper snapshots track authentication separately from legacy setti
 
     helper = { artifactAvailable: true, listening: true, connected: true };
     for (const enabled of [true, false]) {
-        await store.setConfig({ enablePrivateApi: enabled, enableFtPrivateApi: enabled });
+        await store.setConfig({ enablePrivateApi: enabled });
         const snapshot = snapshots.privateApiStatus();
         assert.equal(snapshot.messages_helper?.state, "authenticated");
         assert.equal(snapshot.enabled, enabled);
-        assert.equal(snapshot.ft_enabled, enabled);
         assert.equal(snapshot.available, false);
         assert.equal(snapshot.connected, false);
     }

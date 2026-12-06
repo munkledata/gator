@@ -1188,7 +1188,7 @@ test("admin-update-config publishes one strict, checked sanitized-config example
         false,
         "the shared update input rejects arbitrary future keys"
     );
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 50);
     for (const [name, input] of [
         ["current canonical", { socketPort: 4321 }],
         ["runtime-only canonical enable", { enableZrok: true }]
@@ -2451,7 +2451,6 @@ test("admin-update-config saves each setting group and rejects its malformed val
         ["useCustomCertificate", true, [privateCanary, malformedObject]],
         ["hideDockIcon", true, [privateCanary, malformedObject]],
         ["startMinimized", true, [privateCanary, malformedObject]],
-        ["facetimeCalling", true, [privateCanary, malformedObject]],
         ["tunnelProvider", "zrok", ["ngrok", malformedObject]],
         ["tlsEnabled", true, ["true", malformedObject]],
         ["tlsPort", 8443, [0, 65_536, "8443", malformedObject]],
@@ -2529,7 +2528,7 @@ test("admin-update-config saves each setting group and rejects its malformed val
 });
 
 test("admin-update-config allows Private API disablement but rejects re-enablement", async () => {
-    for (const key of ["enablePrivateApi", "enableFtPrivateApi"] as const) {
+    for (const key of ["enablePrivateApi"] as const) {
         const { svc, emitted, byName } = setup({ [key]: false });
         const disabled = await executeOperation(
             byName("admin-update-config"),

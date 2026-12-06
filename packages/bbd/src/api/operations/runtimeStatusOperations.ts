@@ -56,10 +56,6 @@ export function createRuntimeStatusSnapshotService(deps: RuntimeStatusSnapshotDe
                 connected: false,
                 enabled: config.enablePrivateApi,
                 unavailable_reason: "trusted_helper_unavailable",
-                ft_available: false,
-                ft_connected: false,
-                ft_enabled: config.enableFtPrivateApi,
-                ft_unavailable_reason: "trusted_helper_unavailable",
                 messages_helper: {
                     state: !helper.artifactAvailable
                         ? "unavailable"

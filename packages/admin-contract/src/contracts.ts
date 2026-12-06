@@ -26,6 +26,7 @@ import {
     MESSAGE_BACKUP_INTERVAL_VALUES,
     RCS_PING_MINUTES_MAX,
     RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS,
+    RETIRED_FACETIME_CONFIG_KEYS,
     RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     RETIRED_ZROK_CONFIG_KEYS,
     RETIRED_ZROK_TOKEN_CONFIG_KEYS,
@@ -152,7 +153,8 @@ const RETIRED_CONFIG_KEYS = [
     ...RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     ...RETIRED_ZROK_CONFIG_KEYS,
     ...RETIRED_ZROK_TOKEN_CONFIG_KEYS,
-    ...RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS
+    ...RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS,
+    ...RETIRED_FACETIME_CONFIG_KEYS
 ] as const;
 
 const UpdateConfigOwnPropertyGuardSchema = z.unknown().superRefine((value, context) => {
@@ -243,7 +245,6 @@ export const SanitizedConfigResultSchema = z
         autoStart: z.boolean(),
         autoStartMethod: AutoStartMethodSchema,
         enablePrivateApi: z.boolean(),
-        enableFtPrivateApi: z.boolean(),
         encryptComs: z.boolean(),
         tunnelProvider: TunnelProviderSchema,
         cloudflareDdnsEnabled: z.boolean(),
@@ -280,7 +281,6 @@ export const SanitizedConfigResultSchema = z
         startMinimized: z.boolean().optional(),
         startViaTerminal: z.boolean().optional(),
         useCustomCertificate: z.boolean().optional(),
-        facetimeCalling: z.boolean().optional(),
         hideDockIcon: z.boolean().optional(),
 
         tutorialIsDone: z.boolean(),
@@ -1033,10 +1033,6 @@ export const PrivateApiStatusSchema = z
         connected: z.boolean(),
         enabled: z.boolean(),
         unavailable_reason: TrustedHelperUnavailableReasonSchema,
-        ft_available: z.boolean(),
-        ft_connected: z.boolean(),
-        ft_enabled: z.boolean(),
-        ft_unavailable_reason: TrustedHelperUnavailableReasonSchema,
         // Older daemons omit this independently admitted Messages transport status. Omission
         // means unknown, not unavailable; the legacy booleans above never describe this helper.
         messages_helper: MessagesHelperStatusSchema.optional()
@@ -1049,12 +1045,6 @@ export const PrivateApiStatusSchema = z
                 connected: status.connected,
                 reason: status.unavailable_reason,
                 path: "unavailable_reason"
-            },
-            {
-                available: status.ft_available,
-                connected: status.ft_connected,
-                reason: status.ft_unavailable_reason,
-                path: "ft_unavailable_reason"
             }
         ] as const) {
             if (target.connected && !target.available) {

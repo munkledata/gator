@@ -13,7 +13,6 @@ import { PrivateApiStatus, type PrivateApiStatusSnapshot } from '../PrivateApiSt
 
 export interface PrivateApiFieldProps {
     helpTextMessages?: string;
-    helpTextFaceTime?: string;
 }
 
 const DEFAULT_MESSAGES_HELP = (
@@ -21,34 +20,17 @@ const DEFAULT_MESSAGES_HELP = (
     'for separately approved features. Turning off an older saved switch does not disable those reviewed features.'
 );
 
-const DEFAULT_FACETIME_HELP = (
-    'The legacy all-purpose FaceTime Private API switch is retired, and no reviewed FaceTime helper is included. ' +
-    'You can turn off an older saved switch.'
-);
-
-export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateApiFieldProps): React.JSX.Element => {
+export const PrivateApiField = ({ helpTextMessages }: PrivateApiFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
     const privateApi: boolean = (useAppSelector(state => state.config.enablePrivateApi) ?? false);
-    const ftPrivateApi: boolean = (useAppSelector(state => state.config.enableFtPrivateApi) ?? false);
     const privateApiMutationStatus = useAppSelector(state => state.configMutations.enablePrivateApi?.status);
-    const ftPrivateApiMutationStatus = useAppSelector(state => state.configMutations.enableFtPrivateApi?.status);
-    const savePending = privateApiMutationStatus === 'pending' || ftPrivateApiMutationStatus === 'pending';
-    const saveFailed = !savePending && (
-        privateApiMutationStatus === 'failed' || ftPrivateApiMutationStatus === 'failed'
-    );
-    const saveConfirmed = !savePending && !saveFailed && (
-        privateApiMutationStatus === 'confirmed' || ftPrivateApiMutationStatus === 'confirmed'
-    );
-    const failedPreference = privateApiMutationStatus === 'failed'
-        ? ftPrivateApiMutationStatus === 'failed'
-            ? 'Legacy Messages and FaceTime Private API preferences remain'
-            : 'The legacy Messages Private API preference remains'
-        : 'The legacy FaceTime Private API preference remains';
+    const savePending = privateApiMutationStatus === 'pending';
+    const saveFailed = privateApiMutationStatus === 'failed';
+    const saveConfirmed = privateApiMutationStatus === 'confirmed';
+    const failedPreference = 'The legacy Messages Private API preference remains';
     const [availability, setAvailability] = useState({
         messages: false,
-        facetime: false,
         messagesEnabled: false,
-        facetimeEnabled: false,
         confirmed: false
     });
     const saveAdmissionRef = useRef(false);
@@ -56,30 +38,22 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
     const saveDisablesOriginRef = useRef(false);
     const preferenceGroupRef = useRef<HTMLDivElement>(null);
     const messagesHelpId = useId();
-    const faceTimeHelpId = useId();
 
     const onConfirmedStatus = (status: PrivateApiStatusSnapshot): void => {
         setAvailability({
             messages: status.available === true,
-            facetime: status.ft_available === true,
             messagesEnabled: status.enabled === true,
-            facetimeEnabled: status.ft_enabled === true,
             confirmed: true
         });
     };
 
     const effectivePrivateApi = privateApi || availability.messagesEnabled;
-    const effectiveFtPrivateApi = ftPrivateApi || availability.facetimeEnabled;
 
     useEffect(() => {
         if (savePending) return;
 
-        if (privateApiMutationStatus === 'confirmed' || ftPrivateApiMutationStatus === 'confirmed') {
-            setAvailability(current => ({
-                ...current,
-                ...(privateApiMutationStatus === 'confirmed' ? { messagesEnabled: false } : {}),
-                ...(ftPrivateApiMutationStatus === 'confirmed' ? { facetimeEnabled: false } : {})
-            }));
+        if (privateApiMutationStatus === 'confirmed') {
+            setAvailability(current => ({ ...current, messagesEnabled: false }));
         }
 
         saveAdmissionRef.current = false;
@@ -94,10 +68,10 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
             if (shouldMoveToGroup || origin.disabled) preferenceGroupRef.current?.focus();
             else origin.focus();
         }
-    }, [ftPrivateApiMutationStatus, privateApiMutationStatus, saveConfirmed, savePending]);
+    }, [privateApiMutationStatus, saveConfirmed, savePending]);
 
     const savePreference = (
-        name: 'enablePrivateApi' | 'enableFtPrivateApi',
+        name: 'enablePrivateApi',
         event: React.ChangeEvent<HTMLInputElement>
     ): void => {
         const nextValue = event.currentTarget.checked;
@@ -139,19 +113,6 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                     <Text id={messagesHelpId} fz="xs" c="dimmed">
                         {helpTextMessages ?? DEFAULT_MESSAGES_HELP}
                     </Text>
-                    <Checkbox
-                        id='enable_ft_private_api'
-                        checked={effectiveFtPrivateApi}
-                        onChange={event => savePreference('enableFtPrivateApi', event)}
-                        disabled={ftPrivateApiMutationStatus === 'pending' || (!effectiveFtPrivateApi && (
-                            savePending || !availability.confirmed || !availability.facetime
-                        ))}
-                        label='Legacy all-purpose FaceTime API'
-                        aria-describedby={faceTimeHelpId}
-                    />
-                    <Text id={faceTimeHelpId} fz="xs" c="dimmed">
-                        {helpTextFaceTime ?? DEFAULT_FACETIME_HELP}
-                    </Text>
                     {savePending && (
                         <Text role='status' fz='xs'>
                             Saving legacy Private API preference…
@@ -164,8 +125,8 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                     )}
                     {saveFailed && (
                         <Text role='alert' fz='xs' c='red'>
-                            {failedPreference} unconfirmed. This page restored the previous confirmed value for each
-                            failed preference, but the server may already have saved or applied the change. Reload
+                            {failedPreference} unconfirmed. This page restored the previous confirmed value,
+                            but the server may already have saved or applied the change. Reload
                             the dashboard and refresh legacy Private API status before trying again.
                         </Text>
                     )}

@@ -8,6 +8,7 @@ import {
     MESSAGE_BACKUP_INTERVAL_VALUES,
     RCS_PING_MINUTES_MAX,
     RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS,
+    RETIRED_FACETIME_CONFIG_KEYS,
     RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     RETIRED_ZROK_CONFIG_KEYS,
     RETIRED_ZROK_TOKEN_CONFIG_KEYS,
@@ -58,7 +59,6 @@ const HideDockIconSchema = z.boolean();
 const StartMinimizedSchema = z.boolean();
 
 /** Shipped FaceTime event-mode flag; runtime disposition remains separate compatibility work. */
-const FaceTimeCallingSchema = z.boolean();
 
 /** Find My startup preference. */
 const OpenFindmyOnStartupSchema = z.boolean();
@@ -73,7 +73,6 @@ const AutoStartMethodSchema = z.enum(AUTO_START_METHOD_VALUES);
 const EnablePrivateApiSchema = z.boolean();
 
 /** FaceTime Private API opt-in. */
-const EnableFtPrivateApiSchema = z.boolean();
 
 /** Current tunnel modes accepted by the daemon's runtime authority. */
 const TunnelProviderSchema = z.enum(TUNNEL_PROVIDER_VALUES);
@@ -256,10 +255,9 @@ const ConfigSchemaCore = z
         // 'login-item'.) Consumed by AutoStartService (host-platform/autoStart.ts) via the
         // config-changed bus in backend.ts.
         autoStartMethod: AutoStartMethodSchema.default("unset"),
-        // Retain historical values so an older saved `true` remains visible and can be turned off.
-        // Neither setting has runtime authority, and the public write path rejects new `true` values.
+        // Retain the historical value so an older saved `true` remains visible and can be turned off.
+        // It has no runtime authority, and the public write path rejects a new `true` value.
         enablePrivateApi: EnablePrivateApiSchema.default(false),
-        enableFtPrivateApi: EnableFtPrivateApiSchema.default(false),
         // Retained as a typed persistence/client-compatibility field. Sensitive FCM payloads no
         // longer derive a key from the shared password: enrolled devices use their random V2 key,
         // while devices without one receive metadata-only wakes regardless of this legacy toggle.
@@ -282,9 +280,6 @@ const ConfigSchemaCore = z
         hideDockIcon: HideDockIconSchema.optional(),
         // The Electron shell reads this at boot; absence means off.
         startMinimized: StartMinimizedSchema.optional(),
-        // This shipped setting selected legacy versus lifecycle FaceTime events in the retired
-        // backend. Keep it typed without inventing behavior in the new daemon.
-        facetimeCalling: FaceTimeCallingSchema.optional(),
         // Cloudflare dynamic DNS — keep a custom-domain A record pointed at the
         // server's current public IP (for a home/dynamic-IP server).
         cloudflareDdnsEnabled: CloudflareDdnsEnabledSchema.default(false),
@@ -385,7 +380,8 @@ const RETIRED_CONFIG_KEY_SET: ReadonlySet<string> = new Set([
     ...RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
     ...RETIRED_ZROK_CONFIG_KEYS,
     ...RETIRED_ZROK_TOKEN_CONFIG_KEYS,
-    ...RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS
+    ...RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS,
+    ...RETIRED_FACETIME_CONFIG_KEYS
 ]);
 
 function isRetiredConfigKey(key: PropertyKey): key is string {
@@ -541,12 +537,28 @@ function retiredAutoLockMacConfigIssues(record: Readonly<Record<string, unknown>
     return issues;
 }
 
+/** Reject the retired FaceTime switches without reflecting their submitted values. */
+function retiredFaceTimeConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
+    const issues: RetiredConfigIssue[] = [];
+    for (const key of RETIRED_FACETIME_CONFIG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(record, key)) {
+            issues.push({
+                code: z.ZodIssueCode.custom,
+                path: [key],
+                message: "FaceTime is retired and cannot be stored"
+            });
+        }
+    }
+    return issues;
+}
+
 function retiredConfigIssues(record: Readonly<Record<string, unknown>>): RetiredConfigIssue[] {
     return [
         ...retiredRuntimeIdentityConfigIssues(record),
         ...retiredZrokConfigIssues(record),
         ...retiredZrokTokenConfigIssues(record),
-        ...retiredAutoLockMacConfigIssues(record)
+        ...retiredAutoLockMacConfigIssues(record),
+        ...retiredFaceTimeConfigIssues(record)
     ];
 }
 
@@ -711,14 +723,12 @@ const SNAKE_CASE_ALIAS_CONFIG_KEYS = [
     "auto_start",
     "auto_start_method",
     "enable_private_api",
-    "enable_ft_private_api",
     "encrypt_coms",
     "tunnel_provider",
     "start_via_terminal",
     "use_custom_certificate",
     "hide_dock_icon",
     "start_minimized",
-    "facetime_calling",
     "cloudflare_ddns_enabled",
     "cloudflare_ddns_record",
     "cloudflare_ddns_zone",
@@ -856,6 +866,16 @@ function withoutRetiredAutoLockMacConfigFields(payload: Record<string, unknown>)
 }
 
 /**
+ * Remove the retired FaceTime switches, whatever their stored values, from an established row, for
+ * the same reason as the Auto Lock switch above.
+ */
+function withoutRetiredFaceTimeConfigFields(payload: Record<string, unknown>): Record<string, unknown> {
+    const migrated = { ...payload };
+    for (const key of RETIRED_FACETIME_CONFIG_KEYS) delete migrated[key];
+    return migrated;
+}
+
+/**
  * Remove a malformed stored proxyService before a persisted row reaches the strict schema.
  *
  * A healthy value stays untouched. The alias step never copies proxy_service next to an existing
@@ -899,8 +919,7 @@ const PersistedLeafRepairSchemas: Readonly<Record<string, z.ZodTypeAny>> = {
     startViaTerminal: StartViaTerminalSchema,
     useCustomCertificate: UseCustomCertificateSchema,
     hideDockIcon: HideDockIconSchema,
-    startMinimized: StartMinimizedSchema,
-    facetimeCalling: FaceTimeCallingSchema
+    startMinimized: StartMinimizedSchema
 };
 
 /**
@@ -934,6 +953,7 @@ function migrateConfigPayloadInternal(
         repaired = withoutRetiredZrokConfigFields(repaired);
         repaired = withoutRetiredRuntimeIdentityConfigFields(repaired);
         repaired = withoutRetiredAutoLockMacConfigFields(repaired);
+        repaired = withoutRetiredFaceTimeConfigFields(repaired);
         repaired = withBoundedPersistedRcsPingMinutes(repaired);
         repaired = withoutMalformedPersistedProxyFields(repaired);
         repaired = withoutMalformedPersistedLeafFields(repaired);

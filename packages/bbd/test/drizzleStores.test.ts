@@ -2763,8 +2763,7 @@ test(
             startViaTerminal: false,
             useCustomCertificate: true,
             hideDockIcon: false,
-            startMinimized: false,
-            facetimeCalling: false
+            startMinimized: false
         });
 
         const secrets = new InMemorySecretStore();
@@ -2777,7 +2776,6 @@ test(
             useCustomCertificate: undefined,
             hideDockIcon: true,
             startMinimized: true,
-            facetimeCalling: true,
             enablePrivateApi: true,
             tunnelProvider: "zrok",
             autoStartMethod: "login-item"
@@ -2795,7 +2793,6 @@ test(
                 startViaTerminal: true,
                 hideDockIcon: true,
                 startMinimized: true,
-                facetimeCalling: true,
                 enablePrivateApi: true,
                 tunnelProvider: "zrok",
                 autoStartMethod: "login-item"

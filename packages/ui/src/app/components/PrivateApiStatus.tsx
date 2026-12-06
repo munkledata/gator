@@ -19,7 +19,7 @@ type PrivateApiStatusResult = Awaited<ReturnType<typeof getPrivateApiStatus>>;
 
 export type PrivateApiStatusSnapshot = Pick<
     PrivateApiStatusResult,
-    'available' | 'connected' | 'enabled' | 'ft_available' | 'ft_connected' | 'ft_enabled'
+    'available' | 'connected' | 'enabled'
 >;
 
 interface PrivateApiStatusProps {
@@ -29,10 +29,7 @@ interface PrivateApiStatusProps {
 const confirmedStatusSnapshot = (value: PrivateApiStatusResult): PrivateApiStatusSnapshot => ({
     available: value.available,
     connected: value.connected,
-    enabled: value.enabled,
-    ft_available: value.ft_available,
-    ft_connected: value.ft_connected,
-    ft_enabled: value.ft_enabled
+    enabled: value.enabled
 });
 
 const getStatusWithTimeout = (): Promise<PrivateApiStatusResult> =>
@@ -105,11 +102,6 @@ export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): 
         : status.available === false
             ? 'Unavailable'
             : (status.connected ?? false) ? 'Yes' : 'No';
-    const ftConnected = status == null
-        ? '...'
-        : status.ft_available === false
-            ? 'Unavailable'
-            : (status.ft_connected ?? false) ? 'Yes' : 'No';
     return (
         <RuntimeCardFrame
             title='Legacy Private API Status'
@@ -145,7 +137,6 @@ export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): 
             ) : null}
         >
             <List.Item><CardValue label='Legacy all-purpose Messages mode' value={connected} /></List.Item>
-            <List.Item><CardValue label='Legacy all-purpose FaceTime mode' value={ftConnected} /></List.Item>
         </RuntimeCardFrame>
     );
 };

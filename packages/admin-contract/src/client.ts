@@ -122,7 +122,6 @@ const OPTIONAL_CANONICAL_CONFIG_KEYS: ReadonlySet<string> = new Set([
     "startMinimized",
     "startViaTerminal",
     "useCustomCertificate",
-    "facetimeCalling",
     "hideDockIcon"
 ]);
 const REQUIRED_CONFIG_RESULT_GUARDS: Readonly<Record<string, UnknownGuard>> = Object.fromEntries(

@@ -508,12 +508,6 @@ const CLEARED_FIELD_CASES: ClearedFieldCase[] = [
         patch: { startMinimized: undefined },
         expected: { messageBackupSmbUsername: "canonical-user" },
         secret: "messageBackupSmbPassword"
-    },
-    {
-        name: "facetimeCalling, while setting another value",
-        seed: { facetimeCalling: true, socketPort: 4321 },
-        patch: { facetimeCalling: undefined, socketPort: 5678 },
-        expected: { socketPort: 5678 }
     }
 ];
 
@@ -682,11 +676,6 @@ const REJECTED_WRITE_CASES: RejectedWriteCase[] = [
         name: "tunnelProvider as an object",
         seed: { password: "before-password", tunnelProvider: "lan" },
         patch: { tunnelProvider: { marker: REJECTED_VALUE_CANARY } }
-    },
-    {
-        name: "enableFtPrivateApi as an object",
-        seed: { password: "before-password", enableFtPrivateApi: false },
-        patch: { enableFtPrivateApi: { marker: REJECTED_VALUE_CANARY } }
     },
     {
         name: "encryptComs as an object",

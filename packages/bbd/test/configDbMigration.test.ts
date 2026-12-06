@@ -974,6 +974,64 @@ test("persisted Auto Lock rows are retired on first load", () => {
     }
 });
 
+test("persisted FaceTime rows are retired on first load", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-facetime-retire-"));
+    const dbPath = path.join(dir, "config.db");
+    const database = new TestApplicationDatabase(dbPath);
+    try {
+        const canary = "PERSISTED_FACETIME_DB_CANARY";
+        const base = { ...DEFAULT_CONFIG, setupState: "complete", socketPort: 4321 };
+        // Every shape an older build could have saved. Each one must still boot, with the setting gone.
+        const fixtures: Array<{ name: string; patch: Record<string, unknown> }> = [
+            { name: "production's stored switch", patch: { enableFtPrivateApi: false } },
+            { name: "an older saved true", patch: { enableFtPrivateApi: true, facetimeCalling: true } },
+            { name: "aliases only", patch: { enable_ft_private_api: true, facetime_calling: false } },
+            { name: "malformed values", patch: { enableFtPrivateApi: { marker: canary }, facetimeCalling: [canary] } }
+        ];
+
+        for (const fixture of fixtures) {
+            seedConfigRow(database, JSON.stringify({ ...base, ...fixture.patch }));
+            const beforeLoad = totalChanges(database);
+            const reports: number[] = [];
+
+            const loaded = new DrizzleConfigStore(database.connection, fieldCount =>
+                reports.push(fieldCount)
+            ).getConfig() as Record<string, unknown>;
+            assert.equal(loaded.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
+            assert.equal(loaded.setupState, "complete", fixture.name);
+            assert.equal(loaded.socketPort, 4321, `${fixture.name}: unrelated state survives`);
+
+            const loadedRaw = readConfigRow(database)!;
+            for (const key of [
+                "enableFtPrivateApi",
+                "enable_ft_private_api",
+                "facetimeCalling",
+                "facetime_calling"
+            ] as const) {
+                assert.equal(Object.hasOwn(loaded, key), false, `${fixture.name}: ${key} is gone from config`);
+                assert.equal(loadedRaw.includes(key), false, `${fixture.name}: ${key} is gone from the saved row`);
+            }
+            assert.equal(loadedRaw.includes(canary), false, `${fixture.name}: the stored value is not kept`);
+            assert.equal(
+                readRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY),
+                undefined,
+                `${fixture.name}: nothing is moved to the recovery row`
+            );
+            assert.deepEqual(reports, [], `${fixture.name}: no recovery-storage warning is reported`);
+            assert.equal(totalChanges(database), beforeLoad + 1, `${fixture.name}: first load writes exactly once`);
+
+            const beforeReopen = totalChanges(database);
+            const reopened = new DrizzleConfigStore(database.connection).getConfig();
+            assert.deepEqual(reopened, loaded, `${fixture.name}: restart returns the same config`);
+            assert.equal(readConfigRow(database), loadedRaw, `${fixture.name}: restart is byte-stable`);
+            assert.equal(totalChanges(database), beforeReopen, `${fixture.name}: restart performs no rewrite`);
+        }
+    } finally {
+        database.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("persisted custom-certificate rows drop the alias and repair malformed leaves once", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-custom-certificate-repair-"));
     const dbPath = path.join(dir, "config.db");
@@ -1246,103 +1304,6 @@ test("persisted start-minimized rows drop the alias and repair malformed leaves 
             assert.equal(repaired.setupState, "complete", fixture.name);
             assert.equal(repaired.socketPort, 4321, `${fixture.name}: unrelated state survives`);
             for (const key of ["startMinimized", "start_minimized"] as const) {
-                assert.equal(
-                    Object.hasOwn(repaired, key),
-                    Object.hasOwn(fixture.expected, key),
-                    `${fixture.name}: ${key} presence`
-                );
-                if (Object.hasOwn(fixture.expected, key)) assert.equal(repaired[key], fixture.expected[key]);
-            }
-
-            const repairedRaw = readConfigRow(database)!;
-            assert.notEqual(repairedRaw, raw, `${fixture.name}: the historical row is rewritten`);
-            assert.equal(repairedRaw.includes(canary), false, `${fixture.name}: raw poison is not retained`);
-            assert.equal(
-                totalChanges(database),
-                beforeRepair + 1,
-                `${fixture.name}: first load writes exactly once`
-            );
-
-            const beforeReopen = totalChanges(database);
-            const reopened = new DrizzleConfigStore(database.connection).getConfig();
-            assert.deepEqual(reopened, repaired, `${fixture.name}: restart returns the repaired config`);
-            assert.equal(readConfigRow(database), repairedRaw, `${fixture.name}: restart is byte-stable`);
-            assert.equal(totalChanges(database), beforeReopen, `${fixture.name}: restart performs no rewrite`);
-        }
-    } finally {
-        database.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("persisted FaceTime-calling rows drop the alias and repair malformed leaves once", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-facetime-calling-repair-"));
-    const dbPath = path.join(dir, "config.db");
-    const database = new TestApplicationDatabase(dbPath);
-    try {
-        const canary = "PERSISTED_FACETIME_CALLING_DB_CANARY";
-        const base = { ...DEFAULT_CONFIG, setupState: "complete", socketPort: 4321 };
-        const fixtures: Array<{
-            name: string;
-            patch: Record<string, unknown>;
-            expected: Record<string, boolean>;
-        }> = [
-            {
-                name: "healthy legacy-only value",
-                patch: { facetime_calling: false },
-                expected: {}
-            },
-            {
-                name: "healthy opposing collision",
-                patch: { facetimeCalling: true, facetime_calling: false },
-                expected: { facetimeCalling: true }
-            },
-            {
-                name: "healthy reverse opposing collision",
-                patch: { facetimeCalling: false, facetime_calling: true },
-                expected: { facetimeCalling: false }
-            },
-            {
-                name: "malformed canonical next to a healthy legacy sibling",
-                patch: { facetimeCalling: { marker: canary }, facetime_calling: false },
-                expected: {}
-            },
-            {
-                name: "healthy canonical survives malformed legacy sibling",
-                patch: { facetimeCalling: true, facetime_calling: { marker: canary } },
-                expected: { facetimeCalling: true }
-            },
-            {
-                name: "malformed canonical-only value",
-                patch: { facetimeCalling: { marker: canary } },
-                expected: {}
-            },
-            {
-                name: "malformed legacy-only value",
-                patch: { facetime_calling: { marker: canary } },
-                expected: {}
-            },
-            {
-                name: "both malformed spellings",
-                patch: { facetimeCalling: { marker: canary }, facetime_calling: [canary] },
-                expected: {}
-            }
-        ];
-
-        for (const fixture of fixtures) {
-            const raw = JSON.stringify({ ...base, ...fixture.patch });
-            seedConfigRow(database, raw);
-            const beforeRepair = totalChanges(database);
-
-            const repaired = new DrizzleConfigStore(database.connection).getConfig() as Record<
-                string,
-                unknown
-            >;
-            assert.equal(repaired.configSchemaVersion, CURRENT_CONFIG_SCHEMA_VERSION, fixture.name);
-            assert.equal(repaired.configSchemaVersion, 1, `${fixture.name}: schema version stays at 1`);
-            assert.equal(repaired.setupState, "complete", fixture.name);
-            assert.equal(repaired.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-            for (const key of ["facetimeCalling", "facetime_calling"] as const) {
                 assert.equal(
                     Object.hasOwn(repaired, key),
                     Object.hasOwn(fixture.expected, key),
@@ -1846,7 +1807,7 @@ test("a malformed stored camelCase value next to a valid alias stops the open an
         const fixtures = CONFIG_ALIAS_FIXTURES.filter(
             fixture => Object.hasOwn(DEFAULT_CONFIG, fixture.canonical) && fixture.canonical !== "autoStartMethod"
         );
-        assert.equal(fixtures.length, 41);
+        assert.equal(fixtures.length, 40);
         for (const fixture of fixtures) {
             const row = { ...base, [fixture.canonical]: { malformed: true }, [fixture.alias]: fixture.aliasValue };
             const raw = JSON.stringify(row);

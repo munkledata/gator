@@ -417,7 +417,6 @@ test("every setting has one camelCase name with an exact direct-write value poli
         // Every other value is repaired to "unset" (see the coercion tests below), never rejected.
         autoStartMethod: { accepted: ["unset", "login-item"], rejected: [] },
         enablePrivateApi: booleans,
-        enableFtPrivateApi: booleans,
         encryptComs: booleans,
         // "cloudflare" is repaired to "none" (see the coercion tests below).
         tunnelProvider: { accepted: ["zrok", "lan", "none"], rejected: ["ngrok", "", "ZROK", true, 1, null, {}] },
@@ -427,7 +426,6 @@ test("every setting has one camelCase name with an exact direct-write value poli
         useCustomCertificate: booleans,
         hideDockIcon: booleans,
         startMinimized: booleans,
-        facetimeCalling: booleans,
         cloudflareDdnsEnabled: booleans,
         cloudflareDdnsApiToken: strings,
         cloudflareDdnsRecord: strings,
@@ -506,7 +504,6 @@ test("every setting has one camelCase name with an exact direct-write value poli
     const optional = Object.keys(policies).filter(key => !Object.hasOwn(DEFAULT_CONFIG, key)).sort();
     assert.deepEqual(optional, [
         "enableZrok",
-        "facetimeCalling",
         "hideDockIcon",
         "proxyService",
         "startMinimized",
@@ -707,6 +704,92 @@ test("persisted retired Auto Lock spellings are removed whatever their value and
             config,
             `${fixture.name}: removal is idempotent`
         );
+    }
+});
+
+test("fresh and direct parsing rejects every retired FaceTime spelling including undefined", () => {
+    const privateCanary = "RETIRED_FACETIME_VALUE_CANARY";
+
+    for (const key of ["enableFtPrivateApi", "enable_ft_private_api", "facetimeCalling", "facetime_calling"] as const) {
+        // true and false are the values older builds stored; no value may be stored any more.
+        for (const value of [true, false, privateCanary, undefined]) {
+            for (const parse of [
+                () => ConfigSchema.parse({ ...DEFAULT_CONFIG, [key]: value }),
+                () => parseConfig({ [key]: value }),
+                () => migrateConfigPayload({ [key]: value }, "fresh")
+            ]) {
+                assert.throws(parse, error => {
+                    assert.equal(error instanceof Error, true, `${key}: direct/fresh rejection is an error`);
+                    const issues = (error as { issues?: Array<{ path: PropertyKey[]; message: string }> }).issues ?? [];
+                    assert.equal(
+                        issues.some(
+                            issue =>
+                                issue.path[0] === key && issue.message === "FaceTime is retired and cannot be stored"
+                        ),
+                        true,
+                        `${key}: retirement supplies the fixed issue path and message`
+                    );
+                    assert.equal(
+                        JSON.stringify(error).includes(privateCanary),
+                        false,
+                        `${key}: value is not reflected`
+                    );
+                    return true;
+                });
+            }
+        }
+    }
+});
+
+test("persisted retired FaceTime spellings are removed whatever their value and never quarantined", () => {
+    assert.equal(
+        CURRENT_CONFIG_SCHEMA_VERSION,
+        1,
+        "retiring FaceTime keeps the payload version, so an older build can still read the row"
+    );
+    const canary = "PERSISTED_FACETIME_SCHEMA_CANARY";
+    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
+    const fixtures: Array<{ name: string; patch: Record<string, unknown> }> = [
+        { name: "production's stored switch", patch: { enableFtPrivateApi: false } },
+        { name: "an older saved true", patch: { enableFtPrivateApi: true, facetimeCalling: true } },
+        { name: "aliases only", patch: { enable_ft_private_api: true, facetime_calling: false } },
+        {
+            name: "all four spellings",
+            patch: {
+                enableFtPrivateApi: true,
+                enable_ft_private_api: false,
+                facetimeCalling: false,
+                facetime_calling: true
+            }
+        },
+        { name: "malformed values", patch: { enableFtPrivateApi: { marker: canary }, facetimeCalling: [canary] } }
+    ];
+
+    for (const fixture of fixtures) {
+        const input = { ...base, ...fixture.patch };
+        const before = structuredClone(input);
+        const migrated = migrateConfigPayloadWithUnknownFields(input, "persisted");
+        const config = migrated.config as Record<string, unknown>;
+
+        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
+        assert.equal(config.configSchemaVersion, 1, fixture.name);
+        assert.equal(config.setupState, "complete", fixture.name);
+        assert.equal(config.socketPort, 4321, `${fixture.name}: unrelated state survives`);
+        for (const key of [
+            "enableFtPrivateApi",
+            "enable_ft_private_api",
+            "facetimeCalling",
+            "facetime_calling"
+        ] as const) {
+            assert.equal(Object.hasOwn(config, key), false, `${fixture.name}: ${key} is removed`);
+            assert.equal(
+                Object.hasOwn(migrated.quarantinedUnknownFields, key),
+                false,
+                `${fixture.name}: ${key} is not moved to the recovery row`
+            );
+        }
+        assert.equal(JSON.stringify(migrated).includes(canary), false, `${fixture.name}: the value is discarded`);
+        assert.deepEqual(migrateConfigPayload(config, "persisted"), config, `${fixture.name}: removal is idempotent`);
     }
 });
 
@@ -980,96 +1063,6 @@ test("persisted start-minimized repair is leaf-local and drops the snake_case al
     }
 });
 
-test("persisted FaceTime-calling repair is leaf-local and drops the snake_case alias", () => {
-    const canary = "PERSISTED_FACETIME_CALLING_SCHEMA_CANARY";
-    const base = { ...DEFAULT_CONFIG, setupState: "complete" as const, socketPort: 4321 };
-    const fixtures: Array<{
-        name: string;
-        patch: Record<string, unknown>;
-        expected: Record<string, boolean>;
-    }> = [
-        {
-            name: "canonical-only value",
-            patch: { facetimeCalling: true },
-            expected: { facetimeCalling: true }
-        },
-        {
-            name: "legacy-only value",
-            patch: { facetime_calling: false },
-            expected: {}
-        },
-        {
-            name: "same-value duplicate",
-            patch: { facetimeCalling: true, facetime_calling: true },
-            expected: { facetimeCalling: true }
-        },
-        {
-            name: "opposing healthy collision",
-            patch: { facetimeCalling: true, facetime_calling: false },
-            expected: { facetimeCalling: true }
-        },
-        {
-            name: "reverse opposing healthy collision",
-            patch: { facetimeCalling: false, facetime_calling: true },
-            expected: { facetimeCalling: false }
-        },
-        {
-            name: "malformed canonical with healthy legacy sibling",
-            patch: { facetimeCalling: { marker: canary }, facetime_calling: false },
-            expected: {}
-        },
-        {
-            name: "healthy canonical with malformed legacy sibling",
-            patch: { facetimeCalling: true, facetime_calling: { marker: canary } },
-            expected: { facetimeCalling: true }
-        },
-        {
-            name: "malformed canonical-only value",
-            patch: { facetimeCalling: { marker: canary } },
-            expected: {}
-        },
-        {
-            name: "malformed legacy-only value",
-            patch: { facetime_calling: { marker: canary } },
-            expected: {}
-        },
-        {
-            name: "both malformed spellings",
-            patch: { facetimeCalling: { marker: canary }, facetime_calling: [canary] },
-            expected: {}
-        }
-    ];
-
-    for (const fixture of fixtures) {
-        const input = { ...base, ...fixture.patch };
-        const before = structuredClone(input);
-        const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
-
-        assert.deepEqual(input, before, `${fixture.name}: migration does not mutate its input`);
-        assert.equal(migrated.configSchemaVersion, 1, fixture.name);
-        assert.equal(migrated.setupState, "complete", fixture.name);
-        assert.equal(migrated.socketPort, 4321, `${fixture.name}: unrelated state survives`);
-        for (const key of ["facetimeCalling", "facetime_calling"] as const) {
-            assert.equal(
-                Object.hasOwn(migrated, key),
-                Object.hasOwn(fixture.expected, key),
-                `${fixture.name}: ${key} presence`
-            );
-            if (Object.hasOwn(fixture.expected, key)) assert.equal(migrated[key], fixture.expected[key]);
-        }
-        assert.equal(
-            JSON.stringify(migrated).includes(canary),
-            false,
-            `${fixture.name}: raw poison is discarded`
-        );
-        assert.deepEqual(
-            migrateConfigPayload(migrated, "persisted"),
-            migrated,
-            `${fixture.name}: repair is idempotent`
-        );
-    }
-});
-
 test("persisted proxy corruption is discarded fail-closed and an alias-only value moves to proxyService", () => {
     const canary = "PERSISTED_PROXY_SCHEMA_CANARY";
     const base = { ...DEFAULT_CONFIG, setupState: "complete", socketPort: 4321 };
@@ -1207,12 +1200,6 @@ test("payload migration retains the existing removed-value coercions", () => {
     assert.equal(migrated.autoStartMethod, "login-item");
     assert.equal(migrated.notifications.defaultProvider, "fcm");
     assert.equal("unifiedpush" in migrated.notifications, false);
-});
-
-test("FaceTime Private API defaults off and round-trips", () => {
-    assert.equal(DEFAULT_CONFIG.enableFtPrivateApi, false);
-    assert.equal(parseConfig({}).enableFtPrivateApi, false);
-    assert.equal(parseConfig({ enableFtPrivateApi: true }).enableFtPrivateApi, true);
 });
 
 test("invalid values are rejected", () => {
@@ -1654,7 +1641,7 @@ test("RCS ping cadence admits exactly 1..239 and caps only persisted canonical o
 test("a persisted load drops any malformed optional field, except enableZrok", () => {
     // Optional fields are the accepted config keys that the fully defaulted config leaves unset.
     const optionalKeys = ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !Object.hasOwn(DEFAULT_CONFIG, key));
-    assert.equal(optionalKeys.length, 8, "the schema's optional fields; update this count when adding one");
+    assert.equal(optionalKeys.length, 7, "the schema's optional fields; update this count when adding one");
 
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
     const expected = migrateConfigPayload(base, "persisted");
@@ -1725,10 +1712,10 @@ test("a persisted load leaves one spelling for every setting that has a snake_ca
     }
 });
 
-test("a production-shaped persisted row of 45 camelCase keys loads byte-identical", () => {
+test("a production-shaped persisted row of 44 camelCase keys loads byte-identical", () => {
     const row = productionShapedConfigRow();
-    assert.deepEqual(Object.keys(row).sort(), [...PRODUCTION_CONFIG_ROW_KEYS].sort(), "the 45 stored key names");
-    assert.equal(Object.keys(row).length, 45);
+    assert.deepEqual(Object.keys(row).sort(), [...PRODUCTION_CONFIG_ROW_KEYS].sort(), "the 44 stored key names");
+    assert.equal(Object.keys(row).length, 44);
 
     const raw = JSON.stringify(row);
     const migrated = migrateConfigPayloadWithUnknownFields(JSON.parse(raw), "persisted");
@@ -1901,7 +1888,7 @@ test("a malformed stored camelCase value still stops the load, even next to a va
     const aliasByCanonical = new Map(CONFIG_ALIAS_FIXTURES.map(fixture => [fixture.canonical, fixture]));
     // notifications ignores unknown inner keys and coerceLegacy resets an unknown autoStartMethod to "unset".
     const keys = Object.keys(DEFAULT_CONFIG).filter(key => key !== "notifications" && key !== "autoStartMethod");
-    assert.equal(keys.length, 42);
+    assert.equal(keys.length, 41);
     for (const key of keys) {
         const alias = aliasByCanonical.get(key);
         const row = { ...base, [key]: { malformed: true }, ...(alias ? { [alias.alias]: alias.aliasValue } : {}) };

@@ -3746,17 +3746,16 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const beforeConfig = await readConfig();
         assert.equal(beforeConfig.enablePrivateApi, false, "alias-only boot keeps Messages runtime disabled");
         assert.equal(Object.hasOwn(beforeConfig, "enable_private_api"), false, "the load drops the Messages alias");
-        assert.equal(beforeConfig.enableFtPrivateApi, false, "alias-only boot keeps canonical runtime disabled");
+        assert.equal(
+            Object.hasOwn(beforeConfig, "enableFtPrivateApi"),
+            false,
+            "the removed FaceTime setting is absent"
+        );
         assert.equal(Object.hasOwn(beforeConfig, "enable_ft_private_api"), false, "the load drops the FaceTime alias");
         const beforeStatus = await readPrivateApiStatus();
         assert.equal(beforeStatus.enabled, false, "Messages status follows canonical authority instead of its alias");
-        assert.equal(
-            beforeStatus.ft_enabled,
-            false,
-            "FaceTime status follows canonical authority instead of its alias"
-        );
+        assert.equal(Object.hasOwn(beforeStatus, "ft_enabled"), false, "the status reply has no FaceTime field");
         assert.equal(beforeStatus.available, false, "the retired Messages helper remains unavailable");
-        assert.equal(beforeStatus.ft_available, false, "the retired FaceTime helper remains unavailable");
         assert.equal((await readServerInfo()).private_api, false, "server info ignores the Messages alias-only value");
         assertNoPrivateApiArtifacts("alias-only boot keeps retired helper artifacts absent");
         assert.equal(findMyLocalStorageReads, 0, "disabled Find My performs no background key read");
@@ -3855,21 +3854,14 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
             headers: localHeaders,
             body: JSON.stringify({ enableFtPrivateApi: true })
         });
-        assert.equal(enabledResponse.status, 400, "the retired FaceTime gate is disable-only");
+        assert.equal(enabledResponse.status, 400, "the removed FaceTime setting cannot be stored");
         const enabledConfig = await readConfig();
-        assert.equal(enabledConfig.enableFtPrivateApi, false, "the rejected save cannot enable FaceTime");
+        assert.equal(Object.hasOwn(enabledConfig, "enableFtPrivateApi"), false, "the rejected save stores nothing");
         assert.equal(
             Object.hasOwn(enabledConfig, "enable_ft_private_api"),
             false,
             "the rejected save stores no FaceTime alias"
         );
-        const faceTimeEnabledStatus = await readPrivateApiStatus();
-        assert.equal(
-            faceTimeEnabledStatus.ft_enabled,
-            false,
-            "runtime status stays disabled after the rejected enable"
-        );
-        assert.equal(faceTimeEnabledStatus.ft_available, false, "the retired helper stays unavailable");
         assert.equal((await readServerInfo()).private_api, false, "FaceTime rejection does not advertise Messages");
         await nextTurn();
         assertNoPrivateApiArtifacts("a rejected FaceTime enable cannot reactivate helper artifacts");
@@ -3884,12 +3876,14 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
             headers: localHeaders,
             body: JSON.stringify({ enableFtPrivateApi: false })
         });
-        assert.equal(disabledResponse.status, 200, "the generic disable succeeds");
-        const disabledConfig = ((await disabledResponse.json()) as { data: Record<string, unknown> }).data;
-        assert.equal(disabledConfig.enableFtPrivateApi, false, "disable commits canonical false");
-        assert.equal(Object.hasOwn(disabledConfig, "enable_ft_private_api"), false);
+        assert.equal(disabledResponse.status, 400, "false is rejected too: the setting no longer exists");
+        assert.equal(
+            readRawDatabaseRow("config"),
+            faceTimeRowBeforeEnable,
+            "the rejected FaceTime disable leaves the durable row byte-exact"
+        );
         await nextTurn();
-        assertNoPrivateApiArtifacts("canonical FaceTime disable keeps retired helper artifacts absent");
+        assertNoPrivateApiArtifacts("a rejected FaceTime disable keeps retired helper artifacts absent");
 
         const configRowBeforeRejection = readRawDatabaseRow("config");
         const encryptedSecretsBeforeRejection = readRawDatabaseRow("secrets");
@@ -3909,7 +3903,6 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
             false,
             "the invalid value is not reflected"
         );
-        assert.equal((await readPrivateApiStatus()).ft_enabled, false, "rejection leaves runtime state disabled");
         assertNoPrivateApiArtifacts("rejected FaceTime config cannot publish retired helper artifacts");
         assert.equal(
             readRawDatabaseRow("config"),
@@ -3935,7 +3928,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         const finalRaw = readRawConfig();
         assert.equal(finalRaw.enablePrivateApi, false, "the raw row contains the final canonical Messages disable");
         assert.equal(Object.hasOwn(finalRaw, "enable_private_api"), false, "the Messages alias stays durably absent");
-        assert.equal(finalRaw.enableFtPrivateApi, false, "the raw row contains the final canonical disable");
+        assert.equal(Object.hasOwn(finalRaw, "enableFtPrivateApi"), false, "the raw row holds no FaceTime setting");
         assert.equal(Object.hasOwn(finalRaw, "enable_ft_private_api"), false, "the alias stays durably absent");
 
         await running.stop();
@@ -3961,7 +3954,7 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
             false,
             "restart cannot resurrect the Messages alias"
         );
-        assert.equal(restartedConfig.enableFtPrivateApi, false, "restart reloads the canonical disable");
+        assert.equal(Object.hasOwn(restartedConfig, "enableFtPrivateApi"), false, "restart adds no FaceTime setting");
         assert.equal(
             Object.hasOwn(restartedConfig, "enable_ft_private_api"),
             false,
@@ -3973,7 +3966,6 @@ test("stored Messages and FaceTime Private API aliases are dropped on load witho
         assert.equal(restartedStatusResponse.status, 200);
         const restartedStatus = ((await restartedStatusResponse.json()) as { data: Record<string, unknown> }).data;
         assert.equal(restartedStatus.enabled, false, "restart Messages status remains canonical");
-        assert.equal(restartedStatus.ft_enabled, false, "restart FaceTime status remains canonical");
         const restartedInfoResponse = await fetch(`${restartedBase}/api/v1/server/info`, { headers: passwordHeaders });
         assert.equal(restartedInfoResponse.status, 200);
         assert.equal(

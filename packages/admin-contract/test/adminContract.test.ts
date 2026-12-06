@@ -1092,7 +1092,7 @@ test("admin single-device removal schemas are exact and the client sends the req
 });
 
 test("config patch keys name every setting once, in camelCase", () => {
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 50);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length, "every key appears once");
     assert.deepEqual(
         ACCEPTED_CONFIG_PATCH_KEYS.filter(key => !/^[a-z][a-zA-Z]*$/.test(key)),
@@ -1108,8 +1108,8 @@ test("config patch keys name every setting once, in camelCase", () => {
 
 test("config schemas expose the exact finite update surface while keeping legacy reads open", () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
-    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 49);
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
+    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 47);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 50);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(configPatchTypeIsCoveredByTable, true);
     assert.deepEqual(unadvertisedRuntimeOnlyConfigPatchKeys, runtimeOnlyConfigPatchKeys);
@@ -1335,7 +1335,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         );
     }
 
-    for (const key of ["enablePrivateApi", "enableFtPrivateApi", "tlsEnabled"] as const) {
+    for (const key of ["enablePrivateApi", "tlsEnabled"] as const) {
         for (const enabled of [false, true]) {
             const response = { ...SANITIZED_CONFIG_FIXTURE, [key]: enabled };
             assert.equal(
@@ -1528,7 +1528,6 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         autoStart: true,
         autoStartMethod: "login-item",
         enablePrivateApi: true,
-        enableFtPrivateApi: true,
         encryptComs: true,
         tunnelProvider: "none",
         cloudflareDdnsEnabled: true,
@@ -1567,7 +1566,6 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         startMinimized: true,
         startViaTerminal: true,
         useCustomCertificate: true,
-        facetimeCalling: true,
         hideDockIcon: true,
         notifications: {
             defaultProvider: "fcm",
@@ -1576,7 +1574,7 @@ test("ConfigPatch covers every reviewed dashboard key without advertising runtim
         }
     } satisfies ConfigPatch;
 
-    assert.equal(Object.keys(dashboardPatch).length, 51);
+    assert.equal(Object.keys(dashboardPatch).length, 49);
     assert.deepEqual(
         Object.keys(dashboardPatch).sort(),
         ACCEPTED_CONFIG_PATCH_KEYS.filter(key => key !== "enableZrok").sort(),
@@ -4212,10 +4210,6 @@ test("runtime-status contracts reject shape drift", () => {
         {
             ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
             available: true
-        },
-        {
-            ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
-            ft_available: true
         }
     ]) {
         assert.equal(PrivateApiStatusSchema.safeParse(invalidStatus).success, false);

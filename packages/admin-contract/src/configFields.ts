@@ -52,6 +52,14 @@ export const RETIRED_ZROK_TOKEN_CONFIG_KEYS = Object.freeze(["zrokToken", "zrok_
 /** Retired "Lock Mac When Gator Starts" switch; macOS no longer ships the lock tool it used. */
 export const RETIRED_AUTO_LOCK_MAC_CONFIG_KEYS = Object.freeze(["autoLockMac", "auto_lock_mac"] as const);
 
+/** Retired FaceTime switches; Gator has no FaceTime helper or routes. */
+export const RETIRED_FACETIME_CONFIG_KEYS = Object.freeze([
+    "enableFtPrivateApi",
+    "enable_ft_private_api",
+    "facetimeCalling",
+    "facetime_calling"
+] as const);
+
 export type ConfigValueGuard = (value: unknown) => boolean;
 type UnknownGuard = ConfigValueGuard;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -121,7 +129,6 @@ export const CONFIG_READ_FIELDS = Object.freeze({
     autoStart: readWrite(isConfigBoolean),
     autoStartMethod: readWrite(isAutoStartMethod),
     enablePrivateApi: readWrite(isConfigBoolean),
-    enableFtPrivateApi: readWrite(isConfigBoolean),
     encryptComs: readWrite(isConfigBoolean),
     tunnelProvider: readWrite(isTunnelProvider),
     cloudflareDdnsEnabled: readWrite(isConfigBoolean),
@@ -157,7 +164,6 @@ export const CONFIG_READ_FIELDS = Object.freeze({
     startMinimized: readWrite(isConfigBoolean),
     startViaTerminal: readWrite(isConfigBoolean),
     useCustomCertificate: readWrite(isConfigBoolean),
-    facetimeCalling: readWrite(isConfigBoolean),
     hideDockIcon: readWrite(isConfigBoolean),
     tutorialIsDone: readWrite(isConfigBoolean),
     notifications: readWrite(isPublicNotificationConfig)

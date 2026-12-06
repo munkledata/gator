@@ -89,7 +89,6 @@ export const SANITIZED_CONFIG_FIXTURE = canonicalFixture(SanitizedConfigResultSc
     autoStart: false,
     autoStartMethod: "unset",
     enablePrivateApi: false,
-    enableFtPrivateApi: false,
     encryptComs: false,
     tunnelProvider: "none",
     cloudflareDdnsEnabled: false,
@@ -409,10 +408,6 @@ export const PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE = canonicalFixture(PrivateAp
     connected: false,
     enabled: false,
     unavailable_reason: "trusted_helper_unavailable",
-    ft_available: false,
-    ft_connected: false,
-    ft_enabled: false,
-    ft_unavailable_reason: "trusted_helper_unavailable"
 });
 
 export const TLS_RUNTIME_STATUS_FALLBACK_FIXTURE = canonicalFixture(TlsRuntimeStatusSchema, {

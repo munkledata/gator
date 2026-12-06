@@ -13,13 +13,9 @@ import {
     waitFor
 } from "../../test/testUtils";
 
-const retiredStatus = (
-    enabled = false,
-    faceTimeEnabled = false
-): PrivateApiStatusResult => ({
+const retiredStatus = (enabled = false): PrivateApiStatusResult => ({
     ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
-    enabled,
-    ft_enabled: faceTimeEnabled
+    enabled
 });
 
 function deferred<T>() {
@@ -92,7 +88,7 @@ describe("PrivateApiStatus", () => {
 
     test("renders the strict retired status as unavailable even for older enabled preferences", async () => {
         const onConfirmedStatus = vi.fn();
-        const result = retiredStatus(true, true);
+        const result = retiredStatus(true);
         vi.mocked(getPrivateApiStatus).mockResolvedValueOnce(result);
 
         renderWithProviders(<PrivateApiStatus onConfirmedStatus={onConfirmedStatus} />);
@@ -103,7 +99,7 @@ describe("PrivateApiStatus", () => {
         const styles = window.getComputedStyle(region);
         expect(styles.width).toBe("100%");
         expect(styles.maxWidth).toContain("20.3125rem");
-        expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
+        expect(await screen.findAllByText("Unavailable")).toHaveLength(1);
         expect(screen.getByRole("status")).toHaveTextContent(
             "The legacy all-purpose Private API mode is retired. This build includes a reviewed " +
                 "Messages helper for separately approved features."
@@ -113,10 +109,7 @@ describe("PrivateApiStatus", () => {
         expect(onConfirmedStatus).toHaveBeenCalledExactlyOnceWith({
             available: result.available,
             connected: result.connected,
-            enabled: result.enabled,
-            ft_available: result.ft_available,
-            ft_connected: result.ft_connected,
-            ft_enabled: result.ft_enabled
+            enabled: result.enabled
         });
     });
 
@@ -130,14 +123,14 @@ describe("PrivateApiStatus", () => {
             "Unable to refresh legacy Private API status. Try again."
         );
         expect(document.body).not.toHaveTextContent(rawFailure);
-        expect(screen.getAllByText("...")).toHaveLength(2);
+        expect(screen.getAllByText("...")).toHaveLength(1);
         expect(screen.queryByText("Unavailable")).not.toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Refresh legacy Private API status" })).toBeEnabled();
     });
 
     test("preserves a confirmed retired snapshot when a manual refresh rejects", async () => {
         renderWithProviders(<PrivateApiStatus />);
-        expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
+        expect(await screen.findAllByText("Unavailable")).toHaveLength(1);
 
         const rawFailure = "PRIVATE_REFRESH_CANARY /tmp/private-helper";
         vi.mocked(getPrivateApiStatus).mockRejectedValueOnce(new Error(rawFailure));
@@ -150,7 +143,7 @@ describe("PrivateApiStatus", () => {
             "Unable to refresh legacy Private API status. Try again."
         );
         expect(document.body).not.toHaveTextContent(rawFailure);
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
         expect(screen.queryByText("...")).not.toBeInTheDocument();
         expect(screen.getByRole("region", { name: "Legacy Private API Status" })).toHaveFocus();
         expect(refreshButton).toBeEnabled();
@@ -168,7 +161,7 @@ describe("PrivateApiStatus", () => {
         await userEvent.keyboard("{Enter}");
 
         await waitFor(() => expect(getPrivateApiStatus).toHaveBeenCalledTimes(2));
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
     });
 
     test("marks the named status region busy only while a request is pending", async () => {
@@ -182,13 +175,13 @@ describe("PrivateApiStatus", () => {
         });
         await waitFor(() => expect(region).toHaveAttribute("aria-busy", "true"));
         expect(refreshButton).toBeDisabled();
-        expect(screen.getAllByText("...")).toHaveLength(2);
+        expect(screen.getAllByText("...")).toHaveLength(1);
 
         await act(async () => request.resolve(retiredStatus()));
 
         await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
         expect(refreshButton).toBeEnabled();
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
     });
 
     test("manual refresh single-flights, preserves focus, contains failure, and recovers", async () => {
@@ -200,7 +193,7 @@ describe("PrivateApiStatus", () => {
                 <PrivateApiStatus />
             </>
         );
-        expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
+        expect(await screen.findAllByText("Unavailable")).toHaveLength(1);
 
         const region = screen.getByRole("region", { name: "Legacy Private API Status" });
         const outside = screen.getByRole("button", { name: "Outside focus target" });
@@ -234,7 +227,7 @@ describe("PrivateApiStatus", () => {
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(region).toHaveFocus();
         expect(refreshButton).toBeEnabled();
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
 
         fireEvent.click(refreshButton);
         outside.focus();
@@ -243,7 +236,7 @@ describe("PrivateApiStatus", () => {
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
         expect(region).toHaveAttribute("aria-busy", "false");
         expect(outside).toHaveFocus();
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
         expect(getPrivateApiStatus).toHaveBeenCalledTimes(3);
     });
 
@@ -269,18 +262,18 @@ describe("PrivateApiStatus", () => {
         expect(screen.getByRole("alert")).toHaveTextContent(
             "Unable to refresh legacy Private API status. Try again."
         );
-        expect(screen.getAllByText("...")).toHaveLength(2);
+        expect(screen.getAllByText("...")).toHaveLength(1);
 
         fireEvent.click(refreshButton);
         await act(async () => Promise.resolve());
 
         expect(getPrivateApiStatus).toHaveBeenCalledTimes(2);
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
 
-        initialRequest.resolve(retiredStatus(true, true));
+        initialRequest.resolve(retiredStatus(true));
         await act(async () => Promise.resolve());
-        expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+        expect(screen.getAllByText("Unavailable")).toHaveLength(1);
     });
 
     test("does not poll a retired capability and refreshes only on explicit request", async () => {
@@ -307,7 +300,7 @@ describe("PrivateApiStatus", () => {
 
         expect(getPrivateApiStatus).toHaveBeenCalledTimes(1);
         unmount();
-        request.resolve(retiredStatus(true, true));
+        request.resolve(retiredStatus(true));
         await act(async () => Promise.resolve());
 
         expect(onConfirmedStatus).not.toHaveBeenCalled();

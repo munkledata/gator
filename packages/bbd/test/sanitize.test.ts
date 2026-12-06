@@ -54,7 +54,6 @@ test("sanitizeConfig preserves the reviewed dashboard fields", () => {
         startMinimized: true,
         startViaTerminal: true,
         useCustomCertificate: true,
-        facetimeCalling: true,
         hideDockIcon: true
     };
 
@@ -78,7 +77,6 @@ test("sanitizeConfig preserves the reviewed dashboard fields", () => {
         "autoCaffeinate",
         "autoStartMethod",
         "enablePrivateApi",
-        "enableFtPrivateApi",
         "encryptComs",
         "tunnelProvider",
         "cloudflareDdnsEnabled",

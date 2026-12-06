@@ -834,7 +834,7 @@ test("retired Private API enable attempts stay behind the generic fail-safe conf
         confirmLabel: "Continue"
     };
 
-    const retiredKeys = ["enablePrivateApi", "enableFtPrivateApi"];
+    const retiredKeys = ["enablePrivateApi"];
     for (const key of retiredKeys) {
         const confirmation = policy.nativeConfirmationFor({
             kind: "admin-route",
@@ -864,7 +864,7 @@ test("retired Private API enable attempts stay behind the generic fail-safe conf
 
     for (const data of [
         { enablePrivateApi: false },
-        { enableFtPrivateApi: "true" },
+        { enablePrivateApi: "true" },
         { password: true },
         { future_unknown_setting: true },
         null
@@ -908,7 +908,7 @@ test("the config route preserves its reviewed native-confirmation policy", () =>
     ]) {
         assert.ok(route(data));
     }
-    for (const data of [{ enablePrivateApi: true }, { enableFtPrivateApi: true }]) {
+    for (const data of [{ enablePrivateApi: true }]) {
         assert.equal(route(data)?.title, "Confirm local administrator action");
     }
 });

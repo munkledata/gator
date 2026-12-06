@@ -14,9 +14,9 @@ export const PrivateApiWalkthrough = (): React.JSX.Element => {
             <Box px={20}>
                 <PageTitle>Legacy Private API Mode</PageTitle>
                 <Text fz='md' mt={20}>
-                    Gator no longer provides the legacy all-purpose Messages and FaceTime interfaces. This build does
+                    Gator no longer provides the legacy all-purpose Messages interface. This build does
                     include one reviewed Messages helper, limited to separately approved features. Each supported feature
-                    is enabled independently. No reviewed FaceTime helper is included.
+                    is enabled independently.
                 </Text>
                 <Text fz='md' mt={20}>
                     The reviewed Messages helper has separate documented Mac requirements. This legacy switch neither

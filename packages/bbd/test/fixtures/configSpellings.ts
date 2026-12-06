@@ -21,7 +21,7 @@ export interface ConfigAliasFixture {
 const drop = (alias: string, canonical: string, aliasValue: unknown, canonicalValue: unknown): ConfigAliasFixture =>
     Object.freeze({ alias, canonical, rule: "drop" as const, aliasValue, canonicalValue });
 
-/** All 50 aliases, grouped like SNAKE_CASE_ALIAS_CONFIG_KEYS in configSchema.ts. */
+/** All 48 aliases, grouped like SNAKE_CASE_ALIAS_CONFIG_KEYS in configSchema.ts. */
 export const CONFIG_ALIAS_FIXTURES: readonly ConfigAliasFixture[] = Object.freeze([
     // Setup and version metadata. Version 1 is the only valid version, so both values are 1.
     drop("config_schema_version", "configSchemaVersion", 1, 1),
@@ -52,14 +52,12 @@ export const CONFIG_ALIAS_FIXTURES: readonly ConfigAliasFixture[] = Object.freez
     drop("auto_start", "autoStart", true, false),
     drop("auto_start_method", "autoStartMethod", "login-item", "unset"),
     drop("enable_private_api", "enablePrivateApi", true, false),
-    drop("enable_ft_private_api", "enableFtPrivateApi", true, false),
     drop("encrypt_coms", "encryptComs", true, false),
     drop("tunnel_provider", "tunnelProvider", "zrok", "lan"),
     drop("start_via_terminal", "startViaTerminal", true, false),
     drop("use_custom_certificate", "useCustomCertificate", true, false),
     drop("hide_dock_icon", "hideDockIcon", true, false),
     drop("start_minimized", "startMinimized", true, false),
-    drop("facetime_calling", "facetimeCalling", true, false),
     drop("cloudflare_ddns_enabled", "cloudflareDdnsEnabled", true, false),
     drop("cloudflare_ddns_record", "cloudflareDdnsRecord", "alias.example.test", "canonical.example.test"),
     drop("cloudflare_ddns_zone", "cloudflareDdnsZone", "alias-zone.example.test", "canonical-zone.example.test"),
@@ -91,7 +89,7 @@ export const CONFIG_ALIAS_FIXTURES: readonly ConfigAliasFixture[] = Object.freez
     drop("expose_apple_screening", "exposeAppleScreening", true, false)
 ]);
 
-/** The names of the 45 top-level keys in production's stored config row: all camelCase, no alias. */
+/** The names of the 44 top-level keys in production's stored config row: all camelCase, no alias. */
 export const PRODUCTION_CONFIG_ROW_KEYS: readonly string[] = Object.freeze([
     "acmeEmail",
     "acmeStaging",
@@ -105,7 +103,6 @@ export const PRODUCTION_CONFIG_ROW_KEYS: readonly string[] = Object.freeze([
     "cloudflareDdnsRecord",
     "cloudflareDdnsZone",
     "configSchemaVersion",
-    "enableFtPrivateApi",
     "enablePrivateApi",
     "encryptComs",
     "errorLogIngestionEnabled",
@@ -141,7 +138,7 @@ export const PRODUCTION_CONFIG_ROW_KEYS: readonly string[] = Object.freeze([
 ]);
 
 /**
- * A row with production's 45 key names, synthetic values of the right types, and keys in the order the
+ * A row with production's 44 key names, synthetic values of the right types, and keys in the order the
  * daemon writes them (the schema's order), so a load that changes nothing returns the same bytes.
  */
 export function productionShapedConfigRow(): Record<string, unknown> {
@@ -155,7 +152,6 @@ export function productionShapedConfigRow(): Record<string, unknown> {
         autoStart: true,
         autoStartMethod: "unset",
         enablePrivateApi: false,
-        enableFtPrivateApi: false,
         encryptComs: true,
         tunnelProvider: "lan",
         proxyService: "Synthetic Proxy Label",

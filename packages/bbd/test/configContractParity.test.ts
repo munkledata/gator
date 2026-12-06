@@ -108,7 +108,6 @@ test("sanitizeConfig sends every field of the config response contract and no ot
         startMinimized: true,
         startViaTerminal: true,
         useCustomCertificate: true,
-        facetimeCalling: true,
         hideDockIcon: true
     };
     const responses = [sanitizeConfig(parseConfig(everySetting))];

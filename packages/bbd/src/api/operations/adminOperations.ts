@@ -130,8 +130,7 @@ const CONFIG_PATCH_VALIDATION_ERROR = {
 } as const satisfies OperationErrorContract;
 
 const RETIRED_PRIVATE_API_CONFIG_KEYS = [
-    "enablePrivateApi",
-    "enableFtPrivateApi"
+    "enablePrivateApi"
 ] as const;
 
 function requestsRetiredPrivateApiEnablement(input: Readonly<Record<string, unknown>>): boolean {

@@ -100,7 +100,6 @@ test("update broadcasts only the changed keys on the bus", async () => {
 test("direct updates accept each setting's valid values and reject malformed ones atomically", async () => {
     const cases: ReadonlyArray<readonly [keyof Config, unknown, readonly unknown[]]> = [
         ["enablePrivateApi", true, ["true", 1, null, { enabled: true }]],
-        ["enableFtPrivateApi", true, ["true", 1, null, { enabled: true }]],
         ["tlsEnabled", true, ["true", 1, null, { enabled: true }]],
         ["tlsPort", 10443, [0, 65536, 9443.5, "9443", null, { port: 9443 }]],
         // A new local port must be 1024 or higher; the HTTPS port above may still be lower (443).

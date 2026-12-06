@@ -347,7 +347,7 @@ test("update-config OpenAPI publishes exactly the finite top-level patch-key con
     const doc = generateOpenApi(new OperationRegistry().register(operation), info) as Record<string, any>;
     const schema = doc.paths["/api/v1/config"].post.requestBody.content["application/json"].schema;
 
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 52);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 50);
     assert.ok(Array.isArray(schema.allOf), "the raw guard and finite object remain conjunctive");
     const strictConjuncts = schema.allOf.filter(
         (candidate: Record<string, unknown>) =>
@@ -526,7 +526,7 @@ test("the complete production OpenAPI document has a reviewed deterministic snap
         const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
         assert.equal(
             digest,
-            "7a78768131e48a22a54fe711c812162994d94a3c343f6470268f07f5261c4d6c",
+            "519870bdb30a356d9890bf118f98cfe8ad174a2d2d3fc96921313a953374fb1c",
             `the published API document changed (digest ${digest}); review a BBD_OPENAPI_DUMP diff before updating it`
         );
     } finally {

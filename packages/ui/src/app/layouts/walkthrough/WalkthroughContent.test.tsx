@@ -177,7 +177,7 @@ describe("walkthrough content", () => {
         expect(
             screen.getByText(/does include one reviewed Messages helper, limited to separately approved features/)
         ).toBeInTheDocument();
-        expect(screen.getByText(/No reviewed FaceTime helper is included/)).toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent(/FaceTime/i);
     });
 
     test("explains that the legacy switch does not control reviewed helper requirements", () => {
