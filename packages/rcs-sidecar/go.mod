@@ -7,7 +7,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/mautrix-gmessages v0.2611.0
 	go.mau.fi/util v0.11.1
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
