@@ -17,18 +17,18 @@
   "dependencies": {
     "@bluebubbles/admin-contract": "*",
     "@bluebubbles/protocol": "*",
-    "@fastify/multipart": "10.1.9",
-    "@noble/ciphers": "2.4.0",
+    "@fastify/multipart": "10.1.10",
+    "@noble/ciphers": "2.5.0",
     "@parseaple/typedstream": "2.0.2",
     "better-sqlite3": "13.2.0",
-    "bplist-parser": "0.7.0",
+    "bplist-parser": "0.9.0",
     "drizzle-orm": "^0.45.4",
-    "fastify": "5.12.8",
+    "fastify": "5.12.9",
     "jpeg-js": "0.4.4",
     "node-mac-contacts": "1.7.2",
     "node-mac-permissions": "2.5.0",
     "parse5": "8.1.1",
-    "plist": "5.1.2",
+    "plist": "5.2.2",
     "pngjs": "7.0.0",
     "socket.io": "^4.8.4",
     "zod": "^4.6.7"
@@ -39,7 +39,7 @@
     "@types/pngjs": "^6.0.5",
     "esbuild": "^0.28.2",
     "socket.io-client": "^4.8.4",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "6.0.3"
   }
 }
