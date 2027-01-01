@@ -28,7 +28,7 @@
     "@electron/rebuild": "^4.2.1",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.19.4",
-    "electron": "45.6.1",
+    "electron": "45.8.2",
     "electron-builder": "^26.18.1",
     "esbuild": "^0.28.2",
     "typescript": "6.0.3"
